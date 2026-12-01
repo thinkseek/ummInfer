@@ -1,0 +1,80 @@
+{
+  "arm": "after",
+  "binary_identities": {
+    "browser_executable_sha256": "NOT_RECORDED",
+    "macos_executable": "NOT_RUN"
+  },
+  "case_id": "NS-08",
+  "config_identity": {
+    "advanced_default": "collapsed",
+    "keyboard_action_network_requests": 0,
+    "registry": "benchmarks/north-star/cases.json"
+  },
+  "coverage": {
+    "chromium_default_dom": "NOT_RUN",
+    "human_walkthrough": "NOT_RUN",
+    "macos_real": "NOT_RUN",
+    "macos_static": "PASS",
+    "physical_audio": "NOT_RUN",
+    "web_contract": "PASS"
+  },
+  "engineering_status": "NOT_RUN",
+  "failures": [],
+  "full_gate_status": "NOT_RUN",
+  "hard_gates": {
+    "advanced_initially_collapsed": true,
+    "human_walkthrough": "NOT_RUN",
+    "macos_static": "PASS",
+    "real_macos": "NOT_RUN",
+    "web_contracts": "PASS",
+    "zero_default_developer_controls": true
+  },
+  "limitations": [
+    "Chromium default-DOM and deterministic replay checks are not a human NS journey.",
+    "Real macOS ummmlx execution, microphone/speaker acoustics, and perceptual quality are NOT_RUN.",
+    "Full NS-08 PASS is not permitted from this arm report."
+  ],
+  "metrics": {
+    "browser_checks_failed": 0,
+    "cancellation_retry_exact": 1,
+    "contract_checks_failed": 0,
+    "export_import_exact": 1,
+    "reconnect_exact": 1,
+    "source_bound_revision": 1,
+    "visible_frame_control_count": 0,
+    "visible_modality_control_count": 0,
+    "visible_routing_control_count": 0,
+    "visible_sampling_control_count": 0,
+    "visible_voice_routing_control_count": 0
+  },
+  "model_identities": {},
+  "production_status": "NOT_RUN",
+  "raw_evidence": {
+    "browser_result_sha256": null,
+    "contract_logs": [
+      {
+        "driver": "tests/web_ui_contract_test.py",
+        "exit_code": 0,
+        "log_bytes": 564,
+        "log_sha256": "c4003765af94d064155e04fb52b1ad4304c3a945773f82cf9a943e9578a3746f",
+        "status": "PASS"
+      },
+      {
+        "driver": "tests/macos_zero_control_test.py",
+        "exit_code": 0,
+        "log_bytes": 104,
+        "log_sha256": "62cfbeb2911bb226088bfb0918eb4b05008ea70b20bce854ee2ca8a564bd37a5",
+        "status": "PASS"
+      }
+    ],
+    "default_screenshot_sha256": null
+  },
+  "schema": "umminfer-ns08-zero-control-arm/v1",
+  "source_identity": {
+    "adapter_sha256": "8d1b20df3ee56a9357a39db05212b1d04a9d71ee529bc8a7490003d47f2aaf95",
+    "app_swift_sha256": "60c62007f18320694c2a811c41ce9d7514f76589e400fd32bc549529c604d89d",
+    "chat_model_sha256": "c75852c317cdbaaa3804478a2559032cae399cc217bf1849500645b113381406",
+    "commit": "d0b32eb7c84436d85e9c456973361549caed337d",
+    "web_sha256": "07b21377de84de091bf0b90d165dfd0c1390b7095a184b14dedc576dd924a3e2"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "followup_accuracy": 1.0,
+  "format": "umminfer-ns01-three-gpu-ns03-independent-v1",
+  "native_tts_non_eos_counts": {
+    "development": 15,
+    "heldout": 12
+  },
+  "non_regression_pass": true,
+  "physical_perceptual_quality": "NOT_RUN",
+  "redundant_visual_rate": 0.025,
+  "routing_accuracy": 0.8,
+  "rubric_hard_ideal_90_percent": false,
+  "scorecard_sha256": "e7d3c874b437d947b178f15b38eaf96a388aa1a142c40ac0d7c5299194ac5458",
+  "status": "PASS"
+}

@@ -1,0 +1,477 @@
+{
+  "accepted_parent_commit": "15f54b98389ffecf0f9d100b0c9b4855975fe90d",
+  "acoustic_echo": "NOT_RUN",
+  "arm": "after",
+  "assertion_source": "fresh raw WebSocket and MessagePack decode without live producer import",
+  "binaries": {
+    "umm-infer": {
+      "bytes": 54920056,
+      "sha256": "9b4336af31511a7d44fb1090a946857726322458f69adef54e983b5834816a76"
+    },
+    "umm-native-stage-asr": {
+      "bytes": 3247560,
+      "sha256": "b789461252827d29e4c6745641b821c32f7319c306702515a2b1538d0cc3964c"
+    },
+    "umm-native-stage-qwen38": {
+      "bytes": 3644064,
+      "sha256": "1eb526171686bf8c2b90d568c5de4b5eb29dbaa7f3a4a34049e56c6832fa6339"
+    },
+    "umm-native-stage-tts": {
+      "bytes": 3222312,
+      "sha256": "ef8ee25611f540331499c371cd3538c7d777a2f24a3dc09c60bf596ddfa8422a"
+    }
+  },
+  "candidate_preregistration_sha256": null,
+  "cleanup": {
+    "final_in_flight": 0,
+    "owned_processes_exited": true,
+    "selected_gpu_idle": true
+  },
+  "execution_commit": "fcc28c554eb820f3ab05968b65de26eed9c6f438",
+  "final_response": {
+    "ascii_letters": 2238,
+    "cjk_codepoints": 0,
+    "pcm_bytes": 16251840,
+    "pcm_sha256": "660363ddb78f3e0d7274e3c86e1a1a7f25759b832c0b5410f1aaf1a849d818e5",
+    "text": "### Saturn's Rings: A Detailed Overview\n\nSaturn\u2019s rings are the most prominent and complex ring system in the Solar System. They are composed of countless particles of ice and rock, ranging in size from tiny grains of dust to chunks as large as houses.\n\n#### 1. Composition and Structure\n*   **Material**: The rings are primarily made of **water ice** (over 99%), with small amounts of rocky material and dust.\n*   **Size**: The main rings extend from about 7,000 km to 80,000 km from Saturn\u2019s center. However, they are incredibly thin\u2014most are only about **10 meters to 1 kilometer thick**.\n*   **Main Divisions**: The rings are divided into several distinct bands, labeled with Greek letters. The most visible ones are:\n    *   **D Ring**: The innermost and faintest ring, close to Saturn\u2019s atmosphere.\n    *   **C Ring**: A darker, semi-transparent ring.\n    *   **B Ring**: The brightest and densest ring.\n    *   **A Ring**: The outermost major ring, containing the famous **Cassini Division** (a gap between the A and B rings) and the **Encke Gap**.\n    *   **F, G, and E Rings**: Fainter, more diffuse rings extending further out. The E ring is particularly vast and may be fed by material from Saturn\u2019s moon Enceladus.\n\n#### 2. How the Rings Formed\nThe origin of Saturn\u2019s rings is still debated, but two main theories exist:\n*   **Disrupted Moon**: A moon (or comet) that ventured too close to Saturn was torn apart by tidal forces, forming the rings.\n*   **Leftover Debris**: The rings are remnants from the original material that formed Saturn, which never coalesced into a moon due to gravitational perturbations.\n\nRecent studies suggest the rings may be **geologically young** (only a few hundred million years old), which would mean they are a temporary feature in Saturn\u2019s history.\n\n#### 3. Dynamics and Maintenance\n*   **Orbital Motion**: Each particle orbits Saturn independently, following Kepler\u2019s laws. Particles closer to Saturn orbit faster than those farther out.\n*   **Shepherding Moons**: Small moons like **Pan** and **Daphnis** help maintain the sharp edges of gaps (like the Encke Gap) by clearing debris through gravitational interactions.\n*   **Gravitational Resonances**: Interactions with larger moons (like Mimas) create density waves and gaps in the rings.\n\n#### 4. Observations and Exploration\n*   **Galileo Galilei** first observed the rings in 1610 but couldn\u2019t explain their nature.\n*   **Christiaan Huygens** correctly described them as a flat ring in 1655.\n*   **Cassini Division** was discovered by Giovanni Cassini in 1675.\n*   **Voyager 1 and 2** (1980s) provided the first close-up images.\n*   **Cassini-Huygens Mission** (2004\u20132017) made detailed observations, revealing the rings\u2019 complex structure, composition, and dynamic behavior.\n\n#### 5. Fun Facts\n*   The rings are so thin that if you could flatten them, they would be less than a millimeter thick across their entire width.\n*   The rings are constantly changing\u2014particles collide, evaporate, and are pulled into Saturn\u2019s atmosphere.\n*   Saturn\u2019s rings are not unique; Jupiter",
+    "text_sha256": "8d5895fb62d924f07fc3541628120ea3db070c4fee729cc3c44a4c543542f12f",
+    "text_utf8_bytes": 3106
+  },
+  "first_barge": {
+    "asr_final_capture_index": 313,
+    "asr_final_ns": 6232186319529865,
+    "barge_start_ns": 6232184063316670,
+    "cancel_raw_arrival_to_digital_silence_ms": 4.829752,
+    "first_audio_capture_index": 331,
+    "first_audio_ns": 6232186821464277,
+    "new_response_id": "req-2",
+    "new_segment": 1,
+    "old_pcm_sha256": "75374a25abcf228582a2c55123bb28080deeee47f3790b0084461deb01f0fdad",
+    "old_response_id": "req-1",
+    "old_response_text_sha256": "1b2b48d9ff31ae4ddffdf26a99b1699425c7d0c744b029fef21500925f054323",
+    "old_response_text_utf8_bytes": 735,
+    "pending_audio_events": 24,
+    "pending_pcm_bytes": 691200,
+    "pending_pcm_sha256": "77ffc2324534503de55f712ee05c5c5e2d140abe80245de5c560ba70bcee5f02",
+    "played": {
+      "acknowledged_cursor": 30,
+      "acknowledged_text": "\u592a\u9633\u7cfb\u5171\u6709\u516b\u5927\u884c\u661f\uff0c",
+      "played_audio_events": 7,
+      "played_pcm_bytes": 149760,
+      "played_pcm_sha256": "a840b218f479f71d0117acbcb828e538d0cf31ff9c92a5b373051dade7b93c1a"
+    },
+    "speech_started_capture_index": 277,
+    "stale_events": 0,
+    "timings_ms": {
+      "asr_final_to_new_audio": 501.934412,
+      "barge_to_cancel": 4.521612,
+      "barge_to_speech_stopped_replay": 2209.881918,
+      "cancel_to_digital_silence": 4.733548,
+      "replay_inclusive_barge_to_new_audio": 2758.147607,
+      "speech_stopped_to_asr_final": 46.331277
+    },
+    "transcript": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002"
+  },
+  "harness": {
+    "bytes": 24309,
+    "sha256": "113cb59d6de285695c957378ec3fab1c124f016e32aed5b5a073fb87ed2cf47f"
+  },
+  "history": {
+    "accepted_cursors": {
+      "req-1": 30,
+      "req-2": 0
+    },
+    "cross_session_leaks": 0,
+    "duplicate_terminal_callbacks": 0,
+    "final_history_turns": 2,
+    "late_final_events": 0,
+    "stale_events": 0,
+    "terminal_callbacks": {
+      "req-1": [
+        "response.cancelled"
+      ],
+      "req-2": [
+        "response.cancelled"
+      ],
+      "req-3": [
+        "response.completed"
+      ]
+    },
+    "verified_prompts": 3,
+    "vlm_prompts_sha256": "0744a952eba855dddd4e8f069761e2f200131553d51ba733bad0e6ffc24abfc3"
+  },
+  "incremental": {
+    "first_barge": {
+      "barge_to_eligible_ms": null,
+      "barge_to_tts_start_ms": 2677.26222,
+      "barge_to_vlm_start_ms": 2256.142341,
+      "eligible_sha256": "51cc302834f710c2764a9ab361e4929fadcdaaa7e1aa112c201aa8cf863df0b0",
+      "eligible_text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002",
+      "eligible_to_tts_start_ms": null,
+      "eligible_to_vlm_start_ms": null,
+      "final_matches_eligible": true,
+      "incorrect_early_audible_response": false,
+      "preview_count": 11,
+      "preview_revision_count": 0,
+      "previews": [
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 54.643083,
+          "eligible": false,
+          "index": 0,
+          "stable_count": 1,
+          "text": "\u55ef\u3002",
+          "text_sha256": "5c7a9f97adb5bed9d4c6aca666dffd0e37fda970ebcfc2c8c0060523a483e295"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 225.51056,
+          "eligible": false,
+          "index": 1,
+          "stable_count": 1,
+          "text": "\u542c\u3002",
+          "text_sha256": "d6fbedca5408f7e52f0fca00f5492d61cbe637ebc852577efb74f9a30b8f7f96"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 436.658848,
+          "eligible": false,
+          "index": 2,
+          "stable_count": 1,
+          "text": "\u542c\u4e00\u4e0b\u3002",
+          "text_sha256": "5d7ab04dbddd57657cb7443315acd4758ae616344e0f20057748152a3cd232c6"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 637.629677,
+          "eligible": false,
+          "index": 3,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\u3002",
+          "text_sha256": "b4b3bd2e2e14f27e4b157385df13c495e9c3b871fa6f66d78dd883e8386e12f4"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 838.630864,
+          "eligible": false,
+          "index": 4,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u3002",
+          "text_sha256": "d95bb105bc0e1c48043765e2b6ad750a5b58562456eefb06323020b39c414827"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1039.640832,
+          "eligible": false,
+          "index": 5,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u3002",
+          "text_sha256": "e8b4a4affb135d2728b20197990c9cdb3a57cee6060ffc0d5a784cf3d9f3ac60"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1250.718438,
+          "eligible": false,
+          "index": 6,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u3002",
+          "text_sha256": "09c5ab1ea3bcd1e4f3ea8482a0b6022fb58a1eed19c79f8758cf5390f4d3ad9f"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1451.719101,
+          "eligible": false,
+          "index": 7,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u3002",
+          "text_sha256": "7839f3a67e5c09067eba87ef31bfcd148016b51f9d92345388c80c2c899acd6f"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1653.428756,
+          "eligible": false,
+          "index": 8,
+          "stable_count": 1,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002",
+          "text_sha256": "51cc302834f710c2764a9ab361e4929fadcdaaa7e1aa112c201aa8cf863df0b0"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1853.877376,
+          "eligible": false,
+          "index": 9,
+          "stable_count": 2,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002",
+          "text_sha256": "51cc302834f710c2764a9ab361e4929fadcdaaa7e1aa112c201aa8cf863df0b0"
+        },
+        {
+          "action": "start",
+          "barge_to_preview_ms": 2054.881781,
+          "eligible": true,
+          "index": 10,
+          "stable_count": 3,
+          "text": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002",
+          "text_sha256": "51cc302834f710c2764a9ab361e4929fadcdaaa7e1aa112c201aa8cf863df0b0"
+        }
+      ]
+    },
+    "second_barge": {
+      "barge_to_eligible_ms": null,
+      "barge_to_tts_start_ms": 1897.806547,
+      "barge_to_vlm_start_ms": 1545.628724,
+      "eligible_sha256": "6aca4ab2637d30ac00d651114f2a69a09a1b9127e6c62d750958e270a2d8e18f",
+      "eligible_text": "\u6362\u6210\u82f1\u6587\u8bb2\u3002",
+      "eligible_to_tts_start_ms": null,
+      "eligible_to_vlm_start_ms": null,
+      "final_matches_eligible": true,
+      "incorrect_early_audible_response": false,
+      "preview_count": 8,
+      "preview_revision_count": 0,
+      "previews": [
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 37.704876,
+          "eligible": false,
+          "index": 0,
+          "stable_count": 1,
+          "text": "\u54e6\u3002",
+          "text_sha256": "6f7dc1b09e1037d9a7a4e058ea6ea6b489a832214825775418cd382fb3ce90eb"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 228.709334,
+          "eligible": false,
+          "index": 1,
+          "stable_count": 1,
+          "text": "\u6362\u3002",
+          "text_sha256": "9584269ead1e4f89e8f731504fba2ad6fb9f7f378b13ab48e4a2d58cc31f9643"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 439.797826,
+          "eligible": false,
+          "index": 2,
+          "stable_count": 1,
+          "text": "\u6362\u6210\u3002",
+          "text_sha256": "6504915ac051f73c9d9cb8ebd4241ef9344fa310b0cd4a14b58af83af01b84d4"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 640.819902,
+          "eligible": false,
+          "index": 3,
+          "stable_count": 1,
+          "text": "\u6362\u6210\u9e66\u9e49\u3002",
+          "text_sha256": "0e514327fe83dd8a32f1654fbbc56d07cdfe1b203523c52bb66fc087b533e53c"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 841.847177,
+          "eligible": false,
+          "index": 4,
+          "stable_count": 1,
+          "text": "\u6362\u6210\u82f1\u6587\u3002",
+          "text_sha256": "0a39c2eafbb5102b2dcb98afeba46a1105d2f9e3986267b4e66c20c6020e4db4"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1042.85397,
+          "eligible": false,
+          "index": 5,
+          "stable_count": 1,
+          "text": "\u6362\u6210\u82f1\u6587\u8bb2\u3002",
+          "text_sha256": "6aca4ab2637d30ac00d651114f2a69a09a1b9127e6c62d750958e270a2d8e18f"
+        },
+        {
+          "action": "wait",
+          "barge_to_preview_ms": 1243.878465,
+          "eligible": false,
+          "index": 6,
+          "stable_count": 2,
+          "text": "\u6362\u6210\u82f1\u6587\u8bb2\u3002",
+          "text_sha256": "6aca4ab2637d30ac00d651114f2a69a09a1b9127e6c62d750958e270a2d8e18f"
+        },
+        {
+          "action": "start",
+          "barge_to_preview_ms": 1444.920258,
+          "eligible": true,
+          "index": 7,
+          "stable_count": 3,
+          "text": "\u6362\u6210\u82f1\u6587\u8bb2\u3002",
+          "text_sha256": "6aca4ab2637d30ac00d651114f2a69a09a1b9127e6c62d750958e270a2d8e18f"
+        }
+      ]
+    }
+  },
+  "input_schedule": {
+    "english": {
+      "chunks": 18,
+      "first_append_ns": 6232189961453896,
+      "last_append_ns": 6232191668315315,
+      "pacing_deltas_ms": [
+        100.40281,
+        100.391879,
+        100.395268,
+        100.397178,
+        100.375996,
+        100.411145,
+        100.454693,
+        100.379451,
+        100.38573,
+        100.389445,
+        100.426974,
+        100.398264,
+        100.419829,
+        100.414826,
+        100.411197,
+        100.379976,
+        100.426758
+      ],
+      "pcm_bytes": 57600
+    },
+    "saturn": {
+      "chunks": 36,
+      "first_append_ns": 6232184063813455,
+      "last_append_ns": 6232187537896853,
+      "pacing_deltas_ms": [
+        100.422008,
+        100.425962,
+        100.440667,
+        100.429471,
+        100.400568,
+        100.400865,
+        100.430385,
+        100.438748,
+        100.388221,
+        100.387163,
+        100.418595,
+        100.419303,
+        100.42786,
+        100.421797,
+        100.400289,
+        100.399412,
+        100.411736,
+        100.415711,
+        100.40919,
+        100.432382,
+        100.394783,
+        100.416257,
+        100.398109,
+        100.418894,
+        100.397689,
+        100.393698,
+        100.383554,
+        100.385528,
+        100.272936,
+        60.37645,
+        100.383916,
+        100.394361,
+        100.39145,
+        100.388387,
+        100.367053
+      ],
+      "pcm_bytes": 113920
+    },
+    "solar": {
+      "chunks": 32,
+      "first_append_ns": 6232177517408003,
+      "last_append_ns": 6232180590629272,
+      "pacing_deltas_ms": [
+        100.388839,
+        100.39633,
+        100.374347,
+        100.385231,
+        100.382363,
+        100.385443,
+        100.440377,
+        100.423932,
+        100.389558,
+        100.400807,
+        100.380677,
+        100.398223,
+        100.385844,
+        100.367756,
+        100.384999,
+        101.107357,
+        100.923528,
+        100.400849,
+        100.38782,
+        100.375428,
+        100.37151,
+        100.38199,
+        100.382062,
+        100.388705,
+        100.271988,
+        60.367659,
+        100.411102,
+        100.399947,
+        100.397306,
+        100.393228,
+        100.376064
+      ],
+      "pcm_bytes": 101120
+    }
+  },
+  "model_manifest_sha256": {
+    "asr": "a16807fc65e05f36687484bdfb8cb9f103c3fb59f6787d1f904f3ffebf8a3005",
+    "tts": "92db72616c9578462add19ed81720b7abf1c1e9c3f4d225877a1cd6104d2fb27",
+    "vlm": "fb2a8751df1dfbcdf556988acd8e2ac7c6f7180c609797d5e9b3a8e3e40a1c7e"
+  },
+  "perceptual_listening_quality": "NOT_RUN",
+  "physical_microphone_speaker": "NOT_RUN",
+  "preregistration_sha256": "caa4d56171ece814b298fd9764ec3dadd5aa1f860cdf6d947582ac811b298f80",
+  "raw_frames_sha256": "986b7f166ff1f4e11b3b3e3632d28633c36e616fbc2733930bc577533e056fde",
+  "repetition": 1,
+  "report_identity": "cffb6c1301fad49a7952d19403641e4e4b3473075f0e59ef841c45f100678af2",
+  "run_json_sha256": "cffb6c1301fad49a7952d19403641e4e4b3473075f0e59ef841c45f100678af2",
+  "schema": "umminfer-ns04-replay-lifecycle-independent/v1",
+  "second_barge": {
+    "asr_final_capture_index": 574,
+    "asr_final_ns": 6232191506635587,
+    "barge_start_ns": 6232189960928984,
+    "cancel_raw_arrival_to_digital_silence_ms": 4.414981,
+    "first_audio_capture_index": 585,
+    "first_audio_ns": 6232191938569157,
+    "new_response_id": "req-3",
+    "new_segment": 2,
+    "old_pcm_sha256": "b9677f8cdfbba0dbfe4f2109183e869fb5efacbc1602a55572c0135cca4ccb83",
+    "old_response_id": "req-2",
+    "old_response_text_sha256": "ff2246cd293987a9b004be91e8b6607e13327ae03d5ef21bf6ed852abed0f89d",
+    "old_response_text_utf8_bytes": 731,
+    "pending_audio_events": 25,
+    "pending_pcm_bytes": 679680,
+    "pending_pcm_sha256": "3ce4923e33d914f44cf0abba0c18bc0d0e85813e2d3222cbe27c8e7fd5c4e4ac",
+    "played": {
+      "acknowledged_cursor": 0,
+      "acknowledged_text": "",
+      "played_audio_events": 5,
+      "played_pcm_bytes": 111360,
+      "played_pcm_sha256": "b4012c5607227f6b40c01ea94241d3ab429ea060b3641538fa482232a707b702"
+    },
+    "speech_started_capture_index": 548,
+    "stale_events": 0,
+    "timings_ms": {
+      "asr_final_to_new_audio": 431.93357,
+      "barge_to_cancel": 1.997025,
+      "barge_to_speech_stopped_replay": 1506.738024,
+      "cancel_to_digital_silence": 4.359364,
+      "replay_inclusive_barge_to_new_audio": 1977.640173,
+      "speech_stopped_to_asr_final": 38.968579
+    },
+    "transcript": "\u6362\u6210\u82f1\u6587\u8bb2\u3002"
+  },
+  "status": "PASS",
+  "thresholds": {
+    "asr_final_to_new_audio_strictly_below_800": true,
+    "barge_to_cancel_strictly_below_300": true,
+    "cancel_to_digital_silence_strictly_below_300": true,
+    "replay_inclusive_barge_to_new_audio_strictly_below_800": false,
+    "second_barge_to_cancel_strictly_below_300": true
+  },
+  "transcripts": {
+    "english": "\u6362\u6210\u82f1\u6587\u8bb2\u3002",
+    "saturn": "\u505c\u4e00\u4e0b\uff0c\u76f4\u63a5\u8bb2\u571f\u661f\u73af\u3002",
+    "solar": "\u8be6\u7ec6\u4ecb\u7ecd\u592a\u9633\u7cfb\u516b\u5927\u884c\u661f\u3002"
+  },
+  "verifier_sha256": "3f2fe32abc153c95d2c286135c6f291511fbc126728210ac0aabc33b61349cbf"
+}

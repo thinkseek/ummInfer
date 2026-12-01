@@ -351,6 +351,11 @@ class Stack:
         self.retired = []
         self.observer = VlmObserver(self.endpoints["vlm-public"], self.endpoints["vlm-in"])
 
+    def gpu_for(self, stage):
+        if getattr(self.args, "three_gpu_residency", False):
+            return {"vlm": 1, "image": 7, "tts": 0, "video": 7}[stage]
+        return self.args.gpu
+
     def record_process_event(self, process, event):
         with self.event_log.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"event": event, "record": process.record()},
@@ -374,11 +379,13 @@ class Stack:
             self.out / "entry.log", self.env, self.record_process_event)
         self.vlm = ManagedProcess("vlm", [
             a.vlm_binary, "--kind", "qwen38", "--name", "vlm", "--model", a.vlm_model,
-            "--gpu", str(a.gpu), "--batch-size", "1", "--max-new-tokens", "256",
+            "--gpu", str(self.gpu_for("vlm")), "--batch-size", "1", "--max-new-tokens", "256",
             "--recv-endpoint", self.endpoints["vlm-in"], "--coordinator-endpoint", self.endpoints["completion"],
             "--abort-endpoint", self.endpoints["abort"]], self.out / "vlm.log", self.env, self.record_process_event)
         self.vlm.wait_log("native stage vlm ready kind=qwen38", a.timeout)
         self.start_flux_tts()
+        if getattr(a, "three_gpu_residency", False):
+            self.start_wan_after_outputs()
         deadline = time.monotonic() + a.timeout
         while time.monotonic() < deadline:
             require(self.observer.error is None, f"VLM observer failed: {self.observer.error}")
@@ -398,14 +405,14 @@ class Stack:
         self.flux = ManagedProcess("image", [
             a.python, "-I", a.flux_stage, "--name", "image", "--backend", "diffusers",
             "--model", a.flux_model, "--model-id", "black-forest-labs/FLUX.2-klein-4B",
-            "--revision", "UNKNOWN", "--gpu", str(a.gpu), "--default-size", "512x512",
+            "--revision", "UNKNOWN", "--gpu", str(self.gpu_for("image")), "--default-size", "512x512",
             "--default-steps", "4", "--recv", self.endpoints["image-in"],
             "--coordinator", self.endpoints["completion"], "--abort", self.endpoints["abort"]],
             self.out / "image.log", self.env, self.record_process_event)
         self.flux.wait_log("ready kind=image name=image", a.timeout)
         self.tts = ManagedProcess("tts", [
             a.tts_binary, "--kind", "tts", "--name", "tts", "--model", a.tts_model,
-            "--gpu", str(a.gpu), "--recv-endpoint", self.endpoints["tts-in"],
+            "--gpu", str(self.gpu_for("tts")), "--recv-endpoint", self.endpoints["tts-in"],
             "--coordinator-endpoint", self.endpoints["completion"],
             "--abort-endpoint", self.endpoints["abort"]], self.out / "tts.log", self.env, self.record_process_event)
         self.tts.wait_log("native stage tts ready kind=tts", a.timeout)
@@ -419,21 +426,24 @@ class Stack:
         if self.wan_used:
             return
         deadline = time.monotonic() + self.args.timeout
-        while time.monotonic() < deadline:
+        while not getattr(self.args, "three_gpu_residency", False) \
+                and time.monotonic() < deadline:
             settled, _ = self.outputs_settled()
             if settled:
                 break
             time.sleep(0.05)
-        else:
+        if not getattr(self.args, "three_gpu_residency", False) \
+                and time.monotonic() >= deadline:
             raise TimeoutError("VLM/FLUX/TTS did not settle before Wan load")
-        self.flux.stop(self.endpoints["image-in"])
-        self.tts.stop(self.endpoints["tts-in"])
-        self.retired.extend((self.flux.record(), self.tts.record()))
-        self.flux = self.tts = None
+        if not getattr(self.args, "three_gpu_residency", False):
+            self.flux.stop(self.endpoints["image-in"])
+            self.tts.stop(self.endpoints["tts-in"])
+            self.retired.extend((self.flux.record(), self.tts.record()))
+            self.flux = self.tts = None
         a = self.args
         self.wan = ManagedProcess("video", [
             a.wan_binary, "--kind", "video", "--name", "video", "--video-backend", "cuda",
-            "--model", a.wan_model, "--gpu", str(a.gpu), "--size", "704x480", "--steps", "25",
+            "--model", a.wan_model, "--gpu", str(self.gpu_for("video")), "--size", "704x480", "--steps", "25",
             "--fps", "16", "--recv-endpoint", self.endpoints["video-in"],
             "--coordinator-endpoint", self.endpoints["completion"],
             "--abort-endpoint", self.endpoints["abort"]], self.out / "video.log", self.env, self.record_process_event)
@@ -445,11 +455,12 @@ class Stack:
             self.wan.stop(self.endpoints["video-in"])
             self.retired.append(self.wan.record())
             self.wan = None
-            self.start_flux_tts()
+            if not getattr(self.args, "three_gpu_residency", False):
+                self.start_flux_tts()
             raise
 
     def restore_after_wan(self):
-        if not self.wan_used:
+        if not self.wan_used or getattr(self.args, "three_gpu_residency", False):
             return
         self.wan.stop(self.endpoints["video-in"])
         self.retired.append(self.wan.record())
@@ -820,6 +831,8 @@ def parse_args(argv=None):
     p.add_argument("--nvidia-smi", default="nvidia-smi")
     p.add_argument("--gpu", type=int, default=1, choices=(1, 7),
                    help="explicitly idle physical GPU; default preserves the frozen GPU-1 gate")
+    p.add_argument("--three-gpu-residency", action="store_true",
+                   help="test-only frozen NS-01 mapping: TTS GPU 0, VLM GPU 1, FLUX/Wan GPU 7")
     p.add_argument("--library-path")
     p.add_argument("--port", type=int)
     p.add_argument("--timeout", type=int, default=900)
@@ -869,6 +882,10 @@ def live(args):
     else:
         require(candidate["execution_commit"] == args.execution_commit, "candidate commit mismatch")
         require(candidate["source_sha256"] == source_hashes, "candidate source hash mismatch")
+    gpu_devices = None
+    if args.three_gpu_residency:
+        gpu_devices = {str(device): {"before": gpu_idle(args.nvidia_smi, device, idle=True)}
+                       for device in (0, 1, 7)}
     gpu = {"before": gpu_idle(args.nvidia_smi, args.gpu, idle=True)}
     if args.model_manifest:
         models = json.loads(Path(args.model_manifest).read_text())
@@ -885,6 +902,9 @@ def live(args):
         "population": args.population, "arm": args.arm, "case_class": args.case_class,
         "initial_history": initial_history, "vlm_observer": True, "physical_gpu": args.gpu,
         "started_at_utc": started_at_utc,
+        "three_gpu_residency": args.three_gpu_residency,
+        "topology": ({"tts": 0, "vlm": 1, "image": 7, "video": 7}
+                     if args.three_gpu_residency else {"all": args.gpu}),
         "source_sha256": source_hashes, "suite_sha256": sha256_file(args.suite),
         "binaries": {name: {"path": str(Path(path).resolve()), "sha256": sha256_file(path),
                             "bytes": Path(path).stat().st_size}
@@ -942,13 +962,17 @@ def live(args):
                 stack.observer.close()
             finally:
                 gpu["after_cleanup"] = gpu_idle(args.nvidia_smi, args.gpu, idle=True)
+                if gpu_devices is not None:
+                    for device in (0, 1, 7):
+                        gpu_devices[str(device)]["after_cleanup"] = gpu_idle(
+                            args.nvidia_smi, device, idle=True)
                 # Only task-owned ephemeral IPC sockets are removed after every process exits.
                 shutil.rmtree(stack.run)
     report = {"format": "umminfer-ns03-routing-run-v1", "population": args.population,
               "arm": args.arm, "case_class": args.case_class,
               "identity_file": "run-identity.json", "cases": results,
               "processes": stack.processes(), "gpu": gpu, "gpu1": gpu, "health_final": health,
-              "started_at_utc": started_at_utc,
+              "gpu_devices": gpu_devices, "started_at_utc": started_at_utc,
               "finished_at_utc": datetime.now(timezone.utc).isoformat(),
               "physical_perceptual_quality": "NOT_RUN"}
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

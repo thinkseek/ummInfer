@@ -1,0 +1,86 @@
+{
+  "all_required_pass": true,
+  "entries": {
+    "deterministic_adjacent": {
+      "pass": true,
+      "path": "controls/deterministic-adjacent.log",
+      "scope": "executed cases pass; local missing-package/retained-input skips remain not run",
+      "sha256": "617ea3d6adb8379e4156e1aef715e743be9842d533e27ad8594223a658a6d04d"
+    },
+    "native_host": {
+      "asr_qwen": "3/3",
+      "pass": true,
+      "path": "controls/umminfer-ns01-three-gpu-92-native-host-controls.log",
+      "sha256": "9d6a3ebb7528955f5615a2d8fa999d81419a99b712b0b53cb87e8e353654b17b",
+      "stage": "11/11",
+      "tts": "2/2",
+      "wan": "1/1"
+    },
+    "ns03": {
+      "followup_accuracy": 1.0,
+      "pass": true,
+      "path": "controls/ns03-verification.json",
+      "redundant_visual_rate": 0.025,
+      "routing_accuracy": 0.8,
+      "rubric_90": false,
+      "sha256": "b60425e6625400fb753cb9c2a099e376702bce09c14b88333aaf13d37cfd861f"
+    },
+    "ns04": {
+      "correctness": "PASS",
+      "pass": true,
+      "path": "controls/ns04-verification.json",
+      "replay_inclusive_800ms": false,
+      "sha256": "b1cce80832a78c99685230400675582d7adc8bc6997af7b309a3aeac2a721214"
+    },
+    "ns06": {
+      "human": "NOT_RUN",
+      "manifest_files": 275,
+      "pass": true,
+      "path": "controls/ns06-final-verification.json",
+      "result": "PASS_PAIRED_TECHNICAL",
+      "sha256": "01d6692318e2fc1f9306f9d44adbf8fdc56a7af80ecaa49cf936c858a7f6f6a2"
+    },
+    "ns08": {
+      "full_gate": "NOT_RUN",
+      "pass": true,
+      "path": "controls/umminfer-ns01-three-gpu-92-local-ns08-verification.json",
+      "scope": "static_lossless_controls",
+      "sha256": "c45ce0945c815993e76b071f9668237c73bb2d0ab94822c7233e5f040d512cef"
+    },
+    "release_fast": {
+      "pass": true,
+      "path": "controls/release-fast.json",
+      "sha256": "6b006c905f894d8a4842e3eca204c26e20fd955e227bc19d0a9672f5414989b0"
+    },
+    "stage_cuda": {
+      "pass": true,
+      "path": "controls/stage-cuda-test.log",
+      "result": "14/14 PASS",
+      "sha256": "942bde708b306fbab7ff7bb9681e51fa6081ba892b607b077deb5ca7ffa0f44f"
+    },
+    "static_public_realtime_replay": {
+      "pass": true,
+      "path": "controls/umminfer-ns01-three-gpu-92-static-controls.log",
+      "sha256": "ffa03e160e5b07c51530f9b45213363fc9c85da1d10685fb508bc2e106857790"
+    },
+    "topology_deterministic": {
+      "ns03": "18/18",
+      "pass": true,
+      "path": "controls/topology-deterministic.log",
+      "sha256": "fb631c2185f8bb93d1d0a2f9152d99e3e543aa49c91168a855e823a34d4e08db",
+      "topology": "13/13"
+    },
+    "tts_cuda": {
+      "pass": true,
+      "path": "controls/tts-cuda-test.log",
+      "result": "3/3 PASS",
+      "sha256": "32324011b3bba46a1dfce0918dfcccbc0cf0a0a831fedfd0427db4ed4dc01be0"
+    },
+    "umm_test_local": {
+      "pass": true,
+      "path": "controls/umm-test-local.log",
+      "sha256": "a92e71a62472e917dc911250de566544fd3b53bb3489d71abb8ce56c39bdfaf9"
+    }
+  },
+  "scope": "All required technical controls passed; hard North-Star ideal thresholds and human/physical/production boundaries remain separately NOT_MET or NOT_RUN as noted."
+}
