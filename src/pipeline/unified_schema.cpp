@@ -6,6 +6,8 @@
 #include <memory>
 #include <utility>
 
+#include "umminfer/obs/request_telemetry.hpp"
+
 namespace umminfer::unified_detail {
 
 UnifiedModality modality_of_part_type(const std::string& type) {
@@ -675,7 +677,17 @@ std::vector<UnifiedEvent> slice_artifact_events(
 
   Value::Map descriptor;
   for (const auto& [key, value] : result.as_map()) {
-    if (key != "data") descriptor[key] = value;
+    // data is sliced into chunk payloads below. bytes/sha256 are the
+    // chunker-owned whole-blob size and digest, attached only to the final
+    // chunk by the SSE sender (and to the single non-stream artifact); a
+    // stage-supplied copy would leak onto every chunk and collide with the
+    // computed values. request_telemetry is the internal result key projected
+    // only into the terminal envelope telemetry allow-list.
+    if (key == "data" || key == "bytes" || key == "sha256" ||
+        key == obs::kRequestTelemetryResultKey) {
+      continue;
+    }
+    descriptor[key] = value;
   }
   const std::string artifact_id = "art-" + std::to_string(next_artifact++);
   descriptor["artifact_id"] = Value(artifact_id);

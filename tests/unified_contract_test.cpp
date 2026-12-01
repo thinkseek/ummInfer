@@ -9404,10 +9404,22 @@ void test_public_http_wave7_media_passthrough_and_tts_chunk_meta() {
           "image.image http URL must return 400");
     check(bad_chat({{"video", {{"num_frames", 0}}}}) == 400,
           "video.num_frames=0 must return 400");
+    check(bad_chat({{"video", {{"num_frames", 242}}}}) == 400,
+          "video.num_frames=242 must return 400 (contract ceiling 241)");
     check(bad_chat({{"video", {{"steps", 101}}}}) == 400,
           "video.steps=101 must return 400");
     check(bad_chat({{"video", {{"guidance_scale", -1.0}}}}) == 400,
           "negative video.guidance_scale must return 400");
+    check(bad_chat({{"video", {{"guidance_scale", 31.0}}}}) == 400,
+          "video.guidance_scale=31 must return 400 (contract ceiling 30)");
+    check(bad_chat({{"video",
+                     {{"seed", nlohmann::json(
+                         std::numeric_limits<uint64_t>::max())}}}}) == 400,
+          "video.seed above signed 64-bit must return 400");
+    check(bad_chat({{"image",
+                     {{"seed", nlohmann::json(
+                         std::numeric_limits<uint64_t>::max())}}}}) == 400,
+          "image.seed above signed 64-bit must return 400");
     check(bad_chat({{"video", {{"image", "http://example.com/f.png"}}}}) == 400,
           "video.image http URL must return 400");
     check(bad_chat({{"video", {{"image", 42}}}}) == 400,
@@ -15533,6 +15545,125 @@ void test_w3_cross_layer_unified_wire_surface() {
         "cancelled event keeps empty stage");
 }
 
+// W3 regression for the artifact chunk chokepoint: slice_artifact_events copies
+// the stage result into every chunk descriptor. Protocol-owned keys
+// (data is sliced; bytes/sha256 are computed by the sender on the final chunk)
+// and the internal request_telemetry result key must never be copied onto the
+// wire descriptor, while ordinary producer metadata (seed etc.) is preserved.
+void test_w3_artifact_slice_strips_internal_keys() {
+  Value::Map result;
+  result["media_type"] = Value("image");
+  result["mime_type"] = Value("image/png");
+  result["data"] = Value::bin(std::string(3, '\x00'));
+  result["seed"] = Value(int64_t{42});
+  // Stage-supplied colliding values that must not reach any chunk descriptor.
+  result["bytes"] = Value(int64_t{999});
+  result["sha256"] = Value(std::string(64, 'a'));
+  Value::Map telemetry;
+  telemetry["sanitized"] = Value(true);
+  result[obs::kRequestTelemetryResultKey] = Value(std::move(telemetry));
+
+  size_t artifact_bytes_total = 0;
+  int next_artifact = 0;
+  int64_t next_seq = 100;
+  std::vector<UnifiedEvent> events = unified_detail::slice_artifact_events(
+      "req-w3-slice", "sess-w3", kImageStageId, Value(std::move(result)),
+      artifact_bytes_total, next_artifact, next_seq);
+  check(events.size() == 1, "W3 slice: expected one chunk for 3 bytes");
+  if (events.size() != 1) return;
+  const Value& descriptor = events[0].artifact;
+  check(descriptor.is_map(), "W3 slice: artifact descriptor must be a map");
+  for (const char* banned : {"data", "bytes", "sha256",
+                            obs::kRequestTelemetryResultKey}) {
+    const std::string message =
+        std::string("W3 slice: descriptor must not carry internal key ") +
+        banned;
+    check(descriptor.find(banned) == nullptr, message.c_str());
+  }
+  const Value* seed = descriptor.find("seed");
+  check(seed != nullptr && seed->is_int() && seed->as_int() == 42,
+        "W3 slice: ordinary producer metadata (seed) must be preserved");
+  check(descriptor.find("artifact_id")->as_str() == "art-0" &&
+            descriptor.find("index")->as_int() == 0 &&
+            descriptor.find("total")->as_int() == 1 &&
+            descriptor.find("media_type")->as_str() == "image",
+        "W3 slice: chunk identity fields");
+  check(events[0].artifact_bytes != nullptr &&
+            events[0].artifact_bytes->size() == 3 &&
+            events[0].artifact_offset == 0 && events[0].artifact_length == 3,
+        "W3 slice: shared byte buffer and slice bounds");
+
+  const std::string wire =
+      openai_detail::unified_event_json(events[0]).dump();
+  check(wire.find(obs::kRequestTelemetryResultKey) == std::string::npos &&
+            wire.find(std::string(64, 'a')) == std::string::npos &&
+            wire.find("\"bytes\"") == std::string::npos,
+        "W3 slice: serialized artifact event leaks stripped internal keys");
+}
+
+// W3 regression (CPPW-01): a primary VLM failure with image/audio/video output
+// legs enabled must settle with exactly one error terminal whose legs[] uses
+// only the contract vocabulary completed|failed|aborted. The unstarted
+// image/video legs and the synthesized TTS aggregate must be aborted, never
+// "pending"/"running" or a false "completed".
+void test_w3_primary_failure_terminal_legs_are_terminal() {
+  Harness h("w3primaryfail");
+  UnifiedEngine engine(h.coordinator, h.mixed_config());
+  h.start_pump();
+  EventLog log;
+  engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+  engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+  const std::string id =
+      engine.submit(mixed_request(true, true, "", "Tina", true));
+  auto vlm = h.next_submit(h.vlm_recv);
+  check(vlm.has_value(), "W3 primary-failure: no VLM submit");
+  h.complete(vlm->request_id, "vlm", false, Value(),
+             std::string("vlm primary boom"));
+  check(engine.wait(id, 5.0),
+        "W3 primary-failure request did not settle");
+
+  const auto terminal = log.terminal_for(id);
+  check(terminal && terminal->kind == UnifiedEvent::Kind::kError &&
+            log.terminal_count(id) == 1,
+        "W3 primary-failure: expected exactly one error terminal");
+  if (terminal && terminal->legs.is_array()) {
+    const Value::Array& legs = terminal->legs.as_array();
+    check(legs.size() == 3,
+          "W3 primary-failure: expected image, tts and video legs");
+    std::map<std::string, std::string> state_by_stage;
+    for (const Value& leg : legs) {
+      const std::string stage = leg.find("stage")->as_str();
+      const std::string state = leg.find("state")->as_str();
+      check(state == "completed" || state == "failed" ||
+                state == "aborted",
+            "W3 primary-failure: terminal leg state outside contract vocabulary");
+      state_by_stage[stage] = state;
+    }
+    check(state_by_stage[kImageStageId] == "aborted",
+          "W3 primary-failure: unstarted image leg must be aborted");
+    check(state_by_stage[kVideoStageId] == "aborted",
+          "W3 primary-failure: unstarted video leg must be aborted");
+    check(state_by_stage[kTtsStageId] == "aborted",
+          "W3 primary-failure: unstarted TTS aggregate must be aborted");
+    const std::string wire =
+        openai_detail::unified_event_json(*terminal).dump();
+    check(wire.find("\"pending\"") == std::string::npos &&
+              wire.find("\"running\"") == std::string::npos,
+          "W3 primary-failure: terminal wire must not expose pending/running");
+  }
+  // Primary failure must not fan out any optional output leg.
+  check(h.no_submit(h.image_recv),
+        "W3 primary-failure: image leg was submitted after primary failure");
+  check(h.no_submit(h.video_recv),
+        "W3 primary-failure: video leg was submitted after primary failure");
+  check(h.no_submit(h.tts_recv),
+        "W3 primary-failure: tts leg was submitted after primary failure");
+  check(engine.in_flight() == 0,
+        "W3 primary-failure: engine stayed in flight after terminal");
+  check(engine.release(id), "W3 primary-failure: release failed");
+}
+
 int main() {
   // Hard stop for a wedged run. Measured wall time for the whole suite: 38 s
   // idle and 41 s under 13 CPU-bound processes; 300 s leaves 7x headroom for a
@@ -15592,6 +15723,8 @@ int main() {
   RUN(test_public_http_overload_503());
   RUN(test_loopback_default_host_allowlist());
   RUN(test_w3_cross_layer_unified_wire_surface());
+  RUN(test_w3_artifact_slice_strips_internal_keys());
+  RUN(test_w3_primary_failure_terminal_legs_are_terminal());
   RUN(test_public_http_cancel_during_vlm());
   RUN(test_public_http_asr_model_failure());
   RUN(test_public_http_joint_input());

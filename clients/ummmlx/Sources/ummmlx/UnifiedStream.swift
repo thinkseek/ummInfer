@@ -995,11 +995,20 @@ struct ArtifactCollector {
             throw ChatClientError.invalidResponse(
                 "\(chunk.mediaType) artifact exceeds its size limit")
         }
-        guard decodedBytes + chunk.data.count <= aggregateLimit else {
-            throw ChatClientError.invalidResponse(
-                "artifacts exceed the aggregate byte limit")
+        // Streamed audio/pcm sentences are independent, immediately consumed
+        // artifacts with unique artifact ids and total=1. The C++ engine keeps
+        // the 48 MiB per-chunk cap but explicitly exempts streamed narration
+        // from the 60 MiB terminal-artifact aggregate
+        // (src/pipeline/unified.cpp emit_tts_chunk_locked). Counting PCM here
+        // would reject long narrations the server is allowed to stream.
+        let countsTowardAggregate = chunk.mimeType != "audio/pcm"
+        if countsTowardAggregate {
+            guard decodedBytes + chunk.data.count <= aggregateLimit else {
+                throw ChatClientError.invalidResponse(
+                    "artifacts exceed the aggregate byte limit")
+            }
+            decodedBytes += chunk.data.count
         }
-        decodedBytes += chunk.data.count
         slot.data.append(chunk.data)
         slot.nextIndex = chunk.index + 1
 

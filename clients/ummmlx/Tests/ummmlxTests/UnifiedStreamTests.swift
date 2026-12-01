@@ -613,6 +613,43 @@ final class ArtifactCollectorTests: XCTestCase {
             sha256: shaHex(Data([3, 4])), bytes: 2)))
     }
 
+    func testStreamedPCMSentencesExemptFromAggregateLimit() throws {
+        // W3 parity (SWIFT-01): every streamed audio/pcm sentence is its own
+        // art-N / total=1 artifact. The C++ engine keeps the 48 MiB per-chunk
+        // cap but exempts streamed narration from the 60 MiB terminal-media
+        // aggregate (unified.cpp emit_tts_chunk_locked).
+        var collector = ArtifactCollector(perArtifactLimit: 48 << 20,
+                                          aggregateLimit: 64)
+        let pcm = Data([0x00, 0x80, 0xFF, 0x7F])  // two whole PCM16 frames
+        for i in 0..<40 {
+            let artifact = try collector.ingest(ArtifactChunk(
+                artifactID: "art-\(i)", mediaType: "audio",
+                mimeType: "audio/pcm", encoding: "base64",
+                index: 0, total: 1, data: pcm,
+                sha256: shaHex(pcm), bytes: pcm.count,
+                format: "pcm16", sampleRate: 24_000, channels: 1,
+                streamIndex: i))
+            XCTAssertEqual(artifact?.streamIndex, i)
+        }
+        XCTAssertEqual(collector.decodedBytes, 0,
+                       "streamed PCM must not count toward the terminal aggregate")
+        XCTAssertFalse(collector.hasIncompleteArtifacts)
+
+        // The aggregate cap still binds terminal whole artifacts (WAV/image).
+        var terminal = ArtifactCollector(perArtifactLimit: 1024,
+                                         aggregateLimit: 8)
+        let wavBytes = Data(repeating: 0xAA, count: 4)
+        _ = try terminal.ingest(ArtifactChunk(
+            artifactID: "art-wav", mediaType: "audio", mimeType: "audio/wav",
+            encoding: "base64", index: 0, total: 1, data: wavBytes,
+            sha256: shaHex(wavBytes), bytes: wavBytes.count))
+        let imageBytes = Data(repeating: 0xBB, count: 5)
+        XCTAssertThrowsError(try terminal.ingest(ArtifactChunk(
+            artifactID: "art-img", mediaType: "image", mimeType: "image/png",
+            encoding: "base64", index: 0, total: 1, data: imageBytes,
+            sha256: shaHex(imageBytes), bytes: imageBytes.count)))
+    }
+
     func testUnsupportedMimeFails() {
         var collector = ArtifactCollector()
         XCTAssertThrowsError(try collector.ingest(ArtifactChunk(
