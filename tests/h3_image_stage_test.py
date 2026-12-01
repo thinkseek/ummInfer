@@ -9,6 +9,7 @@ over both IPC and loopback TCP endpoints.
 
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 from pathlib import Path
@@ -102,10 +103,22 @@ class StubModule:
         self.name = name
         self.to_devices = []
         self.model = StubEncoderModel()
+        self.forward_calls = 0
 
     def to(self, device):
         self.to_devices.append(device)
         return self
+
+    def forward(self, hidden_states=None, token_tags=None, position_ids=None,
+                image_indices=None, text_indices=None, **kwargs):
+        # Mirrors MiniMaxH3ImageTransformer2DModel.forward: the real denoise
+        # block inspects this signature and passes only declared fields.
+        self.forward_calls += 1
+        self.last_forward_kwargs = {
+            "token_tags": token_tags, "position_ids": position_ids,
+            "image_indices": image_indices, "text_indices": text_indices,
+            **kwargs}
+        return "stub-forward"
 
 
 class StubEncoderModel:
@@ -189,7 +202,6 @@ class StubPipeline:
         self.load_kwargs = None
         self.load_root = None
         self.progress = None
-        self._interrupt = False
         self.abort_at = None
         self.abort_flag = None
         self.force_output_size = None
@@ -226,11 +238,23 @@ class StubPipeline:
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
-        callback = kwargs["callback_on_step_end"]
+        # Mirror the real modular denoise loop (minimax_h3_image/denoise.py):
+        # one transformer forward per step, with signature-filtered packed
+        # sequence fields. The backend wraps transformer.forward for abort.
+        transformer = getattr(self, "transformer", None)
         for step in range(kwargs["num_inference_steps"]):
             if self.abort_at == step and self.abort_flag is not None:
                 self.abort_flag.set()
-            callback(self, step, step, {})
+            if transformer is not None:
+                declared = set(inspect.signature(transformer.forward).parameters)
+                fields = {
+                    "token_tags": f"tags-{step}",
+                    "position_ids": f"pos-{step}",
+                    "image_indices": f"img-{step}",
+                    "text_indices": f"txt-{step}"}
+                extra = {key: value for key, value in fields.items()
+                         if key in declared}
+                transformer.forward(hidden_states=f"latents-{step}", **extra)
         if self.return_empty:
             return types.SimpleNamespace(images=[])
         seed = kwargs["generator"].seed
@@ -555,16 +579,35 @@ class DiffusersBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "exactly one image"):
                 H3.extract_single_pipeline_image(bad)
 
-    def test_step_level_abort_has_no_result(self):
+    def test_step_level_abort_raises_from_transformer_hook_and_restores(self):
         self.backend.load()
         flag = threading.Event()
-        self.backend.pipe.abort_at = 2
-        self.backend.pipe.abort_flag = flag
+        pipe = self.backend.pipe
+        pipe.abort_at = 2
+        pipe.abort_flag = flag
         req = H3.H3ImageRequest(prompt="cancel", width=256, height=256, seed=1)
         with self.assertRaisesRegex(H3.RequestAborted, "step 3/6"):
             self.backend.generate(req, flag)
-        self.assertTrue(self.backend.pipe._interrupt)
+        # The wrapped original forward ran only for steps 0 and 1; the step-3
+        # wrapper raised before the underlying transformer forward.
+        self.assertEqual(pipe.transformer.forward_calls, 2)
+        self.assertEqual(
+            pipe.transformer.last_forward_kwargs["token_tags"], "tags-1")
+        # The hook is restored on exit: the original forward is callable again.
+        pipe.transformer.forward(
+            token_tags="t", position_ids="p", image_indices="i",
+            text_indices="x", step=99)
+        self.assertEqual(pipe.transformer.forward_calls, 3)
         self.assertGreaterEqual(self.torch.cuda.empty_calls, 1)
+
+    def test_abort_before_diffusion_still_raises(self):
+        self.backend.load()
+        flag = threading.Event()
+        flag.set()
+        req = H3.H3ImageRequest(prompt="cancel", width=256, height=256, seed=1)
+        with self.assertRaises(H3.RequestAborted):
+            self.backend.generate(req, flag)
+        self.assertEqual(self.backend.pipe.transformer.forward_calls, 0)
 
     def test_bad_output_and_decode_fail_closed(self):
         self.backend.load()

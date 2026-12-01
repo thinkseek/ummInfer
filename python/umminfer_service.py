@@ -593,8 +593,11 @@ def validate_zmp_endpoint(value, where):
         if not rest or ":" not in rest:
             raise SystemExit(f"{where} TCP endpoint must be tcp://host:port")
         host, port = rest.rsplit(":", 1)
-        if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
-            raise SystemExit(f"{where} TCP endpoint must be tcp://host:1..65535")
+        if (not host or host in FORBIDDEN_HOSTS or host in ("*", "0.0.0.0")
+                or not port.isascii() or not port.isdigit()
+                or not (1 <= int(port) <= 65535)):
+            raise SystemExit(
+                f"{where} TCP endpoint must use a concrete host and port 1..65535")
     else:
         raise SystemExit(f"{where} endpoint must use ipc:// or tcp://")
     return value
@@ -619,14 +622,16 @@ def validate_stage(stage, where):
         raise SystemExit(f"{where} {name} gpu must be a non-negative integer")
     if not isinstance(stage.get("args", []), list):
         raise SystemExit(f"{where} {name} args must be an array")
+    if not all(isinstance(arg, str) for arg in stage.get("args", [])):
+        raise SystemExit(f"{where} {name} args must contain only strings")
     for opt_key in ("launcher", "python"):
         if opt_key in stage and (not isinstance(stage[opt_key], str)
                                  or not stage[opt_key]):
             raise SystemExit(
                 f"{where} {name} {opt_key} must be a nonempty string")
     if "recv_endpoint" in stage:
-        validate_zmp_endpoint(stage["recv_endpoint"],
-                              f"{where} {name} recv_endpoint")
+        stage["recv_endpoint"] = validate_zmp_endpoint(
+            stage["recv_endpoint"], f"{where} {name} recv_endpoint")
 
 
 def load_config(path):

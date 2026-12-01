@@ -791,6 +791,76 @@ def test_tcp_loopback_control_endpoints_for_external_container_stage():
         cleanup(root)
 
 
+def test_zmp_endpoint_and_stage_args_hardening():
+    # Direct validator contract: concrete loopback/IPC accepted and trimmed.
+    validate = SERVICE_MODULE.validate_zmp_endpoint
+    require(validate("  tcp://127.0.0.1:43320  ", "t") == "tcp://127.0.0.1:43320",
+            "TCP endpoint must be stripped and returned normalized")
+    require(validate("ipc:///tmp/umm/x", "t") == "ipc:///tmp/umm/x",
+            "absolute IPC endpoint accepted")
+    for bad in ("tcp://0.0.0.0:43321", "tcp://[::]:43321", "tcp://:::43321",
+                "tcp://*:43321", "tcp://127.0.0.1:abc",
+                "tcp://127.0.0.1:99999", "tcp://127.0.0.1",
+                "ipc://relative/path", "http://127.0.0.1:1", "", "   "):
+        try:
+            validate(bad, "bad")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"endpoint {bad!r} must be rejected")
+
+    root = make_root()
+    try:
+        # Wildcard ZMQ completion endpoint is refused at config load.
+        bad_ep = write_config(
+            root, config_for(root, free_port(),
+                             completion_endpoint="tcp://0.0.0.0:43321"),
+            "wildcard-zmq.json")
+        result = run_service(bad_ep, "status")
+        require(result.returncode != 0 and "concrete host" in (result.stderr + result.stdout),
+                f"wildcard ZMQ endpoint must be rejected: {result.stderr}")
+
+        # Non-string stage argv elements are refused (argv must stay exec-safe).
+        stages_with_bad_args = [
+            {"name": "qwen38", "kind": "qwen38", "model": "m", "gpu": 3},
+            {"name": "h3", "kind": "h3_image", "model": "m", "gpu": 0,
+             "launcher": "python/umminfer_h3_image_stage.py",
+             "recv_endpoint": "tcp://127.0.0.1:43320",
+             "args": ["--text-encoder-gpu", 1]},
+        ]
+        bad_args_path = write_config(
+            root, config_for(root, free_port(), vlm_stage="qwen38",
+                             native_stages=stages_with_bad_args),
+            "bad-args.json")
+        result = run_service(bad_args_path, "status")
+        require(result.returncode != 0 and "args must contain only strings"
+                in (result.stderr + result.stdout),
+                f"non-string args must be rejected: {result.stderr}")
+
+        # Padded stage recv_endpoint is normalized in place and reaches argv.
+        padded_stages = [
+            {"name": "qwen38", "kind": "qwen38", "model": "m", "gpu": 3},
+            {"name": "h3", "kind": "h3_image", "model": "m", "gpu": 0,
+             "launcher": "python/umminfer_h3_image_stage.py",
+             "recv_endpoint": "  tcp://127.0.0.1:43320  ",
+             "args": ["--text-encoder-gpu", "1"]},
+        ]
+        ok_path = write_config(
+            root, config_for(root, free_port(), vlm_stage="qwen38",
+                             native_stages=padded_stages),
+            "padded-recv.json")
+        loaded = SERVICE_MODULE.load_config(ok_path)
+        require(loaded["native_stages"][1]["recv_endpoint"]
+                == "tcp://127.0.0.1:43320",
+                "load_config must write the normalized endpoint back")
+        sup = SERVICE_MODULE.Supervisor(loaded)
+        h3_argv = sup.by_name["h3"].argv
+        require(h3_argv[h3_argv.index("--recv") + 1] == "tcp://127.0.0.1:43320",
+                f"normalized recv endpoint must reach launcher argv: {h3_argv}")
+    finally:
+        cleanup(root)
+
+
 def main():
     tests = [
         test_config_rejects_wildcard_hosts,
@@ -801,6 +871,7 @@ def main():
         test_config_rejects_duplicate_stage_names,
         test_config_loads_shipped_native_service_and_launcher_stages,
         test_tcp_loopback_control_endpoints_for_external_container_stage,
+        test_zmp_endpoint_and_stage_args_hardening,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
         test_server_restart_preserves_running_workers,

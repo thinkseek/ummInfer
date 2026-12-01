@@ -261,16 +261,42 @@ def _normalise_media_output(results, expected_frames):
     videos_raw, audio_raw, sampling_rate = _unpack_media_output(results)
     if videos_raw is None:
         raise RuntimeError("H3 pipeline did not return the requested video output")
-    videos = videos_raw
-    if not isinstance(videos, (list, tuple)) or len(videos) != 1:
-        raise RuntimeError("H3 pipeline must return exactly one video")
-    frames = _as_numpy(videos[0])
-    if isinstance(frames, (list, tuple)):
-        if not frames:
-            raise RuntimeError("H3 pipeline returned zero video frames")
-        frames = np.stack([np.asarray(frame) for frame in frames], axis=0)
+
+    # Diffusers 0.43 VideoProcessor.postprocess_video stacks the batch for
+    # output_type="np" and returns a 5D ndarray (B, F, H, W, 3); the "pil"
+    # path returns [[PIL frames...]]; stubs may wrap a 4D array in a one-item
+    # list or return a bare 4D array. Reduce every spelling to (F, H, W, 3).
+    videos = _as_numpy(videos_raw) if hasattr(videos_raw, "detach") else videos_raw
+    if isinstance(videos, np.ndarray):
+        if videos.ndim == 5:
+            if videos.shape[0] != 1:
+                raise RuntimeError(
+                    f"H3 pipeline must return exactly one video, got batch {videos.shape[0]}")
+            frames = np.asarray(videos[0])
+        elif videos.ndim == 4:
+            frames = np.asarray(videos)
+        else:
+            raise RuntimeError(
+                f"H3 video must have shape (frames, height, width, 3), got {videos.shape}")
+    elif isinstance(videos, (list, tuple)):
+        if len(videos) != 1:
+            raise RuntimeError("H3 pipeline must return exactly one video")
+        first = videos[0]
+        first = _as_numpy(first) if hasattr(first, "detach") else first
+        if isinstance(first, np.ndarray) and first.ndim == 5:
+            if first.shape[0] != 1:
+                raise RuntimeError("H3 pipeline must return exactly one video")
+            frames = np.asarray(first[0])
+        elif isinstance(first, np.ndarray) and first.ndim == 4:
+            frames = np.asarray(first)
+        elif isinstance(first, (list, tuple)):
+            if not first:
+                raise RuntimeError("H3 pipeline returned zero video frames")
+            frames = np.stack([np.asarray(_as_numpy(frame)) for frame in first], axis=0)
+        else:
+            frames = np.asarray(_as_numpy(first))
     else:
-        frames = np.asarray(frames)
+        raise RuntimeError("H3 pipeline video output has an unsupported type")
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise RuntimeError(f"H3 video must have shape (frames, height, width, 3), got {frames.shape}")
     if int(frames.shape[0]) != int(expected_frames):

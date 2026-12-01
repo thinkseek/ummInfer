@@ -364,7 +364,7 @@ class FakeBlocks:
 
 
 class FakeGenerationPipeline:
-    def __init__(self, fail_audio=False, audio_key="audio"):
+    def __init__(self, fail_audio=False, audio_key="audio", five_d=False):
         self.steps_run = 0
         self.abort_at_step = None
         self.abort_flag = None
@@ -373,6 +373,7 @@ class FakeGenerationPipeline:
         self.kwargs = []
         self.fail_audio = fail_audio
         self.audio_key = audio_key
+        self.five_d = five_d
 
     def __call__(self, **kwargs):
         self.kwargs.append(kwargs)
@@ -384,7 +385,10 @@ class FakeGenerationPipeline:
         frames[:, :, :, 0] = 0.25
         audio = np.full((1, 2, round(kwargs["num_frames"] / 24 * 32000)),
                         0.125, dtype=np.float32)
-        results = {"videos": [frames], self.audio_key: audio,
+        # Real diffusers 0.43 VideoProcessor with output_type="np" stacks the
+        # batch into a single 5D array (B, F, H, W, 3), not a frame list.
+        videos = frames[None, ...] if self.five_d else [frames]
+        results = {"videos": videos, self.audio_key: audio,
                    "sampling_rate": 32000}
         if self.fail_audio:
             results[self.audio_key] = None
@@ -481,6 +485,16 @@ class BackendGenerationTests(unittest.TestCase):
         self.assertEqual(result.audio_samples, 8000)
         self.assertTrue(STAGE.is_valid_mp4_header(result.mp4_bytes))
 
+    def test_real_5d_np_video_array_generates_mp4(self):
+        # End-to-end shape of diffusers 0.43 output_type="np": a stacked 5D
+        # ndarray for videos plus the singular audio key.
+        pipe = FakeGenerationPipeline(five_d=True)
+        backend = self._backend(pipe)
+        result = backend.generate(self._request(), threading.Event())
+        self.assertEqual(result.frames, 6)
+        self.assertEqual(result.audio_samples, 8000)
+        self.assertTrue(STAGE.is_valid_mp4_header(result.mp4_bytes))
+
     def test_unpack_media_output_supports_dict_tuple_and_namespace(self):
         frames = np.zeros((6, 64, 96, 3), dtype=np.float32)
         frames[:, :, :, 0] = 0.25
@@ -507,6 +521,20 @@ class BackendGenerationTests(unittest.TestCase):
             videos=[frames], audios=audio, sampling_rate=32000)
         f, a = STAGE._normalise_media_output(ns, 6)
         self.assertEqual(a.shape, (2, 8000))
+
+        # Real diffusers 0.43 np output: one stacked 5D array (1, F, H, W, 3).
+        frames5d = frames[None, ...]
+        f, a = STAGE._normalise_media_output(
+            {"videos": frames5d, "audio": audio, "sampling_rate": 32000}, 6)
+        self.assertEqual(f.shape, (6, 64, 96, 3))
+        self.assertEqual(f.dtype, np.uint8)
+        self.assertEqual(a.shape, (2, 8000))
+
+        # A batch of size > 1 is rejected rather than silently concatenated.
+        with self.assertRaisesRegex(RuntimeError, "exactly one video"):
+            STAGE._normalise_media_output(
+                {"videos": np.zeros((2, 6, 64, 96, 3), dtype=np.float32),
+                 "audio": audio, "sampling_rate": 32000}, 6)
 
         with self.assertRaisesRegex(RuntimeError, "video output"):
             STAGE._normalise_media_output({}, 6)
