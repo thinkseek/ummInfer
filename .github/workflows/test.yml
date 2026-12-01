@@ -68,3 +68,19 @@ jobs:
 
       - name: Offline Python contract tests
         run: python3 -I tools/run_offline_python_tests.py
+
+  ummmlx-swift:
+    # The macOS client (clients/ummmlx) is Swift-only and cannot build on
+    # Ubuntu. Its unified SSE/session contract tests (including the shared
+    # W3 cross-layer fixture) run on macOS.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Build and test ummmlx
+        working-directory: clients/ummmlx
+        run: swift test
