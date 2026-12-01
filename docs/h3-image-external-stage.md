@@ -31,11 +31,14 @@ images in the unit tests remain explicitly labeled contract fixtures.
 | Editing identity | Existing native FLUX path unchanged | Single `inputs.image` or ordered `inputs.images` (1–16) with exact bytes/SHA-256 identities and explicit anchor validation |
 | Lifecycle | No H3 implementation | Abort-before/during/after, one owning terminal, late-output suppression, failure recovery, and shutdown cleanup pass with contract stubs |
 
-Focused results after W1: `tests/h3_image_stage_test.py` **21/21 PASS**,
-`tests/h3_video_stage_test.py` **21/21 PASS**, and
-`tests/umminfer_service_test.py` **14/14 PASS**, all executed with the remote
+Focused results after the W1 review-hardening follow-up:
+`tests/h3_image_stage_test.py` **22/22 PASS**,
+`tests/h3_video_stage_test.py` **22/22 PASS**, and
+`tests/umminfer_service_test.py` **15/15 PASS**, all executed with the remote
 SM90 container `python3` (the W1 directive moved all test execution off the
-development Mac). The original Task #93 run reported
+development Mac). The initial W1 commit ran 21/21, 21/21 and 14/14; the
+follow-up added the transformer-hook abort, 5D video-array and endpoint
+hardening cases. The original Task #93 run reported
 `tests/h3_image_stage_test.py` **14/14 PASS**, including real local IPC and TCP
 sockets with stub compute; `tests/flux2_stage_contract_test.py` **16/16 PASS**
 and `tests/umminfer_service_test.py` **13/13 PASS** at that time. The approved
@@ -54,10 +57,16 @@ full `umm-test-local` suite, including the registered H3 test, also exited
   seed, 6-step metadata, model/revision/backend, and PNG SHA-256. Empty, invalid,
   oversized, or wrong-dimension pipeline output becomes a failure terminal with
   no fabricated artifact.
-- Step callbacks cooperatively interrupt Diffusers. The coordinator retains
-  ownership of the public abort terminal, as with FLUX; the stage emits no late
-  success/error after an observed abort or shutdown and remains usable for a
-  later request.
+- Cooperative abort polls the abort flag at each `transformer.forward` call
+  (exactly one per denoise step in the Diffusers 0.43 modular H3 loop). The
+  stage wraps `pipe.transformer.forward` for the duration of one request, raises
+  `RequestAborted` with the current step ordinal when the flag is set, and
+  restores the original forward in a `finally` block. Diffusers 0.43's H3 image
+  loop exposes no step callback and does not read `pipe._interrupt`; an earlier
+  callback-based hook was verified against the installed source and replaced.
+  The coordinator retains ownership of the public abort terminal, as with FLUX;
+  the stage emits no late success/error after an observed abort or shutdown and
+  remains usable for a later request.
 
 ## Real-model boundary
 
@@ -170,4 +179,36 @@ video+stereo-32 kHz-audio demo also completed on GPU 6 before the redeploy.
   passed / 6 failed / 13 skipped; the six failures are pre-existing
   environment-sensitive harness files (missing git history in the synced copy,
   Python 3.12 float repr, heavy live-harness modules) and none imports the W1
-  changed modules. The three W1-targeted suites are 21/21, 21/21 and 14/14.
+  changed modules. The three W1-targeted suites are 22/22, 22/22 and 15/15
+  after the review-hardening follow-up.
+
+### Review-hardening follow-up (2026-12-01)
+
+An adversarial three-agent review of the W1 diff found two defects against the
+installed Diffusers 0.43 source and closed both with tests:
+
+1. **Abort hook was fictional for real 0.43.** The H3 image denoise loop
+   (`minimax_h3/image/denoise.py`) has no `callback_on_step_end` parameter and
+   no `_interrupt` check; unknown pipeline kwargs are warned and ignored
+   (`modular_pipeline_base.py`). The stage now wraps
+   `pipe.transformer.forward` per request and polls the abort flag at each of
+   the six denoise steps. Tests drive the stub transformer forward per step,
+   assert the underlying forward ran only for the completed steps, and assert
+   hook restoration after the aborted call.
+2. **Video normaliser rejected the real 5D output.**
+   `VideoProcessor.postprocess_video(output_type="np")` returns
+   `np.stack(frames)` with shape `(B, F, H, W, 3)`
+   (`video_processor.py`). The normaliser now accepts a 5D array with batch 1,
+   a 4D array, a one-video list/tuple of 4D arrays or frame lists, and rejects
+   batch > 1 and unsupported types. A backend test runs the full generate →
+   mux path with a 5D fake pipeline.
+3. **Supervisor endpoint/argv validation tightened.** ZMQ endpoints now
+   reject wildcard hosts (`0.0.0.0`, `::`, `[::]`, `*`), non-ASCII or
+   non-numeric ports and out-of-range ports; endpoints are stripped and the
+   normalised per-stage `recv_endpoint` is written back into the config and
+   reaches the launcher argv. Stage `args` must be a list of strings. The
+   pre-existing SIGHUP behaviour (server argv reload only; running stage
+   children preserved) is intentional and unchanged.
+
+The fixed image stage was redeployed to the resident dual-GPU container and
+verified with a real 1024x1024 render after the follow-up commit.

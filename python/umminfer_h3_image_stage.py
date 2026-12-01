@@ -13,6 +13,7 @@ overlay, so loading never needs to fetch weights or alter the model snapshot.
 """
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import io
 import json
@@ -84,6 +85,7 @@ def install_text_encoder_cross_device_forward(text_encoder, device, torch):
         return None
     original_forward = model.forward
 
+    @functools.wraps(original_forward)
     def cross_device_forward(*args, **kwargs):
         args = tuple(move_tensors_to_device(arg, device, torch) for arg in args)
         kwargs = {key: move_tensors_to_device(value, device, torch)
@@ -361,6 +363,37 @@ class DiffusersH3ImageBackend:
             self._image_opener = Image.open
         return self._image_opener(io.BytesIO(raw)).convert("RGB")
 
+    def _wrap_transformer_abort(self, abort_flag, total_steps):
+        """Poll ``abort_flag`` at each transformer forward (one per denoise step).
+
+        Diffusers 0.43's modular H3 image loop exposes no step callback, so this
+        is the real cooperative interruption point. Returns a restore callable,
+        or None when the pipeline double has no callable transformer.forward.
+        """
+        transformer = getattr(self.pipe, "transformer", None)
+        if transformer is None or not callable(getattr(transformer, "forward", None)):
+            return None
+        original_forward = transformer.forward
+        calls = {"n": 0}
+
+        # wraps is required: the real denoise block filters call kwargs with
+        # inspect.signature(transformer.forward), and a bare (*args, **kwargs)
+        # wrapper would hide the transformer's declared inputs.
+        @functools.wraps(original_forward)
+        def abort_forward(*args, **kwargs):
+            if abort_flag.is_set():
+                raise RequestAborted(
+                    f"aborted at H3 denoising step {calls['n'] + 1}/{total_steps}")
+            calls["n"] += 1
+            return original_forward(*args, **kwargs)
+
+        transformer.forward = abort_forward
+
+        def restore():
+            transformer.forward = original_forward
+
+        return restore
+
     def generate(self, req: H3ImageRequest, abort_flag: threading.Event):
         if self.pipe is None:
             raise RuntimeError("H3 image backend is not loaded")
@@ -378,13 +411,12 @@ class DiffusersH3ImageBackend:
         if abort_flag.is_set():
             raise RequestAborted("aborted while preparing H3 references")
 
-        def on_step_end(pipe, step_index, timestep, callback_kwargs):
-            if abort_flag.is_set():
-                if hasattr(pipe, "_interrupt"):
-                    pipe._interrupt = True
-                raise RequestAborted(
-                    f"aborted at H3 denoising step {step_index + 1}/{req.steps}")
-            return callback_kwargs
+        # Diffusers 0.43's modular H3 image loop has no step callback and does
+        # not read pipe._interrupt (unknown kwargs are warned and ignored).
+        # The transformer forward runs exactly once per denoise step, so wrap
+        # it to make cooperative abort real; the hook is restored on exit.
+        restore_abort_hook = self._wrap_transformer_abort(
+            abort_flag, req.steps)
 
         kwargs = {
             "prompt": req.prompt,
@@ -393,7 +425,6 @@ class DiffusersH3ImageBackend:
             "num_inference_steps": H3_INFERENCE_STEPS,
             "guidance_scale": H3_CFG_FREE_GUIDANCE_SCALE,
             "generator": generator,
-            "callback_on_step_end": on_step_end,
             # Diffusers 0.43 returns the image list directly for this selector;
             # extract_single_pipeline_image also accepts the stub .images form.
             "output": "images",
@@ -410,10 +441,14 @@ class DiffusersH3ImageBackend:
         try:
             with torch.inference_mode():
                 output = self.pipe(**kwargs)
+            # Measure the pipeline call only; empty_cache below can synchronize
+            # and release large cached blocks and must not inflate denoise_ms.
+            denoise_ms = (time.perf_counter() - denoise_started) * 1000.0
         finally:
+            if restore_abort_hook is not None:
+                restore_abort_hook()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        denoise_ms = (time.perf_counter() - denoise_started) * 1000.0
         if abort_flag.is_set():
             raise RequestAborted("aborted after H3 diffusion completed")
 
