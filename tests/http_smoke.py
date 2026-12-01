@@ -306,6 +306,30 @@ def check_cli_errors(binary, root):
     print("CLI: invalid port and occupied port passed")
 
 
+def check_bind_policy(binary, root, log):
+    env = os.environ.copy()
+    env.pop("UMMINFER_API_KEY", None)
+    refused = subprocess.run(
+        [binary, "serve", "--demo", "--host", "0.0.0.0", "--port", "0",
+         "--ipc-dir", os.path.join(root, "wild")],
+        capture_output=True, text=True, timeout=3, env=env)
+    assert refused.returncode != 0, refused.stdout
+    assert "without an API key" in refused.stderr, refused.stderr
+
+    port = free_port()
+    env["UMMINFER_API_KEY"] = API_KEY
+    process = subprocess.Popen(
+        [binary, "serve", "--demo", "--host", "127.0.0.1", "--port", str(port),
+         "--ipc-dir", os.path.join(root, "envkey")],
+        stdout=log, stderr=subprocess.STDOUT, env=env)
+    try:
+        wait_ready(process, port)
+        assert request(port, path="/health", auth=False)[0] == 401
+    finally:
+        stop_process(process)
+    print("bind: wildcard without a key refused; UMMINFER_API_KEY accepted")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: http_smoke.py /path/to/umm-infer")
@@ -318,6 +342,7 @@ def main():
             check_disconnect_and_shutdown(binary, root, log)
             check_startup_shutdown(binary, root)
             check_cli_errors(binary, root)
+            check_bind_policy(binary, root, log)
 
 
 if __name__ == "__main__":

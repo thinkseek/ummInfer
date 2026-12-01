@@ -129,7 +129,10 @@ The server binds `127.0.0.1` by default, or the container's private bridge
 address (`<container-ip>`, configured via `UMM_NATIVE_HOST` or `"host"` in
 `service/native-service.json`). It does not bind `0.0.0.0`, it does not bind the
 host public interface, and no Docker port is published. The supervisor refuses
-a configuration whose `host` is `0.0.0.0` or `::`.
+a configuration whose `host` is `0.0.0.0` or `::`. The `umm-infer` binary does
+the same: `--host 0.0.0.0` or `--host ::` does not listen unless `--api-key`
+or `UMMINFER_API_KEY` is set. On a loopback bind, a request whose `Host` is
+not `127.0.0.1`, `localhost`, or `::1` is rejected with HTTP 403.
 
 A Mac cannot reach `<container-ip>` directly. SSH `-L` on the Linux SM90 GPU host
 (substituting your real `<container-ip>` and `<gpu-host>`) reaches the

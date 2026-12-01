@@ -1,0 +1,7 @@
+# Optional imports used by live gates and observer tests.
+# tests/*_test.py skip the cases that need them when they are not installed.
+# tools/run_offline_python_tests.py runs with python3 -I and the standard
+# library only, so this file is not required for that runner.
+msgpack
+pyzmq
+websockets
