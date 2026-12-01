@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <ctime>
 #include <iostream>
+#include <string_view>
 #include <utility>
 
 #include "umminfer/util/codec.hpp"
@@ -21,6 +22,72 @@ constexpr size_t kMaxHttpPayloadBytes = 64u << 20;
 // already completed. 30 s exceeds a worst-case TCP retransmission backoff and
 // still reclaims a dead connection.
 constexpr time_t kHttpReadStallSeconds = 30;
+
+bool wildcard_bind_host(std::string_view host) {
+  return host == "0.0.0.0" || host == "::" || host == "::0" || host == "[::]" ||
+         host == "*";
+}
+
+bool loopback_bind_host(std::string_view host) {
+  return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
+bool parse_port_token(std::string_view text, int& port) {
+  if (text.empty() || text.size() > 5) return false;
+  int value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10 + (c - '0');
+  }
+  if (value < 1 || value > 65535) return false;
+  port = value;
+  return true;
+}
+
+// A loopback listener accepts only a loopback Host, so a public name that
+// resolves to 127.0.0.1 cannot drive the server through a browser page.
+// A port in the header must be the port this process bound.
+bool loopback_host_header_ok(std::string_view header, int bound_port) {
+  while (!header.empty() && (header.front() == ' ' || header.front() == '\t')) {
+    header.remove_prefix(1);
+  }
+  while (!header.empty() && (header.back() == ' ' || header.back() == '\t')) {
+    header.remove_suffix(1);
+  }
+  if (header.empty()) return false;
+  std::string name;
+  bool has_port = false;
+  int port = 0;
+  if (header.front() == '[') {
+    const auto end = header.find(']');
+    if (end == std::string_view::npos || end < 2) return false;
+    name.assign(header.substr(1, end - 1));
+    const auto rest = header.substr(end + 1);
+    if (!rest.empty()) {
+      if (rest.front() != ':') return false;
+      if (!parse_port_token(rest.substr(1), port)) return false;
+      has_port = true;
+    }
+  } else if (header == "::1") {
+    name = "::1";
+  } else {
+    const auto colon = header.rfind(':');
+    if (colon == std::string_view::npos) {
+      name.assign(header);
+    } else if (header.find(':') != colon) {
+      return false;
+    } else {
+      name.assign(header.substr(0, colon));
+      if (!parse_port_token(header.substr(colon + 1), port)) return false;
+      has_port = true;
+    }
+  }
+  for (char& c : name) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (name != "127.0.0.1" && name != "localhost" && name != "::1") return false;
+  return !has_port || port == bound_port;
+}
 
 }  // namespace
 
@@ -63,6 +130,18 @@ OpenAIApi::Impl::Impl(Coordinator& coordinator, ApiConfig config)
 void OpenAIApi::Impl::install_routes() {
   server_.set_pre_routing_handler(
       [this](const httplib::Request& req, httplib::Response& res) {
+        if (loopback_bind_host(config_.host)) {
+          const bool allowed =
+              req.get_header_value_count("Host") == 1 &&
+              loopback_host_header_ok(req.get_header_value("Host"), bound_port_);
+          if (!allowed) {
+            res.status = 403;
+            res.set_content(
+                R"({"error":{"message":"host is not allowed","type":"invalid_host"}})",
+                "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+          }
+        }
         if (config_.api_key.empty()) {
           return httplib::Server::HandlerResponse::Unhandled;
         }
@@ -314,6 +393,13 @@ bool OpenAIApi::Impl::bind() {
   if (!config_error.empty()) {
     std::fprintf(stderr, "invalid upstream configuration: %s\n",
                  config_error.c_str());
+    return false;
+  }
+  if (wildcard_bind_host(config_.host) && config_.api_key.empty()) {
+    std::fprintf(stderr,
+                 "refusing to bind %s without an API key; "
+                 "set --api-key or UMMINFER_API_KEY\n",
+                 config_.host.c_str());
     return false;
   }
   if (config_.port == 0) {

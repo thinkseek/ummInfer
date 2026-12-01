@@ -27,6 +27,18 @@ fn configure(mod: *std.Build.Module, b: *std.Build, deps_prefix: ?[]const u8, cu
     if (mod.resolved_target) |resolved| {
         if (resolved.result.os.tag == .linux) {
             mod.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
+            // Debian and Ubuntu install shared libraries under a multiarch
+            // directory. Zig's linker does not search it. This branch is
+            // Linux-only, so macOS builds do not see the path.
+            const arch = resolved.result.cpu.arch;
+            const multiarch = switch (arch) {
+                .x86_64 => "/usr/lib/x86_64-linux-gnu",
+                .aarch64 => "/usr/lib/aarch64-linux-gnu",
+                else => "",
+            };
+            if (multiarch.len != 0) {
+                mod.addLibraryPath(.{ .cwd_relative = multiarch });
+            }
         }
         if (resolved.result.os.tag == .macos and link_deps) {
             mod.linkFramework("AudioToolbox", .{});

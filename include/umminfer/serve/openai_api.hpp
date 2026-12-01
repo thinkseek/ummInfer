@@ -23,7 +23,9 @@ class UnifiedEngine;
 struct UnifiedEvent;
 
 struct ApiConfig {
-  std::string host = "0.0.0.0";
+  // Loopback unless the caller picks another address. bind() refuses a
+  // wildcard address (0.0.0.0, ::) while api_key is empty.
+  std::string host = "127.0.0.1";
   int port = 30000;
   std::string model = "omni";
   std::string served_model_name;  // defaults to model

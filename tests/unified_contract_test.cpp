@@ -14813,6 +14813,54 @@ void test_public_http_process_bound_stage_identity() {
 
 }  // namespace
 
+void test_loopback_default_host_allowlist() {
+  Harness h("hostallow");
+  ApiConfig open;
+  open.host = "0.0.0.0";
+  open.port = 0;
+  OpenAIApi denied(h.coordinator, open);
+  check(!denied.bind(), "wildcard bind without an api key was accepted");
+  ApiConfig v6;
+  v6.host = "::";
+  v6.port = 0;
+  OpenAIApi denied_v6(h.coordinator, v6);
+  check(!denied_v6.bind(), "ipv6 wildcard bind without an api key was accepted");
+
+  ApiConfig config;
+  check(config.host == "127.0.0.1", "default host is not 127.0.0.1");
+  config.port = 0;
+  config.api_key = "test-key";
+  OpenAIApi api(h.coordinator, config);
+  check(api.bind(), "loopback server did not bind");
+  std::thread server([&] { api.listen(); });
+  const std::string url =
+      "http://127.0.0.1:" + std::to_string(api.bound_port()) + "/health";
+  auto get = [&](const std::string& host_header, const std::string& bearer) {
+    test_http::HttpRequest request;
+    request.method = test_http::HttpMethod::kGet;
+    request.url = url;
+    request.allow_http_errors = true;
+    request.bearer = bearer;
+    if (!host_header.empty()) request.headers.emplace("Host", host_header);
+    return test_http::perform(request);
+  };
+  const auto ok = get("", "test-key");
+  check(ok.status == 200, "loopback /health with the api key did not return 200");
+  const auto unauth = get("", "");
+  check(unauth.status == 401, "missing api key was not rejected");
+  const auto evil = get("evil.example", "test-key");
+  check(evil.status == 403, "a non-loopback Host was not rejected");
+  check(evil.body.find("invalid_host") != std::string::npos,
+        "the host rejection did not name invalid_host");
+  const auto wrong_port = get("127.0.0.1:1", "test-key");
+  check(wrong_port.status == 403,
+        "a Host port other than the bound port was accepted");
+  const auto local = get("localhost", "test-key");
+  check(local.status == 200, "Host localhost was rejected");
+  api.stop();
+  server.join();
+}
+
 int main() {
   // Hard stop for a wedged run. Measured wall time for the whole suite: 38 s
   // idle and 41 s under 13 CPU-bound processes; 300 s leaves 7x headroom for a
@@ -14870,6 +14918,7 @@ int main() {
   RUN(test_destructor_suppresses_previous_sink_exception());
   RUN(test_public_http_unified_sse());
   RUN(test_public_http_overload_503());
+  RUN(test_loopback_default_host_allowlist());
   RUN(test_public_http_cancel_during_vlm());
   RUN(test_public_http_asr_model_failure());
   RUN(test_public_http_joint_input());

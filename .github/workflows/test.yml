@@ -1,0 +1,41 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C++ dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl xz-utils python3 \
+            libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
+            libwebsockets-dev nlohmann-json3-dev
+
+      - name: Install Zig 0.16.0
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz \
+            https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+          sudo tar -C /opt -xJf /tmp/zig.tar.xz
+          echo /opt/zig-x86_64-linux-0.16.0 >> "$GITHUB_PATH"
+
+      - name: Pin cpp-httplib 0.65.0
+        run: |
+          sudo mkdir -p /opt/umminfer/include
+          sudo curl -fsSL -o /opt/umminfer/include/httplib.h \
+            https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.65.0/httplib.h
+          sudo ln -sfn /usr/include/nlohmann /opt/umminfer/include/nlohmann
+
+      - name: zig build test
+        run: zig build test -Ddeps-prefix=/opt/umminfer
+
+      - name: Offline Python contract tests
+        run: python3 -I tools/run_offline_python_tests.py

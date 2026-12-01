@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -198,8 +199,10 @@ Value echo_compute(const Value& payload) {
 void print_usage(std::ostream& out) {
   out
       << "usage:\n"
-      << "  umm-infer serve --port 30000 [--host 0.0.0.0] [--model omni] "
+      << "  umm-infer serve --port 30000 [--host 127.0.0.1] [--model omni] "
          "[--api-key K]\n"
+      << "      UMMINFER_API_KEY is used when --api-key is absent. "
+         "--host 0.0.0.0 or :: is refused unless an API key is set.\n"
       << "      [--entry name --entry-endpoint ipc:///tmp/x/in] "
          "[--completion ipc:///tmp/x/done] [--abort ipc:///tmp/x/abort]\n"
          "      [--vlm-entry name --vlm-entry-endpoint ipc:///tmp/x/vlm]  ASR -> VLM chat\n"
@@ -241,12 +244,18 @@ int usage() {
   return 2;
 }
 
+std::string server_api_key(const Flags& flags) {
+  if (flags.count("api-key") != 0) return flag(flags, "api-key", "");
+  const char* key = std::getenv("UMMINFER_API_KEY");
+  return key == nullptr ? std::string() : std::string(key);
+}
+
 int run_demo(const Flags& flags) {
   ApiConfig api_config;
   api_config.host = flag(flags, "host", api_config.host);
   api_config.port = parse_port(flags);
   api_config.model = flag(flags, "model", api_config.model);
-  api_config.api_key = flag(flags, "api-key", "");
+  api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
 
   const std::string base = flag(flags, "ipc-dir", "/tmp/omni-demo");
@@ -320,7 +329,7 @@ int run_serve(const Flags& flags) {
   api_config.host = flag(flags, "host", api_config.host);
   api_config.port = parse_port(flags);
   api_config.model = flag(flags, "model", api_config.model);
-  api_config.api_key = flag(flags, "api-key", "");
+  api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
   api_config.online_rollout_config = flag(flags, "online-rollout-config");
   if (!api_config.web_root.empty() &&

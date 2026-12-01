@@ -743,7 +743,8 @@ Both ASR listeners enforce `Authorization: Bearer KEY` when the server runs with
 `/ready` all require it. A missing or wrong key returns HTTP 401
 `{"error":{"message":"invalid api key","type":"auth_error"}}`; the WebSocket
 handshake is rejected with an HTTP 401 status line. No response or server log
-echoes the key. The client reads the key from `UMMINFER_API_KEY`, then
+echoes the key. The server reads `UMMINFER_API_KEY` when `--api-key` is absent.
+The client reads the key from `UMMINFER_API_KEY`, then
 `OPENAI_API_KEY`; the realtime Final request uses the same key.
 
 ASR endpoints are restricted to loopback HTTP. Proxy use is disabled. Use
