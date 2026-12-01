@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl xz-utils python3 \
-            libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
+            libssl-dev libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
             libwebsockets-dev nlohmann-json3-dev
 
       - name: Install Zig 0.16.0
@@ -27,15 +27,41 @@ jobs:
           sudo tar -C /opt -xJf /tmp/zig.tar.xz
           echo /opt/zig-x86_64-linux-0.16.0 >> "$GITHUB_PATH"
 
+      - name: Cache libcurl 8.11.1 with WebSockets
+        id: cache-curl
+        uses: actions/cache@v4
+        with:
+          path: /opt/umminfer/curl
+          key: umminfer-curl-8.11.1-ws-ubuntu-24.04-v1
+
+      - name: Build libcurl 8.11.1 with WebSockets
+        if: steps.cache-curl.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/umminfer/curl
+          sudo chown -R "$(id -u):$(id -g)" /opt/umminfer
+          curl -fsSL -o /tmp/curl-8.11.1.tar.xz \
+            https://curl.se/download/curl-8.11.1.tar.xz
+          tar -C /tmp -xJf /tmp/curl-8.11.1.tar.xz
+          cd /tmp/curl-8.11.1
+          ./configure --prefix=/opt/umminfer/curl \
+            --with-openssl --enable-websockets \
+            --disable-manual --disable-docs --disable-ldap --disable-ldaps \
+            --disable-ftp --disable-tftp --disable-pop3 --disable-imap \
+            --disable-smtp --disable-gopher --disable-mqtt --disable-dict \
+            --disable-telnet --disable-rtsp --disable-smb --without-libpsl \
+            --without-zstd --without-brotli --without-nghttp2 --without-libidn2
+          make -j"$(nproc)"
+          make install
+
       - name: Pin cpp-httplib 0.65.0
         run: |
-          sudo mkdir -p /opt/umminfer/include
+          sudo mkdir -p /opt/umminfer/include /opt/umminfer/lib
           sudo curl -fsSL -o /opt/umminfer/include/httplib.h \
             https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.65.0/httplib.h
           sudo ln -sfn /usr/include/nlohmann /opt/umminfer/include/nlohmann
 
       - name: zig build test
-        run: zig build test -Ddeps-prefix=/opt/umminfer
+        run: zig build test -Ddeps-prefix=/opt/umminfer -Dcurl-prefix=/opt/umminfer/curl
 
       - name: Offline Python contract tests
         run: python3 -I tools/run_offline_python_tests.py
