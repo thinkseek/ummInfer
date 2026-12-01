@@ -293,8 +293,13 @@ artifacts may have an anchor index without a digest.
 - Terminal `complete`, `cancelled`, and `error` events include each visual slot
   in `unified.legs[]` as `{"stage":"image"|"video", "slot_id":"slot-N",
   "state":"completed"|"failed"|"aborted", "error"?: "..."}`. The `tts` leg is
-  included when enabled. Slot leg identity is `slot_id`; `slot_index` is carried
-  by `visual_slot`, `artifact`, and `leg_error`.
+  included when enabled as one aggregate entry. Slot leg identity is `slot_id`.
+  A narrative slot leg additionally carries `slot_index` and, when the
+  continuity chain resolved, `anchor_slot_index`, `anchor_explicit`, and the
+  verified `anchor_sha256` (see the continuity rules above); an unresolved
+  failed or aborted reference may carry the anchor index without a digest.
+  `slot_index` is also carried by `visual_slot`, `artifact`, and `leg_error`
+  for event correlation.
 
 Trajectory schema v2 projects `continuity_mode`, `anchor_slot_index`, and
 `anchor_explicit` only when present, keeps the resolved `anchor_sha256` on
@@ -365,8 +370,10 @@ Request JSON:
 
 - `kind` is required and must be `image` or `video`; `prompt` is required and
   must be a non-empty string.
-- `size` is optional. `steps` is an optional positive integer. `num_frames`,
-  `fps`, and `seconds` are optional positive integers for video;
+- `size` is optional. When omitted it defaults to `"512x512"` for
+  `kind:"image"` and `"480x320"` for `kind:"video"`; the chat video output leg
+  instead defaults to `"1280x720"`. `steps` is an optional positive integer.
+  `num_frames`, `fps`, and `seconds` are optional positive integers for video;
   `guidance_scale` is an optional non-negative number for video. `seed` is an
   optional signed 64-bit integer. `image` is an optional
   `data:image/...;base64,...` URL for both kinds (max 16 MiB decoded). Image
