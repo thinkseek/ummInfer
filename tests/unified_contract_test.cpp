@@ -51,6 +51,7 @@
 #include "pipeline/narrative_parser.hpp"
 #include "pipeline/narrative_route.hpp"
 #include "pipeline/unified_schema.hpp"
+#include "serve/early_warmup.hpp"
 #include "serve/echo_robust_vad.hpp"
 #include "serve/energy_vad.hpp"
 #include "serve/openai_internal.hpp"
@@ -5874,6 +5875,418 @@ void run_realtime_barge_in_playback_ack_wire_subtest(
   }
 }
 
+// W4 NS-04: two stable identical ASR previews arm a provisional VLM/TTS
+// response that stays held until the final ASR confirms the command. The
+// commit path flushes the held frames in wire order and records exact history;
+// a revised final silently discards the provisional response and uses the
+// ordinary final path with no leak of the provisional response id.
+void run_realtime_early_warmup_wire_subtests(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& realtime) {
+  struct WarmClient {
+    std::atomic<bool> cancel{false};
+    test_http::WebSocket ws;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<json> queue;
+    std::vector<json> seen;
+    std::thread reader;
+
+    explicit WarmClient(const std::string& url)
+        : ws(url, client::Milliseconds{5000}, &cancel),
+          reader([this] {
+            try {
+              ws.run([this](std::string_view message) {
+                json event = json::parse(message, nullptr, false);
+                if (event.is_discarded()) return;
+                {
+                  std::lock_guard<std::mutex> lock(mu);
+                  seen.push_back(event);
+                  queue.push_back(std::move(event));
+                }
+                cv.notify_all();
+              });
+            } catch (...) {
+            }
+          }) {}
+    ~WarmClient() {
+      cancel.store(true, std::memory_order_relaxed);
+      ws.close();
+      if (reader.joinable()) reader.join();
+    }
+    void send(const json& event) { ws.send_text(event.dump()); }
+    std::vector<json> snapshot() {
+      std::lock_guard<std::mutex> lock(mu);
+      return seen;
+    }
+    std::optional<json> wait_for(
+        const std::string& type,
+        const std::function<bool(const json&)>& predicate =
+            [](const json&) { return true; },
+        double timeout_s = 15.0) {
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(timeout_s));
+      while (std::chrono::steady_clock::now() < deadline) {
+        json event;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          if (queue.empty()) {
+            cv.wait_for(lock, std::chrono::milliseconds(20));
+            continue;
+          }
+          event = std::move(queue.front());
+          queue.pop_front();
+        }
+        if (event.value("type", "") == type && predicate(event)) return event;
+      }
+      return std::nullopt;
+    }
+    bool seen_response(const std::string& response_id,
+                       const std::string& type) {
+      std::lock_guard<std::mutex> lock(mu);
+      return std::any_of(seen.begin(), seen.end(), [&](const json& event) {
+        return event.value("response_id", "") == response_id &&
+               event.value("type", "") == type;
+      });
+    }
+  };
+
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  const std::string cmd = "停一下，直接讲土星环。";
+  const std::string revised = "停一下，直接讲木星环。";
+  const std::string english = "换成英文讲。";
+  const std::string answer = "土星环由冰粒组成。";
+  const std::string revised_answer = "木星环由尘埃组成。";
+
+  auto voiced_window = []() {
+    // 6400 bytes = 200 ms of 16 kHz PCM16, exactly one preview window.
+    std::string pcm(6400, '\0');
+    for (int i = 0; i < 3200; ++i) {
+      const auto sample = static_cast<int16_t>(
+          6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+      pcm[static_cast<size_t>(i) * 2] = static_cast<char>(sample & 0xff);
+      pcm[static_cast<size_t>(i) * 2 + 1] =
+          static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+    }
+    return pcm;
+  };
+  std::string voiced_short(3840, '\0');
+  {
+    for (int i = 0; i < 1920; ++i) {
+      const auto sample = static_cast<int16_t>(
+          6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+      voiced_short[static_cast<size_t>(i) * 2] =
+          static_cast<char>(sample & 0xff);
+      voiced_short[static_cast<size_t>(i) * 2 + 1] =
+          static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+    }
+  }
+  const std::string quiet(4800, '\0');
+  auto append = [](WarmClient& client, const std::string& pcm) {
+    client.send({{"type", "input_audio_buffer.append"},
+                 {"audio", util::base64_encode(pcm)}});
+  };
+  auto configure = [&](WarmClient& client) {
+    client.send({{"type", "session.update"},
+                 {"session",
+                  {{"input_audio_format", "pcm16"},
+                   {"turn_detection",
+                    {{"type", "server_vad"}, {"silence_ms", 100}}},
+                   {"audio_output",
+                    {{"voice", "vivian"}, {"playback_ack", true}}}}}});
+    auto updated = client.wait_for("transcription_session.updated");
+    check(updated.has_value() &&
+              (*updated)["session"]["audio_output"]["playback_ack"] == true,
+          "warmup test: playback_ack session was not negotiated");
+  };
+  auto pcm_stream_chunk = [](const std::string& bytes) {
+    Value::Map chunk;
+    chunk["audio"] = Value::bin(bytes);
+    chunk["index"] = Value(0);
+    chunk["sample_rate"] = Value(int64_t{24000});
+    chunk["channels"] = Value(int64_t{1});
+    chunk["format"] = Value("pcm16");
+    return Value(std::move(chunk));
+  };
+  auto ack_playback = [](WarmClient& client, const std::string& id,
+                         size_t cursor) {
+    client.send({{"type", "output_audio_buffer.playback_ack"},
+                 {"response_id", id},
+                 {"text_cursor", cursor}});
+  };
+  // Services one ordinary final ASR turn (short audio, no preview cycle) and
+  // drives its VLM/TTS to a fully acknowledged completion. Returns the VLM
+  // submit payload so the caller can assert the exact prompt history.
+  auto complete_plain_turn = [&](WarmClient& client,
+                                 const std::string& transcript,
+                                 const std::string& reply)
+      -> std::optional<StagePayload> {
+    append(client, voiced_short);
+    append(client, quiet);
+    auto asr = h.next_submit(h.asr_recv);
+    check(asr.has_value() &&
+              asr->request_id.rfind("realtime-preview-", 0) != 0,
+          "plain turn did not commit a final ASR");
+    if (asr) h.complete(asr->request_id, "asr", true, text_result(transcript));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "plain turn did not submit VLM");
+    if (!vlm) return std::nullopt;
+    StagePayload payload = StagePayload::from_value(vlm->data);
+    const std::string id = vlm->request_id;
+    h.complete(vlm->request_id, "vlm", true, text_result(reply));
+    auto tts = h.next_submit(h.tts_recv);
+    check(tts.has_value(), "plain turn did not submit TTS");
+    if (tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(tts->request_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                                 std::move(extra)));
+    }
+    auto done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == id;
+    });
+    check(done.has_value() &&
+              done->value("text_cursor", size_t{0}) == reply.size(),
+          "plain turn audio.done cursor mismatch");
+    ack_playback(client, id, reply.size());
+    auto final_ack = client.wait_for("response.playback_ack",
+                                     [&](const json& event) {
+                                       return event.value("response_id", "") == id &&
+                                              event.value("final", false);
+                                     });
+    check(final_ack.has_value(), "plain turn final playback ack missing");
+    return payload;
+  };
+
+  // Scenario A: two stable previews arm warmup; the provisional response runs
+  // ahead of the final ASR but stays invisible until exact final confirmation.
+  {
+    WarmClient client(ws_url);
+    configure(client);
+
+    append(client, voiced_window());
+    auto preview1 = h.next_submit(h.asr_recv);
+    check(preview1.has_value() &&
+              preview1->request_id.rfind("realtime-preview-", 0) == 0,
+          "warmup scenario A: first audio window did not submit a preview");
+    if (preview1) {
+      h.complete(preview1->request_id, "asr", true, text_result(cmd));
+    }
+    auto segment1 = client.wait_for("transcription.segment",
+                                    [](const json& event) {
+                                      return !event.value("is_final", true);
+                                    });
+    check(segment1.has_value() && segment1->value("text", "") == cmd,
+          "warmup scenario A: first stable preview text mismatch");
+
+    append(client, voiced_window());
+    auto preview2 = h.next_submit(h.asr_recv);
+    check(preview2.has_value() &&
+              preview2->request_id.rfind("realtime-preview-", 0) == 0 &&
+              preview2->request_id != preview1->request_id,
+          "warmup scenario A: second preview was not a distinct request");
+    if (preview2) {
+      h.complete(preview2->request_id, "asr", true, text_result(cmd));
+    }
+    auto segment2 = client.wait_for("transcription.segment",
+                                     [](const json& event) {
+                                       return !event.value("is_final", true);
+                                     });
+    check(segment2.has_value() && segment2->value("text", "") == cmd,
+          "warmup scenario A: second stable preview text mismatch");
+
+    auto warm_vlm = h.next_submit(h.vlm_recv);
+    check(warm_vlm.has_value(),
+          "two identical complete previews did not arm the warmup VLM");
+    const std::string warm_id = warm_vlm ? warm_vlm->request_id : "";
+    if (warm_vlm) {
+      StagePayload payload = StagePayload::from_value(warm_vlm->data);
+      auto roles = prompt_roles(payload);
+      check(roles.size() == 1 && roles[0].second == cmd,
+            "warmup VLM prompt must be the eligible command itself");
+    }
+    // The endpoint/final ASR must not exist yet: warmup overlaps the tail.
+    check(h.no_submit(h.asr_recv),
+          "final ASR was submitted before the endpoint while warmup was armed");
+
+    // Run the provisional VLM/TTS ahead of final confirmation. Its frames must
+    // be held server-side and never reach the client.
+    h.stream(warm_id, "vlm", text_chunk(answer, false));
+    auto warm_tts = h.next_submit(h.tts_recv);
+    check(warm_tts.has_value(), "warmup VLM did not fan out a TTS leg");
+    const std::string warm_tts_id = warm_tts ? warm_tts->request_id : "";
+    if (warm_tts) {
+      h.stream(warm_tts_id, "tts", pcm_stream_chunk(std::string("\x01\x00\x02\x00", 4)));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(!client.seen_response(warm_id, "audio.delta") &&
+              !client.seen_response(warm_id, "response.text.delta"),
+          "provisional warmup frames reached the client before final confirmation");
+
+    // Endpoint commits the authoritative final ASR with the same command.
+    append(client, quiet);
+    auto final_asr = h.next_submit(h.asr_recv);
+    check(final_asr.has_value() &&
+              final_asr->request_id.rfind("realtime-preview-", 0) != 0,
+          "warmup scenario A: endpoint did not commit the final ASR");
+    if (final_asr) {
+      h.complete(final_asr->request_id, "asr", true, text_result(cmd));
+    }
+
+    auto flushed_audio = client.wait_for(
+        "audio.delta", [&](const json& event) {
+          return event.value("response_id", "") == warm_id;
+        });
+    check(flushed_audio.has_value(),
+          "confirmed warmup did not flush held audio after the final ASR");
+    if (flushed_audio) {
+      const std::string pcm = util::base64_decode(
+          flushed_audio->at("audio").get<std::string>(), 1u << 20);
+      check(pcm == std::string("\x01\x00\x02\x00", 4),
+            "flushed warmup PCM bytes changed while held");
+    }
+    // Wire order: the final transcription events precede the warmup response.
+    {
+      const auto seen = client.snapshot();
+      size_t completed_index = seen.size();
+      size_t response_index = seen.size();
+      for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i].value("type", "") == "transcription.completed" &&
+            completed_index == seen.size()) {
+          completed_index = i;
+        }
+        if (seen[i].value("response_id", "") == warm_id &&
+            (seen[i].value("type", "") == "audio.delta" ||
+             seen[i].value("type", "") == "response.text.delta") &&
+            response_index == seen.size()) {
+          response_index = i;
+        }
+      }
+      check(completed_index < response_index,
+            "warmup response frames were flushed before transcription.completed");
+    }
+
+    h.complete(warm_id, "vlm", true, text_result(answer));
+    if (warm_tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(warm_tts_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                                 std::move(extra)));
+    }
+    auto audio_done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == warm_id;
+    });
+    check(audio_done.has_value() &&
+              audio_done->value("text_cursor", size_t{0}) == answer.size(),
+          "committed warmup audio.done cursor mismatch");
+    ack_playback(client, warm_id, answer.size());
+    auto warm_ack = client.wait_for("response.playback_ack",
+                                    [&](const json& event) {
+                                      return event.value("response_id", "") == warm_id &&
+                                             event.value("final", false);
+                                    });
+    check(warm_ack.has_value(), "committed warmup final playback ack missing");
+
+    // The next ordinary turn must see exactly the committed warmup turn in
+    // session history: eligible command as user, full answer as assistant.
+    auto english_payload = complete_plain_turn(client, english, "English Saturn answer");
+    check(english_payload.has_value(),
+          "post-warmup English turn VLM payload missing");
+    if (english_payload) {
+      auto roles = prompt_roles(*english_payload);
+      check(roles.size() == 3 && roles[0].second == cmd &&
+                roles[1].second == answer && roles[2].second == english,
+            "committed warmup history was not exact in the next VLM prompt");
+    }
+    wait_until([&] { return engine.in_flight() == 0; },
+               "warmup commit scenario left requests in flight");
+  }
+
+  // Scenario B: the authoritative final revises the command. The provisional
+  // response is cancelled silently (no wire event for its id) and the ordinary
+  // final path submits a fresh VLM with the revised text.
+  {
+    WarmClient client(ws_url);
+    configure(client);
+
+    append(client, voiced_window());
+    auto preview1 = h.next_submit(h.asr_recv);
+    check(preview1.has_value(), "warmup revision: preview 1 missing");
+    if (preview1) h.complete(preview1->request_id, "asr", true, text_result(cmd));
+    client.wait_for("transcription.segment",
+                    [](const json& event) { return !event.value("is_final", true); });
+
+    append(client, voiced_window());
+    auto preview2 = h.next_submit(h.asr_recv);
+    check(preview2.has_value(), "warmup revision: preview 2 missing");
+    if (preview2) h.complete(preview2->request_id, "asr", true, text_result(cmd));
+    client.wait_for("transcription.segment",
+                    [](const json& event) { return !event.value("is_final", true); });
+
+    auto warm_vlm = h.next_submit(h.vlm_recv);
+    check(warm_vlm.has_value(), "warmup revision: provisional VLM missing");
+    const std::string warm_id = warm_vlm ? warm_vlm->request_id : "";
+
+    append(client, quiet);
+    auto final_asr = h.next_submit(h.asr_recv);
+    check(final_asr.has_value(), "warmup revision: final ASR missing");
+    if (final_asr) {
+      h.complete(final_asr->request_id, "asr", true, text_result(revised));
+    }
+
+    // The next VLM submit skips the abort frame for the discarded provisional.
+    auto revised_vlm = h.next_submit(h.vlm_recv);
+    check(revised_vlm.has_value(),
+          "revision fallback did not submit the ordinary final VLM");
+    const std::string revised_id = revised_vlm ? revised_vlm->request_id : "";
+    if (revised_vlm) {
+      StagePayload payload = StagePayload::from_value(revised_vlm->data);
+      auto roles = prompt_roles(payload);
+      check(!roles.empty() && roles.back().second == revised,
+            "revision fallback VLM did not use the authoritative final text");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto seen = client.snapshot();
+    check(std::none_of(seen.begin(), seen.end(), [&](const json& event) {
+            return event.value("response_id", "") == warm_id;
+          }),
+          "discarded provisional warmup id reached the client");
+
+    h.complete(revised_id, "vlm", true, text_result(revised_answer));
+    auto revised_tts = h.next_submit(h.tts_recv);
+    check(revised_tts.has_value(), "revision fallback TTS missing");
+    if (revised_tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(revised_tts->request_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x02'), 24000),
+                                 std::move(extra)));
+    }
+    auto done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == revised_id;
+    });
+    check(done.has_value() &&
+              done->value("text_cursor", size_t{0}) == revised_answer.size(),
+          "revision fallback audio.done cursor mismatch");
+    ack_playback(client, revised_id, revised_answer.size());
+    auto final_ack = client.wait_for("response.playback_ack",
+                                     [&](const json& event) {
+                                       return event.value("response_id", "") == revised_id &&
+                                              event.value("final", false);
+                                     });
+    check(final_ack.has_value(), "revision fallback final ack missing");
+    wait_until([&] { return engine.in_flight() == 0; },
+               "warmup revision scenario left requests in flight");
+  }
+}
+
 // Transport idle validity and application response stalls are different
 // lifecycles. These clients intentionally do not run a receive loop (and so do
 // not answer PING with PONG) until the assertions require the queued wire data.
@@ -6150,6 +6563,7 @@ void test_realtime_spoken_audio_format_and_leg_error() {
 
   run_realtime_spoken_audio_format_and_leg_error_subtest(h, engine, realtime);
   run_realtime_barge_in_playback_ack_wire_subtest(h, engine, realtime);
+  run_realtime_early_warmup_wire_subtests(h, engine, realtime);
   run_realtime_transport_validity_lifecycle_subtest(h, engine, realtime);
 
   realtime.stop();
@@ -8405,6 +8819,70 @@ std::string make_pcm_frame(int16_t sample, size_t samples) {
     bytes[i * 2 + 1] = static_cast<char>((value >> 8) & 0xFF);
   }
   return bytes;
+}
+
+// W4 NS-04: the early-warmup gate arms only on two consecutive identical
+// complete command previews and accepts the final only on normalized identity.
+// Partial, unstable, malformed or revised text never arms or confirms.
+void test_early_warmup_gate_policy() {
+  using serve_detail::EarlyWarmupGate;
+  using serve_detail::normalize_warmup_text;
+  const std::string saturn = "停一下，直接讲土星环。";
+  const std::string english = "换成英文讲。";
+
+  check(normalize_warmup_text("  停一下,直接讲土星环!  ") == saturn,
+        "warmup normalization trims whitespace and maps ASCII punctuation");
+  check(normalize_warmup_text("换成英文讲?") == english,
+        "warmup normalization maps ASCII question mark");
+
+  {
+    EarlyWarmupGate gate;
+    check(!gate.observe_preview("停一下，直接。").eligible,
+          "a partial preview never arms");
+    check(!gate.observe_preview("停一下，直接讲土星。").eligible,
+          "a growing preview resets the stability streak");
+    const auto first = gate.observe_preview(saturn);
+    check(!first.eligible && first.stable_count == 1,
+          "the first complete preview only starts the stability count");
+    const auto second = gate.observe_preview(saturn);
+    check(second.eligible && gate.armed() && gate.eligible_text() == saturn,
+          "two identical complete previews arm the warmup");
+    check(gate.confirm_final(saturn), "exact final transcript confirms");
+    check(gate.confirm_final("停一下,直接讲土星环!"),
+          "punctuation-variant final confirms after normalization");
+    check(!gate.confirm_final("停一下，直接讲木星环。"),
+          "a revised final rejects the provisional command");
+    check(gate.observe_preview(saturn).eligible,
+          "an armed gate keeps reporting eligibility");
+    gate.reset();
+    check(!gate.armed() && !gate.confirm_final(saturn),
+          "reset clears the armed identity");
+  }
+
+  {
+    EarlyWarmupGate gate;
+    // Missing terminal punctuation is not a complete command.
+    gate.observe_preview("换成英文讲");
+    check(!gate.observe_preview("换成英文讲").eligible,
+          "unterminated command never arms");
+    // Replacement character and over-long / too-short text are rejected.
+    check(!gate.observe_preview("停一下，直接讲土星环�。").eligible,
+          "replacement character blocks arming");
+    check(!gate.observe_preview("好的。").eligible, "too-short command blocked");
+    std::string long_text;
+    for (int i = 0; i < 100; ++i) long_text += "字";
+    check(!gate.observe_preview(long_text + "。").eligible,
+          "over-long command blocked");
+    // A newline makes the preview multi-line and ineligible.
+    check(!gate.observe_preview("换成英文\n讲。").eligible,
+          "multi-line preview blocked");
+    // The frozen English command arms on two stable complete previews.
+    check(!gate.observe_preview(english).eligible,
+          "English command first observation does not arm");
+    check(gate.observe_preview(english).eligible,
+          "English command arms on the second stable preview");
+    check(gate.confirm_final("换成英文讲。"), "English final confirms");
+  }
 }
 
 // Energy VAD: silence stays silent, a loud frame opens the turn, and exactly
@@ -15792,6 +16270,7 @@ int main() {
   RUN(test_unified_multiturn_engine_and_schema());
   RUN(test_public_http_multiturn_multimodal());
   RUN(test_control_message_parse_contract());
+  RUN(test_early_warmup_gate_policy());
   RUN(test_energy_vad_speech_transitions());
   RUN(test_echo_robust_vad_echo_and_double_talk());
   RUN(test_echo_robust_vad_delay_bounds_and_session_isolation());

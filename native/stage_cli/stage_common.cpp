@@ -12,6 +12,7 @@
 #include "umm_asr_native/wav.hpp"
 #include "umminfer/obs/behavior_evidence.hpp"
 #include "umminfer/util/codec.hpp"
+#include "video/wan_dit.hpp"
 
 namespace umminfer::stage {
 
@@ -692,6 +693,19 @@ VideoWork parse_video_work(const Value& work, int default_width,
       bad("video.teacache_thresh must be a finite number in [0.0, 0.25]");
     }
     out.teacache_thresh = static_cast<float>(teacache->as_double());
+  }
+
+  if (const Value* schedule = inputs.find("teacache_schedule");
+      schedule != nullptr && !schedule->is_nil()) {
+    if (!schedule->is_str()) {
+      bad("video.teacache_schedule must be a string");
+    }
+    const std::string schedule_name = schedule->as_str();
+    video::WanTeaCacheScheduleKind schedule_kind;
+    if (!video::wan_teacache_schedule_parse(schedule_name, schedule_kind)) {
+      bad("video.teacache_schedule must be one of: legacy, boundary2, w4");
+    }
+    out.teacache_schedule = schedule_name;
   }
 
   // Wan2.2-TI2V-5B first-frame image. A string must be a data: URL; binary

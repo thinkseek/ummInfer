@@ -713,6 +713,140 @@ void test_wan_dit_teacache_controller() {
   }
 }
 
+// W4 NS-02: the fidelity-calibrated schedule policy. Locks the named
+// schedules, the protected step sets for 20 UniPC steps, the segment/geometry
+// threshold adaptation, and the controller's resulting hit schedule on a
+// constant modulation signal (every interior step is a zero-drift hit).
+void test_wan_dit_teacache_schedule_policy() {
+  using namespace umminfer::video;
+
+  // 1. Name parse/round-trip and aliases.
+  WanTeaCacheScheduleKind kind;
+  check(wan_teacache_schedule_parse("legacy", kind) &&
+            kind == WanTeaCacheScheduleKind::kLegacy,
+        "schedule parse legacy");
+  check(wan_teacache_schedule_parse("boundary2", kind) &&
+            kind == WanTeaCacheScheduleKind::kBoundary2,
+        "schedule parse boundary2");
+  check(wan_teacache_schedule_parse("w4", kind) &&
+            kind == WanTeaCacheScheduleKind::kW4Calibrated,
+        "schedule parse w4");
+  check(wan_teacache_schedule_parse("w4-calibrated", kind) &&
+            kind == WanTeaCacheScheduleKind::kW4Calibrated,
+        "schedule parse w4-calibrated alias");
+  check(!wan_teacache_schedule_parse("nope", kind),
+        "unknown schedule name rejected");
+  check(std::string(wan_teacache_schedule_name(
+            WanTeaCacheScheduleKind::kW4Calibrated)) == "w4",
+        "schedule name w4");
+
+  // 2. Named constants.
+  const WanTeaCacheSchedule legacy =
+      wan_teacache_schedule_for(WanTeaCacheScheduleKind::kLegacy);
+  check(legacy.protected_head == 1 && legacy.protected_tail == 1 &&
+            legacy.late_segment_scale == 1.0f &&
+            legacy.portrait_scale == 1.0f,
+        "legacy schedule protects only the two boundary steps");
+  const WanTeaCacheSchedule boundary2 =
+      wan_teacache_schedule_for(WanTeaCacheScheduleKind::kBoundary2);
+  check(boundary2.protected_head == 2 && boundary2.protected_tail == 2 &&
+            boundary2.late_segment_scale == 1.0f &&
+            boundary2.portrait_scale == 1.0f,
+        "boundary2 protects {0,1,18,19} with a flat threshold");
+  const WanTeaCacheSchedule w4 =
+      wan_teacache_schedule_for(WanTeaCacheScheduleKind::kW4Calibrated);
+  check(w4.protected_head == 2 && w4.protected_tail == 2 &&
+            std::fabs(w4.late_segment_scale - 0.80f) < 1e-6f &&
+            w4.late_segment_start == 13 &&
+            std::fabs(w4.portrait_scale - 0.85f) < 1e-6f,
+        "w4 schedule keeps boundary protection and calibrates late/portrait");
+
+  // 3. Protected step sets at the frozen 20-step horizon.
+  for (int step : {0, 19}) {
+    check(wan_teacache_step_protected(legacy, step, 20),
+          "legacy protects step " + std::to_string(step));
+  }
+  for (int step = 1; step <= 18; ++step) {
+    if (step == 19) continue;
+    check(!wan_teacache_step_protected(legacy, step, 20) || step == 0,
+          "legacy interior step " + std::to_string(step) + " is reusable");
+  }
+  for (int step : {0, 1, 18, 19}) {
+    check(wan_teacache_step_protected(boundary2, step, 20) &&
+              wan_teacache_step_protected(w4, step, 20),
+          "boundary2/w4 protect boundary step " + std::to_string(step));
+  }
+  for (int step : {2, 3, 12, 13, 16, 17}) {
+    check(!wan_teacache_step_protected(boundary2, step, 20) &&
+              !wan_teacache_step_protected(w4, step, 20),
+          "interior step " + std::to_string(step) + " stays threshold-driven");
+  }
+  check(wan_teacache_step_protected(w4, -1, 20) &&
+            wan_teacache_step_protected(w4, 0, 2),
+        "unscheduled and <=2-step calls take the safe full path");
+
+  // 4. Effective threshold adaptation.
+  const float base = 0.25f;
+  check(std::fabs(wan_teacache_effective_threshold(
+                      boundary2, base, 13, 20, 480, 704) -
+                  base) < 1e-6f,
+        "boundary2 threshold is flat in the late segment");
+  // W4 landscape 704x480 (width > height): late segment scale only.
+  check(std::fabs(wan_teacache_effective_threshold(w4, base, 12, 20, 480, 704) -
+                  base) < 1e-6f,
+        "w4 early interior keeps the base threshold");
+  check(std::fabs(wan_teacache_effective_threshold(w4, base, 13, 20, 480, 704) -
+                  0.20f) < 1e-6f,
+        "w4 late landscape threshold is 0.25*0.80=0.20");
+  check(std::fabs(wan_teacache_effective_threshold(w4, base, 17, 20, 512, 512) -
+                  0.20f) < 1e-6f,
+        "w4 square (height == width) does not apply the portrait scale");
+  // W4 tall 480x704: late segment plus portrait scale.
+  check(std::fabs(wan_teacache_effective_threshold(w4, base, 12, 20, 704, 480) -
+                  base) < 1e-6f,
+        "w4 tall early interior keeps the base threshold");
+  check(std::fabs(wan_teacache_effective_threshold(w4, base, 13, 20, 704, 480) -
+                  0.17f) < 1e-6f,
+        "w4 tall late threshold is 0.25*0.80*0.85=0.17");
+
+  // 5. Controller integration with a constant modulation signal: zero drift
+  //    makes every non-protected interior step a hit. The hit count therefore
+  //    equals the number of reusable interior steps and locks the schedule.
+  std::vector<float> e0(8, 1.0f);
+  auto run_schedule = [&](const WanTeaCacheSchedule& schedule, int height,
+                          int width) {
+    TeaCacheController ctrl(base);
+    ctrl.set_schedule(schedule);
+    int full_steps = 0;
+    for (int step = 0; step < 20; ++step) {
+      TeaCacheDecision d = ctrl.evaluate(0, step, 20, 8, height, width, false,
+                                         e0.data(), e0.size());
+      if (!d.use_cached_residual) ++full_steps;
+    }
+    return std::pair<int, int>{ctrl.hits(), full_steps};
+  };
+  {
+    auto [hits, full] = run_schedule(legacy, 480, 704);
+    check(hits == 18 && full == 2,
+          "legacy constant-drift 20-step run: 18 hits, 2 full (got " +
+              std::to_string(hits) + "/" + std::to_string(full) + ")");
+  }
+  {
+    auto [hits, full] = run_schedule(boundary2, 480, 704);
+    check(hits == 16 && full == 4,
+          "boundary2 constant-drift run: 16 hits, 4 protected full (got " +
+              std::to_string(hits) + "/" + std::to_string(full) + ")");
+  }
+  {
+    auto [hits_wide, full_wide] = run_schedule(w4, 480, 704);
+    auto [hits_tall, full_tall] = run_schedule(w4, 704, 480);
+    check(hits_wide == 16 && full_wide == 4,
+          "w4 wide constant-drift run keeps boundary2 hit count");
+    check(hits_tall == 16 && full_tall == 4,
+          "w4 tall constant-drift run keeps boundary protection count");
+  }
+}
+
 void test_wan_dit_batch_cfg_policy_and_layout() {
   using namespace umminfer::video;
 
@@ -1763,6 +1897,8 @@ int main() {
       {"wan_dit_perf_helpers", test_wan_dit_perf_helpers},
       {"wan_dit_flash_attn_policy", test_wan_dit_flash_attn_policy},
       {"wan_dit_teacache_controller", test_wan_dit_teacache_controller},
+      {"wan_dit_teacache_schedule_policy",
+       test_wan_dit_teacache_schedule_policy},
       {"wan_dit_batch_cfg_policy_and_layout",
        test_wan_dit_batch_cfg_policy_and_layout},
       {"wan_dit_graph_policy_and_qkv_split",

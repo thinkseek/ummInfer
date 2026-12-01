@@ -167,6 +167,11 @@ pub fn build(b: *std.Build) void {
     i2v_geometry_latency_test.addFileArg(b.path("tests/i2v_geometry_latency_test.py"));
     test_step.dependOn(&i2v_geometry_latency_test.step);
 
+    const ns02_w4_calibration_self_check = b.addSystemCommand(&.{ "python3", "-I" });
+    ns02_w4_calibration_self_check.addFileArg(b.path("tests/ns02_w4_calibration_live.py"));
+    ns02_w4_calibration_self_check.addArg("--self-check");
+    test_step.dependOn(&ns02_w4_calibration_self_check.step);
+
     const cross_slot_live_self_check = b.addSystemCommand(&.{ "python3", "-I" });
     cross_slot_live_self_check.addFileArg(b.path("tests/cross_slot_visual_continuity_live.py"));
     cross_slot_live_self_check.addArg("--self-check");

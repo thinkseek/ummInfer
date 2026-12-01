@@ -31,6 +31,7 @@
 #include <nlohmann/json.hpp>
 
 #include "client/http.hpp"
+#include "serve/early_warmup.hpp"
 
 namespace {
 
@@ -947,6 +948,35 @@ struct RunSummary {
   size_t actions = 0;
 };
 
+// W4 NS-04 deterministic policy check for the streaming early-warmup gate.
+// The wire-level commit/revision lifecycle lives in unified_contract_test;
+// this binary keeps the pure gate under its own regression coverage.
+void test_early_warmup_gate_policy() {
+  using umminfer::serve_detail::EarlyWarmupGate;
+  const std::string saturn = "停一下，直接讲土星环。";
+  EarlyWarmupGate gate;
+  check(!gate.observe_preview("停一下，直接。").eligible,
+        "stress: partial preview must not arm warmup");
+  check(!gate.observe_preview(saturn).eligible,
+        "stress: first complete preview only starts stability");
+  check(gate.observe_preview(saturn).eligible && gate.armed(),
+        "stress: two stable complete previews arm warmup");
+  check(gate.confirm_final("停一下,直接讲土星环!") &&
+            !gate.confirm_final("停一下，直接讲木星环。"),
+        "stress: final confirmation is normalized identity, not substring");
+  EarlyWarmupGate english;
+  check(!english.observe_preview("换成英文讲").eligible,
+        "stress: unterminated command stays in the ordinary path");
+  check(!english.observe_preview("换成英文讲").eligible,
+        "stress: repeated unterminated text still lacks terminal punctuation");
+  check(!english.observe_preview("换成英文讲。").eligible,
+        "stress: first complete English preview does not arm");
+  check(english.observe_preview("换成英文讲。").eligible &&
+            english.confirm_final("换成英文讲。"),
+        "stress: frozen English switch arms and confirms");
+  std::cout << "PASS early_warmup_gate_policy\n";
+}
+
 RunSummary run_iteration(const Options& options, size_t iteration) {
   RunSummary summary;
   const uint64_t seed = options.seed + iteration * 0x9e3779b97f4a7c15ULL;
@@ -1054,6 +1084,7 @@ int main(int argc, char** argv) {
     const Options options = parse_options(argc, argv);
     g_context.action(options.seed, 0, 0, 0, 0, "bounded queue and close");
     test_bounded_playback_queue_and_inflight_close();
+    test_early_warmup_gate_policy();
     uint64_t trace = 0xcbf29ce484222325ULL;
     size_t actions = 0;
     for (size_t iteration = 0; iteration < options.iterations; ++iteration) {

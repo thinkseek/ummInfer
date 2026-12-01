@@ -13,6 +13,7 @@
 #include "stage_kind.hpp"
 #include "video/config.hpp"
 #include "video/engine.hpp"
+#include "video/wan_dit.hpp"
 
 namespace umminfer::stage {
 
@@ -21,7 +22,8 @@ const char* compiled_kind() { return "video"; }
 const char* stage_usage_flags() {
   return "[--video-backend cuda|cuda-scaffold|contract-stub] [--size WxH] "
          "[--fps N] [--max-seconds N] [--max-frames N] [--steps N] "
-         "[--step-delay-ms N] [--ffmpeg-bin PATH] [--teacache-thresh F] ";
+         "[--step-delay-ms N] [--ffmpeg-bin PATH] [--teacache-thresh F] "
+         "[--teacache-schedule legacy|boundary2|w4] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -63,6 +65,16 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
         parse_stage_float_range(value, "--teacache-thresh", 0.0f, 1.0f);
     return true;
   }
+  if (key == "teacache-schedule") {
+    video::WanTeaCacheScheduleKind kind;
+    if (!video::wan_teacache_schedule_parse(value, kind)) {
+      throw std::runtime_error(
+          "invalid --teacache-schedule: " + value +
+          " (expected legacy, boundary2 or w4)");
+    }
+    options.video_teacache_schedule = value;
+    return true;
+  }
   return false;
 }
 
@@ -77,6 +89,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   engine_cfg.mode = mode;
   engine_cfg.ffmpeg_bin = ffmpeg_bin;
   engine_cfg.teacache_thresh = options.video_teacache_thresh;
+  if (!options.video_teacache_schedule.empty()) {
+    engine_cfg.teacache_schedule = options.video_teacache_schedule;
+  }
   auto engine = std::make_shared<video::VideoEngine>(engine_cfg);
 
   const int spatial_align = engine->config().spatial_align;
@@ -125,6 +140,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.seed = input.seed;
     params.step_delay_ms = step_delay_ms;
     params.teacache_thresh = input.teacache_thresh;
+    params.teacache_schedule = input.teacache_schedule;
     params.init_image_bytes = input.init_image_bytes;
 
     video::GenerateResult generated;
@@ -152,6 +168,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               << " vae_decode_ms=" << generated.vae_decode_ms
               << " latent_init_ms=" << generated.latent_init_ms
               << " teacache_thresh=" << generated.teacache_thresh
+              << " teacache_schedule=" << generated.teacache_schedule
               << " teacache_hits=" << generated.teacache_hits << "/"
               << generated.teacache_total_calls
               << " mp4_bytes=" << generated.mp4_bytes.size()

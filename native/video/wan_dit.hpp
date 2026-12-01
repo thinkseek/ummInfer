@@ -2,12 +2,14 @@
 // Wan2.2-TI2V-5B transformer configuration, layout helpers, and CUDA forward.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace umminfer::video {
@@ -293,6 +295,126 @@ float wan_teacache_relative_l1(const float* cur, const float* prev,
                                size_t count);
 float wan_teacache_rescale(float rel_l1);
 
+// W4 NS-02 fidelity-calibrated TeaCache schedules. The legacy controller forces
+// only step 0 and the final step full. boundary2 (Task #86) additionally
+// protects steps 1 and total-2 with a flat threshold and reached <5 s on all
+// geometries but missed the tall 480x704 SSIM gate (0.896092 < 0.90). The W4
+// calibrated schedule keeps the same four boundary full steps (the <5 s budget
+// allows at most five full CFG steps at the Task #86 cost model) and tightens
+// the threshold in the late interior segment, extra for portrait geometry, so
+// the adaptive recompute is relocated toward the detail-sensitive tail.
+enum class WanTeaCacheScheduleKind {
+  kLegacy = 0,
+  kBoundary2 = 1,
+  kW4Calibrated = 2,
+};
+
+struct WanTeaCacheSchedule {
+  WanTeaCacheScheduleKind kind = WanTeaCacheScheduleKind::kLegacy;
+  int protected_head = 1;  // always-full leading steps (indices 0..head-1)
+  int protected_tail = 1;  // always-full trailing steps (indices total-tail..total-1)
+  // Interior threshold multiplier for steps >= late_segment_start and below
+  // the tail window. 1.0 keeps the flat Task #86 behavior.
+  float late_segment_scale = 1.0f;
+  int late_segment_start = 13;
+  // Extra multiplier when height > width (portrait), applied only inside the
+  // late segment together with late_segment_scale. Early interior steps keep
+  // the flat base threshold so the Task #86 hit schedule and the F <= 5 full
+  // step latency budget are unchanged outside the detail-sensitive tail.
+  float portrait_scale = 1.0f;
+};
+
+inline const char* wan_teacache_schedule_name(WanTeaCacheScheduleKind kind) {
+  switch (kind) {
+    case WanTeaCacheScheduleKind::kBoundary2:
+      return "boundary2";
+    case WanTeaCacheScheduleKind::kW4Calibrated:
+      return "w4";
+    case WanTeaCacheScheduleKind::kLegacy:
+    default:
+      return "legacy";
+  }
+}
+
+inline bool wan_teacache_schedule_parse(std::string_view name,
+                                       WanTeaCacheScheduleKind& kind) {
+  if (name == "legacy") {
+    kind = WanTeaCacheScheduleKind::kLegacy;
+    return true;
+  }
+  if (name == "boundary2") {
+    kind = WanTeaCacheScheduleKind::kBoundary2;
+    return true;
+  }
+  if (name == "w4" || name == "w4-calibrated") {
+    kind = WanTeaCacheScheduleKind::kW4Calibrated;
+    return true;
+  }
+  return false;
+}
+
+// Named schedule constants. The W4 constants are the a priori calibration
+// candidate; the frozen NS-02 W4 SM90 sweep verifies the dual gate and may
+// select a neighboring threshold without changing this mechanism.
+inline WanTeaCacheSchedule wan_teacache_schedule_for(
+    WanTeaCacheScheduleKind kind) {
+  WanTeaCacheSchedule schedule;
+  schedule.kind = kind;
+  switch (kind) {
+    case WanTeaCacheScheduleKind::kBoundary2:
+      schedule.protected_head = 2;  // steps 0, 1
+      schedule.protected_tail = 2;  // steps total-2, total-1 (18, 19 at 20)
+      schedule.late_segment_scale = 1.0f;
+      schedule.portrait_scale = 1.0f;
+      break;
+    case WanTeaCacheScheduleKind::kW4Calibrated:
+      schedule.protected_head = 2;
+      schedule.protected_tail = 2;
+      schedule.late_segment_scale = 0.80f;
+      schedule.late_segment_start = 13;
+      schedule.portrait_scale = 0.85f;
+      break;
+    case WanTeaCacheScheduleKind::kLegacy:
+    default:
+      break;
+  }
+  return schedule;
+}
+
+// True for steps that must run all 30 DiT blocks regardless of the residual
+// threshold. Callers still handle step 0 seeding and the final-step
+// invalidation specially.
+inline bool wan_teacache_step_protected(const WanTeaCacheSchedule& schedule,
+                                        int step_index, int total_steps) {
+  if (step_index < 0 || total_steps <= 2 || step_index >= total_steps) {
+    return true;  // unscheduled/terminal calls take the safe full path
+  }
+  const int head = std::max(0, schedule.protected_head);
+  const int tail = std::max(0, schedule.protected_tail);
+  return step_index < head || step_index >= total_steps - tail;
+}
+
+// Effective accumulated-rel-L1 threshold for an interior (non-protected)
+// step. Scales are clamped to [0, 1] so a malformed schedule can never make
+// reuse easier than the base threshold.
+inline float wan_teacache_effective_threshold(
+    const WanTeaCacheSchedule& schedule, float base_threshold,
+    int step_index, int total_steps, int height, int width) {
+  float scale = 1.0f;
+  const bool in_late_segment =
+      step_index >= schedule.late_segment_start &&
+      step_index < total_steps - std::max(0, schedule.protected_tail);
+  if (in_late_segment) {
+    // Scales are clamped to [0, 1] so a malformed schedule can never make
+    // reuse easier than the base threshold.
+    scale *= std::max(0.0f, std::min(1.0f, schedule.late_segment_scale));
+    if (height > width) {
+      scale *= std::max(0.0f, std::min(1.0f, schedule.portrait_scale));
+    }
+  }
+  return base_threshold * scale;
+}
+
 struct TeaCacheDecision {
   bool use_cached_residual = false;
   bool save_residual = false;
@@ -314,6 +436,11 @@ class TeaCacheController {
   void set_threshold(float threshold);
   float threshold() const { return threshold_; }
   bool enabled() const { return threshold_ > 0.0f; }
+
+  // Selects the head/tail protection and segment/geometry threshold policy.
+  // The default kLegacy schedule preserves the original step-0/final behavior.
+  void set_schedule(WanTeaCacheSchedule schedule) { schedule_ = schedule; }
+  const WanTeaCacheSchedule& schedule() const { return schedule_; }
 
   // Clears per-branch cached history and hit/call telemetry while preserving
   // the configured threshold.
@@ -350,6 +477,7 @@ class TeaCacheController {
   };
 
   float threshold_ = 0.0f;
+  WanTeaCacheSchedule schedule_;
   std::array<BranchState, kWanTeaCacheBranches> branches_{};
   int hits_ = 0;
   int total_calls_ = 0;
@@ -419,6 +547,9 @@ class WanDit {
   // completely (zero extra VRAM, zero extra sync, bit-identical uncached path).
   void set_teacache_thresh(float thresh);
   float teacache_thresh() const;
+  // W4 NS-02 schedule policy (legacy/boundary2/w4). Default legacy preserves
+  // the original step-0/final-only protection.
+  void set_teacache_schedule(const WanTeaCacheSchedule& schedule);
   void reset_teacache();
   int teacache_hits() const;
   int teacache_total_calls() const;
