@@ -85,16 +85,49 @@ class StubGenerator:
         return self
 
 
-class StubCuda:
+class StubTensor:
+    """Minimal tensor stand-in that records the device a move targets."""
+
+    def __init__(self, device="cpu"):
+        self.device = device
+
+    def to(self, device):
+        return StubTensor(device)
+
+
+class StubModule:
+    """Stand-in for a pipeline component with a ``.to()`` and ``.model``."""
+
+    def __init__(self, name):
+        self.name = name
+        self.to_devices = []
+        self.model = StubEncoderModel()
+
+    def to(self, device):
+        self.to_devices.append(device)
+        return self
+
+
+class StubEncoderModel:
     def __init__(self):
+        self.forward_calls = []
+
+    def forward(self, **kwargs):
+        self.forward_calls.append(kwargs)
+        return "stub-encoder-output"
+
+
+class StubCuda:
+    def __init__(self, device_count=1):
         self.selected = []
         self.empty_calls = 0
+        self._device_count = device_count
 
     def is_available(self):
         return True
 
     def device_count(self):
-        return 1
+        return self._device_count
 
     def set_device(self, gpu):
         self.selected.append(gpu)
@@ -106,9 +139,17 @@ class StubCuda:
 class StubTorch:
     bfloat16 = "bf16"
 
-    def __init__(self):
-        self.cuda = StubCuda()
+    def __init__(self, device_count=1):
+        self.cuda = StubCuda(device_count)
         self.inference_calls = 0
+
+    @staticmethod
+    def device(value):
+        return value
+
+    @staticmethod
+    def is_tensor(value):
+        return isinstance(value, StubTensor)
 
     def Generator(self, device):
         return StubGenerator(device)
@@ -131,14 +172,17 @@ class StubComponentsManager:
 
     def __init__(self):
         self.offload_calls = 0
+        self.offload_kwargs = []
         self.instances.append(self)
 
-    def enable_auto_cpu_offload(self):
+    def enable_auto_cpu_offload(self, **kwargs):
         self.offload_calls += 1
+        self.offload_kwargs.append(kwargs)
 
 
 class StubPipeline:
     instances = []
+    load_calls = []
 
     def __init__(self):
         self.calls = []
@@ -150,6 +194,7 @@ class StubPipeline:
         self.abort_flag = None
         self.force_output_size = None
         self.return_empty = False
+        self.return_namespace = False
         self.instances.append(self)
 
     @classmethod
@@ -160,6 +205,18 @@ class StubPipeline:
         pipe.modular_index = json.loads(
             (Path(root) / "modular_model_index.json").read_text(encoding="utf-8"))
         return pipe
+
+    def load_components(self, **kwargs):
+        type(self).load_calls.append(kwargs)
+        # Mirror the real pipeline: loaded components become pipe attributes.
+        self.text_encoder = StubModule("text_encoder")
+        self.transformer = StubModule("transformer")
+        self.vae = StubModule("vae")
+        self._component_specs = {
+            "text_encoder": object(), "tokenizer": object(),
+            "processor": object(), "vae": object(),
+            "transformer": object(), "scheduler": object(),
+        }
 
     def set_progress_bar_config(self, **kwargs):
         self.progress = kwargs
@@ -177,9 +234,19 @@ class StubPipeline:
         if self.return_empty:
             return types.SimpleNamespace(images=[])
         seed = kwargs["generator"].seed
-        return types.SimpleNamespace(images=[StubImage(
+        image = StubImage(
             size=self.force_output_size or (kwargs["width"], kwargs["height"]),
-            fill=seed & 0xFF)])
+            fill=seed & 0xFF)
+        if self.return_namespace or kwargs.get("output") != "images":
+            return types.SimpleNamespace(images=[image])
+        # Real Diffusers 0.43 with output="images" returns the image list.
+        return [image]
+
+
+class StubPipelineWithoutLoadComponents(StubPipeline):
+    """A stub pipeline from an older surface without load_components."""
+
+    load_components = None
 
 
 class StubDiffusers:
@@ -381,6 +448,7 @@ class RequestContractTests(unittest.TestCase):
 class DiffusersBackendTests(unittest.TestCase):
     def setUp(self):
         StubPipeline.instances = []
+        StubPipeline.load_calls = []
         StubComponentsManager.instances = []
         self.tmp = tempfile.TemporaryDirectory(prefix="umm-h3-backend-test-")
         self.root = make_model_root(Path(self.tmp.name) / "model")
@@ -403,6 +471,10 @@ class DiffusersBackendTests(unittest.TestCase):
         self.assertEqual(pipe.load_kwargs["torch_dtype"], "bf16")
         self.assertIs(pipe.load_kwargs["components_manager"], manager)
         self.assertEqual(pipe.progress, {"disable": True})
+        # Real Diffusers 0.43 loads component weights via load_components
+        # after from_pretrained; the stage must call it with bf16/offline.
+        self.assertEqual(StubPipeline.load_calls, [
+            {"dtype": StubTorch.bfloat16, "local_files_only": True}])
         self.assertEqual(self.torch.cuda.selected, [0])
         self.assertEqual(pipe.modular_index["_class_name"],
                          "MiniMaxH3ImageModularPipeline")
@@ -443,8 +515,10 @@ class DiffusersBackendTests(unittest.TestCase):
             reference_sha256=(hashlib.sha256(TINY_PNG).hexdigest(),))
         self.backend.generate(single, threading.Event())
         single_call = self.backend.pipe.calls[-1]
+        # Diffusers 0.43 reads the singular `image` input for one reference.
         self.assertEqual(single_call["image"].raw, TINY_PNG)
         self.assertNotIn("images", single_call)
+        self.assertEqual(single_call["output"], "images")
 
         ordered = (THIRD_PNG, TINY_PNG, OTHER_PNG)
         multi = H3.H3ImageRequest(
@@ -453,10 +527,33 @@ class DiffusersBackendTests(unittest.TestCase):
             reference_sha256=tuple(hashlib.sha256(x).hexdigest() for x in ordered))
         self.backend.generate(multi, threading.Event())
         multi_call = self.backend.pipe.calls[-1]
-        self.assertNotIn("image", multi_call)
-        self.assertEqual([image.raw for image in multi_call["images"]], list(ordered))
+        # Multiple references travel as a list under the same singular `image`
+        # key: MiniMaxH3ImageBlocks triggers image_conditioned on `image`.
+        self.assertNotIn("images", multi_call)
+        self.assertEqual([image.raw for image in multi_call["image"]], list(ordered))
         self.assertEqual(multi_call["num_inference_steps"], 6)
         self.assertEqual(multi_call["guidance_scale"], 1.0)
+
+    def test_stub_namespace_images_output_is_accepted(self):
+        self.backend.load()
+        self.backend.pipe.return_namespace = True
+        req = H3.H3ImageRequest(prompt="edit", width=256, height=256, seed=7,
+                               reference_bytes=(TINY_PNG,),
+                               reference_sha256=("unused",))
+        result = self.backend.generate(req, threading.Event())
+        self.assertEqual(H3.png_dimensions(result.png_bytes)[:2], (256, 256))
+
+    def test_extract_single_image_accepts_list_dict_and_namespace(self):
+        image = StubImage(size=(8, 8))
+        self.assertIs(H3.extract_single_pipeline_image([image]), image)
+        self.assertIs(H3.extract_single_pipeline_image({"images": [image]}), image)
+        self.assertIs(
+            H3.extract_single_pipeline_image(types.SimpleNamespace(images=[image])),
+            image)
+        for bad in ([], {"images": []}, types.SimpleNamespace(images=[]),
+                    [image, image], types.SimpleNamespace(images=[image, image])):
+            with self.assertRaisesRegex(RuntimeError, "exactly one image"):
+                H3.extract_single_pipeline_image(bad)
 
     def test_step_level_abort_has_no_result(self):
         self.backend.load()
@@ -503,6 +600,109 @@ class DiffusersBackendTests(unittest.TestCase):
         index_path.write_text(json.dumps(index), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "escapes|missing"):
             self.backend.load()
+
+
+class DualGpuResidentTests(unittest.TestCase):
+    """--text-encoder-gpu split residency: no offload, pinned devices, wrapper."""
+
+    def setUp(self):
+        StubPipeline.instances = []
+        StubPipeline.load_calls = []
+        StubComponentsManager.instances = []
+        self.tmp = tempfile.TemporaryDirectory(prefix="umm-h3-dual-test-")
+        self.root = make_model_root(Path(self.tmp.name) / "model")
+        self.torch = StubTorch(device_count=2)
+
+    def _backend(self, **kwargs):
+        options = dict(
+            model_path=self.root, gpu=0, torch_module=self.torch,
+            diffusers_module=StubDiffusers,
+            image_opener=lambda stream: StubImage(raw=stream.read()))
+        options.update(kwargs)
+        return H3.DiffusersH3ImageBackend(**options)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dual_gpu_pins_components_and_wraps_encoder_forward(self):
+        backend = self._backend(text_encoder_gpu=1)
+        try:
+            backend.load()
+            manager = backend.components_manager
+            pipe = backend.pipe
+            self.assertEqual(manager.offload_calls, 0,
+                             "dual-card mode must not enable CPU auto-offload")
+            self.assertEqual(StubPipeline.load_calls, [
+                {"dtype": StubTorch.bfloat16, "local_files_only": True}])
+            self.assertEqual(pipe.text_encoder.to_devices, ["cuda:1"])
+            self.assertEqual(pipe.transformer.to_devices, ["cuda:0"])
+            self.assertEqual(pipe.vae.to_devices, ["cuda:0"])
+            # Execution-device spec order puts the transformer (main GPU) first.
+            self.assertEqual(
+                list(pipe._component_specs)[:3],
+                ["transformer", "vae", "text_encoder"])
+            # The wrapped submodule forward moves input tensors to the encoder GPU.
+            model = pipe.text_encoder.model
+            sent = StubTensor("cuda:0")
+            model.forward(input_ids=sent)
+            recorded = model.forward_calls[-1]["input_ids"]
+            self.assertIsInstance(recorded, StubTensor)
+            self.assertEqual(recorded.device, "cuda:1")
+            self.assertEqual(sent.device, "cuda:0", "wrapper must not mutate inputs")
+        finally:
+            backend.close()
+
+    def test_dual_gpu_multi_reference_generate_uses_image_list(self):
+        backend = self._backend(text_encoder_gpu=1)
+        try:
+            backend.load()
+            ordered = (THIRD_PNG, TINY_PNG)
+            digest = lambda raw: hashlib.sha256(raw).hexdigest()
+            req = H3.H3ImageRequest(
+                prompt="same character", width=256, height=256, seed=11,
+                reference_bytes=ordered,
+                reference_sha256=tuple(digest(raw) for raw in ordered))
+            result = backend.generate(req, threading.Event())
+            self.assertEqual(H3.png_dimensions(result.png_bytes)[:2], (256, 256))
+            call = backend.pipe.calls[-1]
+            self.assertEqual(call["output"], "images")
+            self.assertEqual([image.raw for image in call["image"]], list(ordered))
+            self.assertNotIn("images", call)
+        finally:
+            backend.close()
+
+    def test_text_encoder_gpu_equal_to_gpu_keeps_auto_offload(self):
+        backend = self._backend(text_encoder_gpu=0)
+        try:
+            backend.load()
+            self.assertEqual(backend.components_manager.offload_calls, 1)
+            self.assertFalse(backend.dual_gpu_resident)
+            # No explicit placement in single-card mode.
+            self.assertEqual(backend.pipe.text_encoder.to_devices, [])
+        finally:
+            backend.close()
+
+    def test_text_encoder_gpu_out_of_range_fails_before_overlay(self):
+        backend = self._backend(text_encoder_gpu=3)
+        with self.assertRaisesRegex(RuntimeError, "text-encoder-gpu"):
+            backend.load()
+        self.assertIsNone(backend._overlay)
+        backend.close()
+
+    def test_pipeline_without_load_components_falls_back(self):
+        diffusers = types.SimpleNamespace(
+            MiniMaxH3ImageModularPipeline=StubPipelineWithoutLoadComponents,
+            ComponentsManager=StubComponentsManager)
+        backend = self._backend(diffusers_module=diffusers)
+        try:
+            backend.load()
+            self.assertEqual(backend.components_manager.offload_calls, 1)
+            req = H3.H3ImageRequest(prompt="legacy stub", width=256, height=256,
+                                   seed=3)
+            result = backend.generate(req, threading.Event())
+            self.assertTrue(result.png_bytes)
+        finally:
+            backend.close()
 
 
 @unittest.skipUnless(HAS_ZMQ, "pyzmq and msgpack required for local socket tests")

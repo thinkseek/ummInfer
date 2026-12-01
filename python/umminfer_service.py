@@ -184,6 +184,21 @@ class Supervisor:
         self.children = self._build_children()
         self.by_name = {child.name: child for child in self.children}
 
+    def _control_endpoints(self, cfg=None):
+        """Completion/abort endpoints shared by the server and every stage.
+
+        Defaults stay on the per-config IPC directory. A deployment with a
+        stage in a separate container sharing only a network namespace sets
+        ``completion_endpoint``/``abort_endpoint`` to loopback TCP; all local
+        children then use the same TCP endpoints.
+        """
+        cfg = self.config if cfg is None else cfg
+        ipc = cfg["ipc_dir"]
+        return (
+            cfg.get("completion_endpoint") or f"ipc://{ipc}/done",
+            cfg.get("abort_endpoint") or f"ipc://{ipc}/abort",
+        )
+
     def _build_server_argv(self, cfg=None):
         cfg = self.config if cfg is None else cfg
         ipc = cfg["ipc_dir"]
@@ -201,6 +216,9 @@ class Supervisor:
             else started_by_kind.get(
                 "flux2", started_by_kind.get("h3_image", "image")),
         )
+        completion_ep, abort_ep = self._control_endpoints(cfg)
+        image_entry_endpoint = cfg.get(
+            "image_entry_endpoint") or f"ipc://{ipc}/{image_entry}"
         server_argv = [
             cfg["binary"], "serve",
             "--host", cfg["host"], "--port", str(cfg["port"]),
@@ -208,10 +226,10 @@ class Supervisor:
             "--entry", "asr", "--entry-endpoint", f"ipc://{ipc}/asr",
             "--vlm-entry", vlm, "--vlm-entry-endpoint", f"ipc://{ipc}/{vlm}",
             "--image-entry", image_entry,
-            "--image-entry-endpoint", f"ipc://{ipc}/{image_entry}",
+            "--image-entry-endpoint", image_entry_endpoint,
             "--tts-entry", "tts", "--tts-entry-endpoint", f"ipc://{ipc}/tts",
-            "--completion", f"ipc://{ipc}/done",
-            "--abort", f"ipc://{ipc}/abort",
+            "--completion", completion_ep,
+            "--abort", abort_ep,
         ]
         if cfg.get("ws_port") is not None:
             server_argv += ["--realtime-port", str(cfg["ws_port"])]
@@ -226,30 +244,32 @@ class Supervisor:
     def _build_children(self):
         cfg = self.config
         ipc = cfg["ipc_dir"]
+        completion_ep, abort_ep = self._control_endpoints(cfg)
         children = [Child("server", self._build_server_argv(cfg))]
         binary_dir = cfg["stage_binary_dir"]
         for stage in cfg["native_stages"]:
             name = stage["name"]
             kind = stage.get("kind", name)
             launcher = stage.get("launcher")
+            recv_ep = stage.get("recv_endpoint") or f"ipc://{ipc}/{name}"
             if launcher:
                 argv = [
                     str(stage.get("python", sys.executable)),
                     str(launcher),
                     "--name", name,
                     "--model", stage["model"], "--gpu", str(stage["gpu"]),
-                    "--recv", f"ipc://{ipc}/{name}",
-                    "--coordinator", f"ipc://{ipc}/done",
-                    "--abort", f"ipc://{ipc}/abort",
+                    "--recv", recv_ep,
+                    "--coordinator", completion_ep,
+                    "--abort", abort_ep,
                 ]
             else:
                 argv = [
                     str(Path(binary_dir) / f"umm-native-stage-{kind}"),
                     "--kind", kind, "--name", name,
                     "--model", stage["model"], "--gpu", str(stage["gpu"]),
-                    "--recv-endpoint", f"ipc://{ipc}/{name}",
-                    "--coordinator-endpoint", f"ipc://{ipc}/done",
-                    "--abort-endpoint", f"ipc://{ipc}/abort",
+                    "--recv-endpoint", recv_ep,
+                    "--coordinator-endpoint", completion_ep,
+                    "--abort-endpoint", abort_ep,
                 ]
                 if stage.get("image_backend"):
                     argv += ["--image-backend", str(stage["image_backend"])]
@@ -560,6 +580,26 @@ class Supervisor:
 STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "h3_image", "video")
 
 
+def validate_zmp_endpoint(value, where):
+    """Accept only the IPC/TCP ZeroMQ endpoint shapes the supervisor wires."""
+    if not isinstance(value, str) or not value.strip():
+        raise SystemExit(f"{where} must be a nonempty endpoint string")
+    value = value.strip()
+    if value.startswith("ipc://"):
+        if len(value) <= len("ipc://") or not value[len("ipc://"):].startswith("/"):
+            raise SystemExit(f"{where} IPC endpoint must be ipc:///absolute/path")
+    elif value.startswith("tcp://"):
+        rest = value[len("tcp://"):]
+        if not rest or ":" not in rest:
+            raise SystemExit(f"{where} TCP endpoint must be tcp://host:port")
+        host, port = rest.rsplit(":", 1)
+        if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+            raise SystemExit(f"{where} TCP endpoint must be tcp://host:1..65535")
+    else:
+        raise SystemExit(f"{where} endpoint must use ipc:// or tcp://")
+    return value
+
+
 def validate_stage(stage, where):
     if not isinstance(stage, dict):
         raise SystemExit(f"{where} must be an object")
@@ -584,6 +624,9 @@ def validate_stage(stage, where):
                                  or not stage[opt_key]):
             raise SystemExit(
                 f"{where} {name} {opt_key} must be a nonempty string")
+    if "recv_endpoint" in stage:
+        validate_zmp_endpoint(stage["recv_endpoint"],
+                              f"{where} {name} recv_endpoint")
 
 
 def load_config(path):
@@ -600,6 +643,11 @@ def load_config(path):
         raise SystemExit(
             f"refusing to bind {host}: use the container private address "
             "or loopback")
+    for endpoint_key in ("completion_endpoint", "abort_endpoint",
+                         "image_entry_endpoint"):
+        if endpoint_key in config:
+            config[endpoint_key] = validate_zmp_endpoint(
+                config[endpoint_key], f"config {endpoint_key}")
     ws_port = config.get("ws_port")
     if ws_port is not None:
         if (not isinstance(ws_port, int) or isinstance(ws_port, bool)

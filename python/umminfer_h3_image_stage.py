@@ -47,6 +47,71 @@ H3_CFG_FREE_GUIDANCE_SCALE = 1.0
 H3_MAX_REFERENCES = 16
 
 
+def move_tensors_to_device(value, device, torch):
+    """Recursively move every torch tensor in an argument tree to ``device``.
+
+    Used by the dual-GPU text-encoder forward wrapper: the H3 encoder step
+    builds its inputs on the transformer GPU while the Qwen3-VL conditioner
+    is resident on a second GPU.
+    """
+    is_tensor = getattr(torch, "is_tensor", None)
+    if is_tensor is not None and is_tensor(value):
+        return value.to(device)
+    if is_tensor is None and hasattr(value, "to") and hasattr(value, "detach"):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {key: move_tensors_to_device(item, device, torch)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        moved = [move_tensors_to_device(item, device, torch) for item in value]
+        return type(value)(moved)
+    return value
+
+
+def install_text_encoder_cross_device_forward(text_encoder, device, torch):
+    """Wrap ``text_encoder.model.forward`` to forward inputs to its own GPU.
+
+    Diffusers 0.43's ``get_qwen3vl_prompt_embeds`` calls the Qwen3-VL
+    submodule directly with tensors on ``pipe._execution_device`` and reads
+    ``hidden_states[50]``; the same helper moves that hidden state back to
+    ``_execution_device``. In the dual-card topology ``_execution_device`` is
+    the transformer GPU (see ``_pin_execution_device``), so this wrapper is
+    the only cross-card hop for the large conditioner. Returns the original
+    bound forward, or ``None`` for stub components without the surface.
+    """
+    model = getattr(text_encoder, "model", None)
+    if model is None or not callable(getattr(model, "forward", None)):
+        return None
+    original_forward = model.forward
+
+    def cross_device_forward(*args, **kwargs):
+        args = tuple(move_tensors_to_device(arg, device, torch) for arg in args)
+        kwargs = {key: move_tensors_to_device(value, device, torch)
+                  for key, value in kwargs.items()}
+        return original_forward(*args, **kwargs)
+
+    model.forward = cross_device_forward
+    return original_forward
+
+
+def extract_single_pipeline_image(output):
+    """Return the one PIL image from every supported pipeline return shape.
+
+    Real Diffusers 0.43 with ``output="images"`` returns the image list
+    directly; contract stubs return a ``SimpleNamespace(images=[...])`` and
+    some call shapes return a ``{"images": [...]}`` map.
+    """
+    if isinstance(output, (list, tuple)):
+        images = list(output)
+    elif isinstance(output, dict):
+        images = output.get("images")
+    else:
+        images = getattr(output, "images", None)
+    if not images or len(images) != 1:
+        raise RuntimeError("H3 pipeline must return exactly one image")
+    return images[0]
+
+
 @dataclass(frozen=True)
 class H3ImageRequest:
     prompt: str
@@ -152,15 +217,26 @@ def resolve_offline_model_index(model_root):
 
 
 class DiffusersH3ImageBackend:
-    """Local-only MiniMaxH3ImageModularPipeline with automatic CPU offload."""
+    """Local-only MiniMaxH3ImageModularPipeline.
+
+    Default single-GPU mode uses ComponentsManager automatic CPU offload.
+    When ``text_encoder_gpu`` names a different device than ``gpu``, automatic
+    offload is disabled and the 63 GB Qwen3-VL text encoder stays resident on
+    its own card while the 62 GB transformer and VAE stay on the main card;
+    a forward wrapper moves encoder inputs across cards and Diffusers moves
+    ``hidden_states[50]`` back.
+    """
 
     backend_name = "diffusers-h3-image"
     align = 16
 
     def __init__(self, model_path, gpu=0, model_id=None, revision=None, *,
+                 text_encoder_gpu=None,
                  torch_module=None, diffusers_module=None, image_opener=None):
         self.model_path = str(Path(model_path).expanduser().resolve())
         self.gpu = int(gpu)
+        self.text_encoder_gpu = (None if text_encoder_gpu is None
+                                 else int(text_encoder_gpu))
         self.model_id = model_id or Path(self.model_path).name
         self.revision = detect_model_revision(self.model_path, revision)
         self.pipe = None
@@ -169,6 +245,45 @@ class DiffusersH3ImageBackend:
         self._diffusers = diffusers_module
         self._image_opener = image_opener
         self._overlay = None
+
+    @property
+    def dual_gpu_resident(self):
+        return (self.text_encoder_gpu is not None
+                and self.text_encoder_gpu != self.gpu)
+
+    def _pin_execution_device(self, torch):
+        """Make ``pipe._execution_device`` resolve to the transformer GPU.
+
+        Diffusers derives ``_execution_device`` from the first registered
+        nn.Module's device, and the modular index lists ``text_encoder``
+        first. In dual-card mode that is the encoder card; the H3 encoder
+        step and the VAE/denoise blocks all key off ``_execution_device``.
+        Reorder the spec map so ``transformer`` (main card) is first.
+        ponytail: instance-level spec order for diffusers 0.43; replace with
+        an upstream execution-device override if one appears.
+        """
+        specs = getattr(self.pipe, "_component_specs", None)
+        if not isinstance(specs, dict):
+            return
+        priority = ("transformer", "vae", "text_encoder")
+        ordered = {name: specs[name] for name in priority if name in specs}
+        ordered.update({name: spec for name, spec in specs.items()
+                        if name not in ordered})
+        self.pipe._component_specs = ordered
+
+    def _place_dual_gpu_components(self, torch):
+        encoder_device = torch.device(f"cuda:{self.text_encoder_gpu}")
+        main_device = torch.device(f"cuda:{self.gpu}")
+        text_encoder = getattr(self.pipe, "text_encoder", None)
+        if text_encoder is not None:
+            text_encoder.to(encoder_device)
+            install_text_encoder_cross_device_forward(
+                text_encoder, encoder_device, torch)
+        for name in ("transformer", "vae"):
+            component = getattr(self.pipe, name, None)
+            if component is not None:
+                component.to(main_device)
+        self._pin_execution_device(torch)
 
     def load(self):
         if self.pipe is not None:
@@ -188,6 +303,12 @@ class DiffusersH3ImageBackend:
             raise RuntimeError(
                 f"requested --gpu {self.gpu} out of range "
                 f"(device_count={torch.cuda.device_count()})")
+        if (self.text_encoder_gpu is not None and
+                (self.text_encoder_gpu < 0
+                 or self.text_encoder_gpu >= torch.cuda.device_count())):
+            raise RuntimeError(
+                f"requested --text-encoder-gpu {self.text_encoder_gpu} out of "
+                f"range (device_count={torch.cuda.device_count()})")
         torch.cuda.set_device(self.gpu)
 
         pipeline_cls = getattr(
@@ -212,7 +333,11 @@ class DiffusersH3ImageBackend:
             encoding="utf-8")
 
         self.components_manager = manager_cls()
-        self.components_manager.enable_auto_cpu_offload()
+        if not self.dual_gpu_resident:
+            # Single card: let ComponentsManager move components on demand.
+            # Dual-card residency pins every component explicitly and must not
+            # attach CPU-offload hooks that would move the pinned encoder.
+            self.components_manager.enable_auto_cpu_offload()
         self.pipe = pipeline_cls.from_pretrained(
             str(overlay_root),
             torch_dtype=torch.bfloat16,
@@ -221,6 +346,14 @@ class DiffusersH3ImageBackend:
         )
         if hasattr(self.pipe, "set_progress_bar_config"):
             self.pipe.set_progress_bar_config(disable=True)
+        # Diffusers 0.43 modular pipelines build the block/spec graph in
+        # from_pretrained and load component weights only here. Contract stubs
+        # without load_components keep the historical stub-only path.
+        load_components = getattr(self.pipe, "load_components", None)
+        if callable(load_components):
+            load_components(dtype=torch.bfloat16, local_files_only=True)
+        if self.dual_gpu_resident:
+            self._place_dual_gpu_components(torch)
 
     def _open_image(self, raw):
         if self._image_opener is None:
@@ -261,11 +394,17 @@ class DiffusersH3ImageBackend:
             "guidance_scale": H3_CFG_FREE_GUIDANCE_SCALE,
             "generator": generator,
             "callback_on_step_end": on_step_end,
+            # Diffusers 0.43 returns the image list directly for this selector;
+            # extract_single_pipeline_image also accepts the stub .images form.
+            "output": "images",
         }
-        if len(references) == 1:
-            kwargs["image"] = references[0]
-        elif references:
-            kwargs["images"] = references
+        if references:
+            # MiniMaxH3ImageBlocks selects image_conditioned on the singular
+            # `image` input, which accepts one PIL image or an ordered list.
+            # The plural `images` key is not a declared input in Diffusers 0.43
+            # and is ignored by the modular pipeline.
+            kwargs["image"] = (references[0] if len(references) == 1
+                               else list(references))
 
         denoise_started = time.perf_counter()
         try:
@@ -278,10 +417,7 @@ class DiffusersH3ImageBackend:
         if abort_flag.is_set():
             raise RequestAborted("aborted after H3 diffusion completed")
 
-        images = getattr(output, "images", None)
-        if not images or len(images) != 1:
-            raise RuntimeError("H3 pipeline must return exactly one image")
-        image = images[0]
+        image = extract_single_pipeline_image(output)
         actual_w, actual_h = image.size
         if (int(actual_w), int(actual_h)) != (req.width, req.height):
             raise RuntimeError(
@@ -467,6 +603,11 @@ def main(argv=None):
     parser.add_argument("--revision", default="",
                         help="Pinned model revision (defaults to auto-detect or UNKNOWN)")
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument(
+        "--text-encoder-gpu", type=int, default=None,
+        help="Optional second GPU for the resident Qwen3-VL text encoder. "
+             "When set and different from --gpu, CPU auto-offload is disabled "
+             "and transformer+VAE stay on --gpu.")
     parser.add_argument("--default-size", default="1024x1024")
     parser.add_argument("--perf-log", default=None)
     args = parser.parse_args(argv)
@@ -476,7 +617,8 @@ def main(argv=None):
         align=DiffusersH3ImageBackend.align)
     backend = DiffusersH3ImageBackend(
         model_path=args.model, gpu=args.gpu,
-        model_id=args.model_id or None, revision=args.revision or None)
+        model_id=args.model_id or None, revision=args.revision or None,
+        text_encoder_gpu=args.text_encoder_gpu)
     stage = H3ImageStage(
         name=args.name, recv_endpoint=args.recv,
         coordinator_endpoint=args.coordinator, abort_endpoint=args.abort,
