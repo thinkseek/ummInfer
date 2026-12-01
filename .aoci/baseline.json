@@ -17,7 +17,7 @@
       "size": 701,
       "normalized_sha256": "5c343b92f83cf2f5b9783eeb1848e532591b4548d0dac5820656d31fff430112"
     },
-    ".github/workflows/test.yml": "c6eaa901e1619d85f3cb971fe9e09c8e08c4b27babbbe83228435fe1fab8c7a4",
+    ".github/workflows/test.yml": "ff1a27fb10847c7c018427835b51d5cf7bbe37e0523d1e55e639e37b29b21c33",
     ".gitignore": {
       "role": "index",
       "sha256": "2d5256b9f453148ae3ada052c58a9bfb19d1aca9e2782ec887a42856b51b49bf",
@@ -5206,7 +5206,7 @@
     },
     "tests/realtime_latency_audit_test.py": {
       "role": "observe",
-      "sha256": "a52c9bf1080970ddc03c3bed763615f552fc6942ae904a43a8e36b079f9f8125",
+      "sha256": "a06660667c0e151c4e532723a5567b98331a3a16559b2f4a6ca39b34687024d1",
       "size": 21540,
       "normalized_sha256": "a52c9bf1080970ddc03c3bed763615f552fc6942ae904a43a8e36b079f9f8125"
     },
