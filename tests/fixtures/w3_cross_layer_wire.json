@@ -1,0 +1,458 @@
+{
+  "schema": "umminfer-w3-cross-layer-wire-v1",
+  "description": "Shared canonical wire fixtures for the W3 C++ <-> Web <-> Swift schema consistency tests. The unified_events[].event objects are the inner 'unified' envelope of a chat.completion.chunk SSE frame, exactly as src/serve/openai_helpers.cpp unified_event_json serializes them and clients/ummmlx/Sources/ummmlx/UnifiedStream.swift UnifiedDecode decodes them. The frame_matrix uses the UI-control string contract mirrored by web parseVideoFrameSelection and Swift VideoFrameSelectionOptions.parse. The session_web document is a minimal umminfer-web-session-export-v1 report accepted by Swift SessionExporter.importJSON.",
+  "unified_events": [
+    {
+      "case": "vlm_delta",
+      "expect_kind": "vlm_delta",
+      "event": {
+        "kind": "vlm_delta",
+        "stage": "vlm",
+        "seq": 0,
+        "session_id": "w3-session",
+        "is_final": false,
+        "text": "Black holes bend light."
+      }
+    },
+    {
+      "case": "asr_partial",
+      "expect_kind": "asr_partial",
+      "event": {
+        "kind": "asr_partial",
+        "stage": "asr",
+        "seq": 1,
+        "session_id": "w3-session",
+        "is_final": false,
+        "text": "Explain grav"
+      }
+    },
+    {
+      "case": "asr_final",
+      "expect_kind": "asr_final",
+      "event": {
+        "kind": "asr_final",
+        "stage": "asr",
+        "seq": 2,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "Explain gravitational lensing."
+      }
+    },
+    {
+      "case": "visual_slot_slot0_image",
+      "expect_kind": "visual_slot",
+      "event": {
+        "kind": "visual_slot",
+        "stage": "image",
+        "seq": 3,
+        "session_id": "w3-session",
+        "is_final": false,
+        "text": "",
+        "request_id": "http-w3-1",
+        "slot_id": "slot-0",
+        "slot_index": 0,
+        "media_type": "image",
+        "prompt": "diagram of gravitational lensing around a black hole",
+        "text_offset": 42
+      }
+    },
+    {
+      "case": "visual_slot_slot1_explicit_i2v",
+      "expect_kind": "visual_slot",
+      "event": {
+        "kind": "visual_slot",
+        "stage": "video",
+        "seq": 4,
+        "session_id": "w3-session",
+        "is_final": false,
+        "text": "",
+        "request_id": "http-w3-1",
+        "slot_id": "slot-1",
+        "slot_index": 1,
+        "media_type": "video",
+        "prompt": "the lensing diagram animates with orbiting light",
+        "text_offset": 120,
+        "continuity_mode": "i2v_chain",
+        "anchor_slot_index": 0,
+        "anchor_explicit": true
+      }
+    },
+    {
+      "case": "artifact_image_slot0_final",
+      "expect_kind": "artifact",
+      "event": {
+        "kind": "artifact",
+        "stage": "image",
+        "seq": 5,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "",
+        "artifact": {
+          "artifact_id": "art-0",
+          "media_type": "image",
+          "mime_type": "image/png",
+          "encoding": "base64",
+          "index": 0,
+          "total": 1,
+          "data": "AAAA",
+          "bytes": 3,
+          "sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c",
+          "format": "png",
+          "size": "512x512",
+          "seed": 42,
+          "slot_id": "slot-0",
+          "slot_index": 0
+        }
+      }
+    },
+    {
+      "case": "artifact_video_slot1_anchored_final",
+      "expect_kind": "artifact",
+      "event": {
+        "kind": "artifact",
+        "stage": "video",
+        "seq": 6,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "",
+        "artifact": {
+          "artifact_id": "art-1",
+          "media_type": "video",
+          "mime_type": "video/mp4",
+          "encoding": "base64",
+          "index": 0,
+          "total": 1,
+          "data": "AAECAw==",
+          "bytes": 4,
+          "sha256": "054edec1d0211f624fed0cbca9d4f9400b0e491c43742af2c5b0abebf0c990d8",
+          "format": "mp4",
+          "size": "704x480",
+          "fps": 16,
+          "seconds": 2,
+          "seed": 7,
+          "slot_id": "slot-1",
+          "slot_index": 1,
+          "anchor_slot_index": 0,
+          "anchor_explicit": true,
+          "anchor_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    },
+    {
+      "case": "artifact_audio_pcm_stream_chunk",
+      "expect_kind": "artifact",
+      "event": {
+        "kind": "artifact",
+        "stage": "tts",
+        "seq": 7,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "",
+        "artifact": {
+          "artifact_id": "art-2",
+          "media_type": "audio",
+          "mime_type": "audio/pcm",
+          "encoding": "base64",
+          "index": 0,
+          "total": 1,
+          "data": "AAECAw==",
+          "bytes": 4,
+          "sha256": "054edec1d0211f624fed0cbca9d4f9400b0e491c43742af2c5b0abebf0c990d8",
+          "format": "pcm16",
+          "sample_rate": 24000,
+          "channels": 1,
+          "stream_index": 0
+        }
+      }
+    },
+    {
+      "case": "leg_error_slot2_explicit_anchor",
+      "expect_kind": "leg_error",
+      "event": {
+        "kind": "leg_error",
+        "stage": "video",
+        "seq": 8,
+        "session_id": "w3-session",
+        "is_final": false,
+        "text": "",
+        "error": "referenced anchor image is not completed with settled bytes",
+        "slot_id": "slot-2",
+        "slot_index": 2,
+        "anchor_slot_index": 1,
+        "anchor_explicit": true
+      }
+    },
+    {
+      "case": "complete_with_legs",
+      "expect_kind": "complete",
+      "event": {
+        "kind": "complete",
+        "stage": "vlm",
+        "seq": 9,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "Here is the explanation.",
+        "legs": [
+          {
+            "stage": "image",
+            "slot_id": "slot-0",
+            "slot_index": 0,
+            "state": "completed"
+          },
+          {
+            "stage": "video",
+            "slot_id": "slot-1",
+            "slot_index": 1,
+            "state": "completed",
+            "anchor_slot_index": 0,
+            "anchor_explicit": true,
+            "anchor_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          {
+            "stage": "tts",
+            "state": "completed"
+          }
+        ]
+      }
+    },
+    {
+      "case": "error_terminal",
+      "expect_kind": "error",
+      "event": {
+        "kind": "error",
+        "stage": "vlm",
+        "seq": 10,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": "",
+        "error": "vlm stage failed"
+      }
+    },
+    {
+      "case": "cancelled_terminal_empty_stage",
+      "expect_kind": "cancelled",
+      "event": {
+        "kind": "cancelled",
+        "stage": "",
+        "seq": 11,
+        "session_id": "w3-session",
+        "is_final": true,
+        "text": ""
+      }
+    }
+  ],
+  "frame_matrix": [
+    {
+      "name": "uniform_default_omits_selection",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": true,
+      "wire": null
+    },
+    {
+      "name": "uniform_ignores_non_numeric_threshold_text",
+      "policy": "uniform",
+      "motion_text": "not-a-number",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": true,
+      "wire": null
+    },
+    {
+      "name": "uniform_budget_4",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "4",
+      "ok": true,
+      "wire": {
+        "policy": "uniform",
+        "max_frames": 4
+      }
+    },
+    {
+      "name": "uniform_budget_8",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "8",
+      "ok": true,
+      "wire": {
+        "policy": "uniform",
+        "max_frames": 8
+      }
+    },
+    {
+      "name": "uniform_budget_16",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "16",
+      "ok": true,
+      "wire": {
+        "policy": "uniform",
+        "max_frames": 16
+      }
+    },
+    {
+      "name": "temporal_default_thresholds_no_budget",
+      "policy": "temporal",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": true,
+      "wire": {
+        "policy": "temporal",
+        "motion_threshold": 0.02,
+        "scene_threshold": 0.25
+      }
+    },
+    {
+      "name": "temporal_budget_8",
+      "policy": "temporal",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "8",
+      "ok": true,
+      "wire": {
+        "policy": "temporal",
+        "motion_threshold": 0.02,
+        "scene_threshold": 0.25,
+        "max_frames": 8
+      }
+    },
+    {
+      "name": "temporal_inclusive_bounds",
+      "policy": "temporal",
+      "motion_text": "0",
+      "scene_text": "1",
+      "budget_text": "16",
+      "ok": true,
+      "wire": {
+        "policy": "temporal",
+        "motion_threshold": 0,
+        "scene_threshold": 1,
+        "max_frames": 16
+      }
+    },
+    {
+      "name": "reject_budget_0",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "0",
+      "ok": false
+    },
+    {
+      "name": "reject_budget_5",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "5",
+      "ok": false
+    },
+    {
+      "name": "reject_budget_17",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "17",
+      "ok": false
+    },
+    {
+      "name": "reject_budget_float_literal",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "4.0",
+      "ok": false
+    },
+    {
+      "name": "reject_budget_leading_zero",
+      "policy": "uniform",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "04",
+      "ok": false
+    },
+    {
+      "name": "reject_unknown_policy",
+      "policy": "scene-only",
+      "motion_text": "0.02",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": false
+    },
+    {
+      "name": "reject_temporal_motion_above_one",
+      "policy": "temporal",
+      "motion_text": "1.5",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": false
+    },
+    {
+      "name": "reject_temporal_scene_negative",
+      "policy": "temporal",
+      "motion_text": "0.02",
+      "scene_text": "-0.1",
+      "budget_text": "",
+      "ok": false
+    },
+    {
+      "name": "reject_temporal_empty_motion",
+      "policy": "temporal",
+      "motion_text": "",
+      "scene_text": "0.25",
+      "budget_text": "",
+      "ok": false
+    },
+    {
+      "name": "reject_temporal_non_numeric_scene",
+      "policy": "temporal",
+      "motion_text": "0.02",
+      "scene_text": "abc",
+      "budget_text": "",
+      "ok": false
+    }
+  ],
+  "session_web": {
+    "schema": "umminfer-web-session-export-v1",
+    "exported_at": "2026-12-01T12:00:00.000Z",
+    "session_id": "w3-session",
+    "model": "qwen3-unified",
+    "turn_count": 2,
+    "video_frame_selection": {
+      "policy": "temporal",
+      "motion_threshold": 0.02,
+      "scene_threshold": 0.25,
+      "max_frames": 16
+    },
+    "turns": [
+      {
+        "index": 1,
+        "role": "user",
+        "prompt": "What happens in this video?"
+      },
+      {
+        "index": 2,
+        "role": "assistant",
+        "response": "A person opens the cafe door and sits by the window.",
+        "visual_slots": [
+          {
+            "slot_id": "slot-0",
+            "slot_index": 0,
+            "kind": "image",
+            "prompt": "rainy cafe entrance",
+            "bytes": 3,
+            "sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c",
+            "continuity_mode": "off",
+            "anchor_explicit": false
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -53,6 +53,7 @@
 #include "pipeline/unified_schema.hpp"
 #include "serve/echo_robust_vad.hpp"
 #include "serve/energy_vad.hpp"
+#include "serve/openai_internal.hpp"
 #include "serve/online_attestation.hpp"
 #include <curl/curl.h>
 #include <httplib.h>
@@ -11479,6 +11480,10 @@ void test_public_http_video_url_input() {
              "uniform policy with an ignored threshold was not rejected");
   expect_400(selection_body(nlohmann::json::array()),
              "non-object frame_selection was not rejected");
+  expect_400(selection_body({{"policy", "uniform"}, {"unexpected_key", 1}}),
+             "unknown frame_selection field was not rejected");
+  expect_400(selection_body({{"policy", "temporal"}, {"motion_threshold", "0.02"}}),
+             "string motion threshold was not rejected");
 
   api.stop();
   server_thread.join();
@@ -15357,6 +15362,177 @@ void test_loopback_default_host_allowlist() {
   server.join();
 }
 
+// W3 cross-layer schema lock (C++ producer side). The exact JSON surface
+// serialized by openai_detail::unified_event_json is the contract the Web page
+// (web/index.html) and the Swift UnifiedDecode model
+// (clients/ummmlx/Sources/ummmlx/UnifiedStream.swift) parse. The shared
+// golden document tests/fixtures/w3_cross_layer_wire.json drives the Swift and
+// Python sides; this test pins the C++ emitter key-for-key. The rule matrix
+// for video_url.frame_selection is shared with
+// tests/cross_layer_schema_contract_test.py and the Swift
+// CrossLayerSchemaContractTests.
+void test_w3_cross_layer_unified_wire_surface() {
+  // The kind tokens are the cross-layer vocabulary; Swift UnifiedKind and the
+  // Web switch map the same strings.
+  check(std::string(to_string(UnifiedEvent::Kind::kAsrPartial)) == "asr_partial",
+        "asr_partial wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kAsrFinal)) == "asr_final",
+        "asr_final wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kVlmDelta)) == "vlm_delta",
+        "vlm_delta wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kVisualSlot)) == "visual_slot",
+        "visual_slot wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kArtifact)) == "artifact",
+        "artifact wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kLegError)) == "leg_error",
+        "leg_error wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kComplete)) == "complete",
+        "complete wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kError)) == "error",
+        "error wire token changed");
+  check(std::string(to_string(UnifiedEvent::Kind::kCancelled)) == "cancelled",
+        "cancelled wire token changed");
+
+  auto make_event = [](UnifiedEvent::Kind kind, int64_t seq,
+                      const std::string& stage) {
+    UnifiedEvent event;
+    event.request_id = "http-w3-1";
+    event.session_id = "w3-session";
+    event.stage_id = stage;
+    event.kind = kind;
+    event.seq = seq;
+    event.is_final = true;
+    event.text = "t";
+    return event;
+  };
+  const std::string kDigestA =
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const std::string kDigestC =
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+  // Base envelope keys and JSON types. Empty error stays omitted.
+  UnifiedEvent delta = make_event(UnifiedEvent::Kind::kVlmDelta, 0, kVlmStageId);
+  delta.text = "Black holes bend light.";
+  json d = openai_detail::unified_event_json(delta);
+  check(d["kind"] == "vlm_delta" && d["stage"] == "vlm", "delta kind/stage");
+  check(d["seq"].is_number_integer() && d["seq"] == 0, "delta seq integer");
+  check(d["session_id"] == "w3-session", "delta session_id");
+  check(d["is_final"].is_boolean() && d["is_final"] == true, "delta is_final bool");
+  check(d["text"] == "Black holes bend light.", "delta text");
+  check(!d.contains("error"), "empty error must be omitted");
+  check(!d.contains("request_id"), "request_id is visual_slot-only");
+
+  // Chained explicit visual_slot: identity, continuity and anchor index/explicit
+  // are present; the digest is deliberately absent because the source slot may
+  // still be rendering (docs/mixed-output-contract.md).
+  UnifiedEvent slot = make_event(UnifiedEvent::Kind::kVisualSlot, 3, kVideoStageId);
+  slot.slot_id = "slot-1";
+  slot.slot_index = 1;
+  slot.prompt = "the lensing diagram animates";
+  slot.text_offset = 120;
+  slot.continuity_mode = "i2v_chain";
+  slot.anchor_slot_index = 0;
+  slot.anchor_explicit = true;
+  slot.anchor_sha256 = kDigestA;  // must not leak onto the slot event
+  json s = openai_detail::unified_event_json(slot);
+  check(s["request_id"] == "http-w3-1", "visual_slot carries request_id");
+  check(s["slot_id"] == "slot-1" && s["slot_index"] == 1, "visual_slot identity");
+  check(s["media_type"] == "video", "visual_slot media_type mirrors stage");
+  check(s["prompt"] == "the lensing diagram animates", "visual_slot prompt");
+  check(s["text_offset"].is_number_integer() && s["text_offset"] == 120,
+        "visual_slot text_offset integer");
+  check(s["continuity_mode"] == "i2v_chain", "visual_slot continuity_mode");
+  check(s["anchor_slot_index"] == 0 && s["anchor_explicit"] == true,
+        "visual_slot anchor index/explicit");
+  check(!s.contains("anchor_sha256"),
+        "visual_slot must not carry the resolved anchor digest");
+
+  // Artifact event: the descriptor object carries slot and anchor metadata and
+  // passes through value_to_json with integer types intact.
+  UnifiedEvent art = make_event(UnifiedEvent::Kind::kArtifact, 5, kVideoStageId);
+  art.slot_id = "slot-1";
+  art.slot_index = 1;
+  art.anchor_slot_index = 0;
+  art.anchor_explicit = true;
+  art.anchor_sha256 = kDigestA;
+  Value::Map descriptor;
+  descriptor["artifact_id"] = Value("art-1");
+  descriptor["media_type"] = Value("video");
+  descriptor["mime_type"] = Value("video/mp4");
+  descriptor["encoding"] = Value("base64");
+  descriptor["index"] = Value(int64_t{0});
+  descriptor["total"] = Value(int64_t{1});
+  descriptor["slot_id"] = Value("slot-1");
+  descriptor["slot_index"] = Value(int64_t{1});
+  descriptor["anchor_slot_index"] = Value(int64_t{0});
+  descriptor["anchor_explicit"] = Value(true);
+  descriptor["anchor_sha256"] = Value(kDigestA);
+  art.artifact = Value(std::move(descriptor));
+  json a = openai_detail::unified_event_json(art);
+  check(a["artifact"]["artifact_id"] == "art-1"
+        && a["artifact"]["media_type"] == "video"
+        && a["artifact"]["mime_type"] == "video/mp4"
+        && a["artifact"]["index"] == 0 && a["artifact"]["total"] == 1
+        && a["artifact"]["slot_index"] == 1
+        && a["artifact"]["anchor_explicit"] == true
+        && a["artifact"]["anchor_sha256"] == kDigestA,
+        "artifact descriptor W3 fields");
+  check(a["slot_id"] == "slot-1" && a["slot_index"] == 1,
+        "artifact envelope repeats slot identity");
+
+  // Slot-attributed leg_error carries the resolved anchor digest at envelope.
+  UnifiedEvent leg_error = make_event(UnifiedEvent::Kind::kLegError, 7, kVideoStageId);
+  leg_error.error = "referenced anchor image is not completed";
+  leg_error.slot_id = "slot-2";
+  leg_error.slot_index = 2;
+  leg_error.anchor_slot_index = 1;
+  leg_error.anchor_explicit = true;
+  leg_error.anchor_sha256 = kDigestC;
+  json e = openai_detail::unified_event_json(leg_error);
+  check(e["error"] == "referenced anchor image is not completed", "leg_error text");
+  check(e["slot_id"] == "slot-2" && e["slot_index"] == 2, "leg_error slot identity");
+  check(e["anchor_slot_index"] == 1 && e["anchor_explicit"] == true
+        && e["anchor_sha256"] == kDigestC,
+        "leg_error anchor metadata");
+
+  // Terminal complete carries the legs summary array with per-slot anchor data.
+  UnifiedEvent done = make_event(UnifiedEvent::Kind::kComplete, 8, kVlmStageId);
+  Value::Array legs;
+  Value::Map leg_image;
+  leg_image["stage"] = Value("image");
+  leg_image["slot_id"] = Value("slot-0");
+  leg_image["slot_index"] = Value(int64_t{0});
+  leg_image["state"] = Value("completed");
+  Value::Map leg_video;
+  leg_video["stage"] = Value("video");
+  leg_video["slot_id"] = Value("slot-1");
+  leg_video["slot_index"] = Value(int64_t{1});
+  leg_video["state"] = Value("completed");
+  leg_video["anchor_slot_index"] = Value(int64_t{0});
+  leg_video["anchor_explicit"] = Value(true);
+  leg_video["anchor_sha256"] = Value(kDigestA);
+  Value::Map leg_tts;
+  leg_tts["stage"] = Value("tts");
+  leg_tts["state"] = Value("completed");
+  legs.push_back(Value(std::move(leg_image)));
+  legs.push_back(Value(std::move(leg_video)));
+  legs.push_back(Value(std::move(leg_tts)));
+  done.legs = Value(std::move(legs));
+  json c = openai_detail::unified_event_json(done);
+  check(c["legs"].is_array() && c["legs"].size() == 3, "complete legs array");
+  check(c["legs"][1]["slot_id"] == "slot-1" && c["legs"][1]["state"] == "completed"
+        && c["legs"][1]["anchor_sha256"] == kDigestA,
+        "complete legs video anchor projection");
+  check(c["legs"][2]["stage"] == "tts" && c["legs"][2]["state"] == "completed",
+        "complete legs tts entry");
+
+  // Cancellation keeps an empty public stage token (the header contract).
+  UnifiedEvent cancelled = make_event(UnifiedEvent::Kind::kCancelled, 10, "");
+  json x = openai_detail::unified_event_json(cancelled);
+  check(x["kind"] == "cancelled" && x["stage"] == "",
+        "cancelled event keeps empty stage");
+}
+
 int main() {
   // Hard stop for a wedged run. Measured wall time for the whole suite: 38 s
   // idle and 41 s under 13 CPU-bound processes; 300 s leaves 7x headroom for a
@@ -15415,6 +15591,7 @@ int main() {
   RUN(test_public_http_unified_sse());
   RUN(test_public_http_overload_503());
   RUN(test_loopback_default_host_allowlist());
+  RUN(test_w3_cross_layer_unified_wire_surface());
   RUN(test_public_http_cancel_during_vlm());
   RUN(test_public_http_asr_model_failure());
   RUN(test_public_http_joint_input());

@@ -54,6 +54,9 @@ struct ArtifactChunk {
     let format: String?
     let sampleRate: Int?
     let channels: Int?
+    /// Sentence sequence of a streamed `audio/pcm` artifact (wire
+    /// `stream_index`); absent for whole WAV/image/video artifacts.
+    let streamIndex: Int?
     /// Narrative slot attribution. Present only for interleaved visual legs.
     let slotID: String?
     let slotIndex: Int?
@@ -66,6 +69,7 @@ struct ArtifactChunk {
          encoding: String, index: Int, total: Int, data: Data,
          sha256: String?, bytes: Int?, format: String? = nil,
          sampleRate: Int? = nil, channels: Int? = nil,
+         streamIndex: Int? = nil,
          slotID: String? = nil, slotIndex: Int? = nil,
          anchorSlotIndex: Int? = nil, anchorExplicit: Bool = false,
          anchorSha256: String? = nil) {
@@ -81,6 +85,7 @@ struct ArtifactChunk {
         self.format = format
         self.sampleRate = sampleRate
         self.channels = channels
+        self.streamIndex = streamIndex
         self.slotID = slotID
         self.slotIndex = slotIndex
         self.anchorSlotIndex = anchorSlotIndex
@@ -387,6 +392,9 @@ struct UnifiedEvent {
     let seq: Int
     let sessionID: String
     let stage: String
+    /// Envelope `request_id`, emitted on `visual_slot` events by the server
+    /// (the outer SSE chunk `id` carries the same request id on every chunk).
+    let requestID: String?
     let isFinal: Bool
     let text: String
     let error: String
@@ -422,11 +430,13 @@ struct UnifiedEvent {
          textOffset: Int? = nil, continuityMode: String? = nil,
          anchorSlotIndex: Int? = nil, anchorExplicit: Bool = false,
          anchorSha256: String? = nil, legs: [UnifiedLegSummary] = [],
-         telemetry: NativeAllocatorTelemetryEnvelope? = nil) {
+         telemetry: NativeAllocatorTelemetryEnvelope? = nil,
+         requestID: String? = nil) {
         self.kind = kind
         self.seq = seq
         self.sessionID = sessionID
         self.stage = stage
+        self.requestID = requestID
         self.isFinal = isFinal
         self.text = text
         self.error = error
@@ -454,6 +464,8 @@ struct GeneratedArtifact: Identifiable, Equatable {
     let sha256: String
     let sampleRate: Int?
     let channels: Int?
+    /// Streamed PCM sentence sequence from the wire `stream_index`.
+    let streamIndex: Int?
     /// Narrative slot attribution carried from the wire, when present.
     let slotID: String?
     let slotIndex: Int?
@@ -464,6 +476,7 @@ struct GeneratedArtifact: Identifiable, Equatable {
 
     init(id: String, mediaType: String, mimeType: String, data: Data,
          sha256: String, sampleRate: Int? = nil, channels: Int? = nil,
+         streamIndex: Int? = nil,
          slotID: String? = nil, slotIndex: Int? = nil,
          anchorSlotIndex: Int? = nil, anchorExplicit: Bool = false,
          anchorSha256: String? = nil) {
@@ -474,6 +487,7 @@ struct GeneratedArtifact: Identifiable, Equatable {
         self.sha256 = sha256
         self.sampleRate = sampleRate
         self.channels = channels
+        self.streamIndex = streamIndex
         self.slotID = slotID
         self.slotIndex = slotIndex
         self.anchorSlotIndex = anchorSlotIndex
@@ -559,6 +573,7 @@ enum UnifiedDecode {
         }
         let sessionID = try string(root["session_id"], "session_id")
         let stage = try string(root["stage"], "stage")
+        let requestID = try root["request_id"].map { try string($0, "request_id") }
         let isFinal: Bool
         if let rawFinal = root["is_final"] {
             isFinal = try boolean(rawFinal, "is_final")
@@ -616,7 +631,7 @@ enum UnifiedDecode {
             mediaType: mediaType, prompt: prompt, textOffset: textOffset,
             continuityMode: continuityMode, anchorSlotIndex: anchorSlotIndex,
             anchorExplicit: anchorExplicit, anchorSha256: anchorSha256,
-            legs: legs, telemetry: telemetry
+            legs: legs, telemetry: telemetry, requestID: requestID
         )
     }
 
@@ -824,6 +839,9 @@ enum UnifiedDecode {
         let channels = try raw["channels"].map {
             try integer($0, "artifact.channels")
         }
+        let streamIndex = try raw["stream_index"].map {
+            try integer($0, "artifact.stream_index")
+        }
         let slotID = try raw["slot_id"].map { try string($0, "artifact.slot_id") }
         let slotIndex = try raw["slot_index"].map {
             try integer($0, "artifact.slot_index")
@@ -840,7 +858,7 @@ enum UnifiedDecode {
             artifactID: artifactID, mediaType: mediaType, mimeType: mimeType,
             encoding: encoding, index: index, total: total, data: decoded,
             sha256: sha, bytes: bytes, format: format,
-            sampleRate: sampleRate, channels: channels,
+            sampleRate: sampleRate, channels: channels, streamIndex: streamIndex,
             slotID: slotID, slotIndex: slotIndex,
             anchorSlotIndex: anchorSlotIndex, anchorExplicit: anchorExplicit,
             anchorSha256: anchorSha256
@@ -1013,6 +1031,7 @@ struct ArtifactCollector {
             id: chunk.artifactID, mediaType: chunk.mediaType,
             mimeType: chunk.mimeType, data: slot.data, sha256: digest,
             sampleRate: pcmSampleRate, channels: pcmChannels,
+            streamIndex: chunk.streamIndex,
             slotID: slot.slotID ?? chunk.slotID,
             slotIndex: slot.slotIndex ?? chunk.slotIndex,
             anchorSlotIndex: slot.anchorSlotIndex ?? chunk.anchorSlotIndex,
