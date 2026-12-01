@@ -325,6 +325,20 @@ remote/local verification are in
 [i2v-geometry-latency](i2v-geometry-latency.md). Perceptual quality remains
 `NOT_RUN`.
 
+**Phase 4 optional MiniMax-H3-Image external-stage contract (Task #93,
+2026-11-28).** `python/umminfer_h3_image_stage.py` adds a deployment-selected
+`h3_image` worker on the existing image entry and ZMQ/MessagePack contract. Its
+local-only Diffusers loader rebinds modular components beneath an explicit model
+root and enables automatic CPU offload. Frozen 6-step CFG-free generation,
+ordered 1–16-reference editing, exact anchor/hash validation, IPC/TCP, cooperative
+abort, failure recovery, one-terminal ownership, no-late-output, cleanup, and
+content-addressed PNG results pass CPU/stub contract tests. Existing native
+image, FLUX.2 and Wan2.2 defaults and public native orchestration are unchanged.
+Real H3 loading/inference, model quality, latency, human character/style
+consistency, and the paired FLUX.2-versus-H3 NS-06 gate are `NOT_RUN`; this is a
+contract milestone, not an NS-06 promotion. See
+[h3-image-external-stage](h3-image-external-stage.md).
+
 ### Phase 5 — Unified performance baseline and joint optimization
 
 **Goal.** Establish one measurable baseline for the unified engine, then
@@ -724,7 +738,7 @@ are in [validation section 7](validation.md#7-future-model-acceptance-gates).
 | --- | --- | --- |
 | `Qwen3.5-Omni` | **PLANNED** | Authorized official API only. The documented model IDs are `qwen3.5-omni-plus` and `qwen3.5-omni-flash`; their documented interface accepts text, image, audio, and video input and returns text or streaming speech. Authorized access is unverified, so every execution case is `NOT_COVERED`. Do not claim image or video generation. |
 | `MiniMaxAI/MiniMax-H3` | **IN_PROGRESS — integration planning** | Full-stack BF16 baseline on SM90. The open H3-Base path is limited to 768p; 2K needs hosted Context-IR/Regenerate-2K modules that are not fully open. |
-| `MiniMaxAI/MiniMax-H3-Image` | **IN_PROGRESS — integration planning** | Full-stack BF16 baseline on SM90. Text-to-image and editing with up to 16 reference images. |
+| `MiniMaxAI/MiniMax-H3-Image` | **CONTRACT_IMPLEMENTED — real model NOT_RUN** | Optional local-only external stage with 6-step CFG-free generation and editing with up to 16 references. Full-stack BF16 SM90 acceptance and paired FLUX.2/NS-06 quality gate remain for a later task. |
 
 The BF16 scope, the 144.05 GB / 135.38 GB disk-size figures (not VRAM), the
 no-official-quantized-checkpoint rule, and the final-acceptance path all live in

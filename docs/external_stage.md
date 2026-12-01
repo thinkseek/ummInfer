@@ -48,6 +48,26 @@ The real paths are in `src/main.cpp` (`run_serve`),
 `src/pipeline/pipeline.cpp` (`Coordinator`), and
 `python/umminfer_mlx_stage.py`.
 
+## Optional FLUX.2 and MiniMax-H3-Image workers
+
+`python/umminfer_flux2_stage.py` and `python/umminfer_h3_image_stage.py` attach
+to the same configured image entry without changing the C++ Coordinator or the
+public client schema. Backend selection belongs to the server configuration:
+`kind="h3_image"` plus the H3 launcher selects H3 only when that deployment opts
+in; existing native image and FLUX selections remain unchanged.
+
+The H3 worker requires an existing local model root and always passes
+`local_files_only=True`. It uses `MiniMaxH3ImageModularPipeline` with
+`ComponentsManager.enable_auto_cpu_offload()`, freezes generation at 6 CFG-free
+steps, and accepts one exact `inputs.image` or an ordered `inputs.images` array
+of at most 16 references. Content hashes and explicit native anchor metadata are
+validated before generation. Abort terminals remain coordinator-owned and no
+late artifact is emitted after an observed abort.
+
+Only CPU/stub contracts are implemented and tested. Real H3 inference, model
+quality, latency, and paired NS-06 evaluation are `NOT_RUN`; see
+[h3-image-external-stage.md](h3-image-external-stage.md).
+
 ## C++ stage host
 
 The separate `umm-infer stage` command and the embedded C++ API create a C++

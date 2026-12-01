@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Optional MiniMax-H3-Image external stage for the ummInfer control plane.
+
+The transport and cancellation ownership are the same as the FLUX.2 external
+stage: ZeroMQ + MessagePack carry ``stage_ready``, ``submit``, ``abort``,
+``shutdown`` and final ``complete`` messages. The coordinator owns the public
+abort terminal; this stage suppresses aborted work and every late artifact.
+
+A real backend requires an explicitly supplied, already-downloaded local model
+root. Loading always uses ``local_files_only=True``. Remote component locations
+in ``modular_model_index.json`` are rebound to that root in a temporary symlink
+overlay, so loading never needs to fetch weights or alter the model snapshot.
+"""
+
+from dataclasses import dataclass
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import random
+import signal
+import tempfile
+import threading
+import time
+
+from umminfer_flux2_stage import (
+    Flux2Result,
+    Flux2Stage,
+    MAX_IMAGE_ARTIFACT_BYTES,
+    RequestAborted,
+    decode_image_input,
+    detect_model_revision,
+    is_valid_png,
+    pack_message,
+    parse_size,
+    png_dimensions,
+    unpack_message,
+)
+
+
+H3_INFERENCE_STEPS = 6
+# Diffusers pipelines disable classifier-free guidance at the neutral scale 1.
+H3_CFG_FREE_GUIDANCE_SCALE = 1.0
+H3_MAX_REFERENCES = 16
+
+
+@dataclass(frozen=True)
+class H3ImageRequest:
+    prompt: str
+    width: int
+    height: int
+    seed: int | None
+    reference_bytes: tuple[bytes, ...] = ()
+    reference_sha256: tuple[str, ...] = ()
+    anchor_slot_index: int | None = None
+    anchor_sha256: str | None = None
+    steps: int = H3_INFERENCE_STEPS
+    guidance_scale: float = H3_CFG_FREE_GUIDANCE_SCALE
+
+    @property
+    def image_bytes(self):
+        """Compatibility with the shared stage's request/performance logging."""
+        return self.reference_bytes[0] if self.reference_bytes else None
+
+
+def _resolve_component_location(root, value, subfolder, component_name):
+    """Bind one modular component to the explicit root without hub lookup."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("modular component pretrained_model_name_or_path must be nonempty")
+    value = value.strip()
+    candidate = Path(value)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("modular component path escapes the supplied model root") from exc
+        base = resolved
+    else:
+        local_candidate = (root / candidate).resolve()
+        try:
+            local_candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("modular component path escapes the supplied model root") from exc
+        if local_candidate.exists():
+            base = local_candidate
+        elif value in (".", "./"):
+            base = root
+        else:
+            # Modular indexes commonly name the hub repository and put the
+            # actual local location in `subfolder`. A component-named directory
+            # is also accepted for indexes that omit that optional field.
+            component_candidate = root / component_name
+            base = (component_candidate if not subfolder
+                    and component_candidate.is_dir() else root)
+
+    final_path = base
+    if subfolder is not None:
+        if (not isinstance(subfolder, str) or not subfolder or
+                Path(subfolder).is_absolute()):
+            raise ValueError("modular component subfolder must be a relative path")
+        final_path = (base / subfolder).resolve()
+        try:
+            final_path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("modular component subfolder escapes the model root") from exc
+        if not final_path.is_dir():
+            raise ValueError(f"local modular component is missing: {component_name}")
+    elif not base.is_dir():
+        raise ValueError(f"local modular component is missing: {component_name}")
+    return base
+
+
+def resolve_offline_model_index(model_root):
+    """Return a modular index whose every model location is locally resolved.
+
+    The input root and JSON are validated before Diffusers is imported. Only
+    ``pretrained_model_name_or_path`` locations change; class names, dtypes,
+    block definitions, subfolders and every other model setting retain their
+    original values and ordering.
+    """
+    root = Path(model_root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("--model must name an existing local model directory")
+    index_path = root / "modular_model_index.json"
+    if not index_path.is_file():
+        raise ValueError("local model root is missing modular_model_index.json")
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read modular_model_index.json: {exc}") from exc
+    if not isinstance(index, dict):
+        raise ValueError("modular_model_index.json must contain a JSON object")
+
+    def resolve(value, path):
+        if isinstance(value, list):
+            return [resolve(item, path + (str(index),)) for index, item in enumerate(value)]
+        if not isinstance(value, dict):
+            return value
+        out = {key: resolve(item, path + (str(key),)) for key, item in value.items()}
+        if "pretrained_model_name_or_path" in value:
+            component_name = path[-1] if path else "root"
+            out["pretrained_model_name_or_path"] = str(_resolve_component_location(
+                root, value["pretrained_model_name_or_path"],
+                value.get("subfolder"), component_name))
+        return out
+
+    return resolve(index, ())
+
+
+class DiffusersH3ImageBackend:
+    """Local-only MiniMaxH3ImageModularPipeline with automatic CPU offload."""
+
+    backend_name = "diffusers-h3-image"
+    align = 16
+
+    def __init__(self, model_path, gpu=0, model_id=None, revision=None, *,
+                 torch_module=None, diffusers_module=None, image_opener=None):
+        self.model_path = str(Path(model_path).expanduser().resolve())
+        self.gpu = int(gpu)
+        self.model_id = model_id or Path(self.model_path).name
+        self.revision = detect_model_revision(self.model_path, revision)
+        self.pipe = None
+        self.components_manager = None
+        self._torch = torch_module
+        self._diffusers = diffusers_module
+        self._image_opener = image_opener
+        self._overlay = None
+
+    def load(self):
+        if self.pipe is not None:
+            return
+        # Resolve and validate every component before importing ML packages.
+        resolved_index = resolve_offline_model_index(self.model_path)
+        if self._torch is None:
+            import torch
+            self._torch = torch
+        if self._diffusers is None:
+            import diffusers
+            self._diffusers = diffusers
+        torch = self._torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available for diffusers H3 image backend")
+        if self.gpu < 0 or self.gpu >= torch.cuda.device_count():
+            raise RuntimeError(
+                f"requested --gpu {self.gpu} out of range "
+                f"(device_count={torch.cuda.device_count()})")
+        torch.cuda.set_device(self.gpu)
+
+        pipeline_cls = getattr(
+            self._diffusers, "MiniMaxH3ImageModularPipeline", None)
+        manager_cls = getattr(self._diffusers, "ComponentsManager", None)
+        if pipeline_cls is None or manager_cls is None:
+            raise RuntimeError(
+                "installed diffusers lacks MiniMaxH3ImageModularPipeline "
+                "or ComponentsManager")
+
+        # Keep the small symlink overlay alive for lazy component/offload loads.
+        # It contains no weight copies and is removed by close().
+        self._overlay = tempfile.TemporaryDirectory(prefix="umminfer-h3-offline-")
+        overlay_root = Path(self._overlay.name)
+        source_root = Path(self.model_path)
+        for child in source_root.iterdir():
+            if child.name != "modular_model_index.json":
+                os.symlink(str(child), str(overlay_root / child.name),
+                           target_is_directory=child.is_dir())
+        (overlay_root / "modular_model_index.json").write_text(
+            json.dumps(resolved_index, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+        self.components_manager = manager_cls()
+        self.components_manager.enable_auto_cpu_offload()
+        self.pipe = pipeline_cls.from_pretrained(
+            str(overlay_root),
+            torch_dtype=torch.bfloat16,
+            components_manager=self.components_manager,
+            local_files_only=True,
+        )
+        if hasattr(self.pipe, "set_progress_bar_config"):
+            self.pipe.set_progress_bar_config(disable=True)
+
+    def _open_image(self, raw):
+        if self._image_opener is None:
+            from PIL import Image
+            self._image_opener = Image.open
+        return self._image_opener(io.BytesIO(raw)).convert("RGB")
+
+    def generate(self, req: H3ImageRequest, abort_flag: threading.Event):
+        if self.pipe is None:
+            raise RuntimeError("H3 image backend is not loaded")
+        if abort_flag.is_set():
+            raise RequestAborted("aborted before H3 diffusion started")
+        torch = self._torch
+        started = time.perf_counter()
+        seed = req.seed if req.seed is not None else random.randrange(2**31)
+        generator = torch.Generator(device="cpu").manual_seed(int(seed))
+
+        # Decode every exact reference before entering the denoiser. Any image
+        # decoding failure therefore becomes a failure terminal, never a partial
+        # or silently substituted generation.
+        references = [self._open_image(raw) for raw in req.reference_bytes]
+        if abort_flag.is_set():
+            raise RequestAborted("aborted while preparing H3 references")
+
+        def on_step_end(pipe, step_index, timestep, callback_kwargs):
+            if abort_flag.is_set():
+                if hasattr(pipe, "_interrupt"):
+                    pipe._interrupt = True
+                raise RequestAborted(
+                    f"aborted at H3 denoising step {step_index + 1}/{req.steps}")
+            return callback_kwargs
+
+        kwargs = {
+            "prompt": req.prompt,
+            "width": req.width,
+            "height": req.height,
+            "num_inference_steps": H3_INFERENCE_STEPS,
+            "guidance_scale": H3_CFG_FREE_GUIDANCE_SCALE,
+            "generator": generator,
+            "callback_on_step_end": on_step_end,
+        }
+        if len(references) == 1:
+            kwargs["image"] = references[0]
+        elif references:
+            kwargs["images"] = references
+
+        denoise_started = time.perf_counter()
+        try:
+            with torch.inference_mode():
+                output = self.pipe(**kwargs)
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        denoise_ms = (time.perf_counter() - denoise_started) * 1000.0
+        if abort_flag.is_set():
+            raise RequestAborted("aborted after H3 diffusion completed")
+
+        images = getattr(output, "images", None)
+        if not images or len(images) != 1:
+            raise RuntimeError("H3 pipeline must return exactly one image")
+        image = images[0]
+        actual_w, actual_h = image.size
+        if (int(actual_w), int(actual_h)) != (req.width, req.height):
+            raise RuntimeError(
+                f"H3 pipeline returned {actual_w}x{actual_h}, expected "
+                f"{req.width}x{req.height}")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        png = buffer.getvalue()
+        if not is_valid_png(png):
+            raise RuntimeError("H3 pipeline produced invalid PNG bytes")
+        dimensions = png_dimensions(png)
+        if dimensions[:2] != (req.width, req.height):
+            raise RuntimeError("encoded H3 PNG dimensions do not match the request")
+        if len(png) > MAX_IMAGE_ARTIFACT_BYTES:
+            raise RuntimeError(
+                f"encoded PNG ({len(png)} bytes) exceeds "
+                f"{MAX_IMAGE_ARTIFACT_BYTES} byte limit")
+        return Flux2Result(
+            png_bytes=png, width=req.width, height=req.height,
+            steps=H3_INFERENCE_STEPS, seed=int(seed), model=self.model_id,
+            revision=self.revision, backend=self.backend_name,
+            elapsed_s=time.perf_counter() - started, denoise_ms=denoise_ms)
+
+    def close(self):
+        self.pipe = None
+        self.components_manager = None
+        if self._torch is not None and self._torch.cuda.is_available():
+            self._torch.cuda.empty_cache()
+        if self._overlay is not None:
+            self._overlay.cleanup()
+            self._overlay = None
+
+
+class H3ImageStage(Flux2Stage):
+    """Single-request H3 stage with strict references and late-output suppression."""
+
+    def __init__(self, name, recv_endpoint, coordinator_endpoint, abort_endpoint,
+                 backend, default_width=1024, default_height=1024, perf_log=None):
+        super().__init__(
+            name, recv_endpoint, coordinator_endpoint, abort_endpoint, backend,
+            default_width=default_width, default_height=default_height,
+            default_steps=H3_INFERENCE_STEPS, max_steps=H3_INFERENCE_STEPS,
+            default_guidance=H3_CFG_FREE_GUIDANCE_SCALE, perf_log=perf_log)
+
+    def parse_request(self, message):
+        data = message.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("image submit missing data map")
+        request = data.get("request")
+        if not isinstance(request, dict):
+            raise ValueError("image submit missing request map")
+        inputs = request.get("inputs")
+        if not isinstance(inputs, dict):
+            raise ValueError("image submit missing inputs map")
+        prompt = inputs.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("image.prompt must be a non-empty string")
+        if inputs.get("output_format", "png") != "png":
+            raise ValueError("image.output_format must be png")
+        for key in ("audio", "audio_url", "video", "video_url"):
+            if key in inputs:
+                raise ValueError(f"image input does not accept wrong-modality {key}")
+        if "anchor_crop" in inputs:
+            raise ValueError("anchor_crop is only valid for native video I2V")
+
+        width, height = parse_size(
+            inputs.get("size"), self.default_width, self.default_height,
+            align=getattr(self.backend, "align", 16))
+        steps = inputs.get("steps", inputs.get(
+            "num_inference_steps", H3_INFERENCE_STEPS))
+        if (isinstance(steps, bool) or not isinstance(steps, int) or
+                steps != H3_INFERENCE_STEPS):
+            raise ValueError("H3 image steps are frozen at 6")
+        if "steps" in inputs and "num_inference_steps" in inputs:
+            if inputs["steps"] != inputs["num_inference_steps"]:
+                raise ValueError("image steps aliases conflict")
+        guidance = inputs.get("guidance_scale", inputs.get(
+            "guidance", H3_CFG_FREE_GUIDANCE_SCALE))
+        if (isinstance(guidance, bool) or
+                not isinstance(guidance, (int, float)) or
+                not math.isfinite(guidance) or
+                float(guidance) != H3_CFG_FREE_GUIDANCE_SCALE):
+            raise ValueError("H3 image guidance_scale is frozen at CFG-free 1.0")
+        if "guidance_scale" in inputs and "guidance" in inputs:
+            if inputs["guidance_scale"] != inputs["guidance"]:
+                raise ValueError("image guidance aliases conflict")
+
+        seed = inputs.get("seed")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError("image.seed must be an integer")
+        if seed is not None and seed < 0:
+            raise ValueError("image.seed must be a non-negative integer")
+
+        has_image = "image" in inputs
+        has_images = "images" in inputs
+        if has_image and has_images:
+            raise ValueError("image and images are mutually exclusive reference inputs")
+        raw_references = []
+        if has_image:
+            raw_references = [inputs["image"]]
+        elif has_images:
+            if not isinstance(inputs["images"], (list, tuple)) or not inputs["images"]:
+                raise ValueError("image.images must be a non-empty array")
+            raw_references = list(inputs["images"])
+        if len(raw_references) > H3_MAX_REFERENCES:
+            raise ValueError("H3 image accepts at most 16 reference images")
+        reference_bytes = tuple(decode_image_input(value) for value in raw_references)
+        reference_hashes = tuple(hashlib.sha256(raw).hexdigest()
+                                 for raw in reference_bytes)
+        if len(set(reference_hashes)) != len(reference_hashes):
+            raise ValueError("duplicate H3 reference image content is not allowed")
+
+        explicit = inputs.get("anchor_explicit", False)
+        if not isinstance(explicit, bool):
+            raise ValueError("image.anchor_explicit must be boolean")
+        has_anchor_metadata = any(
+            key in inputs for key in ("anchor_slot_index", "anchor_sha256"))
+        if has_anchor_metadata and not explicit:
+            raise ValueError("image anchor metadata requires anchor_explicit=true")
+        anchor_index = None
+        anchor_hash = None
+        if explicit:
+            if not reference_bytes:
+                raise ValueError("explicit image reference requires image bytes")
+            anchor_index = inputs.get("anchor_slot_index")
+            if (isinstance(anchor_index, bool) or not isinstance(anchor_index, int)
+                    or anchor_index < 0):
+                raise ValueError("image.anchor_slot_index must be a non-negative integer")
+            anchor_hash = inputs.get("anchor_sha256")
+            if not isinstance(anchor_hash, str) or anchor_hash != reference_hashes[0]:
+                raise ValueError("image does not match anchor_sha256")
+
+        return H3ImageRequest(
+            prompt=prompt.strip(), width=width, height=height, seed=seed,
+            reference_bytes=reference_bytes, reference_sha256=reference_hashes,
+            anchor_slot_index=anchor_index, anchor_sha256=anchor_hash)
+
+    def complete_artifact(self, request_id, res):
+        message = super().complete_artifact(request_id, res)
+        message["result"]["sha256"] = hashlib.sha256(res.png_bytes).hexdigest()
+        message["result"]["bytes"] = len(res.png_bytes)
+        return message
+
+    def drain_outbox(self):
+        """Drop a result if abort/shutdown won the race before the main send."""
+        while True:
+            try:
+                item = self.outbox.get_nowait()
+            except queue.Empty:
+                return
+            if not isinstance(item, dict):
+                # _Finished is private to the shared transport; preserving its
+                # original cleanup here avoids importing an implementation type.
+                self.inflight.discard(item.request_id)
+                self.abort_flags.pop(item.request_id, None)
+                self.aborted.pop(item.request_id, None)
+                continue
+            request_id = item.get("request_id")
+            if not self.running or request_id in self.aborted:
+                continue
+            self.emit(item)
+
+    def close(self):
+        close_backend = getattr(self.backend, "close", None)
+        if close_backend is not None:
+            close_backend()
+        super().close()
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", default="image")
+    parser.add_argument("--recv", "--recv-endpoint", dest="recv", required=True)
+    parser.add_argument("--coordinator", "--coordinator-endpoint",
+                        dest="coordinator", required=True)
+    parser.add_argument("--abort", "--abort-endpoint", dest="abort", required=True)
+    parser.add_argument("--model", required=True,
+                        help="Existing local MiniMax-H3-Image model root; never downloaded")
+    parser.add_argument("--model-id", default="",
+                        help="Human-readable model identifier for metadata")
+    parser.add_argument("--revision", default="",
+                        help="Pinned model revision (defaults to auto-detect or UNKNOWN)")
+    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--default-size", default="1024x1024")
+    parser.add_argument("--perf-log", default=None)
+    args = parser.parse_args(argv)
+
+    default_width, default_height = parse_size(
+        args.default_size, 1024, 1024,
+        align=DiffusersH3ImageBackend.align)
+    backend = DiffusersH3ImageBackend(
+        model_path=args.model, gpu=args.gpu,
+        model_id=args.model_id or None, revision=args.revision or None)
+    stage = H3ImageStage(
+        name=args.name, recv_endpoint=args.recv,
+        coordinator_endpoint=args.coordinator, abort_endpoint=args.abort,
+        backend=backend, default_width=default_width,
+        default_height=default_height, perf_log=args.perf_log)
+
+    def stop(signum, frame):
+        stage.running = False
+        for flag in list(stage.abort_flags.values()):
+            flag.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        stage.start()
+        stage.run()
+    finally:
+        stage.close()
+
+
+if __name__ == "__main__":
+    main()
