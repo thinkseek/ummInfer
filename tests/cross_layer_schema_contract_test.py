@@ -237,6 +237,8 @@ class CrossLayerSchemaContractTest(unittest.TestCase):
             self.assertIn('"temporal"', text, name)
             self.assertIn(FRAME_BUDGET_GUARD, text,
                           f"{name} frame validator lost the 4/8/16 budget guard")
+            self.assertIn("video_url.frame_selection must be an object", text,
+                          f"{name} non-object frame_selection wording must match")
             self.assertTrue(
                 re.search(r"<\s*0(?:\.0)?\s*\|\|\s*\w+\s*>\s*1(?:\.0)?", text)
                 is not None,
@@ -332,6 +334,56 @@ class CrossLayerSchemaContractTest(unittest.TestCase):
         artifact_blob = json.dumps(self.fixture["unified_events"])
         for key in ("size", "seed", "fps", "seconds"):
             self.assertIn(key, artifact_blob, f"golden fixture should carry {key}")
+
+    def test_w3_followup_p1_contract_fixes_are_pinned(self):
+        # Follow-up audit fixes (second W3 commit):
+        # 1) HTTP validator enforces the frozen contract generation bounds
+        #    (docs/mixed-output-contract.md: num_frames [1,241],
+        #    guidance_scale [0,30]) and signed-64 seed range for nested
+        #    image/video options.
+        self.assertIn(
+            'video["num_frames"].get<int64_t>() > 241', self.cpp_wire)
+        self.assertIn(
+            "video.num_frames must be an integer between 1 and 241",
+            self.cpp_wire)
+        self.assertIn(
+            'video["guidance_scale"].get<double>() > 30.0', self.cpp_wire)
+        self.assertIn(
+            "video.guidance_scale must be a finite number between 0 and 30",
+            self.cpp_wire)
+        self.assertEqual(
+            self.cpp_wire.count("seed must be a signed 64-bit integer"), 2,
+            "image.seed and video.seed both need the int64 overflow guard")
+        # 2) The artifact chunk chokepoint strips protocol-owned/internal
+        #    keys from every chunk descriptor (CPPW-04/STAGE-01).
+        self.assertIn(
+            'key == "data" || key == "bytes" || key == "sha256" ||\n'
+            '        key == obs::kRequestTelemetryResultKey',
+            self.cpp_schema)
+        # 3) Terminal legs projection never emits pending/running for an
+        #    unstarted TTS aggregate after a primary failure/cancel (CPPW-01).
+        unified_cpp = read(REPO_ROOT / "src" / "pipeline" / "unified.cpp")
+        self.assertRegex(
+            unified_cpp,
+            r'record\.tts_legs\.empty\(\)\s*&&\s*'
+            r'record\.public_info\.state != "completed"')
+        self.assertIn("bool any_unresolved = false;", unified_cpp)
+        # 4) The C++ regression tests are registered in the runner.
+        cpp_test = read(REPO_ROOT / "tests" / "unified_contract_test.cpp")
+        self.assertIn("RUN(test_w3_artifact_slice_strips_internal_keys());",
+                      cpp_test)
+        self.assertIn(
+            "RUN(test_w3_primary_failure_terminal_legs_are_terminal());",
+            cpp_test)
+        self.assertIn("video.num_frames=242 must return 400", cpp_test)
+        self.assertIn("video.guidance_scale=31 must return 400", cpp_test)
+        # 5) Swift exempts streamed audio/pcm sentences from the 60 MiB
+        #    terminal-artifact aggregate (SWIFT-01), with a regression test.
+        self.assertIn('chunk.mimeType != "audio/pcm"', self.swift_bundle)
+        swift_tests = read(REPO_ROOT / "clients" / "ummmlx" / "Tests" /
+                           "ummmlxTests" / "UnifiedStreamTests.swift")
+        self.assertIn("testStreamedPCMSentencesExemptFromAggregateLimit",
+                      swift_tests)
 
     def test_shared_matrix_and_web_projectors_in_node(self):
         node = shutil.which("node")

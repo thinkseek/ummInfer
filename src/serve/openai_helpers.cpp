@@ -291,7 +291,13 @@ bool unified_input_parts(const json& body, std::string& pcm, bool& has_audio,
           const std::string& url = part["video_url"]["url"].get_ref<const std::string&>();
           if (part["video_url"].contains("frame_selection")) {
             const json& selection = part["video_url"]["frame_selection"];
-            if (!selection.is_object() || !selection.contains("policy") ||
+            // Keep the non-object wording identical to the engine schema and
+            // native stage validators (NS-05 three-copy parity).
+            if (!selection.is_object()) {
+              error = "video_url.frame_selection must be an object";
+              return false;
+            }
+            if (!selection.contains("policy") ||
                 !selection["policy"].is_string() ||
                 (selection["policy"] != "uniform" && selection["policy"] != "temporal")) {
               error = "video_url.frame_selection.policy must be uniform or temporal";
@@ -486,6 +492,14 @@ bool parse_image_options(const json& body, bool& enabled, Value::Map& out,
       error = "image.seed must be an integer";
       return false;
     }
+    // nlohmann stores integers above INT64_MAX as unsigned; get<int64_t>()
+    // would wrap them. The stage seed path is signed 64-bit.
+    if (image["seed"].is_number_unsigned() &&
+        image["seed"].get<uint64_t>() >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      error = "image.seed must be a signed 64-bit integer";
+      return false;
+    }
     out["seed"] = Value(image["seed"].get<int64_t>());
   }
   if (image.contains("steps") && !image["steps"].is_null()) {
@@ -616,8 +630,9 @@ bool parse_video_options(const json& body, bool& enabled, Value::Map& out,
   }
   if (video.contains("num_frames") && !video["num_frames"].is_null()) {
     if (!video["num_frames"].is_number_integer() ||
-        video["num_frames"].get<int64_t>() < 1) {
-      error = "video.num_frames must be a positive integer";
+        video["num_frames"].get<int64_t>() < 1 ||
+        video["num_frames"].get<int64_t>() > 241) {
+      error = "video.num_frames must be an integer between 1 and 241";
       return false;
     }
     out["num_frames"] = Value(video["num_frames"].get<int64_t>());
@@ -634,8 +649,9 @@ bool parse_video_options(const json& body, bool& enabled, Value::Map& out,
   if (video.contains("guidance_scale") && !video["guidance_scale"].is_null()) {
     if (!video["guidance_scale"].is_number() ||
         !std::isfinite(video["guidance_scale"].get<double>()) ||
-        video["guidance_scale"].get<double>() < 0.0) {
-      error = "video.guidance_scale must be a finite non-negative number";
+        video["guidance_scale"].get<double>() < 0.0 ||
+        video["guidance_scale"].get<double>() > 30.0) {
+      error = "video.guidance_scale must be a finite number between 0 and 30";
       return false;
     }
     out["guidance_scale"] = Value(video["guidance_scale"].get<double>());
@@ -653,6 +669,12 @@ bool parse_video_options(const json& body, bool& enabled, Value::Map& out,
   if (video.contains("seed") && !video["seed"].is_null()) {
     if (!video["seed"].is_number_integer()) {
       error = "video.seed must be an integer";
+      return false;
+    }
+    if (video["seed"].is_number_unsigned() &&
+        video["seed"].get<uint64_t>() >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      error = "video.seed must be a signed 64-bit integer";
       return false;
     }
     out["seed"] = Value(video["seed"].get<int64_t>());

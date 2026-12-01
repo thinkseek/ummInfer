@@ -1347,11 +1347,20 @@ UnifiedEvent UnifiedEngine::finish_locked(const std::string& request_id,
         record.vlm_state == LegState::kRunning) {
       record.vlm_state = LegState::kAborted;
     }
-    if (record.image_leg.enabled && record.image_leg.state == LegState::kPending) {
+    if (record.image_leg.enabled &&
+        (record.image_leg.state == LegState::kPending ||
+         record.image_leg.state == LegState::kRunning)) {
       record.image_leg.state = LegState::kAborted;
     }
-    if (record.video_leg.enabled && record.video_leg.state == LegState::kPending) {
+    if (record.video_leg.enabled &&
+        (record.video_leg.state == LegState::kPending ||
+         record.video_leg.state == LegState::kRunning)) {
       record.video_leg.state = LegState::kAborted;
+    }
+    for (OutputLeg& leg : record.tts_legs) {
+      if (leg.state == LegState::kPending || leg.state == LegState::kRunning) {
+        leg.state = LegState::kAborted;
+      }
     }
     for (OutputLeg& leg : record.slot_legs) {
       // A primary abort can finish the request before an already-running slot
@@ -1370,6 +1379,24 @@ UnifiedEvent UnifiedEngine::finish_locked(const std::string& request_id,
     } else if (record.vlm_state == LegState::kRunning) {
       record.vlm_state = LegState::kFailed;
       record.vlm_error = event.error;
+    }
+    // A primary ASR/VLM failure prevents optional output fan-out. Unresolved
+    // single-shot legs and TTS children must reach a terminal state here:
+    // the terminal legs[] vocabulary is completed|failed|aborted only.
+    if (record.image_leg.enabled &&
+        (record.image_leg.state == LegState::kPending ||
+         record.image_leg.state == LegState::kRunning)) {
+      record.image_leg.state = LegState::kAborted;
+    }
+    if (record.video_leg.enabled &&
+        (record.video_leg.state == LegState::kPending ||
+         record.video_leg.state == LegState::kRunning)) {
+      record.video_leg.state = LegState::kAborted;
+    }
+    for (OutputLeg& leg : record.tts_legs) {
+      if (leg.state == LegState::kPending || leg.state == LegState::kRunning) {
+        leg.state = LegState::kAborted;
+      }
     }
     for (OutputLeg& leg : record.slot_legs) {
       // A primary VLM failure aborts every unresolved slot. Late native
@@ -2183,12 +2210,28 @@ Value UnifiedEngine::legs_value_locked(const Record& record) const {
     Value::Map item;
     item["stage"] = Value(kTtsStageId);
     bool all_aborted = !record.tts_legs.empty();
+    bool any_unresolved = false;
     for (const OutputLeg& leg : record.tts_legs) {
+      if (leg.state == LegState::kPending || leg.state == LegState::kRunning) {
+        any_unresolved = true;
+      }
       if (leg.state != LegState::kAborted) all_aborted = false;
     }
-    item["state"] = Value(record.tts_failed ? "failed"
-                        : all_aborted       ? "aborted"
-                                            : "completed");
+    // Terminal legs[] allows only completed|failed|aborted. finish_locked
+    // sweeps unresolved legs; any_unresolved keeps this projection safe if the
+    // snapshot is ever built earlier. An enabled TTS leg set with no child
+    // (primary failure/cancel before TTS fan-out) is aborted unless the whole
+    // request completed with no speakable text.
+    const char* tts_state = "completed";
+    if (record.tts_failed) {
+      tts_state = "failed";
+    } else if (any_unresolved || all_aborted) {
+      tts_state = "aborted";
+    } else if (record.tts_legs.empty() &&
+               record.public_info.state != "completed") {
+      tts_state = "aborted";
+    }
+    item["state"] = Value(tts_state);
     if (record.tts_failed && !record.tts_error.empty()) {
       item["error"] = Value(record.tts_error);
     }
