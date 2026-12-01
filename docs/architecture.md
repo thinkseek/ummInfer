@@ -396,6 +396,34 @@ ACK-anchored cancel→silence 是数字虚拟播放队列清空时间，不是�
 
 ---
 
+### 2.8 可选 MiniMax-H3-Image 外部图像 Stage（Task #93，契约实现）
+
+`python/umminfer_h3_image_stage.py` 复用 FLUX 外部 Stage 的 ZMQ/MessagePack
+注册、提交、双通道 abort、关闭与 complete/failure 信封，不新增第二套控制面或客户端
+模态开关。只有部署配置显式选择 `kind="h3_image"` 和对应 Python launcher 时才接入
+现有 image entry；`image_stage` 仍可显式指定 stage 名。未配置 H3 时，原生 image、
+FLUX.2、Wan2.2 与 resident 配置的字节和行为均不变。
+
+真实后端使用 Diffusers `MiniMaxH3ImageModularPipeline` 与
+`ComponentsManager.enable_auto_cpu_offload()`。加载前强制解析调用方给出的本地模型根，
+以 `local_files_only=True` 运行，并在临时 symlink overlay 中把
+`modular_model_index.json` 的 remote `pretrained_model_name_or_path` 重绑定到本地；
+不复制或下载权重，也不修改原模型目录。生成固定 6 步、`guidance_scale=1.0` CFG-free，
+保留显式 size/seed。
+
+Stage 在 pipeline 执行前核验 `inputs.image` 或有序 `inputs.images`（至多 16 张）、
+精确引用字节与 SHA-256、显式 `anchor_slot_index/anchor_sha256`；缺失、重复、错哈希、
+错模态、malformed 或超限输入均失败关闭。成功终态携带精确 PNG bytes、byte count、
+实际尺寸和 SHA-256；空输出、坏 PNG、尺寸错误或超限不制造产物。步级 callback 协作取消，
+协调器继续拥有公开 abort 终态，已观察 abort/shutdown 后的晚到结果被抑制，后续请求可恢复。
+
+`tests/h3_image_stage_test.py` 仅以 stub pipeline 和本地 IPC/TCP socket 验证上述合同。
+真实 H3 权重加载、生成、质量、时延、FLUX.2 配对比较及人工角色/画风一致性均
+`NOT_RUN`；这不是 NS-06 晋级或分数更新。详见
+[h3-image-external-stage.md](h3-image-external-stage.md)。
+
+---
+
 ## 3. 本机轻量构建与测试验证矩阵
 
 > 环境：macOS 25.3.0 (ARM64), Zig 0.16.0, AppleClang 21.0.0, CMake, Swift, Python 3.13.7（系统 Python 无 `msgpack`/`pyzmq`/`mlx`/`websockets` 第三方包），无 NVIDIA CUDA GPU。

@@ -198,7 +198,8 @@ class Supervisor:
             "image_stage",
             "image"
             if any(s["name"] == "image" for s in cfg["native_stages"])
-            else started_by_kind.get("flux2", "image"),
+            else started_by_kind.get(
+                "flux2", started_by_kind.get("h3_image", "image")),
         )
         server_argv = [
             cfg["binary"], "serve",
@@ -556,7 +557,7 @@ class Supervisor:
                 pass
 
 
-STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "video")
+STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "h3_image", "video")
 
 
 def validate_stage(stage, where):

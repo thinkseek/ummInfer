@@ -284,4 +284,10 @@ pub fn build(b: *std.Build) void {
     const smoke_step = b.step("smoke", "Run HTTP and process lifecycle tests");
     smoke_step.dependOn(&smoke.step);
 
+    const h3_image_stage = b.addSystemCommand(&.{ "python3", "-I" });
+    h3_image_stage.addFileArg(b.path("tests/h3_image_stage_test.py"));
+    test_step.dependOn(&h3_image_stage.step);
+    const h3_image_stage_test = b.step("h3-image-stage-test", "Run CPU-only H3 image external-stage contracts");
+    h3_image_stage_test.dependOn(&h3_image_stage.step);
+
 }
