@@ -319,7 +319,10 @@ class TransportAndStatsTests(unittest.TestCase):
         values = [0.1, 0.2, 0.3, 1e16, 1.0]
         self.assertEqual(audit.stable_mean(values), 2000000000000000.5)
         self.assertEqual(audit.stable_mean(list(reversed(values))), 2000000000000000.5)
-        self.assertNotEqual(sum(values) / len(values), audit.stable_mean(values))
+        naive_total = 0.0
+        for value in values:
+            naive_total += value
+        self.assertNotEqual(naive_total / len(values), audit.stable_mean(values))
 
 
 class FixtureTests(unittest.TestCase):
