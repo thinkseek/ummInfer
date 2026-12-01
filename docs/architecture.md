@@ -72,6 +72,31 @@ flowchart TB
 
 ---
 
+### 1.1 可选 MiniMax-H3 外部视频/音频 Stage（仅契约）
+
+`python/umminfer_h3_video_stage.py` 复用 Python 外部 Stage 的 ZeroMQ +
+MessagePack 控制帧和 `umminfer_service.py` 通用 `launcher`，不是新的客户端
+模态开关，也不改 `native/video` 或常驻服务配置。独立部署通过服务端
+video-entry 选择 H3 或原有 Wan2.2；缺省 Wan2.2/FLUX.2 路径保持原样。
+
+该进程只接受显式本地 `modular_model_index.json` 根目录，以
+`local_files_only=True` 构造 `MiniMaxH3ModularPipeline`，并把索引中残留的远程
+component `pretrained_model_name_or_path` 强制重写到同一本地根；不会下载权重。
+共享组件与 `transformer/` 由 `ComponentsManager.enable_auto_cpu_offload` 管理，
+不加载本任务未声明的 `ref2va` 分区。请求支持 T2VA 及首帧、末帧、首末帧
+FL2VA，严格绑定输入字节和可选 SHA-256，并固定 24 fps / 32 kHz 双声道联合输出。
+
+H3 modular pipeline 当前没有普通 `callback_on_step_end`，因此 Stage 在实际
+`MiniMaxH3DenoiseStep.loop_step` 外包一层请求自有的协作中止与进度通知，并在
+请求结束恢复 hook。成功/失败各只有一个 Stage `complete`；取消由 Coordinator
+拥有 `cancelled` 终态，Stage 不再发竞争终态或晚到 artifact。FFmpeg 不使用
+`-shortest`，完整保留原生音轨时间线，超过 48 MiB 直接失败。IPC/TCP、离载、
+条件输入、失败恢复、取消/关停及解码媒体契约见
+[ns02-h3-video-contract.md](ns02-h3-video-contract.md)。真实权重前向、速度、
+首帧/SSIM、音频质量与人评均 `NOT_RUN`，本接入不构成 NS-02 晋级。
+
+---
+
 ## 2. 关键调用链与生命周期
 
 | 维度 | 真实代码路径与行为 | 关键源码定位 |

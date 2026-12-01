@@ -510,7 +510,9 @@ and SHA256.
 
 ### MiniMaxAI/MiniMax-H3
 
-**IN_PROGRESS — integration planning.** Establish the full-stack BF16 baseline
+**CONTRACT_ONLY external stage; real acceptance NOT_RUN.** Task #94 added the
+optional offline T2VA/FL2VA external-stage and media/cancellation contracts, but
+no real H3 weight or GPU run has occurred. Establish the full-stack BF16 baseline
 on SM90 for high-precision acceptance and quality/resource comparisons. Include
 DiT, complete text encoders, VAE, activations, offload, and host RAM. Official
 Hugging Face metadata for the original H3 FL2VA partition is approximately

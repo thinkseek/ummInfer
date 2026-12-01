@@ -728,6 +728,18 @@ Every candidate was tested paired Before vs After directly against
   - **Task #89 (NS-02):** Fixed cuBLASLt Wan DiT candidate saved only `65.9 ms` (`11.10 s → 11.01 s`, `-0.59%`) and still broke exact bitwise RGB parity (SSIM `0.964–0.989`), proving pure cuBLASLt GEMM tuning cannot reach `< 5 s` ([ns02-exact-cuda-speedup](ns02-exact-cuda-speedup.md)).
   - **Tasks #88 & #90 (NS-05):** Duration-aware default 16-frame decoding boosted 120 s shot-change accuracy **`0/16 → 16/16`** but pushed first-voice p95 to `3.18–3.21 s > 3 s`; first-dynamic establish→animate director candidate fixed video `slot-0` self-reference into real FLUX→Wan I2V (`slot-0 → slot-1`) but regressed frozen Chinese long-form narration `43 → 24` legs — both cleanly reverted ([ns05-video-voice-cocreation](ns05-video-voice-cocreation.md), [ns05-first-video](ns05-first-video.md)).
 
+**Task #94 (NS-02 optional MiniMax-H3 external-stage contract, CONTRACT_ONLY).**
+Added `python/umminfer_h3_video_stage.py` on the existing Python
+ZeroMQ/MessagePack path with offline local-root component resolution,
+`ComponentsManager` auto-offload, T2VA/I2V/FL2VA byte-and-hash binding, fixed
+24 fps + 32 kHz stereo joint-output muxing, 48 MiB rejection, step/encode abort,
+and IPC/TCP failure/shutdown recovery. The 19-case CPU-only stub/media suite
+passed without GPU or weights. The resident Wan2.2/FLUX.2 defaults and native
+runtime are unchanged. Real model execution, paired Wan/H3 speed, first-frame
+RGB/SSIM, audio/perceptual quality, human review, and deployment are `NOT_RUN`;
+this is not an NS-02 promotion. See
+[ns02-h3-video-contract](ns02-h3-video-contract.md).
+
 ## Model support plan
 
 These entries are not current deliverables. Their acceptance procedure,
@@ -737,7 +749,7 @@ are in [validation section 7](validation.md#7-future-model-acceptance-gates).
 | Model | Status | Target and constraints |
 | --- | --- | --- |
 | `Qwen3.5-Omni` | **PLANNED** | Authorized official API only. The documented model IDs are `qwen3.5-omni-plus` and `qwen3.5-omni-flash`; their documented interface accepts text, image, audio, and video input and returns text or streaming speech. Authorized access is unverified, so every execution case is `NOT_COVERED`. Do not claim image or video generation. |
-| `MiniMaxAI/MiniMax-H3` | **IN_PROGRESS — integration planning** | Full-stack BF16 baseline on SM90. The open H3-Base path is limited to 768p; 2K needs hosted Context-IR/Regenerate-2K modules that are not fully open. |
+| `MiniMaxAI/MiniMax-H3` | **CONTRACT_ONLY — optional external stage** | Offline T2VA/FL2VA ZMQ stage and 32 kHz/24 fps mux contracts are implemented and CPU-stub tested; real full-stack BF16 SM90 generation and paired NS-02 evaluation remain `NOT_RUN`. The open H3-Base path is limited to 768p; 2K needs hosted Context-IR/Regenerate-2K modules that are not fully open. |
 | `MiniMaxAI/MiniMax-H3-Image` | **CONTRACT_IMPLEMENTED — real model NOT_RUN** | Optional local-only external stage with 6-step CFG-free generation and editing with up to 16 references. Full-stack BF16 SM90 acceptance and paired FLUX.2/NS-06 quality gate remain for a later task. |
 
 The BF16 scope, the 144.05 GB / 135.38 GB disk-size figures (not VRAM), the

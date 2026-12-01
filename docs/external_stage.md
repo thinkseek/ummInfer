@@ -6,7 +6,7 @@
 > contract. See [native/STAGE_NATIVE.md](../native/STAGE_NATIVE.md) and
 > [native-service.md](native-service.md). The Python stage section below describes
 > the legacy/local external Python stage path (`umminfer_mlx_stage.py`,
-> `umminfer_tiny_asr_stage.py`).
+> `umminfer_tiny_asr_stage.py`, and optional replaceable media stages).
 
 ## External Python stage serving (local / legacy)
 
@@ -42,6 +42,34 @@ at a time. Abort and disconnect handling reaches MLX at token boundaries.
 The external Python stage does not pass through C++ `Stage`, `SimpleScheduler`,
 or C++ `CommRouter`. Its request and result data travel in ZeroMQ messages.
 Python-to-C++ shared-memory `StagePayload` transfer is not implemented.
+
+### Optional MiniMax-H3 video/audio stage
+
+`python/umminfer_h3_video_stage.py` is a second, independent video worker on
+this same external Python path. It does not replace or import the native Wan
+engine and is not present in the resident deployment. A separate deployment
+selects it through its video-entry and supervisor `launcher` configuration;
+there is no client-side backend selector.
+
+The process requires an explicit local Diffusers root containing
+`modular_model_index.json`. It constructs `MiniMaxH3ModularPipeline` and loads
+only the shared/`transformer` components used by T2VA and FL2VA with
+`local_files_only=True`; component entries still naming a remote pretrained
+path are overridden to the same local root. `ComponentsManager` owns automatic
+CPU offload. Neither a repository id nor a URL is accepted as `--model`, and no
+weight-fetch fallback exists.
+
+Requests retain the existing video input map. `image` is the first keyframe and
+`last_image` is the optional last keyframe; binary values and strict PNG/JPEG
+base64 data URLs are accepted. `anchor_sha256` and `last_image_sha256`, when
+present, must match those exact bytes. H3 fixes output at 24 fps with native
+32 kHz stereo sound, uses aligned `17*n+5` frame counts, and rejects unsupported
+guidance or wrong-modality inputs rather than dropping them. Denoising emits
+existing `stream` frames with a progress chunk. A cancelled request is owned by
+the Coordinator's cancelled terminal, so the worker emits no competing complete
+or late artifact. Muxing never uses `-shortest`, and an MP4 above 48 MiB is an
+error. The offline Before/After and NOT_RUN boundaries are recorded in
+[ns02-h3-video-contract.md](ns02-h3-video-contract.md).
 
 The real paths are in `src/main.cpp` (`run_serve`),
 `src/serve/openai_api.cpp`, `src/serve/realtime_api.cpp`,
