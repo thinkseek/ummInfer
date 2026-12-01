@@ -705,6 +705,92 @@ def test_config_loads_shipped_native_service_and_launcher_stages():
         cleanup(root)
 
 
+def test_tcp_loopback_control_endpoints_for_external_container_stage():
+    root = make_root()
+    try:
+        tcp_done = "tcp://127.0.0.1:43321"
+        tcp_abort = "tcp://127.0.0.1:43322"
+        tcp_image = "tcp://127.0.0.1:43320"
+        stages = [
+            {"name": "asr", "model": "m", "gpu": 2},
+            {"name": "qwen38", "kind": "qwen38", "model": "m", "gpu": 3},
+            {"name": "tts", "model": "m", "gpu": 2},
+            {"name": "h3", "kind": "h3_image", "model": "/data01/models/h3",
+             "gpu": 0, "launcher": "python/umminfer_h3_image_stage.py",
+             "python": "/data01/umm-h3-venv/bin/python",
+             "recv_endpoint": tcp_image,
+             "args": ["--text-encoder-gpu", "1"]},
+        ]
+        config = config_for(
+            root, free_port(), vlm_stage="qwen38", image_stage="h3",
+            image_entry_endpoint=tcp_image,
+            completion_endpoint=tcp_done, abort_endpoint=tcp_abort,
+            native_stages=stages)
+        config_path = write_config(root, config, "tcp-endpoints.json")
+        loaded = SERVICE_MODULE.load_config(config_path)
+        sup = SERVICE_MODULE.Supervisor(loaded)
+        server_argv = sup.by_name["server"].argv
+
+        def argv_value(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        require(argv_value(server_argv, "--image-entry") == "h3",
+                f"server must name the external h3 image entry: {server_argv}")
+        require(argv_value(server_argv, "--image-entry-endpoint") == tcp_image,
+                "server image entry must use the TCP loopback endpoint")
+        require(argv_value(server_argv, "--completion") == tcp_done,
+                "server completion must use the configured TCP endpoint")
+        require(argv_value(server_argv, "--abort") == tcp_abort,
+                "server abort must use the configured TCP endpoint")
+        # Local IPC legs stay on the ipc_dir.
+        require(argv_value(server_argv, "--entry-endpoint").startswith("ipc://"),
+                "ASR entry remains IPC")
+        require(argv_value(server_argv, "--tts-entry-endpoint").startswith("ipc://"),
+                "TTS entry remains IPC")
+
+        asr_argv = sup.by_name["asr"].argv
+        require(argv_value(asr_argv, "--coordinator-endpoint") == tcp_done,
+                "native stage coordinator must share the TCP completion endpoint")
+        require(argv_value(asr_argv, "--abort-endpoint") == tcp_abort,
+                "native stage abort must share the TCP abort endpoint")
+        require(argv_value(asr_argv, "--recv-endpoint").startswith("ipc://"),
+                "native stage recv stays IPC")
+
+        h3_argv = sup.by_name["h3"].argv
+        require(h3_argv[1] == "python/umminfer_h3_image_stage.py",
+                f"h3 launcher argv wrong: {h3_argv}")
+        require(argv_value(h3_argv, "--recv") == tcp_image,
+                "launcher stage recv override must reach the child argv")
+        require(argv_value(h3_argv, "--coordinator") == tcp_done,
+                "launcher stage coordinator must use TCP completion")
+        require(argv_value(h3_argv, "--abort") == tcp_abort,
+                "launcher stage abort must use TCP abort")
+        require("--text-encoder-gpu" in h3_argv and h3_argv[h3_argv.index("--text-encoder-gpu") + 1] == "1",
+                "stage args must be appended verbatim")
+
+        # Default configs keep the historical all-IPC wiring.
+        default_cfg = config_for(root, free_port())
+        default_sup = SERVICE_MODULE.Supervisor(SERVICE_MODULE.load_config(
+            write_config(root, default_cfg, "default-ipc.json")))
+        d_argv = default_sup.by_name["server"].argv
+        require(argv_value(d_argv, "--completion").startswith("ipc://"),
+                "default completion must remain IPC")
+        require(argv_value(d_argv, "--abort").startswith("ipc://"),
+                "default abort must remain IPC")
+
+        # Malformed endpoints are refused at config load.
+        for bad in ("http://127.0.0.1:1", "tcp://127.0.0.1", "tcp://127.0.0.1:99999",
+                    "ipc://relative/path", ""):
+            bad_path = write_config(
+                root, config_for(root, free_port(), completion_endpoint=bad),
+                f"bad-ep-{abs(hash(bad))}.json")
+            result = run_service(bad_path, "status")
+            require(result.returncode != 0 and "endpoint" in (result.stderr + result.stdout),
+                    f"endpoint {bad!r} must be rejected: {result.stderr}")
+    finally:
+        cleanup(root)
+
+
 def main():
     tests = [
         test_config_rejects_wildcard_hosts,
@@ -714,6 +800,7 @@ def main():
         test_config_rejects_unknown_vlm_stage,
         test_config_rejects_duplicate_stage_names,
         test_config_loads_shipped_native_service_and_launcher_stages,
+        test_tcp_loopback_control_endpoints_for_external_container_stage,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
         test_server_restart_preserves_running_workers,

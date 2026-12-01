@@ -364,7 +364,7 @@ class FakeBlocks:
 
 
 class FakeGenerationPipeline:
-    def __init__(self, fail_audio=False):
+    def __init__(self, fail_audio=False, audio_key="audio"):
         self.steps_run = 0
         self.abort_at_step = None
         self.abort_flag = None
@@ -372,6 +372,7 @@ class FakeGenerationPipeline:
         self.blocks = FakeBlocks(self.denoise)
         self.kwargs = []
         self.fail_audio = fail_audio
+        self.audio_key = audio_key
 
     def __call__(self, **kwargs):
         self.kwargs.append(kwargs)
@@ -383,9 +384,10 @@ class FakeGenerationPipeline:
         frames[:, :, :, 0] = 0.25
         audio = np.full((1, 2, round(kwargs["num_frames"] / 24 * 32000)),
                         0.125, dtype=np.float32)
-        results = {"videos": [frames], "audio": audio, "sampling_rate": 32000}
+        results = {"videos": [frames], self.audio_key: audio,
+                   "sampling_rate": 32000}
         if self.fail_audio:
-            results["audio"] = None
+            results[self.audio_key] = None
         return results
 
 
@@ -416,6 +418,8 @@ class BackendGenerationTests(unittest.TestCase):
         self.assertEqual(progress, [(1, 3), (2, 3), (3, 3)])
         self.assertEqual(backend._torch.generators[0].seed, 7)
         self.assertEqual(backend._torch.generators[0].device, "cpu")
+        self.assertEqual(
+            pipe.kwargs[0]["output"], ("videos", "audio", "sampling_rate"))
         self.assertNotIn("image", pipe.kwargs[0])
         self.assertNotIn("last_image", pipe.kwargs[0])
         self.assertEqual(result.frames, 6)
@@ -467,6 +471,48 @@ class BackendGenerationTests(unittest.TestCase):
         backend = self._backend(pipe)
         with self.assertRaisesRegex(RuntimeError, "audio"):
             backend.generate(self._request(), threading.Event())
+
+    def test_plural_audios_dict_key_is_accepted(self):
+        # The spelling used by some H3 examples: out["videos"]/out["audios"].
+        pipe = FakeGenerationPipeline(audio_key="audios")
+        backend = self._backend(pipe)
+        result = backend.generate(self._request(), threading.Event())
+        self.assertEqual(result.frames, 6)
+        self.assertEqual(result.audio_samples, 8000)
+        self.assertTrue(STAGE.is_valid_mp4_header(result.mp4_bytes))
+
+    def test_unpack_media_output_supports_dict_tuple_and_namespace(self):
+        frames = np.zeros((6, 64, 96, 3), dtype=np.float32)
+        frames[:, :, :, 0] = 0.25
+        audio = np.full((1, 2, 8000), 0.125, dtype=np.float32)
+
+        # Dict with the real 0.43 singular key.
+        f, a = STAGE._normalise_media_output(
+            {"videos": [frames], "audio": audio, "sampling_rate": 32000}, 6)
+        self.assertEqual(f.shape, (6, 64, 96, 3))
+        self.assertEqual(a.shape, (2, 8000))
+
+        # Dict with the plural alias and a one-item wrapped audio list.
+        f, a = STAGE._normalise_media_output(
+            {"videos": [frames], "audios": [audio], "sampling_rate": 32000}, 6)
+        self.assertEqual(a.shape, (2, 8000))
+
+        # Positional tuple stub: (videos, audio, sampling_rate).
+        f, a = STAGE._normalise_media_output(([frames], audio, 32000), 6)
+        self.assertEqual(f.shape[0], 6)
+        self.assertEqual(a.shape, (2, 8000))
+
+        # SimpleNamespace stub with plural audio.
+        ns = types.SimpleNamespace(
+            videos=[frames], audios=audio, sampling_rate=32000)
+        f, a = STAGE._normalise_media_output(ns, 6)
+        self.assertEqual(a.shape, (2, 8000))
+
+        with self.assertRaisesRegex(RuntimeError, "video output"):
+            STAGE._normalise_media_output({}, 6)
+        with self.assertRaisesRegex(RuntimeError, "32000"):
+            STAGE._normalise_media_output(
+                {"videos": [frames], "audio": audio, "sampling_rate": 44100}, 6)
 
 
 @unittest.skipUnless(HAS_MEDIA, "numpy, ffmpeg and ffprobe required")

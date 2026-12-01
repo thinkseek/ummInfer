@@ -228,13 +228,40 @@ def _as_numpy(value):
     return value
 
 
+def _unpack_media_output(results):
+    """Return ``(videos, audio, sampling_rate)`` from every supported shape.
+
+    Real Diffusers 0.43 ``MiniMaxH3ModularPipeline(output=("videos", "audio",
+    "sampling_rate"))`` returns a dict keyed by those names; the audio block
+    declares the singular ``audio`` key (the plural ``audios`` spelling from
+    older examples is accepted as an alias). Contract stubs may return a
+    positional tuple or a SimpleNamespace.
+    """
+    if isinstance(results, dict):
+        audio = results.get("audio")
+        if audio is None:
+            audio = results.get("audios")
+        return results.get("videos"), audio, results.get("sampling_rate")
+    if isinstance(results, (list, tuple)):
+        videos = results[0] if len(results) > 0 else None
+        audio = results[1] if len(results) > 1 else None
+        rate = results[2] if len(results) > 2 else None
+        return videos, audio, rate
+    videos = getattr(results, "videos", None)
+    audio = getattr(results, "audio", None)
+    if audio is None:
+        audio = getattr(results, "audios", None)
+    return videos, audio, getattr(results, "sampling_rate", None)
+
+
 def _normalise_media_output(results, expected_frames):
     """Validate native H3 outputs before any lossy container encoding."""
     import numpy as np
 
-    if not isinstance(results, dict):
-        raise RuntimeError("H3 pipeline did not return the requested output map")
-    videos = results.get("videos")
+    videos_raw, audio_raw, sampling_rate = _unpack_media_output(results)
+    if videos_raw is None:
+        raise RuntimeError("H3 pipeline did not return the requested video output")
+    videos = videos_raw
     if not isinstance(videos, (list, tuple)) or len(videos) != 1:
         raise RuntimeError("H3 pipeline must return exactly one video")
     frames = _as_numpy(videos[0])
@@ -260,11 +287,13 @@ def _normalise_media_output(results, expected_frames):
             raise RuntimeError("H3 float video pixels must be in [0,1]")
         frames = np.rint(frames * 255.0).astype(np.uint8)
 
-    sampling_rate = results.get("sampling_rate")
     if isinstance(sampling_rate, bool) or not isinstance(sampling_rate, int) \
             or sampling_rate != H3_AUDIO_SAMPLE_RATE:
         raise RuntimeError("H3 pipeline sampling_rate must be native 32000 Hz")
-    audio = np.asarray(_as_numpy(results.get("audio")))
+    if isinstance(audio_raw, (list, tuple)):
+        # Some output spellings wrap the single soundtrack in a one-item list.
+        audio_raw = audio_raw[0] if audio_raw else None
+    audio = np.asarray(_as_numpy(audio_raw))
     if audio.ndim == 3 and audio.shape[0] == 1:
         audio = audio[0]
     if audio.ndim != 2 or audio.shape[0] != H3_AUDIO_CHANNELS:
@@ -569,7 +598,10 @@ class DiffusersH3Backend:
             "num_inference_steps": req.steps,
             "generator": generator,
             "output_type": "np",
-            "output": ["videos", "audio", "sampling_rate"],
+            # Diffusers 0.43's MiniMaxH3Blocks declares the audio output as
+            # singular "audio" plus "sampling_rate"; the normaliser also
+            # accepts the plural "audios" dict key and tuple/namespace stubs.
+            "output": ("videos", "audio", "sampling_rate"),
         }
         # Omitting both lets H3 derive the canvas from the first keyframe. T2V
         # always has the explicit deployment default from request parsing.
