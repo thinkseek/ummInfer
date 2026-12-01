@@ -3,6 +3,8 @@
   "created_at": "2026-11-18T16:35:17Z",
   "updated_at": "2026-11-28T14:53:13Z",
   "files": {
+    ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
+    ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
     ".gitattributes": {
       "role": "index",
       "sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476",
@@ -15,6 +17,7 @@
       "size": 701,
       "normalized_sha256": "5c343b92f83cf2f5b9783eeb1848e532591b4548d0dac5820656d31fff430112"
     },
+    ".github/workflows/test.yml": "7e3c9face1a8a4f0f208127a2836e8f71b68f4ca0033c4d22c6cff46ed2b00fb",
     ".gitignore": {
       "role": "index",
       "sha256": "2d5256b9f453148ae3ada052c58a9bfb19d1aca9e2782ec887a42856b51b49bf",
@@ -41,7 +44,7 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "ce84aa0ba79f30b158b663e0c366b9fb51907cd8f0106dbdbce9939d27bddae6",
+      "sha256": "25fd42c0624272e571af10f84f0cbd1e1292965fbc85d0e1c8409bf1f34825c1",
       "size": 372209,
       "normalized_sha256": "ce84aa0ba79f30b158b663e0c366b9fb51907cd8f0106dbdbce9939d27bddae6"
     },
@@ -249,6 +252,19 @@
       "size": 464399,
       "normalized_sha256": "5d75972949a3a6f3a967176d3fedb8a7e21bb5e0df98a0870cb16001e8e90e9f"
     },
+    "benchmarks/ns01-three-gpu-parallel/candidate.json": "bee0e9d22e3b0516671a6b9deaf9a02f6df032fcff1392aa6d1e53fb63e9fce2",
+    "benchmarks/ns01-three-gpu-parallel/controls.json": "26d4286c7b3173b40ef621173d0bf9ebf65e5250518ec76fc01562ca5e885c00",
+    "benchmarks/ns01-three-gpu-parallel/independent-verification.json": "b0dbea2aa4a37cb579d8b99c715d1861d4fa417045fa125bda3cc20ad09d0804",
+    "benchmarks/ns01-three-gpu-parallel/ns03-candidate.json": "dd7f7c3666d28e777d2d87fcecd1ac4a0bf869a2003ef39f528e9d50c3493a92",
+    "benchmarks/ns01-three-gpu-parallel/ns03-control-scorecard.json": "e7d3c874b437d947b178f15b38eaf96a388aa1a142c40ac0d7c5299194ac5458",
+    "benchmarks/ns01-three-gpu-parallel/ns03-control-verification.json": "b60425e6625400fb753cb9c2a099e376702bce09c14b88333aaf13d37cfd861f",
+    "benchmarks/ns01-three-gpu-parallel/ns04-control-verification.json": "b1cce80832a78c99685230400675582d7adc8bc6997af7b309a3aeac2a721214",
+    "benchmarks/ns01-three-gpu-parallel/ns06-control-verification.json": "01d6692318e2fc1f9306f9d44adbf8fdc56a7af80ecaa49cf936c858a7f6f6a2",
+    "benchmarks/ns01-three-gpu-parallel/ns06-control.json": "c2b3239de04c03dc6da6a25d622935b5cf868d8266eaab383a3fcabab8f67017",
+    "benchmarks/ns01-three-gpu-parallel/ns08-control-verification.json": "c45ce0945c815993e76b071f9668237c73bb2d0ab94822c7233e5f040d512cef",
+    "benchmarks/ns01-three-gpu-parallel/ns08-control.json": "e51b796fc7aa21ea50458136345b39adabe3271f0823bdc3c4c4a9a91cba253e",
+    "benchmarks/ns01-three-gpu-parallel/preregistration.json": "375115e1c6f3fbdd3daea358fde073a2c9b9eb19aa09788ad63b048d0454e43a",
+    "benchmarks/ns01-three-gpu-parallel/scorecard.json": "cd3ddbc1dee265ec659596763ef5f0f9d5729610327de85766e486c385b02a9a",
     "benchmarks/ns01-tts-lifecycle/preregistration.json": {
       "role": "index",
       "sha256": "f89ed8601d23e23268a1db658bc2d5de47496bc0ad6f2fdb07a062d05e7a88c6",
@@ -393,30 +409,35 @@
       "size": 4651,
       "normalized_sha256": "7cbe369ea8dff27da49dca5472f2436a5ea9693bf4c3beeaa3d71a4c18f4616d"
     },
+    "benchmarks/video-temporal-clean/anchors/cross.png": "995fb3a0c6da32fc957468b0015a19db58c7bec783725e9b80db159bcbfb05b8",
     "benchmarks/video-temporal-clean/anchors/cross.rgb40x40": {
       "role": "index",
       "sha256": "bff29df74c281b18680a7cdeed09ce0bf9b8d9c2ef76ca292568f8bd4114c8aa",
       "size": 1600,
       "normalized_sha256": "bff29df74c281b18680a7cdeed09ce0bf9b8d9c2ef76ca292568f8bd4114c8aa"
     },
+    "benchmarks/video-temporal-clean/anchors/ring.png": "afec5bad2cf41259085d6a3ff9eb054f69188973e59e53698f905ce153058237",
     "benchmarks/video-temporal-clean/anchors/ring.rgb40x40": {
       "role": "index",
       "sha256": "09723f9558808a891c26301dc43dd6244b9af85913f5125e4ee5cba1cf9875fd",
       "size": 1600,
       "normalized_sha256": "09723f9558808a891c26301dc43dd6244b9af85913f5125e4ee5cba1cf9875fd"
     },
+    "benchmarks/video-temporal-clean/anchors/square.png": "4ae90d4417bb91232395b4c9c81dc394bc89a99c88f9c50a512784929ec23d92",
     "benchmarks/video-temporal-clean/anchors/square.rgb40x40": {
       "role": "index",
       "sha256": "c5dbdbfe2540df430b7d3ba9adb1d8f05a8cc92b93002637ba93f9ba339c9f5b",
       "size": 1600,
       "normalized_sha256": "c5dbdbfe2540df430b7d3ba9adb1d8f05a8cc92b93002637ba93f9ba339c9f5b"
     },
+    "benchmarks/video-temporal-clean/anchors/stripes.png": "603a4c1eeff43162f9df47c807abd369c47849b614fe1c3e01f866736a1f8044",
     "benchmarks/video-temporal-clean/anchors/stripes.rgb40x40": {
       "role": "index",
       "sha256": "0e6e56317b5090d43aff25e4b6488029ade269e4ec8224a439a7c393570af23b",
       "size": 1600,
       "normalized_sha256": "0e6e56317b5090d43aff25e4b6488029ade269e4ec8224a439a7c393570af23b"
     },
+    "benchmarks/video-temporal-clean/anchors/triangle.png": "1be71b9498697286ec4006ecbabfbeefe40ca827ec4c383aee11dbf8ceea3358",
     "benchmarks/video-temporal-clean/anchors/triangle.rgb40x40": {
       "role": "index",
       "sha256": "231b0819f6fb25808061784b567a0314e29f7cfc0f61332e887fc4368acf7641",
@@ -471,6 +492,10 @@
       "size": 76118,
       "normalized_sha256": "c7304fa06e9d9b3d9ceced783a5641676bd83b37388520d3ce049cffe135378b"
     },
+    "benchmarks/video-temporal-clean/fixtures/bframe-clean.mp4": "79ff8451d16478c05e54d89025055fe35aff4f60f37f29c974ae50b369a7caa5",
+    "benchmarks/video-temporal-clean/fixtures/motion-clean.mp4": "251f7463fb29b2c258679423b295c9344759b866af859d65e0f9ff6db17f8436",
+    "benchmarks/video-temporal-clean/fixtures/near-clean.mp4": "f04c105fbc3071a217750c51c9e70bd134974e45c72b87da0c3ce0dc15fe5af1",
+    "benchmarks/video-temporal-clean/fixtures/scene-clean.mp4": "29e04e1cf838b5e8b6a0e6a1273dc8c3eb9222bdde2d51c3145c64116219274e",
     "benchmarks/video-temporal-clean/manifest.json": {
       "role": "index",
       "sha256": "62f475a74732fa3504850ebe4517dc98903ba39202dce457441c52133a6c96c0",
@@ -489,72 +514,84 @@
       "size": 1191,
       "normalized_sha256": "417cdd22087a7a36eebe4792bbffa969372184412b3098d970a48d9a1130afc9"
     },
+    "benchmarks/video-temporal-clean/selections/bframe-clean/default.png": "7a3b7878b6a3d9661d8b0eced20c7106dbc87aff7e5e7a5f1d316467dd5efdc8",
     "benchmarks/video-temporal-clean/selections/bframe-clean/temporal.json": {
       "role": "index",
       "sha256": "0bf0613cdfa168e83bf4c9e7b867b38f39a2e659e5e67a95c4d828bd62d70ded",
       "size": 1206,
       "normalized_sha256": "0bf0613cdfa168e83bf4c9e7b867b38f39a2e659e5e67a95c4d828bd62d70ded"
     },
+    "benchmarks/video-temporal-clean/selections/bframe-clean/temporal.png": "1d621dd1904191cda593db0dab9167a653714212f034c9952ec7968c41418148",
     "benchmarks/video-temporal-clean/selections/bframe-clean/uniform.json": {
       "role": "index",
       "sha256": "c3c19995eba8d296d19d63528fa7ed88b6c47d2269ab457c2c4242d2c74dea57",
       "size": 1191,
       "normalized_sha256": "c3c19995eba8d296d19d63528fa7ed88b6c47d2269ab457c2c4242d2c74dea57"
     },
+    "benchmarks/video-temporal-clean/selections/bframe-clean/uniform.png": "7a3b7878b6a3d9661d8b0eced20c7106dbc87aff7e5e7a5f1d316467dd5efdc8",
     "benchmarks/video-temporal-clean/selections/motion-clean/default.json": {
       "role": "index",
       "sha256": "90df06ecc4e71280d8bce3bbe8f926fa63dd6dbf07e4c52ad8286fcb9861ca69",
       "size": 1191,
       "normalized_sha256": "90df06ecc4e71280d8bce3bbe8f926fa63dd6dbf07e4c52ad8286fcb9861ca69"
     },
+    "benchmarks/video-temporal-clean/selections/motion-clean/default.png": "f79245ab32c0855752a35b6aac31e2184d61fd80f5e4280201aebce40a91461f",
     "benchmarks/video-temporal-clean/selections/motion-clean/temporal.json": {
       "role": "index",
       "sha256": "d9d8785238ec1dae10e8d04f872e311c2b37189a9410b07edde179fb955f29c7",
       "size": 1203,
       "normalized_sha256": "d9d8785238ec1dae10e8d04f872e311c2b37189a9410b07edde179fb955f29c7"
     },
+    "benchmarks/video-temporal-clean/selections/motion-clean/temporal.png": "1115b4d70bb25c770d30e127cf8f60e4e4076574f6ad0e6c7407ac99b5a2fdfa",
     "benchmarks/video-temporal-clean/selections/motion-clean/uniform.json": {
       "role": "index",
       "sha256": "4f9083f979263ab5944a9b50a109f743522887d2aad2063181bf83b9455e4199",
       "size": 1191,
       "normalized_sha256": "4f9083f979263ab5944a9b50a109f743522887d2aad2063181bf83b9455e4199"
     },
+    "benchmarks/video-temporal-clean/selections/motion-clean/uniform.png": "f79245ab32c0855752a35b6aac31e2184d61fd80f5e4280201aebce40a91461f",
     "benchmarks/video-temporal-clean/selections/near-clean/default.json": {
       "role": "index",
       "sha256": "deda0799280da1b35597e66e199dda9188123aa7063b487ddff50f352b6a25b6",
       "size": 1189,
       "normalized_sha256": "deda0799280da1b35597e66e199dda9188123aa7063b487ddff50f352b6a25b6"
     },
+    "benchmarks/video-temporal-clean/selections/near-clean/default.png": "e97aa0b45385c660ebc3bd75d520858f1dd6237bf3ef91b241c81e96b5c96f13",
     "benchmarks/video-temporal-clean/selections/near-clean/temporal.json": {
       "role": "index",
       "sha256": "27802e316f0e131de7e7a5b9e5c41e69dd361816adba4362570e2980cfed3045",
       "size": 1202,
       "normalized_sha256": "27802e316f0e131de7e7a5b9e5c41e69dd361816adba4362570e2980cfed3045"
     },
+    "benchmarks/video-temporal-clean/selections/near-clean/temporal.png": "cee5f0bafaf8977d95183b0959330bf8c0e6dd6e451118f70feaef7ea87074e4",
     "benchmarks/video-temporal-clean/selections/near-clean/uniform.json": {
       "role": "index",
       "sha256": "ab94f4357f47a5f3f4eaf7afa4023ce16ed2e1fddba7ad1658a161e0ddf3a71f",
       "size": 1189,
       "normalized_sha256": "ab94f4357f47a5f3f4eaf7afa4023ce16ed2e1fddba7ad1658a161e0ddf3a71f"
     },
+    "benchmarks/video-temporal-clean/selections/near-clean/uniform.png": "e97aa0b45385c660ebc3bd75d520858f1dd6237bf3ef91b241c81e96b5c96f13",
     "benchmarks/video-temporal-clean/selections/scene-clean/default.json": {
       "role": "index",
       "sha256": "075bd6048ffe7dca7ec6ae46f881fbc7bdc45c6a59e91b10e3d534f8d1358ade",
       "size": 1190,
       "normalized_sha256": "075bd6048ffe7dca7ec6ae46f881fbc7bdc45c6a59e91b10e3d534f8d1358ade"
     },
+    "benchmarks/video-temporal-clean/selections/scene-clean/default.png": "5f3247cdd88fb197d38858a18e8fae07b76d50587332541bf7b9b02013e1cb2b",
     "benchmarks/video-temporal-clean/selections/scene-clean/temporal.json": {
       "role": "index",
       "sha256": "d336edca184d4d0e746e4cfcfb03b4cb6544982476a0300b96e27db2c8d43bd6",
       "size": 1201,
       "normalized_sha256": "d336edca184d4d0e746e4cfcfb03b4cb6544982476a0300b96e27db2c8d43bd6"
     },
+    "benchmarks/video-temporal-clean/selections/scene-clean/temporal.png": "f6417e68585287833659f5c186e50c597b999fa749ad7cde54bdaa9e885bfceb",
     "benchmarks/video-temporal-clean/selections/scene-clean/uniform.json": {
       "role": "index",
       "sha256": "75672e8236ced20609a2743ed83cdc8e63a8f4522c6dd44bd08ba3985bd50429",
       "size": 1190,
       "normalized_sha256": "75672e8236ced20609a2743ed83cdc8e63a8f4522c6dd44bd08ba3985bd50429"
     },
+    "benchmarks/video-temporal-clean/selections/scene-clean/uniform.png": "5f3247cdd88fb197d38858a18e8fae07b76d50587332541bf7b9b02013e1cb2b",
     "benchmarks/video-temporal-heldout.freeze.json": {
       "role": "index",
       "sha256": "6da37c1a072ca7eaab11e7f6b5afa351772531a3681127dfdeebf69403ef9911",
@@ -663,6 +700,14 @@
       "size": 76118,
       "normalized_sha256": "591efa12faab08bf183da798010d1e51f5661b557829f7bfb63a62e70c2132de"
     },
+    "benchmarks/video-temporal-heldout/fixtures/bframe-anchors-heldout.mp4": "46f34348260338b529dd1785eb26278afb379e17c665a5058bcd23e006d57e52",
+    "benchmarks/video-temporal-heldout/fixtures/contiguous-run.mp4": "633dad7cb4d5057304ae58c20f895bb5c29460b2a9ddfdc5528901a26c8920e2",
+    "benchmarks/video-temporal-heldout/fixtures/five-events.mp4": "c110c7f4df96061550e4fa9f11198ccc7be9ebd40d70a93aae26e1bed0dcd8b7",
+    "benchmarks/video-temporal-heldout/fixtures/order-after.mp4": "39da76627cf8542ee2778477cdc7a67189582764d5ffc57a8e6c1341b5871435",
+    "benchmarks/video-temporal-heldout/fixtures/scene-boundaries.mp4": "0b9781f3199b99b635cb1d1a3dd198142a4cb8556346c617578a47030123c629",
+    "benchmarks/video-temporal-heldout/fixtures/separated-events.mp4": "ada982c4a2a7b184c2d663323cc98d700da8c9fab699ded2d6c0376d565d50be",
+    "benchmarks/video-temporal-heldout/fixtures/single-flash.mp4": "70cc3cf29779226ebc309e7a4f397a3bb80ef818679f45ae434944bb43aa0272",
+    "benchmarks/video-temporal-heldout/fixtures/static-square.mp4": "f4870f862a4123f80fbf129673628f4cd3fc83a03106e705b7b51fdc39df4fc2",
     "benchmarks/video-temporal-heldout/manifest.json": {
       "role": "index",
       "sha256": "25c51b6c97cdf9bd6b95991da8a424e8a366ae3105a59099a181d22b65eb2db8",
@@ -681,336 +726,392 @@
       "size": 1207,
       "normalized_sha256": "c198e3d9ca1039fc710ade59f539f4feaae23137f79cb28d1bc7977dda4feba1"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/default-8.png": "7a3b7878b6a3d9661d8b0eced20c7106dbc87aff7e5e7a5f1d316467dd5efdc8",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-16.json": {
       "role": "index",
       "sha256": "00ed41e5b585e2d75d71809b215828e0c09599bfd54b9797307d89fa83a6a1e7",
       "size": 2142,
       "normalized_sha256": "00ed41e5b585e2d75d71809b215828e0c09599bfd54b9797307d89fa83a6a1e7"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-16.png": "bb3c2cc7493b281416792d68e22d618c34e5ca736064a114e5ac3cce45cd138f",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-4.json": {
       "role": "index",
       "sha256": "0bba09cb05d7b551d7762debf705a30117fc850cc8f1c892bc183080f4ccb9c1",
       "size": 757,
       "normalized_sha256": "0bba09cb05d7b551d7762debf705a30117fc850cc8f1c892bc183080f4ccb9c1"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-4.png": "ce8552f8a3259c459e9d67ca0310ea299a72641ce27e4b47092765793ff25095",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-8.json": {
       "role": "index",
       "sha256": "b962efda4a44966eb9c7e971b61e7eb9e858a4a53017a70c8986d301c52f0d23",
       "size": 1220,
       "normalized_sha256": "b962efda4a44966eb9c7e971b61e7eb9e858a4a53017a70c8986d301c52f0d23"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/temporal-8.png": "6d4682956ff9e78142b18650570fd8fb689817bc559c0872132d782705548b83",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-16.json": {
       "role": "index",
       "sha256": "496dfe0aad02a1503739cb6f60534baaead776eac65ac6b15aba4b6760c3eda7",
       "size": 2143,
       "normalized_sha256": "496dfe0aad02a1503739cb6f60534baaead776eac65ac6b15aba4b6760c3eda7"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-16.png": "6e4cd5ba8b6d8dbb7d2f2d3d1d214f98edf1e80111d1392a01c925f53fc7472d",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-4.json": {
       "role": "index",
       "sha256": "5bbac0f526bb511b1d95084a079da451788cf9da55fd2c890433bb28e82d0962",
       "size": 758,
       "normalized_sha256": "5bbac0f526bb511b1d95084a079da451788cf9da55fd2c890433bb28e82d0962"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-4.png": "b9454b200575d18cd2965a67334c87b7b7f235957db10b703c7091ea053cc7e0",
     "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-8.json": {
       "role": "index",
       "sha256": "d73f01235cdc8e00bca1c0d5b20a7a73d6afc40b44ec89c2ab14940d604d88b2",
       "size": 1207,
       "normalized_sha256": "d73f01235cdc8e00bca1c0d5b20a7a73d6afc40b44ec89c2ab14940d604d88b2"
     },
+    "benchmarks/video-temporal-heldout/selections/bframe-anchors-heldout/uniform-8.png": "7a3b7878b6a3d9661d8b0eced20c7106dbc87aff7e5e7a5f1d316467dd5efdc8",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/default-8.json": {
       "role": "index",
       "sha256": "acec5118f6e265c3d9a93fd386d50e31b63ede7e23f2072d7122a1c596e833b2",
       "size": 1199,
       "normalized_sha256": "acec5118f6e265c3d9a93fd386d50e31b63ede7e23f2072d7122a1c596e833b2"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/default-8.png": "689946f1572fbe521f75147b66837a561f07ba7d2eda36a927ff183b68be2f25",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-16.json": {
       "role": "index",
       "sha256": "18e861d9b0c587934b965f226ce3ab6385d7850689dee7cb9c511e46b5447bd9",
       "size": 2136,
       "normalized_sha256": "18e861d9b0c587934b965f226ce3ab6385d7850689dee7cb9c511e46b5447bd9"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-16.png": "77e15f5c79c6793b2be5644c7fd5444a2a2c619c5bf2d717a05eb5c06620c736",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-4.json": {
       "role": "index",
       "sha256": "d7bad56b3bf9e09fe5259f89afedf9534e610bc3c04d4c3b182e905573a8091a",
       "size": 749,
       "normalized_sha256": "d7bad56b3bf9e09fe5259f89afedf9534e610bc3c04d4c3b182e905573a8091a"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-4.png": "4d469728ed45721b964b649cff9e9e2ce84cf5a0e4f03f25d135307a1cc27c33",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-8.json": {
       "role": "index",
       "sha256": "7f9b0a94d5b5663ad2d148925516c5e0f6e47fcf10b514983605ab17b6613090",
       "size": 1210,
       "normalized_sha256": "7f9b0a94d5b5663ad2d148925516c5e0f6e47fcf10b514983605ab17b6613090"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/temporal-8.png": "511108326bc8fcef7391b8b207b95686e2d9cee8e26652ff1348442d159bd238",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-16.json": {
       "role": "index",
       "sha256": "dd49b821b381d0317a72c58738e84353dcdfd60d239a96f432340e17c873e0b4",
       "size": 2135,
       "normalized_sha256": "dd49b821b381d0317a72c58738e84353dcdfd60d239a96f432340e17c873e0b4"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-16.png": "7a94e3e8c82ff947c044fb508491f905eb8361ac27bbc39bd8b09ebeb36b5a2b",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-4.json": {
       "role": "index",
       "sha256": "bc572258be83db9ae17cfbbd32624d8f8e62f1b47b83aef1299f7ad5381cc45e",
       "size": 750,
       "normalized_sha256": "bc572258be83db9ae17cfbbd32624d8f8e62f1b47b83aef1299f7ad5381cc45e"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-4.png": "21cc53b65de2b578886c39ef59b21aa2cbd31cc096b1cd1b373bd7f8b2b78a0f",
     "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-8.json": {
       "role": "index",
       "sha256": "09d5b0f9af6af50b51de6fb5f5db154b935246f203c36741fbcc760c8fa7351d",
       "size": 1199,
       "normalized_sha256": "09d5b0f9af6af50b51de6fb5f5db154b935246f203c36741fbcc760c8fa7351d"
     },
+    "benchmarks/video-temporal-heldout/selections/contiguous-run/uniform-8.png": "689946f1572fbe521f75147b66837a561f07ba7d2eda36a927ff183b68be2f25",
     "benchmarks/video-temporal-heldout/selections/five-events/default-8.json": {
       "role": "index",
       "sha256": "8ac09f9cfd4d3e8a37dd32f9755fcfdf3c4775799b5d03bd1e4d4bd37a209334",
       "size": 1196,
       "normalized_sha256": "8ac09f9cfd4d3e8a37dd32f9755fcfdf3c4775799b5d03bd1e4d4bd37a209334"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/default-8.png": "5862af5ed11a01d985cab3b66414fe5e8ac4228dc54aaa61c8c4b4992795ca37",
     "benchmarks/video-temporal-heldout/selections/five-events/temporal-16.json": {
       "role": "index",
       "sha256": "44205e7aa457745d070a8a6c511abaf9998797aca9ff89df88b8cd571a0098a4",
       "size": 2131,
       "normalized_sha256": "44205e7aa457745d070a8a6c511abaf9998797aca9ff89df88b8cd571a0098a4"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/temporal-16.png": "12768ad8b8c96a685d43a5177790a50360b4c34eeb6f78559df20665f4de49a8",
     "benchmarks/video-temporal-heldout/selections/five-events/temporal-4.json": {
       "role": "index",
       "sha256": "cc2181929dd9c771256753ad5a98a97ee37bcb0f4ca4adefe5b3a8ae38a46ae0",
       "size": 747,
       "normalized_sha256": "cc2181929dd9c771256753ad5a98a97ee37bcb0f4ca4adefe5b3a8ae38a46ae0"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/temporal-4.png": "d447a890200a9874adfd8945a24f561dd33d4aeb01ded171d531c4eb3b2e3343",
     "benchmarks/video-temporal-heldout/selections/five-events/temporal-8.json": {
       "role": "index",
       "sha256": "c4b524dcea86464e85201c3da2049d114aa3d80b4d3f182b92fd1eefe99572c5",
       "size": 1207,
       "normalized_sha256": "c4b524dcea86464e85201c3da2049d114aa3d80b4d3f182b92fd1eefe99572c5"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/temporal-8.png": "90416375f76da50c8eeb6791bc0125693933bf088b009181d78c918ba8774ed2",
     "benchmarks/video-temporal-heldout/selections/five-events/uniform-16.json": {
       "role": "index",
       "sha256": "6dcd67898e8c8974e477f663428ad7b0b27755f7ed3766180e184e1e6cc1fd86",
       "size": 2132,
       "normalized_sha256": "6dcd67898e8c8974e477f663428ad7b0b27755f7ed3766180e184e1e6cc1fd86"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/uniform-16.png": "322980213c783be316903d6d1567953b5b3cc4b4b250aed22c1c2c178f2651cb",
     "benchmarks/video-temporal-heldout/selections/five-events/uniform-4.json": {
       "role": "index",
       "sha256": "04a333dae86a73a52d677628296f2e748cc95ec29e25b14020ecfcf1e3b61802",
       "size": 747,
       "normalized_sha256": "04a333dae86a73a52d677628296f2e748cc95ec29e25b14020ecfcf1e3b61802"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/uniform-4.png": "21cc53b65de2b578886c39ef59b21aa2cbd31cc096b1cd1b373bd7f8b2b78a0f",
     "benchmarks/video-temporal-heldout/selections/five-events/uniform-8.json": {
       "role": "index",
       "sha256": "3af18c038f64da140671aadc8f3705952346845290a066f0ece4334d784c7b55",
       "size": 1196,
       "normalized_sha256": "3af18c038f64da140671aadc8f3705952346845290a066f0ece4334d784c7b55"
     },
+    "benchmarks/video-temporal-heldout/selections/five-events/uniform-8.png": "5862af5ed11a01d985cab3b66414fe5e8ac4228dc54aaa61c8c4b4992795ca37",
     "benchmarks/video-temporal-heldout/selections/order-after/default-8.json": {
       "role": "index",
       "sha256": "4384fb77623c53e6927d4fd683315b3c25d93782c9be0acd9a39b90f6b50d08c",
       "size": 1196,
       "normalized_sha256": "4384fb77623c53e6927d4fd683315b3c25d93782c9be0acd9a39b90f6b50d08c"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/default-8.png": "b350c3b49c42adef3449523be6c845ef5522ec799175a156ea1daf4aaf950412",
     "benchmarks/video-temporal-heldout/selections/order-after/temporal-16.json": {
       "role": "index",
       "sha256": "0de8b43b401bd790056b1b9a25c51163461ded7c165764422de8e6ac67d72c86",
       "size": 2131,
       "normalized_sha256": "0de8b43b401bd790056b1b9a25c51163461ded7c165764422de8e6ac67d72c86"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/temporal-16.png": "78275ea49f1968b498fa8492c93af9656de57469f9774f4509b8356e0316b092",
     "benchmarks/video-temporal-heldout/selections/order-after/temporal-4.json": {
       "role": "index",
       "sha256": "1e82f90bfa5538ddae44e0a7691c57ce46bb4cf9cdbed953da18ed43ee147b53",
       "size": 747,
       "normalized_sha256": "1e82f90bfa5538ddae44e0a7691c57ce46bb4cf9cdbed953da18ed43ee147b53"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/temporal-4.png": "29a5cd9226f9e2163179a4cbe4de6226b4d0b97f23bd8982fc1d66f8b3f93ac4",
     "benchmarks/video-temporal-heldout/selections/order-after/temporal-8.json": {
       "role": "index",
       "sha256": "6d30b4ff1dca890dcf78d3caed31d6f5aaa4e9d6f14ed23abf49f3c81e6ab656",
       "size": 1207,
       "normalized_sha256": "6d30b4ff1dca890dcf78d3caed31d6f5aaa4e9d6f14ed23abf49f3c81e6ab656"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/temporal-8.png": "a95c3138641e76e977754b807a226d211b99e6adbc37eca7e0917a2c6f3a3fff",
     "benchmarks/video-temporal-heldout/selections/order-after/uniform-16.json": {
       "role": "index",
       "sha256": "4e88f640e586132c18328923319862df974e5ad66b8325ae4930a2da971c8eec",
       "size": 2132,
       "normalized_sha256": "4e88f640e586132c18328923319862df974e5ad66b8325ae4930a2da971c8eec"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/uniform-16.png": "8ab93a3d7235f01c2ecfca59785650012b9200931c2d7d42580a2a3936121eb8",
     "benchmarks/video-temporal-heldout/selections/order-after/uniform-4.json": {
       "role": "index",
       "sha256": "57e7b56f9be0cc1d01e784cfdb023c14dd2797e91fa6f78566a0bcd6842b6595",
       "size": 747,
       "normalized_sha256": "57e7b56f9be0cc1d01e784cfdb023c14dd2797e91fa6f78566a0bcd6842b6595"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/uniform-4.png": "21cc53b65de2b578886c39ef59b21aa2cbd31cc096b1cd1b373bd7f8b2b78a0f",
     "benchmarks/video-temporal-heldout/selections/order-after/uniform-8.json": {
       "role": "index",
       "sha256": "a82ed5ea91bdde798043805e6453c8c38afe4197fb503ba7bce5c447a11ba8f2",
       "size": 1196,
       "normalized_sha256": "a82ed5ea91bdde798043805e6453c8c38afe4197fb503ba7bce5c447a11ba8f2"
     },
+    "benchmarks/video-temporal-heldout/selections/order-after/uniform-8.png": "b350c3b49c42adef3449523be6c845ef5522ec799175a156ea1daf4aaf950412",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/default-8.json": {
       "role": "index",
       "sha256": "f5034c8669c670368942e66f53028c33d68cc48728fe84745649eaf553fdbfb1",
       "size": 1201,
       "normalized_sha256": "f5034c8669c670368942e66f53028c33d68cc48728fe84745649eaf553fdbfb1"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/default-8.png": "eefcda562776ec43bc265bd73b68d2ae24e8ef77bf2b08d32cc38f1f768143c9",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-16.json": {
       "role": "index",
       "sha256": "3c2f2f57a54dccca3c89c64a8af2a3f72d3e1815b63f0746c906bedbfad02b7e",
       "size": 2135,
       "normalized_sha256": "3c2f2f57a54dccca3c89c64a8af2a3f72d3e1815b63f0746c906bedbfad02b7e"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-16.png": "9080b0eff1b6502e744f2fa2631da6edfdd9ac8d6f76cfd2f14c48973caba946",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-4.json": {
       "role": "index",
       "sha256": "42a9e2b38493136498a2c84e5c8ff1cabf1f1c10c9ced67ffe85df2de9f604e2",
       "size": 754,
       "normalized_sha256": "42a9e2b38493136498a2c84e5c8ff1cabf1f1c10c9ced67ffe85df2de9f604e2"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-4.png": "16939acd56c2926a798eecb10c8679e4dd69d2bac735ed5d137a48f037d1a3f1",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-8.json": {
       "role": "index",
       "sha256": "99cc0f2490540cf145accf57b7486460d50b22e7e8e9581434ba83744db6c908",
       "size": 1212,
       "normalized_sha256": "99cc0f2490540cf145accf57b7486460d50b22e7e8e9581434ba83744db6c908"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/temporal-8.png": "d3598383398e3fb0de82a6d469b418ed2de89f7fd456ded7dcb8e872d268147e",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-16.json": {
       "role": "index",
       "sha256": "af079f51622819b134440d3bfcf1c7cf1ef683ea700cd7cebcfb57ac243225c7",
       "size": 2137,
       "normalized_sha256": "af079f51622819b134440d3bfcf1c7cf1ef683ea700cd7cebcfb57ac243225c7"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-16.png": "c03ce196618591706d8734765b1eaa18b8744997838803b17a767cc6c046f720",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-4.json": {
       "role": "index",
       "sha256": "4d528e0f4035b083ddc89c4aab121d0c4276f4135be6de2507edcc11be35667b",
       "size": 752,
       "normalized_sha256": "4d528e0f4035b083ddc89c4aab121d0c4276f4135be6de2507edcc11be35667b"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-4.png": "6b1fea254c715a5cce7b1246ecc997094d7b70779f2e51efc4491a4829a9376f",
     "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-8.json": {
       "role": "index",
       "sha256": "7743c157e97630bbbf53c09ded2d10ce3388fe0a89903f714b4a50d1854d79b3",
       "size": 1201,
       "normalized_sha256": "7743c157e97630bbbf53c09ded2d10ce3388fe0a89903f714b4a50d1854d79b3"
     },
+    "benchmarks/video-temporal-heldout/selections/scene-boundaries/uniform-8.png": "eefcda562776ec43bc265bd73b68d2ae24e8ef77bf2b08d32cc38f1f768143c9",
     "benchmarks/video-temporal-heldout/selections/separated-events/default-8.json": {
       "role": "index",
       "sha256": "439b12a1c656bbd5b840c02d7644c13290035b4a1fecebacbadb198c2045de27",
       "size": 1201,
       "normalized_sha256": "439b12a1c656bbd5b840c02d7644c13290035b4a1fecebacbadb198c2045de27"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/default-8.png": "e36d0d1c2e4d116103459692e5c52854dd1a315721b0de17b3af1460937f2cad",
     "benchmarks/video-temporal-heldout/selections/separated-events/temporal-16.json": {
       "role": "index",
       "sha256": "976a453262bc6e724b65fb28ea011711419e4c832fc7e60dfcae30236e4e2e3d",
       "size": 2135,
       "normalized_sha256": "976a453262bc6e724b65fb28ea011711419e4c832fc7e60dfcae30236e4e2e3d"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/temporal-16.png": "58a237077e7662c20cd89353432d1ed52ed0a6ed64751f1d84762acaed7e0acb",
     "benchmarks/video-temporal-heldout/selections/separated-events/temporal-4.json": {
       "role": "index",
       "sha256": "33b162c9ff1d94335db08ec50a3b7ebbd9d581d4d890940ddd21b579637f9921",
       "size": 750,
       "normalized_sha256": "33b162c9ff1d94335db08ec50a3b7ebbd9d581d4d890940ddd21b579637f9921"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/temporal-4.png": "73449b5194ac409bc5795cc5098b7c1047c5453e452b7cc194ffdc17519b226e",
     "benchmarks/video-temporal-heldout/selections/separated-events/temporal-8.json": {
       "role": "index",
       "sha256": "9076ee399c7334265cf7b23b6c5e24a2eeadc647169a9b9a69f108dc5938e1d1",
       "size": 1210,
       "normalized_sha256": "9076ee399c7334265cf7b23b6c5e24a2eeadc647169a9b9a69f108dc5938e1d1"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/temporal-8.png": "b84128ff2b273ab257fd7aa1ad2e6f15bfc1b5cd40b977c61b1ba16a056f2efa",
     "benchmarks/video-temporal-heldout/selections/separated-events/uniform-16.json": {
       "role": "index",
       "sha256": "b8fd42ff49bf07e3faa0ad1baf52d9336aa9ecad9e4d6f424c10b9f298f7561d",
       "size": 2137,
       "normalized_sha256": "b8fd42ff49bf07e3faa0ad1baf52d9336aa9ecad9e4d6f424c10b9f298f7561d"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/uniform-16.png": "c569abd2834adb209f6a5819cd0e1e8dbe7e0f8532be65e5f178c489d4d7312b",
     "benchmarks/video-temporal-heldout/selections/separated-events/uniform-4.json": {
       "role": "index",
       "sha256": "7e76355b5283c019ef15ab51e067622638a09057ca5f1381e8016968cc815bbf",
       "size": 752,
       "normalized_sha256": "7e76355b5283c019ef15ab51e067622638a09057ca5f1381e8016968cc815bbf"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/uniform-4.png": "21cc53b65de2b578886c39ef59b21aa2cbd31cc096b1cd1b373bd7f8b2b78a0f",
     "benchmarks/video-temporal-heldout/selections/separated-events/uniform-8.json": {
       "role": "index",
       "sha256": "49425c64cea4ca1472ba255903eecd3f502e7249739d69976f8b0a139ca0b53d",
       "size": 1201,
       "normalized_sha256": "49425c64cea4ca1472ba255903eecd3f502e7249739d69976f8b0a139ca0b53d"
     },
+    "benchmarks/video-temporal-heldout/selections/separated-events/uniform-8.png": "e36d0d1c2e4d116103459692e5c52854dd1a315721b0de17b3af1460937f2cad",
     "benchmarks/video-temporal-heldout/selections/single-flash/default-8.json": {
       "role": "index",
       "sha256": "fc02063ba5c47153d28030cbf0313535118d3989356da1e2fedfa25f9559d5ed",
       "size": 1197,
       "normalized_sha256": "fc02063ba5c47153d28030cbf0313535118d3989356da1e2fedfa25f9559d5ed"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/default-8.png": "0bea18bd2a74af032da3886485a869aabbc71284521a3df07a975c5099598089",
     "benchmarks/video-temporal-heldout/selections/single-flash/temporal-16.json": {
       "role": "index",
       "sha256": "97736404edcffc3c34ff9e32904f721cd9f8fd97e9374ab7bda5e002f3d0f60c",
       "size": 2134,
       "normalized_sha256": "97736404edcffc3c34ff9e32904f721cd9f8fd97e9374ab7bda5e002f3d0f60c"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/temporal-16.png": "a5900bc0b8e8c479fc5a376713d292121fb5d95f468b4afef06711da89dad276",
     "benchmarks/video-temporal-heldout/selections/single-flash/temporal-4.json": {
       "role": "index",
       "sha256": "d1fe5a969ec7c6cfbf04b4cbf6b85b80b14d74a7a85be786fe18763c1604bc0a",
       "size": 749,
       "normalized_sha256": "d1fe5a969ec7c6cfbf04b4cbf6b85b80b14d74a7a85be786fe18763c1604bc0a"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/temporal-4.png": "34527b93a4c3ece92fdc1a03553c589786b99a56aef8ad2f678a7718fbb559a5",
     "benchmarks/video-temporal-heldout/selections/single-flash/temporal-8.json": {
       "role": "index",
       "sha256": "60b714775e2d522ca155ca5918f1b9f5a12b5fa03d2c4dda5fa00b40db008e95",
       "size": 1210,
       "normalized_sha256": "60b714775e2d522ca155ca5918f1b9f5a12b5fa03d2c4dda5fa00b40db008e95"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/temporal-8.png": "d9b6e8b0b52e6000ee790dbc52dcb0d85647cd0a41f453007cce72abe93840ce",
     "benchmarks/video-temporal-heldout/selections/single-flash/uniform-16.json": {
       "role": "index",
       "sha256": "b5c6428794d59714f5118e101072bee81f953d26a84d7fcda01052f6dd390218",
       "size": 2133,
       "normalized_sha256": "b5c6428794d59714f5118e101072bee81f953d26a84d7fcda01052f6dd390218"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/uniform-16.png": "40d3179eab93817d1bfc4c7389f5fda6a4d17285ac140220e4ae0802a4d30266",
     "benchmarks/video-temporal-heldout/selections/single-flash/uniform-4.json": {
       "role": "index",
       "sha256": "28c21c1858221e2cb8d4bb368fb933455a3b7cd4fbc96fd2563e36551c04e0e1",
       "size": 748,
       "normalized_sha256": "28c21c1858221e2cb8d4bb368fb933455a3b7cd4fbc96fd2563e36551c04e0e1"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/uniform-4.png": "a3f67f4cf2686fbe7876c693ccae8ff94f0b5ebf710a4f23cb76938e0ccbb4d4",
     "benchmarks/video-temporal-heldout/selections/single-flash/uniform-8.json": {
       "role": "index",
       "sha256": "35ce4a54ba04fed6a7bdd7915de591bca73616fee92d6b3401267207a57a3ef1",
       "size": 1197,
       "normalized_sha256": "35ce4a54ba04fed6a7bdd7915de591bca73616fee92d6b3401267207a57a3ef1"
     },
+    "benchmarks/video-temporal-heldout/selections/single-flash/uniform-8.png": "0bea18bd2a74af032da3886485a869aabbc71284521a3df07a975c5099598089",
     "benchmarks/video-temporal-heldout/selections/static-square/default-8.json": {
       "role": "index",
       "sha256": "0f702c3a920d7a97a5d374ba15f5943ca92cdd929b8defaf2035c8cd3195f79a",
       "size": 1198,
       "normalized_sha256": "0f702c3a920d7a97a5d374ba15f5943ca92cdd929b8defaf2035c8cd3195f79a"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/default-8.png": "9fda852cb5d7f6acfa422efeffbc3d3158495a37888e95421b978ddcf89c39ab",
     "benchmarks/video-temporal-heldout/selections/static-square/temporal-16.json": {
       "role": "index",
       "sha256": "c8c8aa8f14d76031bf7a788ceae37c2127e15fb63cf8cc104f5b9d286e3b9cc0",
       "size": 2135,
       "normalized_sha256": "c8c8aa8f14d76031bf7a788ceae37c2127e15fb63cf8cc104f5b9d286e3b9cc0"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/temporal-16.png": "64623ccc8a2eaa3f87854fe64f5aa5a59e098f9b341650e2d51c9b0d83f2a612",
     "benchmarks/video-temporal-heldout/selections/static-square/temporal-4.json": {
       "role": "index",
       "sha256": "506c9aa2e7f4c09c06739ff7b77648aabec475ecec7a4fd2e1b699d5088d1de3",
       "size": 751,
       "normalized_sha256": "506c9aa2e7f4c09c06739ff7b77648aabec475ecec7a4fd2e1b699d5088d1de3"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/temporal-4.png": "8d1babdd13a17645607532775ea53e46586182dc502bfdec4836ab3dd2a11362",
     "benchmarks/video-temporal-heldout/selections/static-square/temporal-8.json": {
       "role": "index",
       "sha256": "91f5809426118745e759d3f2ec7e76aaa33cef14b5577c3aaf36ef91aede49fd",
       "size": 1211,
       "normalized_sha256": "91f5809426118745e759d3f2ec7e76aaa33cef14b5577c3aaf36ef91aede49fd"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/temporal-8.png": "29459b0ef5c63f398267962e6badb60acfdd3e37e6f753c09de2757fd508d47a",
     "benchmarks/video-temporal-heldout/selections/static-square/uniform-16.json": {
       "role": "index",
       "sha256": "383b6095ef2a72f49721c2f03886fbf30a3a3693b04e842aed33056c8a304266",
       "size": 2134,
       "normalized_sha256": "383b6095ef2a72f49721c2f03886fbf30a3a3693b04e842aed33056c8a304266"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/uniform-16.png": "1f017cde00c8a3e773cd3cce60fb9e1733ee79fb7fde73ccc84e991349123cdf",
     "benchmarks/video-temporal-heldout/selections/static-square/uniform-4.json": {
       "role": "index",
       "sha256": "f9973c80c64be215edbe6414c0d0b0a43cccf99a531cae952c722375d6d7a901",
       "size": 749,
       "normalized_sha256": "f9973c80c64be215edbe6414c0d0b0a43cccf99a531cae952c722375d6d7a901"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/uniform-4.png": "bbae9e1746a0bbe75bc87fc1b31ac88aeca50e4067788edc8d3ee9dcd6d3f16b",
     "benchmarks/video-temporal-heldout/selections/static-square/uniform-8.json": {
       "role": "index",
       "sha256": "b2ca0628d834e7ef4e6f1ad536cd6a75c713817d0265b2f8d475d2821bf4dcb9",
       "size": 1198,
       "normalized_sha256": "b2ca0628d834e7ef4e6f1ad536cd6a75c713817d0265b2f8d475d2821bf4dcb9"
     },
+    "benchmarks/video-temporal-heldout/selections/static-square/uniform-8.png": "9fda852cb5d7f6acfa422efeffbc3d3158495a37888e95421b978ddcf89c39ab",
     "benchmarks/video-temporal-long/SHA256SUMS": {
       "role": "index",
       "sha256": "592ca3b161e979dced55ab625a65b6b621a96002045e8b5f573f99b26745c602",
@@ -1065,6 +1166,10 @@
       "size": 76118,
       "normalized_sha256": "a58d2cea01cdd19d469b8378088a0acf3efd4426c1141799db94e5f991da883c"
     },
+    "benchmarks/video-temporal-long/fixtures/bframe-anchors.mp4": "cf4e5941496093090d70ae3c1a99f9cd5c4aca5a0ab88ef7a391552b2eeab8cf",
+    "benchmarks/video-temporal-long/fixtures/near-duplicate.mp4": "c201f28f00467e40b7fd03c7ccec19ccd0c857c863cbfbc6e14d01ebc71e30a0",
+    "benchmarks/video-temporal-long/fixtures/scene-static.mp4": "a1c8fe5099e671ed1f1f92a997e608d77e64bb0f4358842b42880e311a7ec928",
+    "benchmarks/video-temporal-long/fixtures/separated-motion.mp4": "bcb3d58fd8c1b423a1e1115da0628715a4fae4e9c415ff799aa3eed16b919035",
     "benchmarks/video-temporal-long/manifest.json": {
       "role": "index",
       "sha256": "642ce61e4983cd47d549b0315e0d6f92f01495f936e109487ea2407592a28980",
@@ -1179,6 +1284,14 @@
       "size": 1394,
       "normalized_sha256": "a9de065d093814a5d498ddf6a750c6330a0ae8ba487e2cc72254cc1bf01f93d2"
     },
+    "benchmarks/video-temporal-natural/fixtures/natural-01.mp4": "22df061c95db2546973d2c4a7a9a74728b0dd1df05ba7c57bab6e2aefa8d7dd7",
+    "benchmarks/video-temporal-natural/fixtures/natural-02.mp4": "95208b5e7f34271b149073083687e1f969a79d537c3af76bc1d00f282fc1fa58",
+    "benchmarks/video-temporal-natural/fixtures/natural-03.mp4": "6b3d7ef01d61df8a6995262b3658f0397b79988786f5c03f5d9c8ce0beefac48",
+    "benchmarks/video-temporal-natural/fixtures/natural-04.mp4": "86ab1f14ebff6fb8f4825c47c0ac43c1e2619854421de6a8a850d6ea83841015",
+    "benchmarks/video-temporal-natural/fixtures/natural-05.mp4": "794e5cd3b7b559b37f0cb6f5fc9083bd21cf4a01cd2be05a627778932f75e9b0",
+    "benchmarks/video-temporal-natural/fixtures/natural-06.mp4": "1e342f8ba8d5fabf1a815e0aa64439217da5ed0a446f350d6c0e2ec978dd0c52",
+    "benchmarks/video-temporal-natural/fixtures/natural-07.mp4": "dc14c71304aeb6a1cc5e5f086b50b666cb4198b7fbcd35fe41879e332e0028b8",
+    "benchmarks/video-temporal-natural/fixtures/natural-08.mp4": "cce6f3402a97a96e2ec66b9c8ebbb7b29c9e366d3198a2a4925248cc80de2b90",
     "benchmarks/video-temporal-natural/manifest.json": {
       "role": "index",
       "sha256": "10a7a68244be10ce38565e6ae4f7e97b23a83f1717ea083728e51d4ca44204db",
@@ -1191,9 +1304,17 @@
       "size": 12699,
       "normalized_sha256": "bec705e56732adab907731da53c139ff953ff184fe0b66df1fb43801ba11e7e2"
     },
+    "benchmarks/video-temporal-natural/review/natural-01.png": "d85e5905576d8fdc62aecb27138572eefe728c1bc1bec736dde746d4c6233203",
+    "benchmarks/video-temporal-natural/review/natural-02.png": "82b9ff94c89cc34a31ccad35384d4d15d113f893bafc1af8b5a90d1c4d8bf82b",
+    "benchmarks/video-temporal-natural/review/natural-03.png": "93fc8c44aff5f70862ece311189463f45ea822197f926582c66de0966add1e1c",
+    "benchmarks/video-temporal-natural/review/natural-04.png": "b390a3a8fb8fe999e55b4ce3d1e59553a299e0c3f8598c6563eaed6bf7cfbf4f",
+    "benchmarks/video-temporal-natural/review/natural-05.png": "74914b689cfaf7f24d63d6e44cad83782dfe2031845d5e4bbfce3f8cc400d3b4",
+    "benchmarks/video-temporal-natural/review/natural-06.png": "0afe92dd15c5fc461f3f41d1608233785280820711e3176a43697f592cad7d90",
+    "benchmarks/video-temporal-natural/review/natural-07.png": "01322dc4c4b181f80299a57421d062203048b42bc2b58daa114a53969b160d6a",
+    "benchmarks/video-temporal-natural/review/natural-08.png": "58dd68e0d56fd9615c39ca6b54b8a6683e859362f4ea51ea21faebf1cacd3ff9",
     "build.zig": {
       "role": "index",
-      "sha256": "6790e982f2fc474583fdcc3c8bb794ab3e89ce457a606d78992163ad46665dfa",
+      "sha256": "9b020d96557bd0807f4ce49e07b8bac0cc32f319959714b8d3c0449dd54d1c57",
       "size": 13802,
       "normalized_sha256": "6790e982f2fc474583fdcc3c8bb794ab3e89ce457a606d78992163ad46665dfa"
     },
@@ -1467,12 +1588,34 @@
       "size": 1702,
       "normalized_sha256": "254c206187d1435304f16365fa14079977c9adeefacd2a45a9e2e4157f7a14e6"
     },
+    "docs/.nojekyll": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "docs/architecture.md": {
       "role": "index",
-      "sha256": "95deff14873b1696c7c69d5081660de4ffa4b6028a4d091a7304b817b928a4ae",
+      "sha256": "8e9d2bdbb8ffe76fb66dfa840a4acb31d25b66cfbf1fa53251410b4c7a647bbe",
       "size": 54250,
       "normalized_sha256": "95deff14873b1696c7c69d5081660de4ffa4b6028a4d091a7304b817b928a4ae"
     },
+    "docs/assets/apple-touch-icon.png": "4324fbb5f2836042ac91f7cefafe2661c727b2061a5533e98138a4bebe92d715",
+    "docs/assets/favicon-16x16.png": "33c02dbf171f2aa79e8cdac85aabed9e0548ff551d24d5b6d1d08a90fecd02df",
+    "docs/assets/favicon-32x32.png": "dc795e0c9ec80f74c2db3efa940021df09c13bdb59e7defc3ce1103de0d2ed17",
+    "docs/assets/favicon.ico": "e0037bc2fc8827623652f3c9f013ae0b82639f3450bd56fffa97915be2125ae6",
+    "docs/assets/icon-192.png": "83ccc5daa8a0ad480e9f38eaa0b4c12a1f9ebd85b0c3300796accd542a88b7a9",
+    "docs/assets/icon-512.png": "dc46dc5995da90c7a327db22405d7aa4a0762a2d003d80506b2b641c44fd3b2d",
+    "docs/assets/math/fourier.png": "ba4f700322bf560cb75ed3220a62d667e1daf82009ddc3b93e6ba67b05eb23f2",
+    "docs/assets/math/orbits.png": "745030ce27ea32b793be3e04c35f38d02b6dc95b5ebe0d044542d12604320ed4",
+    "docs/assets/math/phyllo.png": "b424094099e1973572d1edf98583f88bfc32c3224c134e31d2f24f44144ebbcd",
+    "docs/assets/math/spiral.png": "d1baf9b53d77a48e5677c7c307308f21a54d3eef533d1b1220ac148f001ad8a9",
+    "docs/assets/math/waves.png": "fabd773c29c367001dbe8790a1ab863a8bdecfb4c1b7c7b094317537f1dd2c8b",
+    "docs/assets/og-card.png": "888c673159215ffff0a2b2672292e486e8a622bbdafb6f6dd70b80a64cf11c48",
+    "docs/assets/umminfer-launch-16x9.mp4": "9ecd60e065577707bc306565705b4e0389a00a3b5c01a72bc5452fc264c5b71e",
+    "docs/assets/umminfer-launch-9x16.mp4": "26a43a20f453d5455831db4de3f1285d4c8a18615e8466c131a322b7043578b2",
+    "docs/assets/umminfer-launch-poster.jpg": "288339c4204927e7a8a52be01040a06802c166d93ff1b86023809d5c851ed39e",
+    "docs/assets/umminfer-showcase-documentary-poster.jpg": "66384b92bf7cd47bff726953d7e40db45b8a39f3f11046f3be8743a53232c689",
+    "docs/assets/umminfer-showcase-documentary.mp4": "0eaeb3ea014b870914a68d63e79f7896d91d8cd60a48629b13dc0883640defc8",
+    "docs/assets/umminfer-showcase-duplex-poster.jpg": "eca2c6088e2fe9a3f90658b558ecf38c02318bdb088f5961dcb51549fe74c47d",
+    "docs/assets/umminfer-showcase-duplex.mp4": "66e30e4a132e516086cb69890520afbc008656330c6662bdb1833a983857b5a8",
+    "docs/assets/umminfer-showcase-storyboard-poster.jpg": "18021b7441b9692130a6dbef3aa4fa77aa1fa529446ba2a3458a2bcb65c97421",
+    "docs/assets/umminfer-showcase-storyboard.mp4": "16219101a974935db472572620222258d4f2115790ee7eff06207b0f00bc3ae1",
     "docs/batching.md": {
       "role": "index",
       "sha256": "c7998949831ec421df3300a2949ca937bafa32a9e8c39690fee2ca62c66bda79",
@@ -1517,7 +1660,7 @@
     },
     "docs/client.md": {
       "role": "index",
-      "sha256": "2bad69acd7e5a6d299cde5739fc6f8800cb82c04373582c7ec00b99383f14e38",
+      "sha256": "7adc7c377fbee67ee99e0f50156767c74b00057e6701b1b8a794a6af60296dce",
       "size": 59224,
       "normalized_sha256": "2bad69acd7e5a6d299cde5739fc6f8800cb82c04373582c7ec00b99383f14e38"
     },
@@ -1791,6 +1934,9 @@
       "size": 3159,
       "normalized_sha256": "58df1aed1fa5d45c6197760a1266b4d560edd88fcf80260762464b7df53dcea2"
     },
+    "docs/evidence/realtime-first-audio-r4-baseline.json": "9fcabf44eeb29c38cab3187c15f03c796755d96389735fad7c2e7bb152d3f511",
+    "docs/evidence/realtime-first-audio-r4-candidate-aa2.json": "aa06c989979902f9df082cb741551fd423c74b606c1532f29b9b14ffcfb452a2",
+    "docs/evidence/realtime-first-audio-r4-candidate.json": "cb8920590983126dd4d9fa6d6356680df2b5344de61b108b6160608505076a2d",
     "docs/evidence/realtime-first-audio-r4-diagnostic.json": {
       "role": "index",
       "sha256": "885c03e01bf04872c9a063415ab1844405cd38d4eccdacc3853792cf37369902",
@@ -1803,6 +1949,7 @@
       "size": 11305,
       "normalized_sha256": "ffe8f93888eccf9df457825c0bdb19eef582a710a7cd571c27ed7110e14e5acf"
     },
+    "docs/evidence/realtime-latency-audit-r3.json": "7cda1b7f08db2047430630cf59b64ba55e19dc2ccab7fcce0eca54bab058fddc",
     "docs/evidence/realtime-r4-post-determinism-summary.json": {
       "role": "index",
       "sha256": "5be2d38c0ececf83e77aa46e34ca92a95b668d8899ab4f2be601f6782920c7c1",
@@ -1883,13 +2030,13 @@
     },
     "docs/external_stage.md": {
       "role": "index",
-      "sha256": "4e1b421f555eebd542f85064894e84722ef1e17dd5487dcc1eb2455149beb137",
+      "sha256": "491cfbd06dc5f4153cbbbfc48f98732d3c4e0ccad52b7498f813b7e3fa1f46f2",
       "size": 3747,
       "normalized_sha256": "4e1b421f555eebd542f85064894e84722ef1e17dd5487dcc1eb2455149beb137"
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "67b570ae0d4bedd52af090f2d4c17728f8cdfca3c5be2190b8bc4979c0e41dcf",
+      "sha256": "9cbcbbabce81646bd4fdf18bc9ac804fd1e1043369dc0dc23455701714ef5313",
       "size": 187197,
       "normalized_sha256": "67b570ae0d4bedd52af090f2d4c17728f8cdfca3c5be2190b8bc4979c0e41dcf"
     },
@@ -1911,6 +2058,7 @@
       "size": 19272,
       "normalized_sha256": "6677b8ab6c8c54e8d4664a05bb9ad5f4e961ef312c3ee6f169b2e6499f1ce801"
     },
+    "docs/h3-image-external-stage.md": "00f96530519f38be64f24b108a5960075d4343e6e2602af210cd0021ec9bcaf5",
     "docs/i2v-geometry-latency.md": {
       "role": "index",
       "sha256": "103fa4a07ec4e14e625931fa8a30b64bb0ac77ea1a3cb99e0c99bd4ceac363a7",
@@ -1919,7 +2067,7 @@
     },
     "docs/index.html": {
       "role": "index",
-      "sha256": "1475c86095de77deb02db85833f01d96d8080168d14e57003ee663e7cb9e3c12",
+      "sha256": "7932e817f17c629f09026479777528f5a12b6c5676e5b9f6414ead9a3f1867c4",
       "size": 21826,
       "normalized_sha256": "1475c86095de77deb02db85833f01d96d8080168d14e57003ee663e7cb9e3c12"
     },
@@ -1973,7 +2121,7 @@
     },
     "docs/native-service.md": {
       "role": "index",
-      "sha256": "43549339d24c0470d8f4b74e780cd26dad766b8a7c6b5e2f7b8d4c571e1f0c94",
+      "sha256": "97593581830a84b996c28dacd9c30b0a08c2964489cc1a712b6e5608b08b5acb",
       "size": 97224,
       "normalized_sha256": "43549339d24c0470d8f4b74e780cd26dad766b8a7c6b5e2f7b8d4c571e1f0c94"
     },
@@ -1985,7 +2133,7 @@
     },
     "docs/north-star-cases.md": {
       "role": "index",
-      "sha256": "fc60263e86e4b1a1dd4fb593d244f459fe58f47055b2d9a84d55f7ce4e4d92d2",
+      "sha256": "8422da8c0f8085e5e5ad8211a5dc3d3c8a8c2d1a0e36080dc5aa592a27486bd6",
       "size": 11762,
       "normalized_sha256": "fc60263e86e4b1a1dd4fb593d244f459fe58f47055b2d9a84d55f7ce4e4d92d2"
     },
@@ -2007,6 +2155,7 @@
       "size": 16918,
       "normalized_sha256": "378941b4c7a1ee54afce3ea88313b382903a02ebab2b8da3068224ade2b1f735"
     },
+    "docs/ns01-three-gpu-parallel.md": "2ab7ce09e43fd81d4116a96d7c66e0ebf20968b6a002ec8d9b275fc1dbe7176a",
     "docs/ns01-tts-lifecycle.md": {
       "role": "index",
       "sha256": "084a1be85c34333745d1cd1b8473dc2398a743928fee7b8fa803472180c19213",
@@ -2025,6 +2174,7 @@
       "size": 11383,
       "normalized_sha256": "164694cd421969ba2af408be9ad5f54b72ca258b6f68e8dc94440070f0da8f7e"
     },
+    "docs/ns02-h3-video-contract.md": "4e685f1cd629abcbeb4b3c0665cceb170999ea55f94e9648546836d747182b5b",
     "docs/ns03-autonomous-routing.md": {
       "role": "index",
       "sha256": "fe59a2666077ddd4a36401593d71dac7d19da5445426d61308059fced7bf282b",
@@ -2177,7 +2327,7 @@
     },
     "docs/roadmap.md": {
       "role": "index",
-      "sha256": "5bbd5d6353e79ab1b466f762fad7011e484502ab9c97c51a3a1b62e9429916b9",
+      "sha256": "27c9586a14c8076886c0804f00114a4ccd8bff718eda6e52ab27e88d867c8187",
       "size": 57480,
       "normalized_sha256": "5bbd5d6353e79ab1b466f762fad7011e484502ab9c97c51a3a1b62e9429916b9"
     },
@@ -2213,7 +2363,7 @@
     },
     "docs/validation.md": {
       "role": "index",
-      "sha256": "668b075978a8c7d3cec72add5635da6967396de693ae68e4d1b9d50db6ff1660",
+      "sha256": "00cc0140d2fb327c8d869759020d1883dd1465da62e401f4d49007e8d9839ead",
       "size": 30841,
       "normalized_sha256": "668b075978a8c7d3cec72add5635da6967396de693ae68e4d1b9d50db6ff1660"
     },
@@ -2357,7 +2507,7 @@
     },
     "include/umminfer/serve/openai_api.hpp": {
       "role": "index",
-      "sha256": "5d176e60899cd8da397370a97ef173365330bfcf2f66f555b7e531d2c6ecfcb3",
+      "sha256": "b898e51887eefd23e448a17752712e9a0334e9ceb393a05e3895903b02744743",
       "size": 4400,
       "normalized_sha256": "5d176e60899cd8da397370a97ef173365330bfcf2f66f555b7e531d2c6ecfcb3"
     },
@@ -3755,6 +3905,8 @@
       "size": 34525,
       "normalized_sha256": "ab88ae88f3a9207151d4774e4bb000fd385353724e22e7720cf94345a922ef74"
     },
+    "python/umminfer_h3_image_stage.py": "e0b37d0a2248c137ad2f3a232311e42cc763e5aeeeff34f71f24a2e97b591284",
+    "python/umminfer_h3_video_stage.py": "9cbdd9965e655b26ee21c96a2bd33815b8f48003b099fcb6bb0295bfb0643aff",
     "python/umminfer_joint_dpo_live.py": {
       "role": "index",
       "sha256": "e432c02364681638346a7757bfca0bf4fcc21a22fb526dadfb8b13d4aa735ca2",
@@ -3907,7 +4059,7 @@
     },
     "python/umminfer_service.py": {
       "role": "index",
-      "sha256": "3f93e1fcba10f4f7196f975b8c09ce8051d45724813242dcc225fba40eec3afc",
+      "sha256": "395c34594d4d967559ed2c4bbd73e09bd8b53b901347eb73e6a8b88da3de4fa4",
       "size": 30620,
       "normalized_sha256": "3f93e1fcba10f4f7196f975b8c09ce8051d45724813242dcc225fba40eec3afc"
     },
@@ -4007,6 +4159,7 @@
       "size": 1849,
       "normalized_sha256": "ec14c955b5d8baec0fe6a9a47e2c428d56e6b6fa7daeab1699cdd5fb14c47530"
     },
+    "requirements.txt": "f5e91e24226cc0c5062977e1b9e7ae41e3c7f1d4b3da649255ec2a426729c32e",
     "service/concurrency-stack.sh": {
       "role": "index",
       "sha256": "7ece5a367d891e8de33e20cc2a33fd895019e5e6d43a1bc16c79140ea2262208",
@@ -4111,7 +4264,7 @@
     },
     "src/main.cpp": {
       "role": "index",
-      "sha256": "3b0e539a88dd8a9440f9751c0c951459eeefbff7f14795b32475a91fa2bcae6c",
+      "sha256": "ed3ad84e2aebd0aa14c78d0d05f84a88ecaac2ac740e33c5d817a30833499c84",
       "size": 24915,
       "normalized_sha256": "3b0e539a88dd8a9440f9751c0c951459eeefbff7f14795b32475a91fa2bcae6c"
     },
@@ -4237,7 +4390,7 @@
     },
     "src/serve/openai_api.cpp": {
       "role": "index",
-      "sha256": "f5a15d715b54a2000e63ba05bacc6dfd01f24a19e6c714f3a034c881cc56d904",
+      "sha256": "8bfe9f5b791938bca7e3b0ab88433074a2796166f1f20a84ff7f3fde5e6d2f83",
       "size": 18063,
       "normalized_sha256": "f5a15d715b54a2000e63ba05bacc6dfd01f24a19e6c714f3a034c881cc56d904"
     },
@@ -4379,6 +4532,29 @@
       "size": 12336,
       "normalized_sha256": "54320eb907733a8b21ac791233fceb8d2885388a89346ff4b7c2f4717857c851"
     },
+    "tests/fixtures/behavior_token_alignment/task42/SHA256SUMS.source": "1e54fc884687b67c6f7b19b66c75a9ee8624fb58852f21253adda6e42a217539",
+    "tests/fixtures/behavior_token_alignment/task42/aligned/trajectories.jsonl": "5d8a36a82c9dcacaad5eb7263fbd1b24994b3d46effc2f5d0cad70d97869e26d",
+    "tests/fixtures/behavior_token_alignment/task42/alignment.json": "94292293fe4e03e5dd188019c92ab0c1d8130408dd7af3614ecc417f78b1f945",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/0301732d82bbb319a634c929ac99e0e87994af216d80e1e49f96eb3c36272a58.sse": "0301732d82bbb319a634c929ac99e0e87994af216d80e1e49f96eb3c36272a58",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/0ab56197a3a83f2f2ca7b465125975c5be64328af87070e053b7ec3fc90af823.png": "0ab56197a3a83f2f2ca7b465125975c5be64328af87070e053b7ec3fc90af823",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/305f0768baf01d5124a530e086dc37546843645ea337836be21fb0b114aeda7a.sse": "305f0768baf01d5124a530e086dc37546843645ea337836be21fb0b114aeda7a",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/6d90da4e04695ec1c64a0be619dac73d127f7fd9524ddcf41fecfca3eb210b18.sse": "6d90da4e04695ec1c64a0be619dac73d127f7fd9524ddcf41fecfca3eb210b18",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/df62e656957a1fe07ebd9779601d3e68d3b65335264736554af4fce07e13116f.sse": "df62e656957a1fe07ebd9779601d3e68d3b65335264736554af4fce07e13116f",
+    "tests/fixtures/behavior_token_alignment/task42/live/artifacts/e013163468e3e11aee5acfa92775ae740d568dae69587e2dfa1c15133f82bcd3.sse": "e013163468e3e11aee5acfa92775ae740d568dae69587e2dfa1c15133f82bcd3",
+    "tests/fixtures/behavior_token_alignment/task42/live/responses/cancel.json": "7cdfabde89adb57838049cebd5c20155890cf6374a34c9d8505f09ea0d0402fe",
+    "tests/fixtures/behavior_token_alignment/task42/live/responses/default.json": "c2234820a004ee67738c4c8bed80dfb020cb3b3a3775b17390d0d82397dc7ddf",
+    "tests/fixtures/behavior_token_alignment/task42/live/responses/text.json": "e332f470b92e69332433e868e2debfe96d34caf344eeded191199ecd122b344e",
+    "tests/fixtures/behavior_token_alignment/task42/live/responses/truncated.json": "bf3a323324ed0910376e2fe8ac78da0884c21dc0cb0551f9a0ad4181a6d8e3a6",
+    "tests/fixtures/behavior_token_alignment/task42/live/responses/visual.json": "660f7a2545670a21190670dab890f74d9f5531a99a1ca4ff9b23252317c9a752",
+    "tests/fixtures/behavior_token_alignment/task42/logs/text-replay.stdout": "f66f72ea699f372e0442ace03bd13d49c861a038e51cd0831314bdd9cf7b620c",
+    "tests/fixtures/behavior_token_alignment/task42/logs/visual-replay.stdout": "d4cf4df62cf0a95c81aa65f80ed208b8442500f70087bd4ab4feee27ecc4ce3e",
+    "tests/fixtures/behavior_token_alignment/task42/requests/cancel.json": "4a81aca4be50b5145a6566ade86f7e5ba79521f8b1152f6bb0f8142fed1c540c",
+    "tests/fixtures/behavior_token_alignment/task42/requests/default.json": "1874b29c02b1de0e644a837b4979dc2acfc7a015e70b0ff249f1ffa3106f799d",
+    "tests/fixtures/behavior_token_alignment/task42/requests/text.json": "06753e57ca33265c57af8d91b4d9ceb9d3f140eef4f90b72b27d316aa6160241",
+    "tests/fixtures/behavior_token_alignment/task42/requests/truncated.json": "ffd11a4c7bba1940f87ad5548b7d0c3148e4e68358ba7c4017b418c2f1c6c990",
+    "tests/fixtures/behavior_token_alignment/task42/requests/visual.json": "02ddb9eccfecc61f5ce8e9c501893437ed85a80a1830a86fe46f6b927a7ea227",
+    "tests/fixtures/behavior_token_alignment/task42/source/live/trajectories.jsonl": "21be90a9641d68962c45ffc60e95689f83bdee8752c88ab335097748a618f2ce",
+    "tests/fixtures/behavior_token_alignment/task42/summary.json": "23fb40f8bcd659a19386d4451fd7c832ae00db3dbc69947a86a3d0f6457c2ecc",
     "tests/flux2_i2v_continuity_live.py": {
       "role": "observe",
       "sha256": "0c819a52a300fbd33b11878e83e036b2d519af4f55d18c5a86f74005fd921c79",
@@ -4421,9 +4597,11 @@
       "size": 14236,
       "normalized_sha256": "0ffc964d2cb63eaad791fada4e267af50d0f8fb04c9b9e694f28519bcc7063cd"
     },
+    "tests/h3_image_stage_test.py": "17e8483abf138d8529b515ad70f771957ae366e8be05177a635c4d979ea89b6c",
+    "tests/h3_video_stage_test.py": "36dff607acb18cd6b083400a392114b625e44d8f2f82cbc52e4cdc79abdfc17e",
     "tests/http_smoke.py": {
       "role": "observe",
-      "sha256": "b7e5192d8f5d764347100f4bb55117690e29b93efc8568ec4c6305c40e0900fe",
+      "sha256": "caa975691f60f8b5f63a575ad340eb0ccfa66242f53fa20be9bbf8eb4d3206d0",
       "size": 13204,
       "normalized_sha256": "b7e5192d8f5d764347100f4bb55117690e29b93efc8568ec4c6305c40e0900fe"
     },
@@ -4601,6 +4779,11 @@
       "size": 38506,
       "normalized_sha256": "ada786400274c8d1ea75c9b0377eefad386ff2f2da35ef38b2b51bd381e2b199"
     },
+    "tests/ns01_three_gpu_ns03_verify.py": "55648e6c1b162f96e520c458bd28054a841597c056e55bd5ff29feeacd52974a",
+    "tests/ns01_three_gpu_parallel_live.py": "281219598246a50a50a461c7313322b828b90331703b025ef84a5cc46c5a1d83",
+    "tests/ns01_three_gpu_parallel_scorecard.py": "21f55f85c1d0f99c934e832e6e7bc8f6f07f0406e6a8067d6b9b68d38a6afcf4",
+    "tests/ns01_three_gpu_parallel_test.py": "36916a60a09d7e8d52f2a7a73f762becffff792d10f6aa9c23b96fe55bd42274",
+    "tests/ns01_three_gpu_parallel_verify.py": "a31b7ec799dc6e7b5e0baf3feedaa767976fe87eb1e03533566c5903e623ec2a",
     "tests/ns01_tts_lifecycle_scorecard.py": {
       "role": "observe",
       "sha256": "449857f035d09e2a5b9da098de755d4b1867953288139b65e4a4829603375363",
@@ -4645,7 +4828,7 @@
     },
     "tests/ns03_routing_live.py": {
       "role": "observe",
-      "sha256": "523b036a50223e5d714f7dc2505cdaa27022dab9b0d0758dbd7e263ecaddffc1",
+      "sha256": "5837657c7d243a57b06505dbab072fe484666725e86b2f3081a45db1389f41ed",
       "size": 49172,
       "normalized_sha256": "523b036a50223e5d714f7dc2505cdaa27022dab9b0d0758dbd7e263ecaddffc1"
     },
@@ -4663,7 +4846,7 @@
     },
     "tests/ns04_replay_lifecycle_live.py": {
       "role": "observe",
-      "sha256": "aad0658492d3d471b6cc07d2f31288400adbd1e48c070defcef853af2a87c181",
+      "sha256": "113cb59d6de285695c957378ec3fab1c124f016e32aed5b5a073fb87ed2cf47f",
       "size": 23829,
       "normalized_sha256": "aad0658492d3d471b6cc07d2f31288400adbd1e48c070defcef853af2a87c181"
     },
@@ -4771,7 +4954,7 @@
     },
     "tests/ns06_cross_slot_live.py": {
       "role": "observe",
-      "sha256": "a0d0f7ae09e7d05cc98e2e37c00fb212b620e74548eaf1557d776217ae049438",
+      "sha256": "63882bcfd6a277d29f29bba46105484c4301d38bb00a9eef6d3266bb01be621b",
       "size": 36654,
       "normalized_sha256": "a0d0f7ae09e7d05cc98e2e37c00fb212b620e74548eaf1557d776217ae049438"
     },
@@ -4783,7 +4966,7 @@
     },
     "tests/ns06_cross_slot_verify.py": {
       "role": "observe",
-      "sha256": "88c95e4991a12839684ce52fd218b2c5e2a4a97010c56004de326aabfeb75a79",
+      "sha256": "e396ffb6dad77bf4d5f5876453726686f3be6f1b0f5ead2e4e9c4039b5a83a13",
       "size": 26788,
       "normalized_sha256": "88c95e4991a12839684ce52fd218b2c5e2a4a97010c56004de326aabfeb75a79"
     },
@@ -5239,7 +5422,7 @@
     },
     "tests/unified_contract_test.cpp": {
       "role": "observe",
-      "sha256": "bd0bb66a01dcb565a6aa1908e86ca65671df4c8663f80f270dd760f86efeb417",
+      "sha256": "b294727be87673682926bca061ac2091d82aff78c0deb08952b9c6b2385ac9c5",
       "size": 656579,
       "normalized_sha256": "bd0bb66a01dcb565a6aa1908e86ca65671df4c8663f80f270dd760f86efeb417"
     },
@@ -5327,6 +5510,7 @@
       "size": 10224,
       "normalized_sha256": "23c03639be5b670672dda53fc3a3f0e1563806fb89da02568bc9c6ef04ceb979"
     },
+    "tools/run_offline_python_tests.py": "60764d235ccfb3e003223b36889af0a2ffcf2b270ae1ca44f6383414070267bd",
     "tools/umminfer_ns_scorecard.py": {
       "role": "index",
       "sha256": "743df02b948aded6b24f2c10f2716aea0fd35416aa8a89945a26190beb662614",
