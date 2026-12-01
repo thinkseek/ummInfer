@@ -1901,6 +1901,10 @@ struct WanDit::Impl {
 
   float teacache_thresh() const { return teacache_.threshold(); }
 
+  void set_teacache_schedule(const WanTeaCacheSchedule& schedule) {
+    teacache_.set_schedule(schedule);
+  }
+
   void reset_teacache() { teacache_.reset(); }
 
   int teacache_hits() const { return teacache_.hits(); }
@@ -2632,6 +2636,9 @@ void WanDit::set_teacache_thresh(float thresh) {
   impl_->set_teacache_thresh(thresh);
 }
 float WanDit::teacache_thresh() const { return impl_->teacache_thresh(); }
+void WanDit::set_teacache_schedule(const WanTeaCacheSchedule& schedule) {
+  impl_->set_teacache_schedule(schedule);
+}
 void WanDit::reset_teacache() { impl_->reset_teacache(); }
 int WanDit::teacache_hits() const { return impl_->teacache_hits(); }
 int WanDit::teacache_total_calls() const {

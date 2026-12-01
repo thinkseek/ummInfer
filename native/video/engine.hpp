@@ -45,6 +45,10 @@ struct VideoEngineConfig {
   // Opt-in TeaCache L1 threshold in [0.0, 1.0]. 0.0 disables caching and keeps
   // the uncached execution path 100% bit-exact.
   float teacache_thresh = 0.0f;
+  // W4 NS-02 schedule policy name: "legacy" (step-0/final only), "boundary2"
+  // (Task #86 protected {0,1,total-2,total-1}), or "w4" (calibrated
+  // segment/geometry-adaptive). Invalid names fail at generate() time.
+  std::string teacache_schedule = "legacy";
 };
 
 struct GenerateParams {
@@ -63,6 +67,9 @@ struct GenerateParams {
   // Optional per-request TeaCache threshold override in [0.0, 1.0]. When unset,
   // inherits VideoEngineConfig::teacache_thresh (default 0.0 = off).
   std::optional<float> teacache_thresh;
+  // Optional per-request TeaCache schedule override ("legacy"|"boundary2"|"w4").
+  // When unset, inherits VideoEngineConfig::teacache_schedule.
+  std::optional<std::string> teacache_schedule;
   // Optional PNG/JPEG/WebP bytes for Wan2.2-TI2V-5B image-to-video. When set,
   // the image is VAE-encoded and latent frame 0 is pinned to it for every
   // DiT evaluation.
@@ -99,6 +106,7 @@ struct GenerateResult {
   float teacache_thresh = 0.0f;
   int teacache_hits = 0;
   int teacache_total_calls = 0;
+  std::string teacache_schedule = "legacy";
 };
 
 class VideoEngine {
@@ -127,6 +135,7 @@ class VideoEngine {
   VideoBackendMode mode_ = VideoBackendMode::kCuda;
   std::string ffmpeg_bin_;
   float teacache_thresh_ = 0.0f;
+  std::string teacache_schedule_ = "legacy";
   WanModelConfig config_;
   std::unique_ptr<WanCudaState> wan_cuda_;
   std::mutex mu_;

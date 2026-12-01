@@ -316,7 +316,9 @@ VideoEngine::VideoEngine(int gpu, const std::string& model_dir,
 
 VideoEngine::VideoEngine(const VideoEngineConfig& config)
     : VideoEngine(config.gpu, config.model_dir, config.mode, config.ffmpeg_bin,
-                  config.teacache_thresh) {}
+                  config.teacache_thresh) {
+  teacache_schedule_ = config.teacache_schedule;
+}
 
 GenerateResult VideoEngine::generate(const GenerateParams& params,
                                      const AbortCheck& abort) {
@@ -347,6 +349,14 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
       params.teacache_thresh.has_value() ? *params.teacache_thresh
                                          : teacache_thresh_;
   validate_teacache_thresh_value(effective_teacache);
+
+  const std::string effective_schedule_name =
+      params.teacache_schedule.has_value() ? *params.teacache_schedule
+                                           : teacache_schedule_;
+  // The enum/parser live in wan_dit.hpp, which engine.cpp includes only in the
+  // CUDA full build; the name is resolved to a policy inside that block. The
+  // host/contract-stub build only reports the requested name in telemetry.
+
 
   FlowMatchConfig sched_cfg;
   sched_cfg.num_train_timesteps = config_.num_train_timesteps;
@@ -498,6 +508,13 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
       }
     } teacache_restore_guard{wan_cuda_->dit, teacache_thresh_};
     wan_cuda_->dit.set_teacache_thresh(effective_teacache);
+    WanTeaCacheScheduleKind schedule_kind;
+    if (!wan_teacache_schedule_parse(effective_schedule_name, schedule_kind)) {
+      throw std::invalid_argument(
+          "video.teacache_schedule must be one of: legacy, boundary2, w4");
+    }
+    wan_cuda_->dit.set_teacache_schedule(
+        wan_teacache_schedule_for(schedule_kind));
     wan_cuda_->dit.reset_teacache();
 
     const bool use_batch_cfg =
@@ -791,6 +808,7 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
   result.teacache_thresh = effective_teacache;
   result.teacache_hits = teacache_hits;
   result.teacache_total_calls = teacache_total_calls;
+  result.teacache_schedule = effective_schedule_name;
   return result;
 }
 

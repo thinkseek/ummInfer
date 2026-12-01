@@ -1032,7 +1032,8 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
   }
   static const std::set<std::string> kAllowedFields = {
       "kind", "prompt", "size", "steps", "num_frames", "fps", "seconds",
-      "guidance_scale", "seed", "image", "teacache_thresh"};
+      "guidance_scale", "seed", "image", "teacache_thresh",
+      "teacache_schedule"};
   for (auto it = body.begin(); it != body.end(); ++it) {
     if (!kAllowedFields.count(it.key())) {
       reject(400, "unsupported field: " + it.key(), "invalid_request");
@@ -1095,7 +1096,8 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
   if (image) {
     if (body.contains("num_frames") || body.contains("fps") ||
         body.contains("seconds") || body.contains("guidance_scale") ||
-        body.contains("teacache_thresh")) {
+        body.contains("teacache_thresh") ||
+        body.contains("teacache_schedule")) {
       reject(400, "video-only fields are not valid for kind image",
              "invalid_request");
       return;
@@ -1130,6 +1132,21 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
         return;
       }
       inputs["teacache_thresh"] = Value(value.get<double>());
+    }
+    if (body.contains("teacache_schedule") &&
+        !body["teacache_schedule"].is_null()) {
+      const json& value = body["teacache_schedule"];
+      static const std::set<std::string> kSchedules = {
+          "legacy", "boundary2", "w4", "w4-calibrated"};
+      if (!value.is_string() ||
+          !kSchedules.count(value.get_ref<const std::string&>())) {
+        reject(400,
+               "teacache_schedule must be one of: legacy, boundary2, w4",
+               "invalid_request");
+        return;
+      }
+      inputs["teacache_schedule"] =
+          Value(value.get_ref<const std::string&>());
     }
   }
   if (body.contains("image") && !body["image"].is_null()) {

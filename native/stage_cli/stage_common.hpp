@@ -222,6 +222,8 @@ struct VideoWork {
   // Optional per-request Wan2.2 TeaCache threshold in [0.0, 0.25]. When unset,
   // the video stage falls back to its configured engine default (0.0 lossless).
   std::optional<float> teacache_thresh;
+  // Optional per-request TeaCache schedule ("legacy"|"boundary2"|"w4").
+  std::optional<std::string> teacache_schedule;
   // Optional encoded image for Wan2.2-TI2V-5B first-frame conditioning.
   // A data: URL is base64-decoded; binary bytes are passed through.
   std::string init_image_bytes;

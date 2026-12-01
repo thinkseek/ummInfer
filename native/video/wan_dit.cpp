@@ -419,6 +419,20 @@ TeaCacheDecision TeaCacheController::evaluate(
     return decision;
   }
 
+  // Schedule-protected boundary steps beyond the seeded first and final
+  // steps (boundary2/W4 protect step 1 and total-2): always compute the full
+  // blocks and refresh the residual plus the accumulation window.
+  if (wan_teacache_step_protected(schedule_, step_index, total_steps)) {
+    state.accumulated_rel_l1 = 0.0f;
+    state.prev_e0.assign(cur_e0, cur_e0 + e0_len);
+    state.has_prev_e0 = true;
+    state.has_residual = true;
+    decision.use_cached_residual = false;
+    decision.save_residual = true;
+    decision.accumulated_rel_l1 = 0.0f;
+    return decision;
+  }
+
   const float rel_l1 =
       wan_teacache_relative_l1(cur_e0, state.prev_e0.data(), e0_len);
   const float delta = wan_teacache_rescale(rel_l1);
@@ -426,7 +440,9 @@ TeaCacheDecision TeaCacheController::evaluate(
   state.prev_e0.assign(cur_e0, cur_e0 + e0_len);
   decision.rel_l1 = rel_l1;
 
-  if (state.accumulated_rel_l1 < threshold_) {
+  const float effective_threshold = wan_teacache_effective_threshold(
+      schedule_, threshold_, step_index, total_steps, height, width);
+  if (state.accumulated_rel_l1 < effective_threshold) {
     ++hits_;
     decision.use_cached_residual = true;
     decision.save_residual = false;

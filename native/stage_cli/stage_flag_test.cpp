@@ -78,6 +78,19 @@ void test_video_flags_accepted() {
   check(parse_stage_flag("teacache-thresh", "1.0", options) &&
             options.video_teacache_thresh == 1.0f,
         "--teacache-thresh 1.0 accepted");
+  check(options.video_teacache_schedule.empty(),
+        "--teacache-schedule defaults to empty (engine legacy)");
+  for (const char* name : {"legacy", "boundary2", "w4"}) {
+    umminfer::stage::StageOptions scheduled;
+    const std::string label = std::string("--teacache-schedule ") + name +
+                              " accepted";
+    check(parse_stage_flag("teacache-schedule", name, scheduled) &&
+              scheduled.video_teacache_schedule == name,
+          label.c_str());
+  }
+  check(parse_stage_flag("teacache-schedule", "w4-calibrated", options) &&
+            options.video_teacache_schedule == "w4-calibrated",
+        "--teacache-schedule w4-calibrated alias accepted");
 }
 
 void test_video_flags_invalid_value() {
@@ -111,6 +124,14 @@ void test_video_flags_invalid_value() {
           (void)parse_stage_flag("teacache-thresh", "", options);
         }),
         "--teacache-thresh rejects empty string");
+  check(throws_runtime([&] {
+          (void)parse_stage_flag("teacache-schedule", "bogus", options);
+        }),
+        "--teacache-schedule rejects unknown policy");
+  check(throws_runtime([&] {
+          (void)parse_stage_flag("teacache-schedule", "", options);
+        }),
+        "--teacache-schedule rejects empty string");
 }
 
 void test_video_rejects_other_stage_flags() {
@@ -136,6 +157,8 @@ void test_usage_flags() {
         "usage lists --ffmpeg-bin");
   check(usage.find("--teacache-thresh") != std::string::npos,
         "usage lists --teacache-thresh");
+  check(usage.find("--teacache-schedule") != std::string::npos,
+        "usage lists --teacache-schedule");
   check(usage.find("--image-backend") == std::string::npos,
         "usage omits --image-backend");
   check(usage.empty() || usage.back() == ' ', "usage fragment ends with a space");

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "asr_common.hpp"
+#include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
 #include "umminfer/audio/audio.hpp"
@@ -100,6 +101,15 @@ struct RealtimeSession {
   std::string response_text;
   std::set<size_t> response_issued_cursors{0};
   size_t response_ack_cursor = 0;
+
+  // W4 NS-04 streaming early warmup. A stable incremental ASR preview arms a
+  // provisional VLM->TTS response before the turn-final ASR. While held, its
+  // serialized wire frames stay in held_outbound instead of the socket queue;
+  // commit flushes them only after the final transcript confirms the command.
+  bool warmup_held = false;
+  std::string warmup_eligible_text;
+  std::deque<std::string> held_outbound;
+  serve_detail::EarlyWarmupGate warmup_gate;
 };
 
 std::string header(lws* wsi, lws_token_indexes token) {
@@ -480,7 +490,21 @@ class RealtimeApi::Impl {
       session->close_after_write = true;
       return false;
     }
-    session->outbound.push_back(event.dump());
+    std::string frame = event.dump();
+    // A held warmup response is speculative: buffer its frames server-side
+    // until the final ASR confirms the intent. The client never sees a
+    // provisional response id or any of its audio/text.
+    if (session->warmup_held && !session->response_request_id.empty() &&
+        event.contains("response_id") && event["response_id"].is_string() &&
+        event["response_id"].get<std::string>() == session->response_request_id) {
+      if (session->held_outbound.size() >= kMaxOutboundFrames) {
+        session->close_after_write = true;
+        return false;
+      }
+      session->held_outbound.push_back(std::move(frame));
+      return true;
+    }
+    session->outbound.push_back(std::move(frame));
     lws_callback_on_writable(wsi);
     return true;
   }
@@ -595,6 +619,7 @@ class RealtimeApi::Impl {
     session->partial_count = 0;
     session->speech_open = false;
     session->first_partial_logged = false;
+    session->warmup_gate.reset();
     session->segment_id += 1;
     const size_t drop = std::min(session->final_committed, session->audio.size());
     session->audio.erase(0, drop);
@@ -637,6 +662,12 @@ class RealtimeApi::Impl {
 
   void on_speech_started(lws* wsi, RealtimeSession* session,
                          size_t speech_offset) {
+    // A new onset before the held warmup is confirmed means the provisional
+    // command is stale. Tear it down silently (no history write) so the
+    // generic barge-in path below sees no active response for this turn.
+    if (session->warmup_held) {
+      abort_warmup(session, "new_onset_before_confirm");
+    }
     // ASR final has already cleared request_id while VLM/TTS is active, so
     // response cancellation must not be gated on an ASR request being present.
     const std::string interrupted_response_id = session->response_request_id;
@@ -1058,6 +1089,7 @@ class RealtimeApi::Impl {
         if (info && info->state == "completed") {
           try {
             emit_preview(wsi, session, info->result);
+            maybe_arm_warmup(wsi, session, session->partial_text);
           } catch (const std::exception& error) {
             std::cerr << "realtime preview dropped: " << error.what() << "\n";
           }
@@ -1084,7 +1116,22 @@ class RealtimeApi::Impl {
           completed["generation_metadata"] = *metadata;
         }
         send(wsi, session, completed);
-        start_response(wsi, session, text);
+        if (session->warmup_held) {
+          // The provisional VLM/TTS response has been running behind the hold
+          // barrier. Exact normalized intent identity is the commit gate; a
+          // revision discards it silently and uses the ordinary final path.
+          if (session->warmup_gate.confirm_final(text)) {
+            commit_warmup(wsi, session);
+          } else {
+            std::cerr << "realtime warmup_revise segment=" << session->segment_id
+                      << " eligible=" << session->warmup_eligible_text.size()
+                      << " final_chars=" << text.size() << "\n";
+            abort_warmup(session, "warmup_final_mismatch");
+            start_response(wsi, session, text);
+          }
+        } else {
+          start_response(wsi, session, text);
+        }
         std::cerr << "realtime turn_done segment=" << session->segment_id
                   << " previews=" << session->partial_count
                   << " chars=" << text.size() << "\n";
@@ -1147,6 +1194,57 @@ class RealtimeApi::Impl {
       reset_response_tracking(session);
       std::cerr << "realtime response_start failed: " << error.what() << "\n";
     }
+  }
+
+  // Arms the W4 early warmup from a stable completed preview. The response is
+  // submitted through the normal path (full session history, ACK cursors and
+  // lifecycle) but every wire frame is held by send() until commit.
+  void maybe_arm_warmup(lws* wsi, RealtimeSession* session,
+                        const std::string& preview_text) {
+    if (!session->ready || !session->audio_output || unified_ == nullptr) return;
+    if (!session->vad || !session->speech_open) return;
+    if (session->warmup_held || !session->response_request_id.empty()) return;
+    const serve_detail::EarlyWarmupObservation observation =
+        session->warmup_gate.observe_preview(preview_text);
+    if (!observation.eligible) return;
+    const std::string eligible = observation.normalized;
+    std::cerr << "realtime warmup_arm segment=" << session->segment_id
+              << " stable=" << observation.stable_count
+              << " chars=" << eligible.size() << "\n";
+    start_response(wsi, session, eligible);
+    if (session->response_request_id.empty()) {
+      session->warmup_gate.reset();
+      return;
+    }
+    session->warmup_held = true;
+    session->warmup_eligible_text = eligible;
+  }
+
+  // Releases the held provisional frames in original order after the final
+  // ASR confirmed the command. The response id is already the session's
+  // active response, so the client sees one continuous response stream.
+  void commit_warmup(lws* wsi, RealtimeSession* session) {
+    session->warmup_held = false;
+    session->warmup_eligible_text.clear();
+    const size_t flushed = session->held_outbound.size();
+    for (std::string& frame : session->held_outbound) {
+      session->outbound.push_back(std::move(frame));
+    }
+    session->held_outbound.clear();
+    if (flushed != 0) lws_callback_on_writable(wsi);
+    std::cerr << "realtime warmup_commit segment=" << session->segment_id
+              << " held_frames=" << flushed << "\n";
+  }
+
+  // Drops an unconfirmed provisional response without a history write.
+  // cancel_and_release_response() cancels the unified record via cancel()
+  // (not cancel_realtime_barge_in), so no session turn is recorded.
+  void abort_warmup(RealtimeSession* session, const char* reason) {
+    session->warmup_held = false;
+    session->warmup_eligible_text.clear();
+    session->held_outbound.clear();
+    session->warmup_gate.reset();
+    cancel_and_release_response(session, reason);
   }
 
   void emit_audio_deltas(lws* wsi, RealtimeSession* session, int64_t segment,

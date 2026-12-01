@@ -32,6 +32,8 @@ struct StageOptions {
   int video_step_delay_ms = 0;  // Video only: optional per-step delay for abort tests
   std::string ffmpeg_bin;     // Video only: ffmpeg binary path (empty -> "ffmpeg")
   float video_teacache_thresh = 0.0f;  // Video only: opt-in TeaCache threshold in [0.0, 1.0] (0 = off)
+  // Video only: W4 NS-02 schedule policy name ("legacy"|"boundary2"|"w4").
+  std::string video_teacache_schedule;
   std::string default_ref_audio;  // TTS Base only: optional default 24 kHz WAV
   // Requests decoded together. 0 or 1 keeps the single-request executor.
   int batch_size = 0;
