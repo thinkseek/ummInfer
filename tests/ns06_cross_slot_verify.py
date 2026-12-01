@@ -271,7 +271,8 @@ def verify_tts(arm, report, capture):
             "text_sha256": sha_bytes(" ".join(x["text"] for x in report["tts_submits"]).encode())}
 
 
-def verify_client_and_reconnect(arm, report, main, reconnect, replay_parent, node, prereg):
+def verify_client_and_reconnect(arm, report, main, reconnect, replay_parent, node, prereg,
+                                lifecycle_timeout=60):
     root = Path(report["_evidence_root"])
     out = root / "client" / "out"
     export_bytes = (out / "export.json").read_bytes()
@@ -327,7 +328,7 @@ def verify_client_and_reconnect(arm, report, main, reconnect, replay_parent, nod
     result = subprocess.run([
         node, str(root / "client" / "production-lifecycle.mjs"),
         str(root / "client" / "input-state.json"), str(replay)],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=lifecycle_timeout)
     require(result.returncode == 0, f"{arm}: fresh production-client replay failed: {result.stderr}")
     for name in ("export.json", "export.md", "reexport.json", "reconnect-body.json",
                  "result.json", "clear.json"):
@@ -341,7 +342,8 @@ def verify_client_and_reconnect(arm, report, main, reconnect, replay_parent, nod
             "fresh_client_replay": True}
 
 
-def verify_arm(root, arm, prereg, reconstruction_parent, ffmpeg, ffprobe, node):
+def verify_arm(root, arm, prereg, reconstruction_parent, ffmpeg, ffprobe, node,
+               lifecycle_timeout=60):
     report = json.loads((root / arm / "arm-report.json").read_text())
     report["_evidence_root"] = root / arm
     main = read_capture(root, arm, "main")
@@ -360,7 +362,7 @@ def verify_arm(root, arm, prereg, reconstruction_parent, ffmpeg, ffprobe, node):
                   if event["kind"] == "asr_final")
     require(asr, f"{arm}: real voice input produced no ASR final")
     client = verify_client_and_reconnect(arm, report, main, reconnect,
-                                         reconstruction_parent, node, prereg)
+                                         reconstruction_parent, node, prereg, lifecycle_timeout)
     require(report["native_narration_legs"] == tts["native_leg_count"]
             and report["narration_leg_target_met"] == tts["native_leg_target_met"],
             f"{arm}: native narration target accounting mismatch")
@@ -422,6 +424,7 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--node", default="node")
+    parser.add_argument("--lifecycle-timeout", type=float, default=60)
     args = parser.parse_args()
     if args.self_check:
         self_check()
@@ -440,7 +443,7 @@ def main():
     require(not reconstruction.exists(), "reconstruction directory already exists")
     reconstruction.mkdir(parents=True)
     arms = {arm: verify_arm(root, arm, prereg, reconstruction,
-                            args.ffmpeg, args.ffprobe, args.node)
+                            args.ffmpeg, args.ffprobe, args.node, args.lifecycle_timeout)
             for arm in ("before", "after")}
     before, after = arms["before"], arms["after"]
     require(before["clean_text_sha256"] == after["clean_text_sha256"]

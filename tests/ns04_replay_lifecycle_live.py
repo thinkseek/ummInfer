@@ -304,6 +304,8 @@ def execute(args, prereg, audio):
                          "pcm_bytes": len(audio[name]["pcm"])}
                   for name, row in audio.items()},
         "gpu_preflight": live.preflight(),
+        "topology": ({"asr": 0, "vlm": 1, "tts": 0} if args.three_gpu_residency
+                     else {"asr": args.gpu, "vlm": args.gpu, "tts": args.gpu}),
         "physical_microphone_speaker": "NOT_RUN",
         "acoustic_echo": "NOT_RUN",
         "perceptual_listening_quality": "NOT_RUN",
@@ -462,10 +464,13 @@ def main():
     parser.add_argument("--repetition", type=int, required=True)
     parser.add_argument("--execution-commit", required=True)
     parser.add_argument("--gpu", type=int, default=7)
+    parser.add_argument("--three-gpu-residency", action="store_true",
+                        help="test-only NS-01 mapping: ASR/TTS GPU 0 and VLM GPU 1")
     parser.add_argument("--vlm-max-tokens", type=int, default=768)
     parser.add_argument("--tts-max-frames", type=int, default=8192)
     args = parser.parse_args()
-    require(args.gpu == 7, "this task permits only explicitly idle physical GPU 7")
+    require(args.gpu == 7 or args.three_gpu_residency,
+            "use the frozen GPU-7 path or the explicit test-only three-device mapping")
     require(args.repetition >= 1 and args.vlm_max_tokens == 768 and args.tts_max_frames == 8192,
             "frozen journey parameters changed")
     require(not args.out.exists() and not args.log_dir.exists(),
@@ -489,7 +494,10 @@ def main():
         pcm = read_pcm16(path)
         require(len(pcm) == row["pcm_bytes"], f"frozen PCM length mismatch: {row['name']}")
         audio[row["name"]] = {"pcm": pcm, **row}
-    live.ASR_GPU = live.VLM_GPU = live.TTS_GPU = args.gpu
+    if args.three_gpu_residency:
+        live.ASR_GPU, live.VLM_GPU, live.TTS_GPU = 0, 1, 0
+    else:
+        live.ASR_GPU = live.VLM_GPU = live.TTS_GPU = args.gpu
     require(os.environ.get("UMMINFER_LIVE_OPT_IN") == "1",
             "set UMMINFER_LIVE_OPT_IN=1 for the isolated real-model gate")
     run = execute(args, prereg, audio)

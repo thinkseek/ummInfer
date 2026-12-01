@@ -1,0 +1,38 @@
+{
+  "after_arm": "after/arm-report.json",
+  "before_arm": "before/arm-report.json",
+  "execution_harness_commit": "c485e8c8fa19228e1b23115defd4a90e28baa47d",
+  "format": "umminfer-ns06-paired-76-v1",
+  "generalization": "NOT_COVERED",
+  "ns06_full_pass": false,
+  "ns06_human_character_style_threshold": "NOT_RUN / NOT_MET",
+  "ns06_narration_leg_target": {
+    "after_actual": 4,
+    "before_actual": 4,
+    "expected_native_legs": 3,
+    "met": false
+  },
+  "ns08_human_walkthrough": "NOT_RUN",
+  "ns08_no_regression": true,
+  "ns08_raw_media_and_audio_restoration": "NOT_SUPPORTED_BY_EXISTING_SCHEMA",
+  "preregistration": "benchmarks/cross-slot-visual-continuity/ns06-preregistration.json",
+  "preregistration_sha256": "25dc4e5798d73294edfcae43c12923a7b41fd9d6a79cbf8133766da5b2efe38c",
+  "resident_service": "NOT_CONTACTED",
+  "result": "PAIRED_TECHNICAL_PASS",
+  "technical_gain": {
+    "clean_prose_equal": true,
+    "exact_i2v_links_after": 3,
+    "exact_i2v_links_before": 1,
+    "exact_image_edit_links_after": 2,
+    "keyframe_and_i2v_after": [
+      3,
+      3
+    ],
+    "keyframe_and_i2v_before": [
+      1,
+      1
+    ],
+    "pcm_equal": true
+  },
+  "training_optimizer": "NOT_RUN"
+}

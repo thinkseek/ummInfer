@@ -1,0 +1,465 @@
+{
+  "after": {
+    "asr_final_sha256": "d21b3ac93f62287ab174298b53a526288d84fba975f69d50e2993d0a6918f855",
+    "chain": [
+      {
+        "dependent_sha256": "817a0744d6a17e0a3f098b8bdca3d6a52b1d29da7687d39e0c7dce0ce5b85851",
+        "dependent_slot": 1,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "23633fa79d58f3e2ad14045cfccc80c1e199f93dfafbc7763a52e703fb5bb961",
+        "shot": 1,
+        "source_sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "source_slot": 0,
+        "state": "completed"
+      },
+      {
+        "dependent_sha256": "5f405f3c718b5148c913c1e6cd7304f2c3469a794c417c784de2c9e0db45a4bf",
+        "dependent_slot": 2,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "ccfbb9a94c165dd63c06f7517dee5aa9d5b75e5d6e5372b7e27dfd959753bf5f",
+        "shot": 2,
+        "source_sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "source_slot": 0,
+        "state": "completed"
+      },
+      {
+        "dependent_sha256": "4da5754685585c898c71450a6015f7b7abefe9bc9bce7439dec51f9256fc8105",
+        "dependent_slot": 3,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "386dbfde109e65037805969a6f0f0c349ee8aa65e43595d171eca0e0af79cd53",
+        "shot": 2,
+        "source_sha256": "5f405f3c718b5148c913c1e6cd7304f2c3469a794c417c784de2c9e0db45a4bf",
+        "source_slot": 2,
+        "state": "completed"
+      },
+      {
+        "dependent_sha256": "65e04f3c46e20050b62295a0e6206b665a324779d5ef8e8e6e781cc0a68e4592",
+        "dependent_slot": 4,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "1a563637bbfb7049ece7fb6f0249808584e90eaa8f7fdab762ce9093dbdf44ec",
+        "shot": 3,
+        "source_sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "source_slot": 0,
+        "state": "completed"
+      },
+      {
+        "dependent_sha256": "dd45f0336f364f31a8b8f1bf183e5babd861468c6819b762a093e14c87719cc1",
+        "dependent_slot": 5,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "05e4a59eef3d8db18cada99d7a4e6ff04f1ac1f4bacd6a31563c2b2e6efa79d9",
+        "shot": 3,
+        "source_sha256": "65e04f3c46e20050b62295a0e6206b665a324779d5ef8e8e6e781cc0a68e4592",
+        "source_slot": 4,
+        "state": "completed"
+      }
+    ],
+    "clean_text_sha256": "56e040c0df23e8fb1014f57961ba00ae9d6ac816170d457ff4fe4f953c2c0e48",
+    "client": {
+      "clear_import_reconnect": true,
+      "exact_reexport": true,
+      "exported_slot_count": 6,
+      "fresh_client_replay": true,
+      "network_calls_during_offline_lifecycle": 0,
+      "raw_media_and_pcm_restoration": "NOT_SUPPORTED_BY_EXISTING_SCHEMA",
+      "reconnect_text": "READY"
+    },
+    "gpu7_cleanup": {
+      "compute_processes": 0,
+      "index": 7,
+      "memory_used_mib": 3,
+      "utilization_percent": 0
+    },
+    "main_terminal": "complete",
+    "media": [
+      {
+        "decoded_dimensions": [
+          512,
+          512
+        ],
+        "media_type": "image",
+        "rgb_sha256": "c56eaac2af02d5a8665c518d17340a6dfcc7125c782e23ab745b6afa72900f9d",
+        "sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "slot_index": 0
+      },
+      {
+        "decoded_dimensions": [
+          512,
+          512
+        ],
+        "media_type": "image",
+        "rgb_sha256": "945948a92dc80c24d8def23ce351c64bbb2ba9d79d51950e8f0b84f67ae2018b",
+        "sha256": "5f405f3c718b5148c913c1e6cd7304f2c3469a794c417c784de2c9e0db45a4bf",
+        "slot_index": 2
+      },
+      {
+        "decoded_dimensions": [
+          512,
+          512
+        ],
+        "media_type": "image",
+        "rgb_sha256": "79a73224283099af78af9cbf59bd04d8d85c3e8555b08bb8643155beea9df356",
+        "sha256": "65e04f3c46e20050b62295a0e6206b665a324779d5ef8e8e6e781cc0a68e4592",
+        "slot_index": 4
+      },
+      {
+        "decoded_dimensions": [
+          704,
+          480
+        ],
+        "first_eval_sha256": "9f8df841f35ca483a8078eeab90c031733bba5436bd615800c178ba44c71a6db",
+        "first_frame_mae": 3.82513,
+        "last_eval_sha256": "9f1e3c3c8217c93ab5d770459f338093276a1b58b92381e3ee8a6d3a15e8a245",
+        "media_type": "video",
+        "motion_mae": 27.079818,
+        "rgb_sha256": "a56ebdf9231b6ea21258d756c3c47d658f455e428c75372bdd52fa15e15db39a",
+        "sha256": "817a0744d6a17e0a3f098b8bdca3d6a52b1d29da7687d39e0c7dce0ce5b85851",
+        "slot_index": 1,
+        "source_slot": 0,
+        "video_stream": {
+          "codec_name": "h264",
+          "height": 480,
+          "nb_frames": "29",
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "16/1",
+          "width": 704
+        }
+      },
+      {
+        "decoded_dimensions": [
+          704,
+          480
+        ],
+        "first_eval_sha256": "79cfc72e4c469cfc3e149445c41ebce5914023128792956d407e44c62eef44a0",
+        "first_frame_mae": 4.04987,
+        "last_eval_sha256": "1d219e61da2114963f6dda3831b7c8ebdd884b5fb34dc0de8ff55c5cecd3cb91",
+        "media_type": "video",
+        "motion_mae": 7.072396,
+        "rgb_sha256": "72874192e3f7732399b224fa2fce1f39305bcfdaa7ea0079dd59281decd7a6e2",
+        "sha256": "4da5754685585c898c71450a6015f7b7abefe9bc9bce7439dec51f9256fc8105",
+        "slot_index": 3,
+        "source_slot": 2,
+        "video_stream": {
+          "codec_name": "h264",
+          "height": 480,
+          "nb_frames": "29",
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "16/1",
+          "width": 704
+        }
+      },
+      {
+        "decoded_dimensions": [
+          704,
+          480
+        ],
+        "first_eval_sha256": "d217fe4f448bd80cf92e77a6da21e08ba73fdcfcac0fd0f06a296896dcfc4419",
+        "first_frame_mae": 4.12474,
+        "last_eval_sha256": "712252d1e97bd5b43183ced35d5f28912a03e6f7b94bfda9fd7737b1bce20edb",
+        "media_type": "video",
+        "motion_mae": 24.247396,
+        "rgb_sha256": "424353e954c8ff28c9cdf8254fd80d91664046ac625c76fe0a6b2f60f7ecc743",
+        "sha256": "dd45f0336f364f31a8b8f1bf183e5babd861468c6819b762a093e14c87719cc1",
+        "slot_index": 5,
+        "source_slot": 4,
+        "video_stream": {
+          "codec_name": "h264",
+          "height": 480,
+          "nb_frames": "29",
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "16/1",
+          "width": 704
+        }
+      }
+    ],
+    "raw_sse_sha256": "5c376be7057380cc2e3140597897d4d5f38a10cba494696a9b9b7b7ffaa84955",
+    "reconnect_terminal": "complete",
+    "tts": {
+      "legs": [
+        {
+          "pcm_bytes": 92160,
+          "pcm_sha256": "e452432e87438bb93f3674753baf2e2dd57a211821474b2327fa0ced752a6b5c",
+          "request_id": "http-1:tts:0",
+          "terminal_wav_sha256": "6b2aeba8f3ff181a64d096f5e861811ec5471491f1a4b7c5c24a6623dea7f0f7",
+          "text_sha256": "f1c52f5f9ada33bc09d95cdfb52b84f46b34760ceef2bf171098ff7f6738dcf6"
+        },
+        {
+          "pcm_bytes": 42240,
+          "pcm_sha256": "69edace6ccc0337867da6e20ff605ae58caafc37290492bf15ade7ae2dcbd7c0",
+          "request_id": "http-1:tts:1",
+          "terminal_wav_sha256": "553137d62309fa8bde8826d969e150365f2f18953b340239cfa30411c6cd20b8",
+          "text_sha256": "fe805404ddc001e3e21bd4e0ca053bcc316ce359c54ac3cce8368e1dc2d6df35"
+        },
+        {
+          "pcm_bytes": 69120,
+          "pcm_sha256": "7135921c23686ba184fec04e07f6e9e830c7e68a7ff8af294ee74d8027f74789",
+          "request_id": "http-1:tts:2",
+          "terminal_wav_sha256": "9cb64b5a1d8231d519a4d4400a652299eaccbbfc65b6f9934cc5cd17e15e7b35",
+          "text_sha256": "4dccd5a470b82b06d0d985b7f2614d771e08e7a18f3e7a905842d5bfb16369ff"
+        },
+        {
+          "pcm_bytes": 99840,
+          "pcm_sha256": "85f4bc3cc56c859e488e62beeb28e0f729f36b252b4b43c4e26ff8c2e29891f8",
+          "request_id": "http-1:tts:3",
+          "terminal_wav_sha256": "734acb5806b63203f1b08449fe02ca97d0c0a87da72344b01a2acebb9dc3d40c",
+          "text_sha256": "9c0e1fb0f3b7b79aa7b8806fb6c00f29f75b43e94288b2d7e1903030ec8eec39"
+        }
+      ],
+      "native_leg_count": 4,
+      "native_leg_target_met": false,
+      "pcm_bytes": 303360,
+      "pcm_sha256": "0d9debe47b27416258d9d4c2e2938b89361fb618dd1150f8b0bc16d2392aaf44",
+      "text_sha256": "25abbf921239620168f7497494959084cae4d77a3896669c6b3e2358df5c06d9"
+    },
+    "visual_states": [
+      "completed",
+      "completed",
+      "completed",
+      "completed",
+      "completed",
+      "completed"
+    ]
+  },
+  "before": {
+    "asr_final_sha256": "d21b3ac93f62287ab174298b53a526288d84fba975f69d50e2993d0a6918f855",
+    "chain": [
+      {
+        "dependent_sha256": "817a0744d6a17e0a3f098b8bdca3d6a52b1d29da7687d39e0c7dce0ce5b85851",
+        "dependent_slot": 1,
+        "native_binary_source_equal": true,
+        "native_submit": true,
+        "native_submit_sha256": "23633fa79d58f3e2ad14045cfccc80c1e199f93dfafbc7763a52e703fb5bb961",
+        "shot": 1,
+        "source_sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "source_slot": 0,
+        "state": "completed"
+      },
+      {
+        "dependent_slot": 2,
+        "native_submit": false,
+        "shot": 2,
+        "source_slot": 0,
+        "state": "failed"
+      },
+      {
+        "dependent_slot": 3,
+        "native_submit": false,
+        "shot": 2,
+        "source_slot": 2,
+        "state": "failed"
+      },
+      {
+        "dependent_slot": 4,
+        "native_submit": false,
+        "shot": 3,
+        "source_slot": 0,
+        "state": "failed"
+      },
+      {
+        "dependent_slot": 5,
+        "native_submit": false,
+        "shot": 3,
+        "source_slot": 4,
+        "state": "failed"
+      }
+    ],
+    "clean_text_sha256": "56e040c0df23e8fb1014f57961ba00ae9d6ac816170d457ff4fe4f953c2c0e48",
+    "client": {
+      "clear_import_reconnect": true,
+      "exact_reexport": true,
+      "exported_slot_count": 6,
+      "fresh_client_replay": true,
+      "network_calls_during_offline_lifecycle": 0,
+      "raw_media_and_pcm_restoration": "NOT_SUPPORTED_BY_EXISTING_SCHEMA",
+      "reconnect_text": "READY"
+    },
+    "gpu7_cleanup": {
+      "compute_processes": 0,
+      "index": 7,
+      "memory_used_mib": 3,
+      "utilization_percent": 0
+    },
+    "main_terminal": "complete",
+    "media": [
+      {
+        "decoded_dimensions": [
+          512,
+          512
+        ],
+        "media_type": "image",
+        "rgb_sha256": "c56eaac2af02d5a8665c518d17340a6dfcc7125c782e23ab745b6afa72900f9d",
+        "sha256": "6d7c77f39a955e2f6fe25eca00a96bd0cdc7d4c47a61e2bfe4c2118b90ff5713",
+        "slot_index": 0
+      },
+      {
+        "decoded_dimensions": [
+          704,
+          480
+        ],
+        "first_eval_sha256": "9f8df841f35ca483a8078eeab90c031733bba5436bd615800c178ba44c71a6db",
+        "first_frame_mae": 3.82513,
+        "last_eval_sha256": "9f1e3c3c8217c93ab5d770459f338093276a1b58b92381e3ee8a6d3a15e8a245",
+        "media_type": "video",
+        "motion_mae": 27.079818,
+        "rgb_sha256": "a56ebdf9231b6ea21258d756c3c47d658f455e428c75372bdd52fa15e15db39a",
+        "sha256": "817a0744d6a17e0a3f098b8bdca3d6a52b1d29da7687d39e0c7dce0ce5b85851",
+        "slot_index": 1,
+        "source_slot": 0,
+        "video_stream": {
+          "codec_name": "h264",
+          "height": 480,
+          "nb_frames": "29",
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "16/1",
+          "width": 704
+        }
+      }
+    ],
+    "raw_sse_sha256": "decd12f92e231b692bd6c5566295ea11fe1677cc1b29a4c6872ae64942061a58",
+    "reconnect_terminal": "complete",
+    "tts": {
+      "legs": [
+        {
+          "pcm_bytes": 92160,
+          "pcm_sha256": "e452432e87438bb93f3674753baf2e2dd57a211821474b2327fa0ced752a6b5c",
+          "request_id": "http-1:tts:0",
+          "terminal_wav_sha256": "6b2aeba8f3ff181a64d096f5e861811ec5471491f1a4b7c5c24a6623dea7f0f7",
+          "text_sha256": "f1c52f5f9ada33bc09d95cdfb52b84f46b34760ceef2bf171098ff7f6738dcf6"
+        },
+        {
+          "pcm_bytes": 42240,
+          "pcm_sha256": "69edace6ccc0337867da6e20ff605ae58caafc37290492bf15ade7ae2dcbd7c0",
+          "request_id": "http-1:tts:1",
+          "terminal_wav_sha256": "553137d62309fa8bde8826d969e150365f2f18953b340239cfa30411c6cd20b8",
+          "text_sha256": "fe805404ddc001e3e21bd4e0ca053bcc316ce359c54ac3cce8368e1dc2d6df35"
+        },
+        {
+          "pcm_bytes": 69120,
+          "pcm_sha256": "7135921c23686ba184fec04e07f6e9e830c7e68a7ff8af294ee74d8027f74789",
+          "request_id": "http-1:tts:2",
+          "terminal_wav_sha256": "9cb64b5a1d8231d519a4d4400a652299eaccbbfc65b6f9934cc5cd17e15e7b35",
+          "text_sha256": "4dccd5a470b82b06d0d985b7f2614d771e08e7a18f3e7a905842d5bfb16369ff"
+        },
+        {
+          "pcm_bytes": 99840,
+          "pcm_sha256": "85f4bc3cc56c859e488e62beeb28e0f729f36b252b4b43c4e26ff8c2e29891f8",
+          "request_id": "http-1:tts:3",
+          "terminal_wav_sha256": "734acb5806b63203f1b08449fe02ca97d0c0a87da72344b01a2acebb9dc3d40c",
+          "text_sha256": "9c0e1fb0f3b7b79aa7b8806fb6c00f29f75b43e94288b2d7e1903030ec8eec39"
+        }
+      ],
+      "native_leg_count": 4,
+      "native_leg_target_met": false,
+      "pcm_bytes": 303360,
+      "pcm_sha256": "0d9debe47b27416258d9d4c2e2938b89361fb618dd1150f8b0bc16d2392aaf44",
+      "text_sha256": "25abbf921239620168f7497494959084cae4d77a3896669c6b3e2358df5c06d9"
+    },
+    "visual_states": [
+      "completed",
+      "completed",
+      "failed",
+      "failed",
+      "failed",
+      "failed"
+    ]
+  },
+  "generalization": "NOT_COVERED",
+  "manifest": {
+    "files": 275,
+    "manifest_sha256": "b42bd40355855aa89ee617a51d453886c0a0f3bcb96965725121ceffaf4658d2"
+  },
+  "ns06_full_pass": false,
+  "ns06_human_character_style_threshold": "NOT_RUN / NOT_MET",
+  "ns06_narration_leg_target": {
+    "after_actual": 4,
+    "before_actual": 4,
+    "expected_native_legs": 3,
+    "met": false
+  },
+  "ns08_no_regression": true,
+  "ns08_raw_media_audio_restoration": "NOT_SUPPORTED_BY_EXISTING_SESSION_SCHEMA",
+  "perceptual_quality": "NOT_RUN",
+  "provenance": {
+    "after": {
+      "binaries": "REHASHED_EXACT",
+      "models": {
+        "asr": {
+          "file_count": 13,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "2b634d66b56817e11496d76402b9c282fb59235ff1a5df22a4e5e261f8bf1d06"
+        },
+        "flux2": {
+          "file_count": 25,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "10c1b2d7096cd6c2798fa9d2b9aecfab5163117cbf3d66de6f32f9a2e8f17997"
+        },
+        "tts": {
+          "file_count": 14,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "69c90c52d9d88390f4b4f540b09acf40f5ead7080650585ff20d2e144aa5e69d"
+        },
+        "vlm": {
+          "file_count": 29,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "22e638404d0e413007064c47d5c98ad1696a26a0e980eb2fce83cbbfcca0a304"
+        },
+        "wan22": {
+          "file_count": 30,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "b118ac07b533cf7d68a4806ec70bdf39041515673e44535afeda5cfefe761616"
+        }
+      }
+    },
+    "before": {
+      "binaries": "REHASHED_EXACT",
+      "models": {
+        "asr": {
+          "file_count": 13,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "2b634d66b56817e11496d76402b9c282fb59235ff1a5df22a4e5e261f8bf1d06"
+        },
+        "flux2": {
+          "file_count": 25,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "10c1b2d7096cd6c2798fa9d2b9aecfab5163117cbf3d66de6f32f9a2e8f17997"
+        },
+        "tts": {
+          "file_count": 14,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "69c90c52d9d88390f4b4f540b09acf40f5ead7080650585ff20d2e144aa5e69d"
+        },
+        "vlm": {
+          "file_count": 29,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "22e638404d0e413007064c47d5c98ad1696a26a0e980eb2fce83cbbfcca0a304"
+        },
+        "wan22": {
+          "file_count": 30,
+          "identity": "REHASHED_EXACT",
+          "tree_sha256": "b118ac07b533cf7d68a4806ec70bdf39041515673e44535afeda5cfefe761616"
+        }
+      }
+    },
+    "skipped": false
+  },
+  "resident_service": "NOT_CONTACTED",
+  "result": "PASS_PAIRED_TECHNICAL",
+  "technical_gain": {
+    "after_exact_edit_links": 2,
+    "after_exact_i2v_links": 3,
+    "after_keyframes_i2v": [
+      3,
+      3
+    ],
+    "before_keyframes_i2v": [
+      1,
+      1
+    ],
+    "clean_prose_asr_pcm_equal": true
+  },
+  "training_optimizer": "NOT_RUN"
+}

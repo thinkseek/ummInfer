@@ -1,0 +1,76 @@
+{
+  "format": "umminfer-ns01-three-gpu-parallel-preregistration-v1",
+  "created_before_candidate_runtime_edit": true,
+  "created_before_new_measurement": true,
+  "official_base_commit": "24177a0f085a2200c329b0822a376d5974cc8220",
+  "objective": "Measure whether independent resident stages on three disjoint idle SM90 devices remove serial handoff latency from the exact frozen Chinese and English NS-01 narratives without changing model semantics, public contracts, content, media, or lifecycle behavior.",
+  "candidate_scope": "Test-harness topology and lifecycle coordination only. Production src/, native/, include/, public schemas, scheduler ordering, queue bounds, cancellation semantics, model defaults, native arithmetic, prompts, sampling, TeaCache, training, and optimizer behavior are unchanged. No user-facing device or routing control is added and no deployment is authorized.",
+  "golden_preregistration": "../ns01-streaming-opening/preregistration.json",
+  "golden_cases": "Exact Chinese and English request bodies reconstructed by tests/ns01_streaming_opening_live.py from the frozen Task #87 preregistration; 768 tokens, greedy seed 42, automatic narrative, four-step FLUX, 29-frame/20-step Wan I2V, and streaming 24 kHz mono PCM16.",
+  "topologies": {
+    "serial": {
+      "arm_name": "before",
+      "mapping": {"entry": 7, "vlm": 7, "image": 7, "tts": 7, "video": 7},
+      "residency": "VLM remains resident. FLUX starts before each request and stops after the source image; native TTS cold-starts after FLUX stops and drains, then stops; Wan starts only if a video slot exists. This is the accepted isolated serial-switching baseline, not a new eviction optimization.",
+      "expected_switches_per_request": ["flux_to_tts", "tts_to_wan_if_video"]
+    },
+    "parallel": {
+      "arm_name": "after",
+      "mapping": {"entry_asr": 0, "tts": 0, "vlm": 1, "image": 7, "video": 7},
+      "residency": "ASR and native TTS are resident on physical GPU 0; Qwen3.8 VLM is resident on physical GPU 1; FLUX and native Wan are simultaneously resident on physical GPU 7. Every stage reaches ready before the first public request and no model is evicted or reloaded between cold and warm requests.",
+      "expected_switches_per_request": [],
+      "resource_rationale": "The suggested mapping is frozen from prior measured residencies: approximately 5 GiB ASR + 7 GiB TTS, 60 GiB VLM, and 16 GiB FLUX + 28 GiB Wan fit disjoint H20 devices. Text-only NS-01 does not execute ASR; its residency is measured for the requested voice-capable topology."
+    }
+  },
+  "paired_execution": {
+    "fresh_process_stack_per_language_and_topology": true,
+    "requests_per_stack": ["cold-first", "warm-second"],
+    "cold_first_definition": "First public request after all required stage processes reach ready in a fresh stack. Process/model startup is recorded separately and is not hidden inside public request timing.",
+    "warm_second_definition": "Second identical public request in the same stack after the cold-first request reaches one terminal and in_flight returns to zero. No excluded request or warmup is substituted for either measured request.",
+    "process_separation_between_language_topology_stacks": true,
+    "order": [
+      "chinese-serial-cold-first", "chinese-serial-warm-second",
+      "chinese-parallel-cold-first", "chinese-parallel-warm-second",
+      "english-parallel-cold-first", "english-parallel-warm-second",
+      "english-serial-cold-first", "english-serial-warm-second"
+    ],
+    "same_native_server_binaries_models_settings_seed_and_frozen_requests": true,
+    "candidate_freeze_required_before_first_after_or_english_run": true,
+    "topology_or_mapping_changes_after_observation_forbidden": true,
+    "all_attempts_failures_and_outliers_retained": true,
+    "no_model_request_retry": true
+  },
+  "required_measurements": [
+    "TTFT, last VLM delta, first native TTS submit, first native PCM, first public audio, first image, I2V slot/native submit/first public chunk/complete playable artifact, and total public completion",
+    "per-stage submit/stream/complete ticks and overlap intervals, stage-switch counts, process start/ready/stop ticks, and cold/warm identity",
+    "exact clean text/directives and valid content; explicit nondeterministic differences across devices, topologies, and cold/warm repeats",
+    "per-leg native/public/terminal-WAV PCM and natural-EOS joins, exact image/source/video anchor hashes, zero tag leakage, one terminal/DONE, and no stale or cross-session events",
+    "per-device idleness before and after, binary/model/config identities, owned process start ticks, resident service non-contact, and final in_flight=0"
+  ],
+  "hard_latency_thresholds_ms": {
+    "ttft_strictly_below": 800,
+    "ttfa_strictly_below": 800,
+    "first_image_strictly_below": 2000,
+    "i2v_playable_strictly_below": 5000
+  },
+  "promotion_rule": {
+    "minimum_pooled_median_ttfa_reduction_fraction": 0.25,
+    "minimum_pooled_median_first_image_reduction_fraction": 0.10,
+    "every_cold_and_warm_pair_ttfa_must_improve": true,
+    "first_image_must_not_regress_in_any_pair_by_more_than_ms": 100.0,
+    "identical_clean_text_and_visual_directives_across_each_pair": true,
+    "exact_pcm_media_anchor_terminal_and_lifecycle_integrity_required": true,
+    "all_required_ns03_ns04_ns06_ns08_public_native_and_replay_controls_must_pass": true,
+    "otherwise": "NOT_PROMOTED_DIAGNOSTIC; do not alter default runtime",
+    "hard_threshold_misses_remain_not_met_even_if_engineering_gain_is_promoted": true
+  },
+  "required_controls": [
+    "deterministic topology/residency/switch/cancellation red-green tests",
+    "umm-test-local and native ASR/VLM/TTS/Wan host/CUDA tests",
+    "public narrative, exact PCM, realtime/replay, and independent fresh-process verification",
+    "NS-03 routing, NS-04 barge/history, NS-06 three-shot references, and NS-08 lossless export/import/reconnect controls",
+    "complete external self-excluded manifests and compact tracked Before/After scorecard without large media or per-event blobs"
+  ],
+  "forbidden": ["physical GPUs 2-6", "resident service port 43301", "production rollout", "manual user device selection", "model default changes", "per-leg reloads in the candidate", "prompt/model-arithmetic/TeaCache/training/optimizer changes"],
+  "not_run_by_default": ["physical microphone", "physical speaker", "acoustic or perceptual human evaluation", "resident service", "deployment", "training", "optimizer"]
+}

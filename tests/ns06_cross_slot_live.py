@@ -245,7 +245,7 @@ write('result.json', {
 """
 
 
-def run_client_lifecycle(prereg, arm, record, web_root, node, arm_out):
+def run_client_lifecycle(prereg, arm, record, web_root, node, arm_out, lifecycle_timeout=60):
     web_source = (Path(web_root) / "index.html").read_text(encoding="utf-8")
     new_chat = web_source.split("function newChat() {", 1)[1].split(
         "\nui.exportSession.addEventListener", 1)[0]
@@ -260,7 +260,7 @@ def run_client_lifecycle(prereg, arm, record, web_root, node, arm_out):
     script_path.write_text(script, encoding="utf-8")
     output = client / "out"
     result = subprocess.run([node, str(script_path), str(input_path), str(output)],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=lifecycle_timeout)
     require(result.returncode == 0,
             f"{arm} production client lifecycle failed: {result.stdout} {result.stderr}")
     payload = json.loads((output / "result.json").read_text())
@@ -299,6 +299,7 @@ def run_arm(args, prereg, arm, runtime, out):
         "ffmpeg": base.sha256_file(shutil.which(args.ffmpeg)),
         "ffprobe": base.sha256_file(shutil.which(args.ffprobe)),
         "node": base.sha256_file(shutil.which(args.node)),
+        "lifecycle_timeout_s": args.lifecycle_timeout,
         "python_runtime": base.runtime_identity(),
     }
     models = {
@@ -464,7 +465,8 @@ def run_arm(args, prereg, arm, runtime, out):
             "request_id": main_record["request_id"], "session_id": f"ns06-{arm}-76"})
         require(abort_status == 200 and abort_body.get("success") is True,
                 "post-terminal abort was not an inert ACK")
-        lifecycle = run_client_lifecycle(prereg, arm, main_record, args.web_root, args.node, out)
+        lifecycle = run_client_lifecycle(prereg, arm, main_record, args.web_root, args.node, out,
+                                         args.lifecycle_timeout)
         reconnect_body = json.loads((out / "client" / "out" / "reconnect-body.json").read_text())
         reconnect_recorder = TrajectoryRecorder(out / "reconnect" / "trajectories.jsonl")
         reconnect_record = cross.capture_public(
@@ -611,7 +613,9 @@ def live(args):
     verify = subprocess.run([
         sys.executable, "-I", str(args.verifier), str(out), "--out",
         str(out / "independent-verification.json"), "--ffmpeg", args.ffmpeg,
-        "--ffprobe", args.ffprobe], capture_output=True, text=True, timeout=900)
+        "--ffprobe", args.ffprobe, "--lifecycle-timeout", str(args.lifecycle_timeout),
+        "--node", str(args.node)],
+        capture_output=True, text=True, timeout=args.lifecycle_timeout + 900)
     require(verify.returncode == 0,
             f"independent verification failed:\n{verify.stdout}\n{verify.stderr}")
     summary = {"format": FORMAT, "result": report["result"],
@@ -671,6 +675,7 @@ def main():
     parser.add_argument("--voice", type=Path)
     parser.add_argument("--web-root", type=Path, default=ROOT / "web")
     parser.add_argument("--node", default="node")
+    parser.add_argument("--lifecycle-timeout", type=float, default=60)
     parser.add_argument("--verifier", type=Path,
                         default=Path(__file__).with_name("ns06_cross_slot_verify.py"))
     parser.add_argument("--timeout", type=float, default=600)

@@ -1,0 +1,19 @@
+{
+  "format": "umminfer-ns03-routing-candidate-v1",
+  "candidate_id": "ns01-three-gpu-residency-ns03-control-r1",
+  "base_commit": "24177a0f085a2200c329b0822a376d5974cc8220",
+  "execution_commit": "32d347b989a0c81faf581bb87f2ad2d66d85fa92",
+  "first_turn_history": true,
+  "physical_gpu": 1,
+  "three_gpu_residency": true,
+  "topology": {"tts": 0, "vlm": 1, "image": 7, "video": 7},
+  "control_scope": "After-only frozen 40-case routing and follow-up-history capture under the NS-01 test topology, compared with the accepted current 32/40 routing, 1/40 redundant-visual, and 10/10 follow-up-context baseline. ASR is not applicable to these text requests.",
+  "bounded_change": "Test harness process placement and output-stage residency only. Identical public requests, server/native binaries, models, prompts, seeds, routing rules, and scoring.",
+  "source_sha256": {
+    "src/pipeline/narrative_parser.cpp": "99ae7bbe5056cb26c57b686b6355cc42c2972714b79f80d4393fd00d219cee01",
+    "src/pipeline/narrative_parser.hpp": "36b6c1b80d1c020f28dc11c8b7e4302f16d0760b8dee512022508e90d2d92324",
+    "src/pipeline/narrative_prompt.cpp": "0c495a8800bdf2ca351b8862299eae3c3c5adbe45d8adfb2e213650e2892dc7b",
+    "src/pipeline/unified.cpp": "a0fe78b8d5a0400bab75bbe1c3b6daf7ba33f4f4dddba11de0b7496c2da97601",
+    "src/pipeline/unified_schema.cpp": "c62ce75b576f68669ff15c34d0f1ab605fc7dc36bd4034bbdae769e3ce6efe9a"
+  }
+}

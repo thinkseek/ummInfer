@@ -418,6 +418,7 @@ ACK-anchored cancel→silence 是数字虚拟播放队列清空时间，不是�
 - **原生 TTS Markdown 过滤与 32-active 长流无损背压（Task #81）**：`sentence_split.hpp` 在送入 native Talker 前剥离所支持的 Markdown 表现分隔符并保留公开文本/UTF-8 游标不变，EOF 抑制未闭合保留指令，32 活跃 TTS 子请求按终态释放且独立流式 PCM 不计入 60 MiB 终态聚合上限，`realtime_api.cpp` 在既有 1,024/4,096 边界下保序重排队；详见 [ns01-tts-lifecycle](ns01-tts-lifecycle.md)。
 - **Web/macOS 零控制默认界面、首轮历史保留与 30 分钟 6 路长稳通过（Tasks #84, #85）**：Web UI 与 macOS `ummmlx` 默认隐藏全部开发者控件至折叠 Advanced 面板且首轮自动携带 `session_history: true`（追问上下文 `4/10 → 10/10`、零路由回归）；隔离 GPU 0 30 分钟 6 路混合压测双臂 `1,998/1,999` 请求全绿（`371/371` 故障恢复、0 超时/ACK/crash/显存增长）；详见 [ns07-ns08-readiness](ns07-ns08-readiness.md) 与 [ns03-autonomous-routing](ns03-autonomous-routing.md)。
 - **统一 NS-01…NS-08 自动化评测与诊断基线（Tasks #75, #78, #79, #80, #82, #83, #86, #87, #88, #89, #90）**：落地统一注册与机器计分板 `tools/umminfer_ns_scorecard.py`、`VideoDecodeProfile` 分项计时以及 NS-01…NS-08 冻结配对实测套件；未达硬门槛的候选全部严格 `NOT_PROMOTED` 并从默认运行时移除，仅保留可复现评测与紧凑证据。T86 三几何逐次 `<5 s`、取消/恢复全过，但 15/15 首帧 RGB 不精确且竖屏 SSIM `0.896092<0.90`，详见 [ns02-fidelity-speedup](ns02-fidelity-speedup.md)。
+- **NS-01 三卡并行驻留诊断（Task #92）**：测试拓扑将 ASR+TTS 固定在 GPU 0、Qwen3.8 VLM 固定在 GPU 1、FLUX+Wan 固定在 GPU 7，所有 Stage 在首个公开请求前 ready 且 cold/warm 请求间不重载；相对 GPU 7 串行切换，池中位 TTFA `27.407 s→0.593 s`、总完成 `99.410 s→73.069 s`，native VLM/TTS 重叠约 15 s，文本/指令/图像/逐 leg PCM 精确一致。首图仍等待 VLM EOF（`17.136 s→16.755 s`，仅 −2.223%），不满足冻结 10% 工程晋级门槛，冷中文 TTFA 与 I2V 也保持 NOT_MET；最终仅保留诊断与验证工具，不新增服务端设备控制或默认拓扑，详见 [ns01-three-gpu-parallel](ns01-three-gpu-parallel.md)。
 
 ---
 

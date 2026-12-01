@@ -1,0 +1,137 @@
+{
+  "all_required_controls_pass": true,
+  "arms": {
+    "chinese-r1-after": {
+      "artifacts": 538,
+      "clean_text_bytes": 3611,
+      "events": 1308,
+      "pcm_bytes": 14987520,
+      "processes": 6,
+      "stage_switches": 0,
+      "tts_legs": 43,
+      "vlm_tts_overlap_ms": 14751.194
+    },
+    "chinese-r1-before": {
+      "artifacts": 538,
+      "clean_text_bytes": 3611,
+      "events": 1308,
+      "pcm_bytes": 14987520,
+      "processes": 7,
+      "stage_switches": 1,
+      "tts_legs": 43,
+      "vlm_tts_overlap_ms": 0.0
+    },
+    "chinese-r2-after": {
+      "artifacts": 538,
+      "clean_text_bytes": 3611,
+      "events": 1308,
+      "pcm_bytes": 14987520,
+      "processes": 6,
+      "stage_switches": 0,
+      "tts_legs": 43,
+      "vlm_tts_overlap_ms": 14786.763
+    },
+    "chinese-r2-before": {
+      "artifacts": 538,
+      "clean_text_bytes": 3611,
+      "events": 1308,
+      "pcm_bytes": 14987520,
+      "processes": 7,
+      "stage_switches": 1,
+      "tts_legs": 43,
+      "vlm_tts_overlap_ms": 0.0
+    },
+    "english-r1-after": {
+      "artifacts": 867,
+      "clean_text_bytes": 3796,
+      "events": 1637,
+      "pcm_bytes": 23063040,
+      "processes": 6,
+      "stage_switches": 0,
+      "tts_legs": 97,
+      "vlm_tts_overlap_ms": 14983.667
+    },
+    "english-r1-before": {
+      "artifacts": 867,
+      "clean_text_bytes": 3796,
+      "events": 1637,
+      "pcm_bytes": 23063040,
+      "processes": 7,
+      "stage_switches": 1,
+      "tts_legs": 97,
+      "vlm_tts_overlap_ms": 0.0
+    },
+    "english-r2-after": {
+      "artifacts": 867,
+      "clean_text_bytes": 3796,
+      "events": 1637,
+      "pcm_bytes": 23063040,
+      "processes": 6,
+      "stage_switches": 0,
+      "tts_legs": 97,
+      "vlm_tts_overlap_ms": 15004.329
+    },
+    "english-r2-before": {
+      "artifacts": 867,
+      "clean_text_bytes": 3796,
+      "events": 1637,
+      "pcm_bytes": 23063040,
+      "processes": 7,
+      "stage_switches": 1,
+      "tts_legs": 97,
+      "vlm_tts_overlap_ms": 0.0
+    }
+  },
+  "expected_ordering_differences": [
+    {
+      "after_seq": 910,
+      "after_server_seq": 910,
+      "before_seq": 768,
+      "before_server_seq": 768,
+      "case": "chinese",
+      "reason": "parallel PCM events precede the same fallback visual",
+      "repetition": 1,
+      "slot_id": "slot-0"
+    },
+    {
+      "after_seq": 911,
+      "after_server_seq": 911,
+      "before_seq": 768,
+      "before_server_seq": 768,
+      "case": "chinese",
+      "reason": "parallel PCM events precede the same fallback visual",
+      "repetition": 2,
+      "slot_id": "slot-0"
+    },
+    {
+      "after_seq": 895,
+      "after_server_seq": 895,
+      "before_seq": 768,
+      "before_server_seq": 768,
+      "case": "english",
+      "reason": "parallel PCM events precede the same fallback visual",
+      "repetition": 1,
+      "slot_id": "slot-0"
+    },
+    {
+      "after_seq": 895,
+      "after_server_seq": 895,
+      "before_seq": 768,
+      "before_server_seq": 768,
+      "case": "english",
+      "reason": "parallel PCM events precede the same fallback visual",
+      "repetition": 2,
+      "slot_id": "slot-0"
+    }
+  ],
+  "format": "umminfer-ns01-three-gpu-parallel-independent-verification-v1",
+  "full_ns01": "NOT_MET",
+  "human_perceptual_evaluation": "NOT_RUN",
+  "manifest_files": 27340,
+  "manifest_sha256": "4b24343b7d055626aae77f0cc7385f30cb7973ff271cc0eeed1db34836fc6ff0",
+  "nondeterministic_or_topology_differences": [],
+  "promotion_decision": "NOT_PROMOTED_DIAGNOSTIC",
+  "result": "PASS",
+  "retained_negative_attempts": 7,
+  "scorecard_sha256": "cd3ddbc1dee265ec659596763ef5f0f9d5729610327de85766e486c385b02a9a"
+}

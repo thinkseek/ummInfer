@@ -1,0 +1,16 @@
+{
+  "arm": "after",
+  "arm_sha256": "e51b796fc7aa21ea50458136345b39adabe3271f0823bdc3c4c4a9a91cba253e",
+  "browser_checks_failed": 0,
+  "engineering_status": "NOT_RUN",
+  "human_walkthrough": "NOT_RUN",
+  "macos_real": "NOT_RUN",
+  "manifest_file_count": 3,
+  "manifest_sha256": "86274b7a5e730f26cbc2887cfa993ddbc2c8aef7a05ea91f62ac173cb5e2124f",
+  "producer_imported": false,
+  "schema": "umminfer-ns08-arm-independent-verification/v1",
+  "source_commit": "d0b32eb7c84436d85e9c456973361549caed337d",
+  "status": "PASS",
+  "verifier_sha256": "8158340ebdcc9db413775efe77ad11b56af29658439f3c8a75d21b410550757c",
+  "visible_developer_controls": 0
+}

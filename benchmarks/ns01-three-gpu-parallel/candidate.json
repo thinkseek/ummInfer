@@ -1,0 +1,32 @@
+{
+  "format": "umminfer-ns01-three-gpu-parallel-candidate-v1",
+  "candidate_id": "ns01-asr-tts-gpu0-vlm-gpu1-flux-wan-gpu7-resident-r1",
+  "frozen_before_first_after_or_english_run": true,
+  "official_base_commit": "24177a0f085a2200c329b0822a376d5974cc8220",
+  "execution_commit": "d0b32eb7c84436d85e9c456973361549caed337d",
+  "topology": {
+    "entry_asr": 0,
+    "tts": 0,
+    "vlm": 1,
+    "image": 7,
+    "video": 7,
+    "all_models_resident_before_cold_first": true,
+    "no_reload_between_cold_first_and_warm_second": true,
+    "public_or_user_device_control_added": false
+  },
+  "runtime_change": {
+    "production_src_native_include_changes": false,
+    "public_schema_changes": false,
+    "scheduler_or_queue_changes": false,
+    "prompt_or_model_default_changes": false,
+    "native_arithmetic_or_teacache_changes": false,
+    "training_or_optimizer_changes": false,
+    "harness_only": true
+  },
+  "paired_binaries": "The exact same umm-infer, ASR, Qwen3.8, TTS, Wan, and FLUX Stage identities are used in serial and parallel arms. Their runtime sources are unchanged from official main.",
+  "deterministic_red_green": {
+    "test": "tests/ns01_three_gpu_parallel_test.py",
+    "covers": ["frozen disjoint mapping", "parallel launch before readiness", "serial FLUX-to-TTS and deferred Wan", "same-request abort on manager failure", "identical pre-existing missing-I2V handling", "explicit text/PCM nondeterminism rejection", "After-only lifecycle failure rejection", "bounded/missing overlap"]
+  },
+  "promotion_rule": "Use benchmarks/ns01-three-gpu-parallel/preregistration.json without post-observation edits. Any unmet hard threshold remains NOT_MET and no full NS-01 PASS is allowed."
+}
