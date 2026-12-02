@@ -3,12 +3,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include "umminfer/obs/request_telemetry.hpp"
+#include "umminfer/proto/frame_selection.hpp"
 
 namespace umminfer::unified_detail {
+
+namespace {
+
+// Mirrors the ASCII-whitespace trim and the 256-byte style-anchor bound in
+// UnifiedEngine::submit (src/pipeline/unified.cpp, which W7 does not modify).
+// The Coordinator drops that transitional duplicate copy at W6+W7 integration.
+constexpr size_t kMaxNarrativeStyleAnchorBytes = 256;
+
+std::string trim_ascii_ws(std::string_view text) {
+  const size_t first = text.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) return {};
+  const size_t last = text.find_last_not_of(" \t\r\n");
+  return std::string(text.substr(first, last - first + 1));
+}
+
+}  // namespace
 
 UnifiedModality modality_of_part_type(const std::string& type) {
   if (type == "input_audio") return UnifiedModality::kAudio;
@@ -180,50 +199,14 @@ ValidatedSubmission validate_submission(const Value& inputs,
         }
         if (const Value* selection = video_url->find("frame_selection");
             selection != nullptr) {
-          if (!selection->is_map()) {
-            throw ProtocolError("video_url.frame_selection must be an object");
-          }
-          const Value* policy = selection->find("policy");
-          if (policy == nullptr || !policy->is_str() ||
-              (policy->as_str() != "uniform" && policy->as_str() != "temporal")) {
-            throw ProtocolError(
-                "video_url.frame_selection.policy must be uniform or temporal");
-          }
-          for (const auto& [key, value] : selection->as_map()) {
-            if (key != "policy" && key != "motion_threshold" &&
-                key != "scene_threshold" && key != "max_frames") {
-              throw ProtocolError("unsupported video_url.frame_selection field: " + key);
-            }
-            (void)value;
-          }
-          if (const Value* budget = selection->find("max_frames"); budget != nullptr) {
-            if (!budget->is_int()) {
-              throw ProtocolError("video_url.frame_selection.max_frames must be an integer");
-            }
-            const int64_t parsed = budget->as_int();
-            if (parsed != 4 && parsed != 8 && parsed != 16) {
-              throw ProtocolError(
-                  "video_url.frame_selection.max_frames must be exactly 4, 8, or 16");
-            }
-          }
-          if (policy->as_str() == "uniform" &&
-              (selection->find("motion_threshold") != nullptr ||
-               selection->find("scene_threshold") != nullptr)) {
-            throw ProtocolError(
-                "uniform video frame_selection does not accept temporal thresholds");
-          }
-          for (const char* key : {"motion_threshold", "scene_threshold"}) {
-            const Value* threshold = selection->find(key);
-            if (threshold == nullptr) continue;
-            if (!threshold->is_int() && !threshold->is_float()) {
-              throw ProtocolError(std::string("video_url.frame_selection.") + key +
-                                  " must be a number");
-            }
-            const double value = threshold->as_double();
-            if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
-              throw ProtocolError(std::string("video_url.frame_selection.") + key +
-                                  " must be in [0,1]");
-            }
+          // Single source of truth: policy vocabulary, 4/8/16 budget,
+          // threshold bounds and canonical error wording live in
+          // umminfer/proto/frame_selection.hpp.
+          frame_selection::FrameSelectionSpec frame_spec;
+          std::string frame_error;
+          if (!frame_selection::validate_and_parse_frame_selection(
+                  *selection, frame_spec, frame_error)) {
+            throw ProtocolError(frame_error);
           }
         }
         if (++video_count > 1) {
@@ -333,6 +316,37 @@ ValidatedSubmission validate_submission(const Value& inputs,
         throw ProtocolError("narrative.allow_text_only must be a boolean");
       }
       out.narrative_allow_text_only = allow_text_only->as_bool();
+    }
+    // continuity_mode / style_anchor were previously validated only inside
+    // UnifiedEngine::submit (src/pipeline/unified.cpp). The rules and messages
+    // below are byte-identical to that transitional copy.
+    bool explicit_continuity_mode = false;
+    if (const Value* continuity = narrative->find("continuity_mode");
+        continuity != nullptr && !continuity->is_nil()) {
+      if (!continuity->is_str() ||
+          (continuity->as_str() != "off" &&
+           continuity->as_str() != "prompt_anchor" &&
+           continuity->as_str() != "i2v_chain")) {
+        throw ProtocolError(
+            "narrative.continuity_mode must be 'off', 'prompt_anchor', or 'i2v_chain'");
+      }
+      out.narrative_continuity_mode = continuity->as_str();
+      explicit_continuity_mode = true;
+    }
+    if (const Value* anchor = narrative->find("style_anchor");
+        anchor != nullptr && !anchor->is_nil()) {
+      if (!anchor->is_str()) {
+        throw ProtocolError("narrative.style_anchor must be a string");
+      }
+      std::string trimmed = trim_ascii_ws(anchor->as_str());
+      if (trimmed.size() > kMaxNarrativeStyleAnchorBytes) {
+        throw ProtocolError(
+            "narrative.style_anchor must be at most 256 UTF-8 bytes");
+      }
+      out.narrative_style_anchor = std::move(trimmed);
+    }
+    if (!explicit_continuity_mode && !out.narrative_style_anchor.empty()) {
+      out.narrative_continuity_mode = "prompt_anchor";
     }
   }
 
