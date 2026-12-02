@@ -4,6 +4,7 @@
 // naturally after the SSE stream finishes unless explicitly stopped.
 
 import AVFoundation
+import CoreAudio
 import Foundation
 
 @MainActor
@@ -281,9 +282,56 @@ final class LiveAudioStreamPlayer: AudioStreamPlaying {
         isPlaying = false
     }
 
+    /// CoreAudio preflight for a usable default output device. On headless
+    /// virtualized macOS runners with zero audio hardware, touching
+    /// `AVAudioEngine().outputNode.outputFormat(forBus: 0)` triggers an
+    /// unhandled CoreAudio fatal assertion (SIGTRAP) before Swift can throw.
+    /// The low-level property queries return an error or a zero-channel
+    /// configuration instead, so the player can mark the device unavailable
+    /// and the JitterPlaybackTests skip cleanly.
+    private nonisolated static func hasAvailableOutputAudioDevice() -> Bool {
+        var deviceID = AudioObjectID(kAudioObjectUnknown)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var dataSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        let deviceStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+            &dataSize, &deviceID)
+        guard deviceStatus == noErr, deviceID != kAudioObjectUnknown else {
+            return false
+        }
+
+        address.mSelector = kAudioDevicePropertyStreamConfiguration
+        address.mScope = kAudioDevicePropertyScopeOutput
+        address.mElement = kAudioObjectPropertyElementMain
+        var configSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            deviceID, &address, 0, nil, &configSize) == noErr,
+            configSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return false
+        }
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(configSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { storage.deallocate() }
+        let bufferList = storage.assumingMemoryBound(to: AudioBufferList.self)
+        guard AudioObjectGetPropertyData(
+            deviceID, &address, 0, nil, &configSize, bufferList) == noErr else {
+            return false
+        }
+        var channelCount = 0
+        for buffer in UnsafeMutableAudioBufferListPointer(bufferList) {
+            channelCount += Int(buffer.mNumberChannels)
+        }
+        return channelCount > 0
+    }
+
     private func configureEngine(format: AVAudioFormat,
                                  sampleRate: Int,
                                  channels: Int) -> Bool {
+        guard Self.hasAvailableOutputAudioDevice() else { return false }
         let newEngine = AVAudioEngine()
         guard newEngine.outputNode.outputFormat(forBus: 0).channelCount > 0 else {
             return false
