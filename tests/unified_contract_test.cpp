@@ -49,6 +49,7 @@
 #include "umminfer/obs/metrics.hpp"
 #include "umminfer/obs/request_telemetry.hpp"
 #include "pipeline/narrative_parser.hpp"
+#include "pipeline/narrative_route.hpp"
 #include "pipeline/unified_schema.hpp"
 #include "serve/echo_robust_vad.hpp"
 #include "serve/energy_vad.hpp"
@@ -10121,6 +10122,501 @@ void test_narrative_max_slots_and_zero_marker_fallback() {
   }
 }
 
+// W2 NS-03 semantic alignment: the generic multilingual router classifies
+// the frozen 40-case suite exactly as the four-class rubric requires. The
+// table below is the executable specification for the eight Task #91
+// before-arm misses (seven omitted markers + one wrong-modality double image).
+void test_narrative_semantic_route_corpus() {
+  struct ExpectedRoute {
+    const char* id;
+    NarrativeRoute route;
+    bool explicit_decision;
+    bool single_visual;
+  };
+  const ExpectedRoute kExpected[] = {
+      {"dev-text-01", NarrativeRoute::kTextOnly, true, false},
+      {"dev-text-02", NarrativeRoute::kTextOnly, true, false},
+      {"dev-text-03", NarrativeRoute::kTextOnly, true, false},
+      {"dev-text-04", NarrativeRoute::kTextOnly, true, false},
+      {"dev-text-05", NarrativeRoute::kTextOnly, true, false},
+      {"dev-static-01", NarrativeRoute::kStaticImage, true, true},
+      {"dev-static-02", NarrativeRoute::kStaticImage, true, true},
+      {"dev-static-03", NarrativeRoute::kStaticImage, true, true},
+      {"dev-static-04", NarrativeRoute::kStaticImage, true, true},
+      {"dev-static-05", NarrativeRoute::kStaticImage, true, true},
+      {"dev-dynamic-01", NarrativeRoute::kDynamicVideo, true, true},
+      {"dev-dynamic-02", NarrativeRoute::kDynamicVideo, true, true},
+      {"dev-dynamic-03", NarrativeRoute::kDynamicVideo, true, true},
+      {"dev-dynamic-04", NarrativeRoute::kDynamicVideo, true, true},
+      {"dev-dynamic-05", NarrativeRoute::kDynamicVideo, true, true},
+      {"dev-followup-01", NarrativeRoute::kTextOnly, false, false},
+      {"dev-followup-02", NarrativeRoute::kTextOnly, false, false},
+      {"dev-followup-03", NarrativeRoute::kTextOnly, false, false},
+      {"dev-followup-04", NarrativeRoute::kTextOnly, false, false},
+      {"dev-followup-05", NarrativeRoute::kTextOnly, true, false},
+      {"hold-text-01", NarrativeRoute::kTextOnly, true, false},
+      {"hold-text-02", NarrativeRoute::kTextOnly, true, false},
+      {"hold-text-03", NarrativeRoute::kTextOnly, true, false},
+      {"hold-text-04", NarrativeRoute::kTextOnly, true, false},
+      {"hold-text-05", NarrativeRoute::kTextOnly, true, false},
+      {"hold-static-01", NarrativeRoute::kStaticImage, true, true},
+      {"hold-static-02", NarrativeRoute::kStaticImage, true, true},
+      {"hold-static-03", NarrativeRoute::kStaticImage, true, true},
+      {"hold-static-04", NarrativeRoute::kStaticImage, true, true},
+      {"hold-static-05", NarrativeRoute::kStaticImage, true, true},
+      {"hold-dynamic-01", NarrativeRoute::kDynamicVideo, true, true},
+      {"hold-dynamic-02", NarrativeRoute::kDynamicVideo, true, true},
+      {"hold-dynamic-03", NarrativeRoute::kDynamicVideo, true, true},
+      {"hold-dynamic-04", NarrativeRoute::kDynamicVideo, true, true},
+      {"hold-dynamic-05", NarrativeRoute::kDynamicVideo, true, true},
+      {"hold-followup-01", NarrativeRoute::kTextOnly, false, false},
+      {"hold-followup-02", NarrativeRoute::kTextOnly, false, false},
+      {"hold-followup-03", NarrativeRoute::kTextOnly, false, false},
+      {"hold-followup-04", NarrativeRoute::kTextOnly, false, false},
+      {"hold-followup-05", NarrativeRoute::kTextOnly, false, false},
+  };
+
+  std::ifstream suite_file("benchmarks/ns03-routing/suite.json");
+  check(suite_file.good(),
+        "W2 corpus: benchmarks/ns03-routing/suite.json is readable from cwd");
+  if (!suite_file.good()) return;
+  json suite = json::parse(suite_file);
+  std::map<std::string, std::string> prompts;
+  for (const auto& case_value : suite["cases"]) {
+    prompts[case_value["id"].get<std::string>()] =
+        case_value["prompt"].get<std::string>();
+  }
+  check(prompts.size() == 40, "W2 corpus: frozen suite must contain 40 cases");
+  for (const ExpectedRoute& expected : kExpected) {
+    const auto it = prompts.find(expected.id);
+    check(it != prompts.end(),
+          (std::string("W2 corpus missing frozen case ") + expected.id).c_str());
+    if (it == prompts.end()) continue;
+    const NarrativeRouteDecision decision =
+        narrative_semantic_route(it->second);
+    check(decision.route == expected.route,
+          (std::string("W2 route mismatch for ") + expected.id + " got " +
+           narrative_route_name(decision.route))
+              .c_str());
+    check(decision.explicit_decision == expected.explicit_decision,
+          (std::string("W2 explicit-decision mismatch for ") + expected.id)
+              .c_str());
+    check(decision.single_visual == expected.single_visual,
+          (std::string("W2 single-cardinality mismatch for ") + expected.id)
+              .c_str());
+  }
+
+  // Generic rules beyond the frozen wording: temporal evolution without the
+  // word "video" still routes to a dynamic slot; the NS-01 opening requests
+  // both a still diagram and a dynamic demonstration (mixed, not cardinality
+  // bound); a neutral scene prompt stays non-explicit.
+  const NarrativeRouteDecision evolution = narrative_semantic_route(
+      "Demonstrate the full evolution of a double pendulum chaotic motion "
+      "with moving trajectories");
+  check(evolution.route == NarrativeRoute::kDynamicVideo &&
+            evolution.explicit_decision,
+        "W2 generic evolution rule did not route a motion process to video");
+  const NarrativeRouteDecision ns01 = narrative_semantic_route(
+      "用通俗方式讲清黑洞吸积盘和引力透镜，配示意图和动态演示");
+  check(ns01.route == NarrativeRoute::kMixedVisual && !ns01.single_visual,
+        "W2 NS-01 mixed image+motion request was not classified mixed");
+  const NarrativeRouteDecision neutral =
+      narrative_semantic_route("describe the scene");
+  check(neutral.route == NarrativeRoute::kTextOnly &&
+            !neutral.explicit_decision,
+        "W2 neutral prompt must stay non-explicit so markers stay authoritative");
+
+  // Opening-readiness gate for early admission.
+  check(!narrative_opening_ready(""), "W2 opening-ready accepted empty prose");
+  check(!narrative_opening_ready("Hi."),
+        "W2 opening-ready accepted a two-codepoint fragment");
+  check(narrative_opening_ready(
+            "Masked self-attention lets every token attend only to earlier positions."),
+        "W2 opening-ready rejected a complete opening sentence");
+  check(narrative_opening_ready(std::string(48, 'a')),
+        "W2 opening-ready rejected a long unpunctuated clause");
+}
+
+// Engine-level W2 semantic alignment. Each block reproduces one Task #91 miss
+// shape through the real UnifiedEngine + fake stage harness and asserts the
+// deterministic slot decision the frozen gate requires.
+void test_narrative_semantic_alignment_w2() {
+  const std::string kStatic01 =
+      "Explain Transformer masked self-attention and include exactly one "
+      "clear structure diagram showing tokens, the causal mask, attention "
+      "weights, and output.";
+  const std::string kDynamic02Zh =
+      "用一段原生视频演示一滴墨水滴入清水后扩散的全过程，再简要解释扩散与混合。";
+  const std::string kDynamic03 =
+      "Show one video of a four-stroke engine completing intake, "
+      "compression, power, and exhaust, with the piston and valves moving "
+      "in sync.";
+  const std::string kText01 =
+      "Prove that there are infinitely many prime numbers. Give a rigorous "
+      "proof in prose and equations.";
+  const std::string kNs01Opening =
+      "用通俗方式讲清黑洞吸积盘和引力透镜，配示意图和动态演示";
+
+  auto make_autonomous_request = [&](const std::string& prompt,
+                                     int max_slots = 3) {
+    StagePayload req = narrative_request(true, true, false, "auto", max_slots);
+    Value::Array messages;
+    Value::Map user_message;
+    user_message["role"] = Value("user");
+    user_message["content"] = Value(prompt);
+    messages.push_back(Value(std::move(user_message)));
+    req.request.inputs["messages"] = Value(std::move(messages));
+    req.request.inputs["narrative"]["allow_text_only"] = Value(true);
+    return req;
+  };
+  auto wait_delta_text = [](EventLog& log, const std::string& needle) {
+    wait_until(
+        [&] {
+          for (const UnifiedEvent& event : log.snapshot()) {
+            if (event.kind == UnifiedEvent::Kind::kVlmDelta &&
+                event.text.find(needle) != std::string::npos) {
+              return true;
+            }
+          }
+          return false;
+        },
+        "W2 streamed prose did not reach the event log");
+  };
+
+  // A. dev-static-01 shape: explicit one-image request, VLM emits zero
+  // markers. The semantic layer early-admits slot-0 image after the first
+  // sentence with the user instruction as prompt, before VLM EOF.
+  {
+    Harness h("w2staticearly");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id =
+        engine.submit(make_autonomous_request(kStatic01));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 static request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("Masked self-attention restricts each token to "
+                        "earlier positions. ",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W2 explicit static request did not early-admit an image slot");
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:0",
+          "W2 early image child id is not <id>:slot:0");
+    if (image) {
+      StagePayload payload = StagePayload::from_value(image->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kStatic01,
+            "W2 early image prompt must be the concrete user instruction");
+    }
+    bool slot_event_ok = false;
+    int64_t opening_seq = -1;
+    int64_t slot_seq = -1;
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVlmDelta &&
+          event.text.find("Masked self-attention") != std::string::npos) {
+        opening_seq = event.seq;
+      }
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot &&
+          event.slot_id == "slot-0") {
+        slot_seq = event.seq;
+        slot_event_ok = event.stage_id == std::string(kImageStageId) &&
+                        event.text_offset > 0 && event.prompt == kStatic01;
+      }
+    }
+    check(slot_event_ok && opening_seq >= 0 && slot_seq > opening_seq,
+          "W2 early image slot event metadata or ordering is wrong");
+    check(h.no_submit(h.video_recv),
+          "W2 static route must not submit a video leg");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("Masked self-attention restricts each token to "
+                           "earlier positions."));
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W2STATIC"));
+    check(engine.wait(id, 5.0), "W2 static early request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              log.terminal_count(id) == 1 && terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1,
+          "W2 static early terminal must carry exactly one image leg");
+    engine.release(id);
+  }
+
+  // B. dev-dynamic-02 shape: explicit Chinese one-video request, zero markers.
+  // Early admission creates slot-0 video with the Chinese instruction prompt.
+  {
+    Harness h("w2dynamicearlyzh");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id =
+        engine.submit(make_autonomous_request(kDynamic02Zh));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 zh dynamic request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("一滴墨水滴入清水后，深色羽流会缓慢扩散。", false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W2 zh dynamic request did not early-admit a video slot");
+    auto video = h.next_submit(h.video_recv);
+    check(video.has_value() && video->request_id == id + ":slot:0",
+          "W2 early zh video child id is not <id>:slot:0");
+    if (video) {
+      StagePayload payload = StagePayload::from_value(video->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kDynamic02Zh,
+            "W2 early zh video prompt must be the user instruction");
+    }
+    bool video_slot_event = false;
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot &&
+          event.slot_id == "slot-0") {
+        video_slot_event = event.stage_id == std::string(kVideoStageId);
+      }
+    }
+    check(video_slot_event, "W2 early zh slot event is not a video slot");
+    check(h.no_submit(h.image_recv),
+          "W2 dynamic route must not submit an image leg");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("一滴墨水滴入清水后，深色羽流会缓慢扩散。"));
+    h.complete(id + ":slot:0", "video", true,
+               artifact_result("video", "video/mp4", "W2DYNZH"));
+    check(engine.wait(id, 5.0), "W2 zh dynamic request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1,
+          "W2 zh dynamic terminal must carry exactly one video leg");
+    engine.release(id);
+  }
+
+  // C. dev-dynamic-03 shape: explicit one-video request but the VLM emits two
+  // [[image:]] markers mid-answer. The early semantic video slot owns slot-0;
+  // both wrong-modality image markers are calibrated away (tags still stripped
+  // from prose), leaving exactly one video slot.
+  {
+    Harness h("w2calibratewrongmodality");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id =
+        engine.submit(make_autonomous_request(kDynamic03));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 calibration request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("The four-stroke cycle has four synchronized strokes. ",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W2 calibration: semantic video slot was not admitted first");
+    auto video = h.next_submit(h.video_recv);
+    check(video.has_value() && video->request_id == id + ":slot:0",
+          "W2 calibration: slot-0 must be the semantic video child");
+
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("The intake stroke draws in the fuel-air mixture. "
+                        "[[image: four-stroke engine intake diagram]]",
+                        false));
+    wait_delta_text(log, "intake stroke draws");
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("The power stroke ignites the mixture. "
+                        "[[image: four-stroke power diagram]]",
+                        false));
+    wait_delta_text(log, "power stroke ignites");
+
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1,
+          "W2 calibration: two wrong-modality image markers created extra slots");
+    bool only_video_slot = false;
+    bool clean_prose = true;
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot &&
+          event.slot_id == "slot-0") {
+        only_video_slot = event.stage_id == std::string(kVideoStageId);
+      }
+      if (event.kind == UnifiedEvent::Kind::kVlmDelta &&
+          event.text.find("[[") != std::string::npos) {
+        clean_prose = false;
+      }
+    }
+    check(only_video_slot && clean_prose,
+          "W2 calibration: the surviving slot is not the video route or a tag leaked");
+    check(h.no_submit(h.image_recv),
+          "W2 calibration: suppressed image markers still reached the image stage");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("The four-stroke cycle has four synchronized "
+                           "strokes. The intake stroke draws in the fuel-air "
+                           "mixture. The power stroke ignites the mixture."));
+    h.complete(id + ":slot:0", "video", true,
+               artifact_result("video", "video/mp4", "W2CALVID"));
+    check(engine.wait(id, 5.0), "W2 calibration request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1 &&
+              terminal->legs.as_array().at(0).find("stage")->as_str() ==
+                  std::string(kVideoStageId),
+          "W2 calibration terminal must carry exactly one video leg");
+    engine.release(id);
+  }
+
+  // D. dev-text-01 shape: explicit proof/text-only request; a rogue model
+  // image marker is suppressed by the semantic gate and the turn completes
+  // with zero visual slots.
+  {
+    Harness h("w2textonlysuppress");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id =
+        engine.submit(make_autonomous_request(kText01));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 text-only request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("Euclid's argument is classical. "
+                        "[[image: primes and infinity diagram]] "
+                        "The contradiction is clear.",
+                        false));
+    wait_delta_text(log, "Euclid's argument");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W2 explicit text-only route must suppress a model image marker");
+    check(h.no_submit(h.image_recv),
+          "W2 text-only suppression still submitted an image leg");
+    check(h.no_submit(h.video_recv),
+          "W2 text-only suppression still submitted a video leg");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("Euclid's argument is classical. "
+                           "The contradiction is clear."));
+    check(engine.wait(id, 5.0), "W2 text-only request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              log.terminal_count(id) == 1,
+          "W2 text-only request did not terminate with one complete");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W2 text-only EOF semantic net created a slot");
+    engine.release(id);
+  }
+
+  // E. Neutral prompt under allow_text_only=true: the model's own marker stays
+  // authoritative (the semantic layer is a gate, not a router override).
+  {
+    Harness h("w2neutralmodelauthority");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    StagePayload req = narrative_request(true, true, false, "auto", 2);
+    req.request.inputs["narrative"]["allow_text_only"] = Value(true);
+    const std::string id = engine.submit(std::move(req));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 neutral request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("A quiet harbor at dawn. [[image: harbor at dawn]]",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W2 neutral prompt dropped the model's image directive");
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:0",
+          "W2 neutral model directive child id is wrong");
+    if (image) {
+      StagePayload payload = StagePayload::from_value(image->data);
+      check(payload.request.inputs.find("prompt")->as_str() == "harbor at dawn",
+            "W2 neutral path must keep the model directive prompt");
+    }
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("A quiet harbor at dawn."));
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W2NEUTRAL"));
+    check(engine.wait(id, 5.0), "W2 neutral request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1,
+          "W2 neutral terminal must carry the one model-directed image leg");
+    engine.release(id);
+  }
+
+  // F. NS-01 mixed opening: the semantic layer early-admits the primary image
+  // at slot-0 after the first Chinese sentence; the model's later video
+  // directive is honored as slot-1 (mixed route is not cardinality-bound).
+  {
+    Harness h("w2ns01mixedearly");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id =
+        engine.submit(make_autonomous_request(kNs01Opening, 2));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W2 NS-01 mixed request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("黑洞是时空曲率极大的天体，连光也无法逃逸。", false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W2 NS-01 mixed opening did not early-admit slot-0 image");
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:0",
+          "W2 NS-01 early image child id is wrong");
+
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("\n[[video: accretion disk rotating, camera slowly "
+                        "pulls back]]",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 2; },
+        "W2 NS-01 mixed route dropped the later model video directive");
+    auto video = h.next_submit(h.video_recv);
+    check(video.has_value() && video->request_id == id + ":slot:1",
+          "W2 NS-01 model video must become slot-1");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("黑洞是时空曲率极大的天体，连光也无法逃逸。"));
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W2NS01IMG"));
+    h.complete(id + ":slot:1", "video", true,
+               artifact_result("video", "video/mp4", "W2NS01VID"));
+    check(engine.wait(id, 5.0), "W2 NS-01 mixed request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 2,
+          "W2 NS-01 mixed terminal must carry image plus video legs");
+    engine.release(id);
+  }
+}
+
 // Cancel mid-narrative broadcasts to every slot child and to streaming TTS.
 void test_narrative_cancel_aborts_slots_and_tts() {
   Harness h("narrativecancel");
@@ -14973,6 +15469,8 @@ int main() {
   RUN(test_narrative_streaming_opening_slots_and_tts());
   RUN(test_narrative_interleaved_slots_and_streaming_tts());
   RUN(test_narrative_max_slots_and_zero_marker_fallback());
+  RUN(test_narrative_semantic_route_corpus());
+  RUN(test_narrative_semantic_alignment_w2());
   RUN(test_narrative_cancel_aborts_slots_and_tts());
   RUN(test_narrative_unterminated_directive_never_reaches_tts());
   RUN(test_narrative_eof_and_terminal_result());
