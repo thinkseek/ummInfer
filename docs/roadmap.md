@@ -752,6 +752,7 @@ are in [validation section 7](validation.md#7-future-model-acceptance-gates).
 | `Qwen3.5-Omni` | **PLANNED** | Authorized official API only. The documented model IDs are `qwen3.5-omni-plus` and `qwen3.5-omni-flash`; their documented interface accepts text, image, audio, and video input and returns text or streaming speech. Authorized access is unverified, so every execution case is `NOT_COVERED`. Do not claim image or video generation. |
 | `MiniMaxAI/MiniMax-H3` | **CONTRACT_ONLY — optional external stage** | Offline T2VA/FL2VA ZMQ stage and 32 kHz/24 fps mux contracts are implemented and CPU-stub tested; real full-stack BF16 SM90 generation and paired NS-02 evaluation remain `NOT_RUN`. The open H3-Base path is limited to 768p; 2K needs hosted Context-IR/Regenerate-2K modules that are not fully open. |
 | `MiniMaxAI/MiniMax-H3-Image` | **CONTRACT_IMPLEMENTED — real model NOT_RUN** | Optional local-only external stage with 6-step CFG-free generation and editing with up to 16 references. Full-stack BF16 SM90 acceptance and paired FLUX.2/NS-06 quality gate remain for a later task. |
+| `thinkingmachines/Inkling-2-Mini` | **CONTRACT_IMPLEMENTED — SM90 probe in progress (W5)** | Optional `python/umminfer_inkling2_stage.py` VLM stage (`kind="inkling2"`) with transformers / loopback-openai / mlx backends, aligned to the MLX/qwen38 ZMQ+MessagePack streaming and abort contract. 32 CPU contract tests and 16 supervisor tests pass on the remote SM90 host; `zig build test` is green including `inkling2-stage-test`. The local 19.5 GB mixed NVFP4/MXFP8 checkpoint and the `transformers>=5.24` venv are validated on one free H20 (never GPUs 0/1/7); real load/first-token results are recorded in [inkling2-mini-stage.md](inkling2-mini-stage.md). Shipped config stays `vlm_stage="qwen38"`. |
 
 The BF16 scope, the 144.05 GB / 135.38 GB disk-size figures (not VRAM), the
 no-official-quantized-checkpoint rule, and the final-acceptance path all live in
@@ -804,6 +805,38 @@ real CLI, realtime server and Qwen3-ASR stage passed incremental partials,
 PING/PONG interleaving, cancel, GPU abort, and a later request. Evidence is in
 `/tmp/umminfer-phase6-realtime-sm90-evidence/`; the libcurl build recipe and
 result table are in [validation section 3a](validation.md#3a-sm90-realtime-live-run).
+
+### W5 — optional Inkling-2-Mini VLM stage (2026-12-02)
+
+`python/umminfer_inkling2_stage.py` adds an optional external VLM worker for
+the Thinking Machines Lab Inkling-2-Mini checkpoint (`model_type
+`inkling2_loop``, 26.4B total / ~3.4B active, looped 24-layer MoE, mixed
+NVFP4/MXFP8 ~19.5 GB). It mirrors the MLX/qwen38 ZeroMQ+MessagePack VLM
+contract (`stage_ready` heartbeat, `submit` with `messages` plus
+`image`/`image_url`, token `stream`, terminal `complete` with
+`generated_token_count`, dual-channel abort with late-frame suppression) over
+IPC and TCP, with `transformers` (strict offline, TextIteratorStreamer,
+single/multi-image), loopback-only `openai` SSE, and Apple-Silicon `mlx`
+backends. `umminfer_service.STAGE_KINDS` gains `inkling2` as a launcher-only
+optional VLM kind with a `vlm_entry_endpoint` override; the shipped config
+keeps `vlm_stage="qwen38"`.
+
+Remote SM90 gates on the shared host: `tests/inkling2_stage_test.py` 32/32
+pass under `UMMINFER_STRICT_SOCKET_TESTS=1` (real IPC/TCP sockets),
+`tests/umminfer_service_test.py` 16/16, and `zig build test` exits 0 with the
+new `inkling2-stage-test` step (`Ran 32 tests ... OK`). The offline runner is
+47 passed / 2 failed / 13 skipped; the two failures are the documented
+container baseline (no node for `showcase_test` GUI cases; `ns08_zero_control`
+needs the pinned git history object absent from the `.git`-excluded sync
+tree), and the git-provenance files that failed in the `.git`-less tree pass
+after a local `git init`. The local checkpoint download is complete. The
+independent `/data01/umm-inkling2-venv` has torch 2.6.0+cu124 and reports
+CUDA available on the H20 under driver 535.161.08. When the W1 resident stack
+was restored on GPUs 2–6 during the window (qwen38 on GPU 3, H3 on 4/5, Wan on
+6, asr/tts on 2; GPUs 0/1/7 are other tenants), the task's contingency applied:
+the real single-card load and image/text first-token probe were not run against
+the occupied cards; the staged probe and commands are recorded in
+`/tmp/ns-seed-dev-w5-done.md` and [inkling2-mini-stage.md](inkling2-mini-stage.md).
 
 ## Next priorities
 

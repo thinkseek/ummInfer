@@ -96,6 +96,28 @@ Only CPU/stub contracts are implemented and tested. Real H3 inference, model
 quality, latency, and paired NS-06 evaluation are `NOT_RUN`; see
 [h3-image-external-stage.md](h3-image-external-stage.md).
 
+## Optional Inkling-2-Mini VLM worker
+
+`python/umminfer_inkling2_stage.py` is an optional text-and-image VLM stage on
+the same external Python path as `umminfer_mlx_stage.py`. It speaks the exact
+`stage_ready` heartbeat, `submit` / `stream` / `complete` and dual-channel
+`abort` protocol over IPC or TCP, so a deployment can select it as the
+`--vlm-entry` leg without changing the C++ Coordinator or the public client
+schema. It is registered as `kind="inkling2"` in `umminfer_service.STAGE_KINDS`
+and accepted as a `vlm_stage` kind; the shipped config still defaults to
+`qwen38`.
+
+Three backends are selectable with `--backend auto|transformers|openai|mlx`:
+strict local offline `Inkling2LoopForConditionalGeneration` loading
+(`model_type=inkling2_loop`, `local_files_only=True`, `TextIteratorStreamer`,
+single/multi-image), a loopback-only SSE adapter for a local SGLang/vLLM/Ollama
+server, and an Apple Silicon `mlx_vlm` path. The submit accepts
+`inputs.messages` with text and image parts plus `inputs.image` /
+`images` / `image_url` / `image_urls` convenience attachments. Abort
+semantics and late-output suppression match the MLX/H3 stages. Contract
+coverage and the SM90 real-model probe status are in
+[inkling2-mini-stage.md](inkling2-mini-stage.md).
+
 ## C++ stage host
 
 The separate `umm-infer stage` command and the embedded C++ API create a C++

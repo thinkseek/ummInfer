@@ -861,6 +861,104 @@ def test_zmp_endpoint_and_stage_args_hardening():
         cleanup(root)
 
 
+def test_inkling2_optional_vlm_registration():
+    # kind "inkling2" is a valid launcher stage and can be selected as the VLM
+    # leg via vlm_stage; the shipped default config must stay on qwen38.
+    require("inkling2" in SERVICE_MODULE.STAGE_KINDS,
+            "inkling2 must be a registered STAGE_KIND")
+    root = make_root()
+    try:
+        inkling_stage = {
+            "name": "inkling2", "kind": "inkling2",
+            "model": "/data01/models/Inkling-2-Mini", "gpu": 3,
+            "launcher": "python/umminfer_inkling2_stage.py",
+            "args": ["--backend", "transformers"],
+        }
+        SERVICE_MODULE.validate_stage(inkling_stage, "test inkling2")
+        config = config_for(
+            root, free_port(), vlm_stage="inkling2",
+            native_stages=[
+                {"name": "qwen38", "kind": "qwen38",
+                 "model": "models/qwen38", "gpu": 3},
+                inkling_stage,
+            ])
+        config_path = write_config(root, config, "inkling2.json")
+        loaded = SERVICE_MODULE.load_config(config_path)
+        supervisor = SERVICE_MODULE.Supervisor(loaded)
+        server_argv = supervisor.by_name["server"].argv
+        require(server_argv[server_argv.index("--vlm-entry") + 1] == "inkling2",
+                "server must route the VLM entry to the inkling2 stage")
+        require(server_argv[server_argv.index("--vlm-entry-endpoint") + 1]
+                == f"ipc://{root / 'ipc'}/inkling2",
+                "vlm-entry-endpoint must match the inkling2 recv endpoint")
+        child_argv = supervisor.by_name["inkling2"].argv
+        require(child_argv[1] == "python/umminfer_inkling2_stage.py",
+                f"inkling2 must launch the new stage script: {child_argv}")
+        for flag, value in (("--name", "inkling2"), ("--model",
+                                                    "/data01/models/Inkling-2-Mini"),
+                           ("--gpu", "3"), ("--backend", "transformers")):
+            require(flag in child_argv and child_argv[child_argv.index(flag) + 1]
+                    == value, f"inkling2 launcher argv must carry {flag}={value}: "
+                              f"{child_argv}")
+        require(child_argv[child_argv.index("--recv") + 1]
+                == f"ipc://{root / 'ipc'}/inkling2",
+                "launcher --recv must equal the server vlm-entry-endpoint")
+
+        # The openai backend variant is just stage args plus an upstream URL.
+        openai_stage = dict(inkling_stage, name="inkling2-openai",
+                            args=["--backend", "openai",
+                                  "--upstream-url", "http://127.0.0.1:8000"])
+        SERVICE_MODULE.validate_stage(openai_stage, "test inkling2 openai")
+
+        # A launcher-only kind without a launcher must fail closed (there is no
+        # umm-native-stage-inkling2 binary).
+        no_launcher = dict(inkling_stage)
+        del no_launcher["launcher"]
+        try:
+            SERVICE_MODULE.validate_stage(no_launcher, "test inkling2")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(
+                "inkling2 stage without launcher must be rejected")
+
+        # A cross-container TCP VLM leg overrides the server vlm-entry endpoint.
+        tcp_stage = dict(inkling_stage,
+                         recv_endpoint="tcp://127.0.0.1:43391")
+        tcp_config = config_for(
+            root, free_port(), vlm_stage="inkling2",
+            vlm_entry_endpoint="tcp://127.0.0.1:43391",
+            native_stages=[
+                {"name": "qwen38", "kind": "qwen38",
+                 "model": "models/qwen38", "gpu": 3},
+                tcp_stage,
+            ])
+        tcp_path = write_config(root, tcp_config, "inkling2-tcp.json")
+        loaded_tcp = SERVICE_MODULE.load_config(tcp_path)
+        tcp_supervisor = SERVICE_MODULE.Supervisor(loaded_tcp)
+        tcp_argv = tcp_supervisor.by_name["server"].argv
+        require(tcp_argv[tcp_argv.index("--vlm-entry-endpoint") + 1]
+                == "tcp://127.0.0.1:43391",
+                "vlm_entry_endpoint must reach the server argv")
+        tcp_child = tcp_supervisor.by_name["inkling2"].argv
+        require(tcp_child[tcp_child.index("--recv") + 1]
+                == "tcp://127.0.0.1:43391",
+                "inkling2 --recv must match the TCP vlm-entry-endpoint")
+
+        shipped = json.loads(
+            (REPO_ROOT / "service" / "native-service.json").read_text(
+                encoding="utf-8"))
+        require(shipped["vlm_stage"] == "qwen38",
+                "shipped config must keep qwen38 as the default VLM stage")
+        shipped_kinds = [item.get("kind")
+                         for item in shipped["native_stages"]
+                         + shipped.get("optional_stages", [])]
+        require("inkling2" not in shipped_kinds,
+                "inkling2 must remain an opt-in stage absent from shipped config")
+    finally:
+        cleanup(root)
+
+
 def main():
     tests = [
         test_config_rejects_wildcard_hosts,
@@ -872,6 +970,7 @@ def main():
         test_config_loads_shipped_native_service_and_launcher_stages,
         test_tcp_loopback_control_endpoints_for_external_container_stage,
         test_zmp_endpoint_and_stage_args_hardening,
+        test_inkling2_optional_vlm_registration,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
         test_server_restart_preserves_running_workers,
