@@ -10,9 +10,12 @@ not need a server, a model, a GPU, or a built binary:
      shared with the Swift test target, and one minimal Web session export.
   2. The C++ producer surface (``unified_event_json`` in
      src/serve/openai_helpers.cpp) must emit every envelope key the contract
-     registry lists, and the three C++ frame_selection validators
-     (HTTP helper, engine schema validator, native Qwen38 stage parser) must
-     keep the same policy/budget/range constants.
+     registry lists. Since W7 the four C++ frame_selection gates (HTTP helper,
+     engine schema validator, native Qwen38 stage parser, typed client) share
+     one source of truth in
+     include/umminfer/proto/frame_selection.hpp: policy vocabulary, the
+     4/8/16 budget triple, the [0,1] threshold bounds and the exact error
+     strings. This test pins that consolidation and the canonical wording.
   3. The Swift decoder surface (``root["..."]``/``raw["..."]`` reads in
      UnifiedStream.swift plus CodingKey raw values) must cover every
      envelope/artifact wire key; the Web page must reference every shared
@@ -52,6 +55,8 @@ FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "w3_cross_layer_wire.json"
 CPP_WIRE = REPO_ROOT / "src" / "serve" / "openai_helpers.cpp"
 CPP_SCHEMA = REPO_ROOT / "src" / "pipeline" / "unified_schema.cpp"
 CPP_NATIVE_FRAME = REPO_ROOT / "native" / "stage_cli" / "stage_common.cpp"
+CPP_FRAME_SSOT = REPO_ROOT / "include" / "umminfer" / "proto" / "frame_selection.hpp"
+CPP_CLIENT = REPO_ROOT / "src" / "client" / "openai.cpp"
 WEB_PAGE = REPO_ROOT / "web" / "index.html"
 SWIFT_STREAM = REPO_ROOT / "clients" / "ummmlx" / "Sources" / "ummmlx" / "UnifiedStream.swift"
 SWIFT_EXPORT = REPO_ROOT / "clients" / "ummmlx" / "Sources" / "ummmlx" / "SessionExport.swift"
@@ -118,7 +123,7 @@ EXPECTED_IS_FINAL = {
     "cancelled_terminal_empty_stage": True,
 }
 
-FRAME_BUDGET_GUARD = "parsed != 4 && parsed != 8 && parsed != 16"
+FRAME_SSOT_INCLUDE = '#include "umminfer/proto/frame_selection.hpp"'
 
 
 def load_fixture():
@@ -183,6 +188,8 @@ class CrossLayerSchemaContractTest(unittest.TestCase):
         cls.cpp_wire = read(CPP_WIRE)
         cls.cpp_schema = read(CPP_SCHEMA)
         cls.cpp_native = read(CPP_NATIVE_FRAME)
+        cls.cpp_frame_ssot = read(CPP_FRAME_SSOT)
+        cls.cpp_client = read(CPP_CLIENT)
 
     def test_fixture_document_is_complete_and_is_final_realistic(self):
         events = self.fixture["unified_events"]
@@ -225,28 +232,81 @@ class CrossLayerSchemaContractTest(unittest.TestCase):
         # on leg_error/artifact/legs; the serializer must keep that conditional.
         self.assertIn('event.kind == UnifiedEvent::Kind::kVisualSlot', body)
 
-    def test_cpp_frame_validators_share_rule_constants(self):
-        # All three C++ validators enforce the same frozen budget triple and
-        # policy vocabulary. The HTTP helper and engine schema validator are
-        # the two chat-path gates; the native Qwen38 stage parser is the
-        # worker-side gate for the same video_url part.
-        for name, text in (("openai_helpers", self.cpp_wire),
-                           ("unified_schema", self.cpp_schema),
+    def test_cpp_frame_validators_share_one_source_of_truth(self):
+        # W7 consolidation: the frame_selection wire contract lives once in
+        # include/umminfer/proto/frame_selection.hpp. The two Value gates
+        # call the canonical validator; the nlohmann HTTP gate and the typed
+        # client gate keep their transport traversal but derive every rule and
+        # message from the shared predicates/constants. No site may keep a
+        # private copy of the frozen budget guard.
+        header = self.cpp_frame_ssot
+        self.assertIn("struct FrameSelectionSpec", header)
+        self.assertIn("validate_and_parse_frame_selection(const Value& selection",
+                      header)
+        self.assertIn("is_valid_frame_selection_budget(int64_t value)", header)
+        self.assertIn("is_valid_frame_selection_threshold(double value)", header)
+        # Frozen rule bodies.
+        self.assertIn("return value == 4 || value == 8 || value == 16;", header)
+        self.assertIn("std::isfinite(value) && value >= 0.0 && value <= 1.0",
+                      header)
+        self.assertIn('policy == "uniform" || policy == "temporal"', header)
+        # Canonical error wording, byte-frozen against the W3 contract.
+        for message in (
+            "video_url.frame_selection must be an object",
+            "video_url.frame_selection.policy must be uniform or temporal",
+            "video_url.frame_selection.max_frames must be an integer",
+            "video_url.frame_selection.max_frames must be exactly 4, 8, or 16",
+            "uniform video frame_selection does not accept temporal thresholds",
+            "unsupported video_url.frame_selection field: ",
+            "video_url.frame_selection.",
+            " must be a number",
+            " must be in [0,1]",
+        ):
+            self.assertIn(message, header,
+                          f"SSOT header missing canonical wording: {message}")
+
+        # The two umminfer::Value gates call the canonical validator directly.
+        for name, text in (("unified_schema", self.cpp_schema),
                            ("stage_common", self.cpp_native)):
-            self.assertIn('"uniform"', text, name)
-            self.assertIn('"temporal"', text, name)
-            self.assertIn(FRAME_BUDGET_GUARD, text,
-                          f"{name} frame validator lost the 4/8/16 budget guard")
-            self.assertIn("video_url.frame_selection must be an object", text,
-                          f"{name} non-object frame_selection wording must match")
-            self.assertTrue(
-                re.search(r"<\s*0(?:\.0)?\s*\|\|\s*\w+\s*>\s*1(?:\.0)?", text)
-                is not None,
-                f"{name} frame thresholds must be bounded to [0,1]")
-        # The HTTP boundary is the first gate for chat requests and maps every
-        # frame violation to HTTP 400 invalid_request via unified_input_parts.
-        self.assertIn("video_url.frame_selection.max_frames must be exactly 4, 8, or 16",
+            self.assertIn(FRAME_SSOT_INCLUDE, text,
+                          f"{name} must include the frame_selection SSOT header")
+            self.assertIn("validate_and_parse_frame_selection(", text,
+                          f"{name} must call the canonical Value validator")
+            self.assertNotIn("parsed != 4 && parsed != 8 && parsed != 16", text,
+                             f"{name} still duplicates the 4/8/16 budget guard")
+        # The HTTP boundary keeps its nlohmann traversal but uses shared rules.
+        self.assertIn(FRAME_SSOT_INCLUDE, self.cpp_wire)
+        self.assertIn("frame_selection::is_valid_policy", self.cpp_wire)
+        self.assertIn("frame_selection::is_valid_frame_selection_budget",
                       self.cpp_wire)
+        self.assertIn("frame_selection::is_valid_frame_selection_threshold",
+                      self.cpp_wire)
+        self.assertIn("frame_selection::kObjectError", self.cpp_wire)
+        self.assertNotIn("parsed != 4 && parsed != 8 && parsed != 16",
+                         self.cpp_wire)
+        # The typed client gate shares the predicates and canonical messages.
+        self.assertIn(FRAME_SSOT_INCLUDE, self.cpp_client)
+        self.assertIn("frame_selection::is_valid_policy", self.cpp_client)
+        self.assertIn("frame_selection::is_valid_frame_selection_budget",
+                      self.cpp_client)
+        self.assertIn("frame_selection::is_valid_frame_selection_threshold",
+                      self.cpp_client)
+
+    def test_narrative_continuity_wire_validation_lives_in_schema(self):
+        # W7: continuity_mode/style_anchor type rules moved from the engine
+        # submit copy into validate_submission (unified_schema). The exact
+        # messages and the 256-byte anchor bound must be pinned here.
+        schema = self.cpp_schema
+        header_hpp = read(CPP_SCHEMA.with_suffix(".hpp"))
+        self.assertIn('std::string narrative_continuity_mode = "off";', header_hpp)
+        self.assertIn("std::string narrative_style_anchor;", header_hpp)
+        self.assertIn(
+            "narrative.continuity_mode must be 'off', 'prompt_anchor', or 'i2v_chain'",
+            schema)
+        self.assertIn("narrative.style_anchor must be a string", schema)
+        self.assertIn("narrative.style_anchor must be at most 256 UTF-8 bytes",
+                      schema)
+        self.assertIn('out.narrative_continuity_mode = "prompt_anchor";', schema)
 
     def test_web_and_swift_reference_every_shared_wire_key(self):
         shared_keys = sorted(set(

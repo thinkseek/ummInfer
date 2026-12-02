@@ -13,6 +13,12 @@
 
 namespace umminfer::unified_detail {
 
+// ===========================================================================
+// Wire/Type Contract: the validated submission shape and the stateless
+// parse/validate/build functions below. They depend only on the Value schema
+// and UnifiedConfig, never on the engine lock or Record state.
+// ===========================================================================
+
 struct ValidatedSubmission {
   Value original_inputs;
   Value asr_inputs;
@@ -36,6 +42,12 @@ struct ValidatedSubmission {
   std::string narrative_visual_mode = "auto";
   int narrative_max_slots = 3;
   bool narrative_allow_text_only = false;
+  // continuity_mode is "off" | "prompt_anchor" | "i2v_chain"; omitted with a
+  // non-empty style_anchor implies "prompt_anchor" (same rule as the
+  // transitional copy in UnifiedEngine::submit).
+  std::string narrative_continuity_mode = "off";
+  // Trimmed ASCII-whitespace style anchor, at most 256 UTF-8 bytes.
+  std::string narrative_style_anchor;
   std::string user_text;
 };
 
@@ -51,8 +63,13 @@ ValidatedSubmission validate_submission(const Value& inputs,
 
 Value build_vlm_inputs(const std::string& transcript,
                        const Value& original_inputs);
-// Director system prompt prepended to the VLM messages when narrative is
-// enabled. visual_mode is "auto", "image" or "video".
+// Narrative director prompt text. This declaration lives in the Wire/Type
+// header ONLY because its implementation translation unit
+// src/pipeline/narrative_prompt.cpp is SHA-256 sealed by
+// tests/ns03_routing_test.py (baseline source digest) and includes this
+// header; do not move or restructure the signature without unsealing it.
+// visual_mode is "auto", "image" or "video"; continuity_mode is
+// "off" | "prompt_anchor" | "i2v_chain".
 std::string narrative_director_prompt(const std::string& visual_mode,
                                       int max_slots,
                                       const std::string& continuity_mode = "off");

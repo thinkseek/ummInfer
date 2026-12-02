@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "http.hpp"
 
+#include "umminfer/proto/frame_selection.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -211,26 +213,41 @@ void validate_message_parts(const Message& message, size_t index) {
         }
         if (part.frame_selection) {
           const auto& selection = *part.frame_selection;
-          if (selection.policy != "uniform" && selection.policy != "temporal") {
+          // Typed-client gate for the same wire contract. Rules and canonical
+          // wording are the single source in
+          // umminfer/proto/frame_selection.hpp. The client keeps its
+          // "message N" prefix because this validation runs SDK-side before
+          // any wire request is serialized.
+          if (!frame_selection::is_valid_policy(selection.policy)) {
             throw Error(ErrorCode::kConfig,
-                        where + " video frame_selection.policy must be uniform or temporal");
+                        where + " " + std::string(frame_selection::kPolicyError));
           }
-          if (selection.max_frames && *selection.max_frames != 4 &&
-              *selection.max_frames != 8 && *selection.max_frames != 16) {
-            throw Error(ErrorCode::kConfig,
-                        where + " video frame_selection.max_frames must be exactly 4, 8, or 16");
+          if (selection.max_frames &&
+              !frame_selection::is_valid_frame_selection_budget(
+                  static_cast<int64_t>(*selection.max_frames))) {
+            throw Error(
+                ErrorCode::kConfig,
+                where + " " + std::string(frame_selection::kBudgetValueError));
           }
           if (selection.policy == "uniform" &&
               (selection.motion_threshold || selection.scene_threshold)) {
-            throw Error(ErrorCode::kConfig,
-                        where + " uniform video frame_selection rejects temporal thresholds");
+            throw Error(
+                ErrorCode::kConfig,
+                where + " " + std::string(frame_selection::kUniformThresholdError));
           }
-          for (const double threshold : {selection.motion_threshold.value_or(0.0),
-                                         selection.scene_threshold.value_or(0.0)}) {
-            if (!std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0) {
-              throw Error(ErrorCode::kConfig,
-                          where + " video frame_selection thresholds must be in [0,1]");
-            }
+          if (selection.motion_threshold &&
+              !frame_selection::is_valid_frame_selection_threshold(
+                  *selection.motion_threshold)) {
+            throw Error(ErrorCode::kConfig,
+                        where + " " +
+                            frame_selection::threshold_range_error("motion_threshold"));
+          }
+          if (selection.scene_threshold &&
+              !frame_selection::is_valid_frame_selection_threshold(
+                  *selection.scene_threshold)) {
+            throw Error(ErrorCode::kConfig,
+                        where + " " +
+                            frame_selection::threshold_range_error("scene_threshold"));
           }
         }
         if (part.url.rfind("data:", 0) == 0) {

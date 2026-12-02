@@ -9,6 +9,7 @@
 
 #include "umminfer/audio/audio.hpp"
 #include "umminfer/client/client.hpp"
+#include "umminfer/proto/frame_selection.hpp"
 #include "umminfer/util/codec.hpp"
 
 namespace umminfer::openai_detail {
@@ -291,51 +292,54 @@ bool unified_input_parts(const json& body, std::string& pcm, bool& has_audio,
           const std::string& url = part["video_url"]["url"].get_ref<const std::string&>();
           if (part["video_url"].contains("frame_selection")) {
             const json& selection = part["video_url"]["frame_selection"];
-            // Keep the non-object wording identical to the engine schema and
-            // native stage validators (NS-05 three-copy parity).
+            // Transport adapter for the nlohmann boundary. Policy vocabulary,
+            // budget triple, threshold bounds and exact wording are the single
+            // source in umminfer/proto/frame_selection.hpp, shared with the
+            // Value validators and the typed client gate.
             if (!selection.is_object()) {
-              error = "video_url.frame_selection must be an object";
+              error = frame_selection::kObjectError;
               return false;
             }
             if (!selection.contains("policy") ||
                 !selection["policy"].is_string() ||
-                (selection["policy"] != "uniform" && selection["policy"] != "temporal")) {
-              error = "video_url.frame_selection.policy must be uniform or temporal";
+                !frame_selection::is_valid_policy(
+                    selection["policy"].get_ref<const std::string&>())) {
+              error = frame_selection::kPolicyError;
               return false;
             }
             for (const auto& item : selection.items()) {
               if (item.key() != "policy" && item.key() != "motion_threshold" &&
                   item.key() != "scene_threshold" && item.key() != "max_frames") {
-                error = "unsupported video_url.frame_selection field: " + item.key();
+                error = frame_selection::unknown_field_error(item.key());
                 return false;
               }
             }
             if (selection.contains("max_frames")) {
               const json& budget = selection["max_frames"];
               if (!budget.is_number_integer()) {
-                error = "video_url.frame_selection.max_frames must be an integer";
+                error = frame_selection::kBudgetIntegerError;
                 return false;
               }
               const int64_t parsed = budget.get<int64_t>();
-              if (parsed != 4 && parsed != 8 && parsed != 16) {
-                error = "video_url.frame_selection.max_frames must be exactly 4, 8, or 16";
+              if (!frame_selection::is_valid_frame_selection_budget(parsed)) {
+                error = frame_selection::kBudgetValueError;
                 return false;
               }
             }
             if (selection["policy"] == "uniform" &&
                 (selection.contains("motion_threshold") || selection.contains("scene_threshold"))) {
-              error = "uniform video frame_selection does not accept temporal thresholds";
+              error = frame_selection::kUniformThresholdError;
               return false;
             }
             for (const char* key : {"motion_threshold", "scene_threshold"}) {
               if (!selection.contains(key)) continue;
               if (!selection[key].is_number()) {
-                error = std::string("video_url.frame_selection.") + key + " must be a number";
+                error = frame_selection::threshold_number_error(key);
                 return false;
               }
               const double threshold = selection[key].get<double>();
-              if (!std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0) {
-                error = std::string("video_url.frame_selection.") + key + " must be in [0,1]";
+              if (!frame_selection::is_valid_frame_selection_threshold(threshold)) {
+                error = frame_selection::threshold_range_error(key);
                 return false;
               }
             }
