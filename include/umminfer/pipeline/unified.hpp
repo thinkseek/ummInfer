@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "umminfer/pipeline/pipeline.hpp"
+#include "umminfer/pipeline/narrative_types.hpp"
 #include "umminfer/pipeline/session_store.hpp"
 #include "umminfer/proto/messages.hpp"
 
@@ -278,6 +279,10 @@ class UnifiedEngine {
   size_t in_flight() const;
   // Whether the optional output stage was configured. The HTTP boundary uses
   // these to reject an unregistered modality with 400 before submit.
+  // The *_output_enabled names are the historical capability-reporting
+  // aliases used by openai_chat.cpp; the shorter *_enabled names are the
+  // request-validation aliases used by openai_helpers/realtime/audio. Both
+  // are the same predicate and are kept for caller compatibility.
   bool image_output_enabled() const { return !config_.image_stage.empty(); }
   bool tts_output_enabled() const { return !config_.tts_stage.empty(); }
   bool video_output_enabled() const { return !config_.video_stage.empty(); }
@@ -326,6 +331,10 @@ class UnifiedEngine {
     // and video legs and for every TTS leg.
     std::string slot_id;
     int slot_index = -1;
+    // Raw slot prompt before continuity composition (the VLM directive text
+    // or the EOF semantic recovery prompt). The EOF mixed-complement policy
+    // reads the director's English sibling prompts from earlier slot legs.
+    std::string directive_prompt;
     // Stage B i2v_chain continuity state. Captured on completed image slots
     // while the request is active and cleared on request completion/cancel.
     std::string rendered_image_data_url;
@@ -416,12 +425,14 @@ class UnifiedEngine {
     std::string narrative_visual_mode = "auto";
     int narrative_max_slots = 0;
     bool narrative_allow_text_only = false;
-    // W2 deterministic semantic route of the current user instruction
-    // (umminfer::NarrativeRoute in pipeline/narrative_route.hpp). Stored as
-    // plain values so this public header stays free of the route header.
-    int narrative_semantic_route = 0;
-    bool narrative_semantic_explicit = false;
-    bool narrative_semantic_single = false;
+    // W6 strictly typed semantic decision of the current user instruction
+    // (NarrativeRouteDecision in umminfer/pipeline/narrative_types.hpp;
+    // classified by narrative_semantic_route in pipeline/narrative_route.hpp;
+    // consumed by pipeline/narrative_policy.hpp). The W2 scalar fields
+    // narrative_semantic_route (untyped int), narrative_semantic_explicit
+    // and narrative_semantic_single are replaced by this one value; no
+    // static_cast<NarrativeRoute> / static_cast<int> routing hacks remain.
+    NarrativeRouteDecision narrative_semantic_decision;
     std::string narrative_continuity_mode = "off";
     std::string narrative_style_anchor;
     std::string narrative_anchor_prompt;
@@ -506,9 +517,11 @@ class UnifiedEngine {
   std::string calibrate_narrative_directive_locked(
       Record& record, const std::string& directive_kind,
       const std::string& mapped_kind);
-  // W2 semantic admission: after the opening sentences (stream) or at EOF,
-  // admit the route's primary visual slot when the explicit user request got
-  // no model marker yet. No-op for text-only or non-explicit instructions.
+  // W6 semantic admission hook. The stream call (at_eof=false) is a no-op:
+  // mid-stream slots come only from the VLM's closed directives. At EOF
+  // (at_eof=true) the pure narrative_policy planner recovers a missing
+  // requested modality and the complementary modality of a mixed route,
+  // looping until satisfied or max_slots.
   void maybe_semantic_visual_slot_locked(const std::string& request_id,
                                         Record& record, bool at_eof);
   // Binds a previously selected image anchor to a render request. Explicit

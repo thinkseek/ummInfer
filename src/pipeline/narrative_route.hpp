@@ -28,45 +28,21 @@
 // its historical marker-driven behavior.
 #pragma once
 
+#include <cctype>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "umminfer/pipeline/narrative_types.hpp"
+
+// W6 type split: the canonical `enum class NarrativeRoute` and
+// `struct NarrativeRouteDecision` value types are defined in
+// umminfer/pipeline/narrative_types.hpp (pure values, zero rules). This
+// header owns only the deterministic multilingual classification over raw
+// user text; it has no knowledge of UnifiedEngine, Coordinator, Record or
+// StagePayload.
+
 namespace umminfer {
-
-enum class NarrativeRoute {
-  // No visual request, or an explicit text-only instruction.
-  kTextOnly,
-  // One or more still scenes / diagrams / structure drawings.
-  kStaticImage,
-  // Video, animation, or temporal physical evolution.
-  kDynamicVideo,
-  // Both still and motion requested in one turn (NS-01 opening: diagram plus
-  // dynamic demonstration). The engine early-admits the primary image slot.
-  kMixedVisual,
-};
-
-struct NarrativeRouteDecision {
-  NarrativeRoute route = NarrativeRoute::kTextOnly;
-  // True when the user instruction carries an explicit modality decision:
-  // a positive media request or an explicit text-only/abstention cue. When
-  // false, parsed model directives remain the routing authority.
-  bool explicit_decision = false;
-  // True when the instruction asks for exactly one visual of the routed
-  // single modality ("one diagram", "一张示意图", "une seule vidéo", ...).
-  // The engine bounds that route to one slot of the required modality.
-  bool single_visual = false;
-};
-
-inline std::string narrative_route_name(NarrativeRoute route) {
-  switch (route) {
-    case NarrativeRoute::kTextOnly: return "text_only";
-    case NarrativeRoute::kStaticImage: return "static_image";
-    case NarrativeRoute::kDynamicVideo: return "dynamic_video";
-    case NarrativeRoute::kMixedVisual: return "mixed_visual";
-  }
-  return "text_only";
-}
 
 namespace narrative_route_detail {
 
@@ -87,6 +63,47 @@ inline bool contains_any(const std::string& haystack,
     if (!needle.empty() &&
         haystack.find(std::string(needle)) != std::string::npos) {
       return true;
+    }
+  }
+  return false;
+}
+
+// Boundary-aware match for the cardinality lists. CJK/Arabic cues and cues
+// with non-alphanumeric edges keep plain substring semantics (those scripts
+// have no inter-word spaces). An ASCII alphanumeric-edge cue such as "shots"
+// additionally requires an alphanumeric boundary at both ends, so it does not
+// match inside "screenshots" (W6 review minor).
+inline bool contains_cardinality_any(
+    const std::string& haystack,
+    const std::vector<std::string_view>& needles) {
+  for (const std::string_view needle_view : needles) {
+    if (needle_view.empty()) continue;
+    const std::string needle(needle_view);
+    const unsigned char front = static_cast<unsigned char>(needle.front());
+    const unsigned char back = static_cast<unsigned char>(needle.back());
+    const bool word_edges = front < 0x80 && back < 0x80 &&
+                            std::isalnum(front) != 0 &&
+                            std::isalnum(back) != 0;
+    size_t pos = 0;
+    while (true) {
+      const size_t hit = haystack.find(needle, pos);
+      if (hit == std::string::npos) break;
+      bool boundary_ok = true;
+      if (word_edges) {
+        if (hit > 0) {
+          const unsigned char prev =
+              static_cast<unsigned char>(haystack[hit - 1]);
+          if (std::isalnum(prev) != 0) boundary_ok = false;
+        }
+        const size_t after = hit + needle.size();
+        if (after < haystack.size()) {
+          const unsigned char next =
+              static_cast<unsigned char>(haystack[after]);
+          if (std::isalnum(next) != 0) boundary_ok = false;
+        }
+      }
+      if (boundary_ok) return true;
+      pos = hit + 1;
     }
   }
   return false;
@@ -255,6 +272,14 @@ inline const std::vector<std::string_view>& meta_discussion_signals() {
 }
 
 // Exact-one-visual cardinality cues in the same generic languages.
+//
+// W6 Bug 1B: the bare Chinese classifier "一个" was listed here. It is the
+// universal classifier ("创作一个3镜头短片", "讲一个故事", "写一个程序")
+// and does not count visual artifacts; it made the NS-06 three-shot
+// storyboard evaluate single_visual=true and the engine dropped shots 2 and
+// 3. Bare "一个" is replaced by visual-unit-bound phrases. The unit
+// classifiers 一张/一枚/一段/一幅/一本 stay: in a visual-routed prompt they
+// bind directly to the requested artifact.
 inline const std::vector<std::string_view>& single_cardinality_signals() {
   static const std::vector<std::string_view> kSignals = {
       // English
@@ -262,8 +287,11 @@ inline const std::vector<std::string_view>& single_cardinality_signals() {
       "one labeled", "one labelled", "one clear", "one native", "one top-down",
       "one anatomical", "one exploded", "a single ", "single diagram",
       "single image", "single video", "just one", "only one",
-      // Chinese
-      "一张", "一枚", "一段", "一个", "一幅", "只要一张",
+      // Chinese: visual-unit classifiers and 一个 bound to a visual noun.
+      "一张", "一枚", "一段", "一幅", "一本",
+      "一个图", "一个图片", "一个图像", "一个示意图", "一个结构图",
+      "一个剖面图", "一个动画", "一个视频", "一个短片", "一个分镜",
+      "只要一个", "仅一个", "只生成一个", "只要一张", "只要一段",
       // Japanese
       "一枚", "一本", "一つ", "1枚", "1本",
       // French
@@ -274,6 +302,68 @@ inline const std::vector<std::string_view>& single_cardinality_signals() {
       "genau ein", "genau eine", "ein einziges",
       // Arabic
       "واحد", "واحدة", "واحداً", "واحدًا",
+  };
+  return kSignals;
+}
+
+// Multi-visual / multi-shot cardinality cues. A hit vetoes single_visual and
+// marks the decision as a sequence: the policy keeps the VLM director's
+// per-shot marker kinds and bounds the count only by max_slots.
+//
+// Precision rule (W6): bare number+generic-classifier forms that can count
+// content objects inside one artifact are NOT cues here. A frozen one-diagram
+// request asks for a bridge diagram showing two piers; the piers are content
+// inside the single diagram and the request stays exact-one. The list
+// therefore uses visual-unit bindings ("两个画面", "两张", "镜头1") and
+// explicit sequence/storyboard vocabulary, plus the task-required
+// unambiguous digit forms.
+inline const std::vector<std::string_view>& multi_cardinality_signals() {
+  static const std::vector<std::string_view> kSignals = {
+      // Chinese: digit + visual unit / shot structure.
+      "2个", "3个", "4个", "5个", "6个", "7个", "8个", "9个", "10个",
+      "2枚", "3枚", "两张", "三张", "两帧", "三帧",
+      "两段", "三段", "多段", "多幅", "多张", "多枚",
+      "多个", "数个", "几个",
+      "两个画面", "三个画面", "两个镜头", "三个镜头", "多个镜头",
+      "两个连续", "三个连续", "多个连续",
+      "3镜头", "2镜头", "三镜头", "多镜头",
+      "镜头1", "镜头2", "镜头3", "镜头4", "镜头5", "镜头6",
+      "镜头一", "镜头二", "镜头三",
+      "分镜", "故事板", "连续画面", "连续镜头", "系列画面",
+      "依次生成", "依次", "组图",
+      // English: explicit multi-artifact / storyboard vocabulary.
+      "two images", "two diagrams", "two pictures", "two figures",
+      "two videos", "two clips", "two shots", "two frames", "two scenes",
+      "two panels", "two storyboards",
+      "three images", "three diagrams", "three pictures", "three figures",
+      "three videos", "three clips", "three shots", "three frames",
+      "three scenes", "three panels",
+      "multiple images", "multiple diagrams", "multiple pictures",
+      "multiple figures", "multiple videos", "multiple clips",
+      "multiple shots", "multiple frames", "multiple scenes",
+      "several images", "several diagrams", "several pictures",
+      "several videos", "several shots", "several frames", "several scenes",
+      "storyboard", "story board", "storyboards",
+      "shots", "2 shots", "3 shots", "4 shots", "5 shots",
+      "sequence of", "series of",
+      "shot 1", "shot 2", "shot 3", "frame 1", "frame 2", "frame 3",
+      // Japanese
+      "複数", "複数枚", "複数の", "連続画面", "絵コンテ",
+      // French
+      "plusieurs", "plusieurs images", "plusieurs diagrammes",
+      "plusieurs vidéos", "plusieurs plans", "storyboard",
+      "séquence de", "sequence de", "série de",
+      // Spanish
+      "varias", "varios", "varias imágenes", "varios diagramas",
+      "varios vídeos", "varios planos", "storyboard",
+      "secuencia de", "serie de",
+      // German
+      "mehrere", "mehrere bilder", "mehrere diagramme",
+      "mehrere videos", "mehrere aufnahmen", "storyboard",
+      "sequenz aus", "serie von",
+      // Arabic
+      "عدة", "عدة صور", "عدة رسوم", "عدة فيديوهات",
+      "لوحة القصة", "سلسلة من",
   };
   return kSignals;
 }
@@ -318,11 +408,46 @@ inline NarrativeRouteDecision narrative_semantic_route(
         neg_image || neg_video || text_only_cue || meta_discussion;
   }
 
-  decision.single_visual =
+  const bool single_cardinality =
       (decision.route == NarrativeRoute::kStaticImage ||
        decision.route == NarrativeRoute::kDynamicVideo) &&
       contains_any(text, single_cardinality_signals());
+  // A multi-shot / multi-visual cue always vetoes the exact-one reading,
+  // even when the prompt also contains a generic classifier such as
+  // "创作一个3镜头...". The match is word-boundary aware for ASCII cues.
+  decision.multi_visual =
+      contains_cardinality_any(text, multi_cardinality_signals());
+  decision.single_visual = single_cardinality && !decision.multi_visual;
   return decision;
+}
+
+// True when `text` is not a generator-ready visual prompt: it contains any
+// non-ASCII byte (the deployed image/video directors are English-biased and
+// their marker prompts are contracted to English) or conversational/meta
+// framing that asks the assistant to explain rather than to render a
+// concrete artifact ("用通俗方式讲清", "帮我画", "please explain", ...).
+// Pure and deterministic; the EOF fallback prompt policy uses it to choose
+// between the raw instruction and cleaner director sources.
+inline bool is_conversational_or_non_ascii_instruction(
+    std::string_view text) {
+  for (const char raw : text) {
+    if (static_cast<unsigned char>(raw) >= 0x80) return true;
+  }
+  using namespace narrative_route_detail;
+  const std::string lower = ascii_lower_copy(text);
+  static const std::vector<std::string_view> kConversationalCues = {
+      // Chinese conversational / meta framing.
+      "用通俗方式", "通俗方式", "讲清", "讲清楚", "讲解", "解释一下",
+      "帮我", "给我讲", "说一说", "聊聊", "介绍一下", "是什么",
+      "怎么理解", "为什么",
+      // English conversational / meta framing.
+      "please explain", "explain to me", "help me understand",
+      "in simple terms", "in plain language", "tell me about",
+      "can you explain", "could you explain",
+      // French / Spanish / German / Arabic common framing.
+      "explique-moi", "explícame", "erkläre mir", "اشرح لي",
+  };
+  return contains_any(lower, kConversationalCues);
 }
 
 // True once the clean opening prose contains one complete sentence of

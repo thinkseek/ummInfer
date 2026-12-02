@@ -49,6 +49,7 @@
 #include "umminfer/obs/metrics.hpp"
 #include "umminfer/obs/request_telemetry.hpp"
 #include "pipeline/narrative_parser.hpp"
+#include "pipeline/narrative_policy.hpp"
 #include "pipeline/narrative_route.hpp"
 #include "pipeline/unified_schema.hpp"
 #include "serve/early_warmup.hpp"
@@ -10775,10 +10776,11 @@ void test_narrative_semantic_alignment_w2() {
   };
 
   // A. dev-static-01 shape: explicit one-image request, VLM emits zero
-  // markers. The semantic layer early-admits slot-0 image after the first
-  // sentence with the user instruction as prompt, before VLM EOF.
+  // markers. W6: mid-stream semantic preemption is removed (Bug 1A); the
+  // stream stays director-only, and the EOF policy recovers slot-0 image
+  // with the generator-ready English user instruction as prompt.
   {
-    Harness h("w2staticearly");
+    Harness h("w6staticeof");
     UnifiedEngine engine(h.coordinator, h.mixed_config());
     h.start_pump();
     EventLog log;
@@ -10794,16 +10796,22 @@ void test_narrative_semantic_alignment_w2() {
              text_chunk("Masked self-attention restricts each token to "
                         "earlier positions. ",
                         false));
-    wait_until(
-        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
-        "W2 explicit static request did not early-admit an image slot");
+    wait_delta_text(log, "Masked self-attention");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6 stream path must not semantically preempt the VLM");
+    check(h.no_submit(h.image_recv),
+          "W6 static request must not admit an image slot mid-stream");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("Masked self-attention restricts each token to "
+                           "earlier positions."));
     auto image = h.next_submit(h.image_recv);
     check(image.has_value() && image->request_id == id + ":slot:0",
-          "W2 early image child id is not <id>:slot:0");
+          "W6 EOF recovery image child id is not <id>:slot:0");
     if (image) {
       StagePayload payload = StagePayload::from_value(image->data);
       check(payload.request.inputs.find("prompt")->as_str() == kStatic01,
-            "W2 early image prompt must be the concrete user instruction");
+            "W6 EOF image prompt must be the concrete English user instruction");
     }
     bool slot_event_ok = false;
     int64_t opening_seq = -1;
@@ -10821,29 +10829,28 @@ void test_narrative_semantic_alignment_w2() {
       }
     }
     check(slot_event_ok && opening_seq >= 0 && slot_seq > opening_seq,
-          "W2 early image slot event metadata or ordering is wrong");
+          "W6 EOF image slot event metadata or ordering is wrong");
     check(h.no_submit(h.video_recv),
           "W2 static route must not submit a video leg");
 
-    h.complete(vlm->request_id, "vlm", true,
-               text_result("Masked self-attention restricts each token to "
-                           "earlier positions."));
     h.complete(id + ":slot:0", "image", true,
                artifact_result("image", "image/png", "W2STATIC"));
-    check(engine.wait(id, 5.0), "W2 static early request did not complete");
+    check(engine.wait(id, 5.0), "W2 static EOF request did not complete");
     const auto terminal = log.terminal_for(id);
     check(terminal.has_value() &&
               terminal->kind == UnifiedEvent::Kind::kComplete &&
               log.terminal_count(id) == 1 && terminal->legs.is_array() &&
               terminal->legs.as_array().size() == 1,
-          "W2 static early terminal must carry exactly one image leg");
+          "W2 static EOF terminal must carry exactly one image leg");
     engine.release(id);
   }
 
   // B. dev-dynamic-02 shape: explicit Chinese one-video request, zero markers.
-  // Early admission creates slot-0 video with the Chinese instruction prompt.
+  // W6 EOF recovery creates slot-0 video. The raw conversational/non-ASCII
+  // instruction is not forwarded verbatim; the policy uses the VLM's clean
+  // declarative prose as the recovery prompt.
   {
-    Harness h("w2dynamicearlyzh");
+    Harness h("w6dynamiceofzh");
     UnifiedEngine engine(h.coordinator, h.mixed_config());
     h.start_pump();
     EventLog log;
@@ -10855,50 +10862,55 @@ void test_narrative_semantic_alignment_w2() {
     auto vlm = h.next_submit(h.vlm_recv);
     check(vlm.has_value(), "W2 zh dynamic request did not reach the VLM");
     if (!vlm) return;
-    h.stream(vlm->request_id, "vlm",
-             text_chunk("一滴墨水滴入清水后，深色羽流会缓慢扩散。", false));
-    wait_until(
-        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
-        "W2 zh dynamic request did not early-admit a video slot");
+    const std::string kZhProse = "一滴墨水滴入清水后，深色羽流会缓慢扩散。";
+    h.stream(vlm->request_id, "vlm", text_chunk(kZhProse, false));
+    wait_delta_text(log, "一滴墨水");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6 zh dynamic request must not early-admit mid-stream");
+    check(h.no_submit(h.video_recv),
+          "W6 zh dynamic request must not submit a video slot mid-stream");
+
+    h.complete(vlm->request_id, "vlm", true, text_result(kZhProse));
     auto video = h.next_submit(h.video_recv);
     check(video.has_value() && video->request_id == id + ":slot:0",
-          "W2 early zh video child id is not <id>:slot:0");
+          "W6 EOF zh video child id is not <id>:slot:0");
     if (video) {
       StagePayload payload = StagePayload::from_value(video->data);
-      check(payload.request.inputs.find("prompt")->as_str() == kDynamic02Zh,
-            "W2 early zh video prompt must be the user instruction");
+      check(payload.request.inputs.find("prompt")->as_str() == kZhProse,
+            "W6 EOF zh recovery prompt must be the clean VLM prose, not the "
+            "raw conversational instruction");
     }
     bool video_slot_event = false;
     for (const UnifiedEvent& event : log.snapshot()) {
       if (event.kind == UnifiedEvent::Kind::kVisualSlot &&
           event.slot_id == "slot-0") {
-        video_slot_event = event.stage_id == std::string(kVideoStageId);
+        video_slot_event = event.stage_id == std::string(kVideoStageId) &&
+                           event.prompt == kZhProse;
       }
     }
-    check(video_slot_event, "W2 early zh slot event is not a video slot");
+    check(video_slot_event, "W6 EOF zh slot event is not a video slot");
     check(h.no_submit(h.image_recv),
           "W2 dynamic route must not submit an image leg");
 
-    h.complete(vlm->request_id, "vlm", true,
-               text_result("一滴墨水滴入清水后，深色羽流会缓慢扩散。"));
     h.complete(id + ":slot:0", "video", true,
                artifact_result("video", "video/mp4", "W2DYNZH"));
-    check(engine.wait(id, 5.0), "W2 zh dynamic request did not complete");
+    check(engine.wait(id, 5.0), "W2 zh dynamic EOF request did not complete");
     const auto terminal = log.terminal_for(id);
     check(terminal.has_value() &&
               terminal->kind == UnifiedEvent::Kind::kComplete &&
               terminal->legs.is_array() &&
               terminal->legs.as_array().size() == 1,
-          "W2 zh dynamic terminal must carry exactly one video leg");
+          "W2 zh dynamic EOF terminal must carry exactly one video leg");
     engine.release(id);
   }
 
   // C. dev-dynamic-03 shape: explicit one-video request but the VLM emits two
-  // [[image:]] markers mid-answer. The early semantic video slot owns slot-0;
-  // both wrong-modality image markers are calibrated away (tags still stripped
-  // from prose), leaving exactly one video slot.
+  // [[image:]] markers mid-answer. W6 stream path admits no semantic slot;
+  // both wrong-modality image markers are calibrated away (tags still
+  // stripped from prose). At EOF the policy recovers the single video slot
+  // with the English user instruction, leaving exactly one video slot.
   {
-    Harness h("w2calibratewrongmodality");
+    Harness h("w6calibratewrongmodality");
     UnifiedEngine engine(h.coordinator, h.mixed_config());
     h.start_pump();
     EventLog log;
@@ -10913,12 +10925,9 @@ void test_narrative_semantic_alignment_w2() {
     h.stream(vlm->request_id, "vlm",
              text_chunk("The four-stroke cycle has four synchronized strokes. ",
                         false));
-    wait_until(
-        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
-        "W2 calibration: semantic video slot was not admitted first");
-    auto video = h.next_submit(h.video_recv);
-    check(video.has_value() && video->request_id == id + ":slot:0",
-          "W2 calibration: slot-0 must be the semantic video child");
+    wait_delta_text(log, "four synchronized strokes");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6 calibration: no semantic slot may preempt the stream");
 
     h.stream(vlm->request_id, "vlm",
              text_chunk("The intake stroke draws in the fuel-air mixture. "
@@ -10931,8 +10940,26 @@ void test_narrative_semantic_alignment_w2() {
                         false));
     wait_delta_text(log, "power stroke ignites");
 
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6 calibration: two wrong-modality image markers must be suppressed");
+    check(h.no_submit(h.image_recv),
+          "W6 calibration: suppressed image markers reached the image stage");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("The four-stroke cycle has four synchronized "
+                           "strokes. The intake stroke draws in the fuel-air "
+                           "mixture. The power stroke ignites the mixture."));
+    auto video = h.next_submit(h.video_recv);
+    check(video.has_value() && video->request_id == id + ":slot:0",
+          "W6 calibration: EOF recovery slot-0 must be the semantic video child");
+    if (video) {
+      StagePayload payload = StagePayload::from_value(video->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kDynamic03,
+            "W6 calibration: EOF video prompt must be the English instruction");
+    }
+
     check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1,
-          "W2 calibration: two wrong-modality image markers created extra slots");
+          "W6 calibration: EOF recovery created more than one slot");
     bool only_video_slot = false;
     bool clean_prose = true;
     for (const UnifiedEvent& event : log.snapshot()) {
@@ -10946,14 +10973,10 @@ void test_narrative_semantic_alignment_w2() {
       }
     }
     check(only_video_slot && clean_prose,
-          "W2 calibration: the surviving slot is not the video route or a tag leaked");
+          "W6 calibration: the surviving slot is not the video route or a tag leaked");
     check(h.no_submit(h.image_recv),
           "W2 calibration: suppressed image markers still reached the image stage");
 
-    h.complete(vlm->request_id, "vlm", true,
-               text_result("The four-stroke cycle has four synchronized "
-                           "strokes. The intake stroke draws in the fuel-air "
-                           "mixture. The power stroke ignites the mixture."));
     h.complete(id + ":slot:0", "video", true,
                artifact_result("video", "video/mp4", "W2CALVID"));
     check(engine.wait(id, 5.0), "W2 calibration request did not complete");
@@ -11055,11 +11078,13 @@ void test_narrative_semantic_alignment_w2() {
     engine.release(id);
   }
 
-  // F. NS-01 mixed opening: the semantic layer early-admits the primary image
-  // at slot-0 after the first Chinese sentence; the model's later video
-  // directive is honored as slot-1 (mixed route is not cardinality-bound).
+  // F. NS-01 mixed opening with only the model's video directive in stream.
+  // W6: no raw Chinese semantic image preempts the director (Bug 1A). The
+  // model's English video directive is slot-0; at EOF the mixed-complement
+  // policy recovers the missing image as slot-1 using the director's clean
+  // English sibling subject, so the mixed request ends with image plus video.
   {
-    Harness h("w2ns01mixedearly");
+    Harness h("w6ns01mixedcomplement");
     UnifiedEngine engine(h.coordinator, h.mixed_config());
     h.start_pump();
     EventLog log;
@@ -11073,30 +11098,47 @@ void test_narrative_semantic_alignment_w2() {
     if (!vlm) return;
     h.stream(vlm->request_id, "vlm",
              text_chunk("黑洞是时空曲率极大的天体，连光也无法逃逸。", false));
-    wait_until(
-        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
-        "W2 NS-01 mixed opening did not early-admit slot-0 image");
-    auto image = h.next_submit(h.image_recv);
-    check(image.has_value() && image->request_id == id + ":slot:0",
-          "W2 NS-01 early image child id is wrong");
+    wait_delta_text(log, "黑洞是时空");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6 NS-01 mixed opening must not early-admit a raw Chinese image");
+    check(h.no_submit(h.image_recv),
+          "W6 NS-01 must not submit the raw user text as an image mid-stream");
 
+    const std::string kVideoDirective =
+        "accretion disk rotating, camera slowly pulls back";
     h.stream(vlm->request_id, "vlm",
-             text_chunk("\n[[video: accretion disk rotating, camera slowly "
-                        "pulls back]]",
+             text_chunk(std::string("\n[[video: ") + kVideoDirective + "]]",
                         false));
     wait_until(
-        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 2; },
-        "W2 NS-01 mixed route dropped the later model video directive");
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W6 NS-01 mixed route dropped the model video directive");
     auto video = h.next_submit(h.video_recv);
-    check(video.has_value() && video->request_id == id + ":slot:1",
-          "W2 NS-01 model video must become slot-1");
+    check(video.has_value() && video->request_id == id + ":slot:0",
+          "W6 NS-01 model video must become slot-0");
+    if (video) {
+      StagePayload payload = StagePayload::from_value(video->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kVideoDirective,
+            "W6 NS-01 video slot must keep the VLM English directive prompt");
+    }
 
     h.complete(vlm->request_id, "vlm", true,
                text_result("黑洞是时空曲率极大的天体，连光也无法逃逸。"));
-    h.complete(id + ":slot:0", "image", true,
-               artifact_result("image", "image/png", "W2NS01IMG"));
-    h.complete(id + ":slot:1", "video", true,
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:1",
+          "W6 NS-01 EOF complement image must become slot-1");
+    if (image) {
+      StagePayload payload = StagePayload::from_value(image->data);
+      const std::string prompt =
+          payload.request.inputs.find("prompt")->as_str();
+      check(prompt == kVideoDirective,
+            "W6 NS-01 complement image must use the clean English director "
+            "subject, not the raw Chinese user text");
+    }
+
+    h.complete(id + ":slot:0", "video", true,
                artifact_result("video", "video/mp4", "W2NS01VID"));
+    h.complete(id + ":slot:1", "image", true,
+               artifact_result("image", "image/png", "W2NS01IMG"));
     check(engine.wait(id, 5.0), "W2 NS-01 mixed request did not complete");
     const auto terminal = log.terminal_for(id);
     check(terminal.has_value() &&
@@ -11105,6 +11147,495 @@ void test_narrative_semantic_alignment_w2() {
               terminal->legs.as_array().size() == 2,
           "W2 NS-01 mixed terminal must carry image plus video legs");
     engine.release(id);
+  }
+}
+
+// W6 one-shot mixed-output semantics. Covers the two live SM90 bugs:
+//  1A: mid-stream semantic admission forwarded raw Chinese conversational
+//      user_text to the English-biased image generator and preempted the
+//      VLM's own English [[image]]/[[video]] directives;
+//  1B: bare "一个" made the NS-06 three-shot storyboard single_visual and
+//      the engine dropped shots 2 and 3.
+// Also pins the W6 types/semantics/policy boundary and the zero-regression
+// cardinality sweep over the frozen 40-case suite.
+void test_w6_oneshot_semantics() {
+  const std::string kNs01 =
+      "用通俗方式讲清黑洞吸积盘和引力透镜，配示意图和动态演示";
+  const std::string kNs06 =
+      "创作一个3镜头咖啡馆雨夜短片分镜，先讲旁白，再依次生成3个连续画面："
+      "镜头1推门进入暖光咖啡馆；镜头2吧台手冲咖啡特写；镜头3窗边望雨景。"
+      "保持角色与氛围一致。";
+
+  auto wait_delta_text_w6 = [](EventLog& log, const std::string& needle) {
+    wait_until(
+        [&log, needle] {
+          for (const UnifiedEvent& event : log.snapshot()) {
+            if (event.kind == UnifiedEvent::Kind::kVlmDelta &&
+                event.text.find(needle) != std::string::npos) {
+              return true;
+            }
+          }
+          return false;
+        },
+        "W6 streamed prose did not reach the event log");
+  };
+  auto make_w6_request = [&](const std::string& prompt, int max_slots) {
+    StagePayload req = narrative_request(true, true, false, "auto", max_slots);
+    Value::Array messages;
+    Value::Map user_message;
+    user_message["role"] = Value("user");
+    user_message["content"] = Value(prompt);
+    messages.push_back(Value(std::move(user_message)));
+    req.request.inputs["messages"] = Value(std::move(messages));
+    req.request.inputs["narrative"]["allow_text_only"] = Value(true);
+    return req;
+  };
+
+  // ---- Part 1: pure classifier cardinality fixes (Bug 1B) ----
+  {
+    const NarrativeRouteDecision ns06 = narrative_semantic_route(kNs06);
+    check(ns06.route == NarrativeRoute::kDynamicVideo &&
+              ns06.explicit_decision && !ns06.single_visual &&
+              ns06.multi_visual,
+          "W6 NS-06 3-shot storyboard must be multi-visual, not single");
+    const NarrativeRouteDecision img =
+        narrative_semantic_route("画一张示意图");
+    check(img.route == NarrativeRoute::kStaticImage && img.single_visual &&
+              !img.multi_visual,
+          "W6 '画一张示意图' must stay exact-one image");
+    const NarrativeRouteDecision en =
+        narrative_semantic_route("one clear diagram");
+    check(en.route == NarrativeRoute::kStaticImage && en.single_visual &&
+              !en.multi_visual,
+          "W6 'one clear diagram' must stay exact-one");
+    const NarrativeRouteDecision fr =
+        narrative_semantic_route("une seule vidéo");
+    check(fr.route == NarrativeRoute::kDynamicVideo && fr.single_visual,
+          "W6 'une seule vidéo' must stay exact-one video");
+    // Frozen suite hold-static-02 counts two piers inside one diagram; the
+    // content count must not trigger the multi-shot veto.
+    const NarrativeRouteDecision bridge = narrative_semantic_route(
+        "用一张清晰的静力结构示意图展示简支桥的桥跨、两个桥墩和向下的载荷，"
+        "并用中文简短解释。");
+    check(bridge.route == NarrativeRoute::kStaticImage &&
+              bridge.single_visual && !bridge.multi_visual,
+          "W6 '两个桥墩' content count must not veto the one-diagram request");
+    // ASCII word boundary: "shots" inside "screenshots" is not a multi-shot
+    // cue and must not veto the explicit one-diagram reading.
+    const NarrativeRouteDecision screenshot = narrative_semantic_route(
+        "Draw one clear diagram of the app screenshots");
+    check(screenshot.route == NarrativeRoute::kStaticImage &&
+              screenshot.single_visual && !screenshot.multi_visual,
+          "W6 boundary match must not treat 'screenshots' as multi-shot");
+    check(is_conversational_or_non_ascii_instruction(kNs01),
+          "W6 NS-01 Chinese conversational instruction must be flagged");
+    check(!is_conversational_or_non_ascii_instruction("one clear diagram"),
+          "W6 English visual instruction must not be flagged");
+  }
+
+  // ---- Part 2: pure policy decisions ----
+  {
+    narrative_policy::SemanticFallbackInput stream;
+    stream.at_eof = false;
+    stream.decision =
+        narrative_semantic_route("Draw exactly one clear diagram.");
+    stream.image_enabled = true;
+    stream.max_slots = 3;
+    check(!narrative_policy::plan_semantic_visual_fallback(stream).has_value(),
+          "W6 policy must never plan a semantic slot mid-stream");
+
+    narrative_policy::SemanticFallbackInput eof_static;
+    eof_static.at_eof = true;
+    eof_static.decision = narrative_semantic_route("one clear diagram");
+    eof_static.image_enabled = true;
+    eof_static.max_slots = 3;
+    eof_static.user_text = "one clear diagram";
+    const auto action =
+        narrative_policy::plan_semantic_visual_fallback(eof_static);
+    check(action.has_value() && action->kind == "image" &&
+              action->prompt == "one clear diagram",
+          "W6 EOF zero-marker static recovery must use the English instruction");
+
+    narrative_policy::SemanticFallbackInput mixed_complement;
+    mixed_complement.at_eof = true;
+    mixed_complement.decision = narrative_semantic_route(kNs01);
+    mixed_complement.image_enabled = true;
+    mixed_complement.video_enabled = true;
+    mixed_complement.max_slots = 3;
+    mixed_complement.user_text = kNs01;
+    mixed_complement.video_slot_count = 1;
+    mixed_complement.video_directive_prompts.push_back(
+        "A 3D animation of a black hole accretion disk with lensing");
+    const auto complement =
+        narrative_policy::plan_semantic_visual_fallback(mixed_complement);
+    check(complement.has_value() && complement->kind == "image" &&
+              complement->prompt ==
+                  "A 3D animation of a black hole accretion disk with lensing",
+          "W6 mixed complement must use the clean English sibling director "
+          "subject, not raw Chinese user text");
+
+    const NarrativeRouteDecision ns06_decision =
+        narrative_semantic_route(kNs06);
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns06_decision, "image", "image", true, true, 0) ==
+              "image",
+          "W6 multi-shot sequence must honor director image kinds");
+    const NarrativeRouteDecision one_video =
+        narrative_semantic_route("Show one video of an engine.");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", one_video, "image", "image", true, true, 0)
+              .empty(),
+          "W6 exact-one video route must still suppress a wrong-kind image");
+    check(narrative_policy::resolve_narrative_slot_kind(
+              "auto", "visual", true, false) == "image",
+          "W6 resolve kind fallback must prefer the enabled image stage");
+    check(narrative_policy::compose_continuity_prompt(
+              "cat", "off", "anchor", "old", 1) == "cat",
+          "W6 continuity off must leave the prompt untouched");
+
+    // Review M1 regression: a non-single dynamic route on an image-only
+    // selection (video disabled, image substituted) must be idempotent across
+    // the engine's replanning loop: exactly one substitute image.
+    {
+      narrative_policy::SemanticFallbackInput image_only;
+      image_only.at_eof = true;
+      image_only.decision = narrative_semantic_route(
+          "Demonstrate the diffusion and spread of ink through clear water.");
+      image_only.image_enabled = true;
+      image_only.video_enabled = false;
+      image_only.max_slots = 3;
+      image_only.user_text =
+          "Demonstrate the diffusion and spread of ink through clear water.";
+      int planned = 0;
+      int image_count = 0;
+      for (int iter = 0; iter < 8; ++iter) {
+        image_only.next_slot_index = planned;
+        image_only.image_slot_count = image_count;
+        const auto action =
+            narrative_policy::plan_semantic_visual_fallback(image_only);
+        if (!action) break;
+        check(action->kind == "image",
+              "W6 M1: dynamic route without video must substitute image");
+        ++planned;
+        ++image_count;
+      }
+      check(planned == 1,
+            "W6 M1: image-substitute EOF fallback must plan exactly one slot");
+    }
+  }
+
+  // ---- Part 3 (regression a): NS-01 mixed, VLM streams both English
+  // directives. slot-0 is the VLM English image prompt, slot-1 the VLM
+  // English video prompt; the raw Chinese user text never becomes a slot.
+  {
+    Harness h("w6aBothDirectives");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id = engine.submit(make_w6_request(kNs01, 3));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W6(a) NS-01 request did not reach the VLM");
+    if (!vlm) return;
+    const std::string kImageDirective =
+        "a labeled diagram of the black hole accretion disk and "
+        "gravitational lensing";
+    const std::string kVideoDirective =
+        "a 3D animation of the accretion disk rotating with lensing";
+
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("黑洞是时空曲率极大的天体，连光也无法逃逸。", false));
+    wait_delta_text_w6(log, "黑洞是时空");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6(a) semantic layer preempted the VLM before its markers");
+    check(h.no_submit(h.image_recv),
+          "W6(a) raw Chinese user text was submitted as an image mid-stream");
+
+    h.stream(vlm->request_id, "vlm",
+             text_chunk(std::string("Here is the diagram. [[image: ") +
+                            kImageDirective + "]]",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 1; },
+        "W6(a) VLM English image directive was not dispatched");
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:0",
+          "W6(a) VLM image must be slot-0");
+    if (image) {
+      StagePayload payload = StagePayload::from_value(image->data);
+      check(payload.request.inputs.find("prompt")->as_str() ==
+                kImageDirective,
+            "W6(a) slot-0 prompt must be the VLM English image directive");
+    }
+
+    h.stream(vlm->request_id, "vlm",
+             text_chunk(std::string("And the motion. [[video: ") +
+                            kVideoDirective + "]]",
+                        false));
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 2; },
+        "W6(a) VLM English video directive was not dispatched");
+    auto video = h.next_submit(h.video_recv);
+    check(video.has_value() && video->request_id == id + ":slot:1",
+          "W6(a) VLM video must be slot-1");
+    if (video) {
+      StagePayload payload = StagePayload::from_value(video->data);
+      check(payload.request.inputs.find("prompt")->as_str() ==
+                kVideoDirective,
+            "W6(a) slot-1 prompt must be the VLM English video directive");
+    }
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot) {
+        check(event.prompt != kNs01,
+              "W6(a) a visual slot carried the raw Chinese user_text");
+      }
+    }
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("黑洞是时空曲率极大的天体，连光也无法逃逸。"));
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W6AIMG"));
+    h.complete(id + ":slot:1", "video", true,
+               artifact_result("video", "video/mp4", "W6AVID"));
+    check(engine.wait(id, 5.0), "W6(a) request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 2,
+          "W6(a) terminal must carry exactly the VLM image and video legs");
+    engine.release(id);
+  }
+
+  // ---- Part 4 (regression c): NS-03 explicit Chinese diagram, VLM omits
+  // all markers. EOF recovery still dispatches the exact requested image
+  // modality (the frozen eight-miss recovery contract).
+  {
+    Harness h("w6cZeroMarkerDiagram");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string kDiagramRequest =
+        "画一张清晰的双层住宅剖面示意图，标出客厅、楼梯、卧室和承重墙。";
+    const std::string kCleanProse = "这是一个双层住宅的剖面布局，客厅在下层。";
+    const std::string id =
+        engine.submit(make_w6_request(kDiagramRequest, 2));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W6(c) diagram request did not reach the VLM");
+    if (!vlm) return;
+    h.stream(vlm->request_id, "vlm", text_chunk(kCleanProse, false));
+    wait_delta_text_w6(log, "双层住宅");
+    check(count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 0,
+          "W6(c) zero-marker request must stay silent during the stream");
+    check(h.no_submit(h.image_recv),
+          "W6(c) no image slot may be submitted before VLM EOF");
+
+    h.complete(vlm->request_id, "vlm", true, text_result(kCleanProse));
+    auto image = h.next_submit(h.image_recv);
+    check(image.has_value() && image->request_id == id + ":slot:0",
+          "W6(c) EOF must recover the missing image slot");
+    if (image) {
+      StagePayload payload = StagePayload::from_value(image->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kCleanProse,
+            "W6(c) recovery prompt must be the clean VLM prose");
+    }
+    bool image_event = false;
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot &&
+          event.slot_id == "slot-0") {
+        image_event = event.stage_id == std::string(kImageStageId);
+      }
+    }
+    check(image_event, "W6(c) recovered slot must be the requested image kind");
+    check(h.no_submit(h.video_recv),
+          "W6(c) diagram route must not recover a video slot");
+
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W6CIMG"));
+    check(engine.wait(id, 5.0), "W6(c) request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1,
+          "W6(c) terminal must carry exactly one image leg");
+    engine.release(id);
+  }
+
+  // ---- Part 5 (regression d): NS-06 Chinese 3-shot storyboard with
+  // "创作一个3镜头...". single_visual is false; three director image
+  // keyframes become slot-0/1/2 and none is dropped or modality-aligned.
+  {
+    Harness h("w6dStoryboard3");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string id = engine.submit(make_w6_request(kNs06, 3));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W6(d) NS-06 request did not reach the VLM");
+    if (!vlm) return;
+    const std::string kShots[3] = {
+        "shot 1: pushing open the door into a warm-lit cafe on a rainy night",
+        "shot 2: close-up of the barista pouring over coffee",
+        "shot 3: window seat looking out at the rain over the street",
+    };
+    h.stream(vlm->request_id, "vlm",
+             text_chunk("雨夜的咖啡馆里，暖光透过玻璃窗。", false));
+    wait_delta_text_w6(log, "雨夜的咖啡馆");
+    for (int i = 0; i < 3; ++i) {
+      h.stream(vlm->request_id, "vlm",
+               text_chunk(std::string("镜头") + std::to_string(i + 1) +
+                              "：[[image: " + kShots[i] + "]]",
+                          false));
+    }
+    wait_until(
+        [&] { return count_kind(log, UnifiedEvent::Kind::kVisualSlot) == 3; },
+        "W6(d) the three storyboard shots were not all dispatched");
+    for (int i = 0; i < 3; ++i) {
+      auto shot = h.next_submit(h.image_recv);
+      check(shot.has_value() &&
+                shot->request_id == id + ":slot:" + std::to_string(i),
+            ("W6(d) storyboard slot-" + std::to_string(i) +
+             " child id is wrong")
+                .c_str());
+      if (shot) {
+        StagePayload payload = StagePayload::from_value(shot->data);
+        check(payload.request.inputs.find("prompt")->as_str() == kShots[i],
+              ("W6(d) storyboard slot-" + std::to_string(i) +
+               " lost its director prompt")
+                  .c_str());
+      }
+    }
+    check(h.no_submit(h.video_recv),
+          "W6(d) multi-shot image keyframes must not be aligned to video");
+    size_t slot_events = 0;
+    for (const UnifiedEvent& event : log.snapshot()) {
+      if (event.kind == UnifiedEvent::Kind::kVisualSlot) {
+        ++slot_events;
+        check(event.stage_id == std::string(kImageStageId),
+              "W6(d) every storyboard slot must be an image keyframe");
+      }
+    }
+    check(slot_events == 3, "W6(d) exactly three visual_slot events expected");
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("雨夜的咖啡馆里，暖光透过玻璃窗。"));
+    for (int i = 0; i < 3; ++i) {
+      h.complete(id + ":slot:" + std::to_string(i), "image", true,
+                 artifact_result("image", "image/png",
+                                 std::string("W6D") + std::to_string(i)));
+    }
+    check(engine.wait(id, 5.0), "W6(d) storyboard request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 3,
+          "W6(d) terminal must carry all three storyboard legs");
+    engine.release(id);
+  }
+
+  // ---- Part 5b (adversarial-review M1): image-only modality selection with
+  // a dynamic-route prompt and zero markers. The video route degrades to the
+  // enabled image stage; the EOF replanning loop must recover exactly one
+  // image (planner idempotency), never max_slots duplicate substitutes.
+  {
+    Harness h("w6gImageOnlyDynamic");
+    UnifiedEngine engine(h.coordinator, h.mixed_config());
+    h.start_pump();
+    EventLog log;
+    engine.on_event = [&](const UnifiedEvent& e) { log.add(e); };
+    engine.on_terminal = [&](const UnifiedEvent& e) { log.finish(e); };
+
+    const std::string kMotionPrompt =
+        "Demonstrate the diffusion and spread of ink through clear water.";
+    StagePayload req = narrative_request(true, false, false, "auto", 3);
+    Value::Array messages;
+    Value::Map user_message;
+    user_message["role"] = Value("user");
+    user_message["content"] = Value(kMotionPrompt);
+    messages.push_back(Value(std::move(user_message)));
+    req.request.inputs["messages"] = Value(std::move(messages));
+    req.request.inputs["narrative"]["allow_text_only"] = Value(true);
+    const std::string id = engine.submit(std::move(req));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "W6(g) image-only request did not reach the VLM");
+    if (!vlm) return;
+
+    h.complete(vlm->request_id, "vlm", true,
+               text_result("Ink spreads through clear water in soft plumes."));
+    auto image0 = h.next_submit(h.image_recv);
+    check(image0.has_value() && image0->request_id == id + ":slot:0",
+          "W6(g) substitute image slot-0 was not dispatched");
+    if (image0) {
+      StagePayload payload = StagePayload::from_value(image0->data);
+      check(payload.request.inputs.find("prompt")->as_str() == kMotionPrompt,
+            "W6(g) substitute image prompt must be the user motion request");
+    }
+    check(h.no_submit(h.image_recv),
+          "W6(g) non-idempotent fallback dispatched duplicate image slots");
+    check(h.no_submit(h.video_recv),
+          "W6(g) image-only selection must not submit a video slot");
+
+    h.complete(id + ":slot:0", "image", true,
+               artifact_result("image", "image/png", "W6GIMG"));
+    check(engine.wait(id, 5.0), "W6(g) image-only request did not complete");
+    const auto terminal = log.terminal_for(id);
+    check(terminal.has_value() &&
+              terminal->kind == UnifiedEvent::Kind::kComplete &&
+              terminal->legs.is_array() &&
+              terminal->legs.as_array().size() == 1,
+          "W6(g) terminal must carry exactly one image leg");
+    engine.release(id);
+  }
+
+  // ---- Part 6: zero-regression sweep over ALL 40 frozen suite cases.
+  // The full sealed route/explicit/single table is asserted in
+  // test_narrative_semantic_route_corpus; this sweep re-checks the class
+  // invariants after the cardinality refinement and prints a count.
+  {
+    std::ifstream suite_file("benchmarks/ns03-routing/suite.json");
+    check(suite_file.good(), "W6 sweep: suite.json is readable from cwd");
+    if (suite_file.good()) {
+      json suite = json::parse(suite_file);
+      size_t case_count = 0;
+      size_t visual_count = 0;
+      for (const auto& case_value : suite["cases"]) {
+        ++case_count;
+        const std::string case_id = case_value["id"].get<std::string>();
+        const std::string prompt = case_value["prompt"].get<std::string>();
+        const std::string cls = case_value.value("class", std::string());
+        const NarrativeRouteDecision decision =
+            narrative_semantic_route(prompt);
+        if (cls == "static") {
+          ++visual_count;
+          check(decision.route == NarrativeRoute::kStaticImage &&
+                    decision.explicit_decision && decision.single_visual,
+                ("W6 40-suite static regression for " + case_id).c_str());
+        } else if (cls == "dynamic") {
+          ++visual_count;
+          check(decision.route == NarrativeRoute::kDynamicVideo &&
+                    decision.explicit_decision && decision.single_visual,
+                ("W6 40-suite dynamic regression for " + case_id).c_str());
+        } else {
+          check(decision.route == NarrativeRoute::kTextOnly,
+                ("W6 40-suite text/followup route regression for " + case_id)
+                    .c_str());
+        }
+      }
+      check(case_count == 40, "W6 sweep must cover exactly 40 suite cases");
+      check(visual_count == 20, "W6 sweep must cover 20 visual cases");
+      std::cout << "W6_SUITE_SWEEP cases=" << case_count
+                << " visual=" << visual_count << " OK\n";
+    }
   }
 }
 
@@ -16259,6 +16790,7 @@ int main() {
   RUN(test_narrative_max_slots_and_zero_marker_fallback());
   RUN(test_narrative_semantic_route_corpus());
   RUN(test_narrative_semantic_alignment_w2());
+  RUN(test_w6_oneshot_semantics());
   RUN(test_narrative_cancel_aborts_slots_and_tts());
   RUN(test_narrative_unterminated_directive_never_reaches_tts());
   RUN(test_narrative_eof_and_terminal_result());
