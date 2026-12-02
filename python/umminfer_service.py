@@ -219,12 +219,16 @@ class Supervisor:
         completion_ep, abort_ep = self._control_endpoints(cfg)
         image_entry_endpoint = cfg.get(
             "image_entry_endpoint") or f"ipc://{ipc}/{image_entry}"
+        # The VLM entry endpoint defaults to the per-stage IPC path; a
+        # cross-container TCP VLM leg overrides it exactly like the image leg.
+        vlm_entry_endpoint = cfg.get(
+            "vlm_entry_endpoint") or f"ipc://{ipc}/{vlm}"
         server_argv = [
             cfg["binary"], "serve",
             "--host", cfg["host"], "--port", str(cfg["port"]),
             "--model", cfg["model"],
             "--entry", "asr", "--entry-endpoint", f"ipc://{ipc}/asr",
-            "--vlm-entry", vlm, "--vlm-entry-endpoint", f"ipc://{ipc}/{vlm}",
+            "--vlm-entry", vlm, "--vlm-entry-endpoint", vlm_entry_endpoint,
             "--image-entry", image_entry,
             "--image-entry-endpoint", image_entry_endpoint,
             "--tts-entry", "tts", "--tts-entry-endpoint", f"ipc://{ipc}/tts",
@@ -577,7 +581,13 @@ class Supervisor:
                 pass
 
 
-STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "h3_image", "video")
+STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "h3_image",
+               "video", "inkling2")
+
+# Kinds that exist only as Python launcher stages: there is no
+# umm-native-stage-<kind> binary for them. A stage of one of these kinds must
+# name a launcher. ("video" is excluded because the native video stage exists.)
+LAUNCHER_ONLY_KINDS = ("flux2", "h3_image", "inkling2")
 
 
 def validate_zmp_endpoint(value, where):
@@ -615,6 +625,10 @@ def validate_stage(stage, where):
     kind = stage.get("kind", name)
     if kind not in STAGE_KINDS:
         raise SystemExit(f"{where} {name} has unknown kind '{kind}'")
+    if kind in LAUNCHER_ONLY_KINDS and not stage.get("launcher"):
+        raise SystemExit(
+            f"{where} {name} has kind '{kind}' which is launcher-only; "
+            "set 'launcher' to the Python stage script")
     if not isinstance(stage["model"], str) or not stage["model"]:
         raise SystemExit(f"{where} {name} model must be a nonempty string")
     gpu = stage["gpu"]
@@ -649,7 +663,7 @@ def load_config(path):
             f"refusing to bind {host}: use the container private address "
             "or loopback")
     for endpoint_key in ("completion_endpoint", "abort_endpoint",
-                         "image_entry_endpoint"):
+                         "image_entry_endpoint", "vlm_entry_endpoint"):
         if endpoint_key in config:
             config[endpoint_key] = validate_zmp_endpoint(
                 config[endpoint_key], f"config {endpoint_key}")
@@ -689,12 +703,14 @@ def load_config(path):
                 f"stage {stage['name']} is both started and optional")
 
     # The server needs exactly one VLM entry, and it must be a started stage
-    # that implements the text/image VLM contract.
+    # that implements the text/image VLM contract. ``inkling2`` is the optional
+    # external Python VLM stage (python/umminfer_inkling2_stage.py) speaking
+    # the same ZeroMQ/MessagePack protocol; the shipped default stays qwen38.
     vlm = config.get("vlm_stage", "omni")
     if not isinstance(vlm, str) or vlm not in names:
         raise SystemExit(f"vlm_stage '{vlm}' must name a started native stage")
-    if kinds[vlm] not in ("omni", "qwen38"):
-        raise SystemExit(f"vlm_stage '{vlm}' must have kind omni or qwen38")
+    if kinds[vlm] not in ("omni", "qwen38", "inkling2"):
+        raise SystemExit(f"vlm_stage '{vlm}' kind '{kinds[vlm]}' is not a VLM stage")
     return config
 
 
