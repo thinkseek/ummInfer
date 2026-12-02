@@ -416,6 +416,12 @@ class UnifiedEngine {
     std::string narrative_visual_mode = "auto";
     int narrative_max_slots = 0;
     bool narrative_allow_text_only = false;
+    // W2 deterministic semantic route of the current user instruction
+    // (umminfer::NarrativeRoute in pipeline/narrative_route.hpp). Stored as
+    // plain values so this public header stays free of the route header.
+    int narrative_semantic_route = 0;
+    bool narrative_semantic_explicit = false;
+    bool narrative_semantic_single = false;
     std::string narrative_continuity_mode = "off";
     std::string narrative_style_anchor;
     std::string narrative_anchor_prompt;
@@ -493,6 +499,18 @@ class UnifiedEngine {
                                       size_t prose_offset,
                                       const std::string& source_slot = {},
                                       const std::string& reference_error = {});
+  // W2 semantic alignment: calibrate a parsed directive against the generic
+  // modality route of the user instruction. Returns the stage kind to dispatch,
+  // or an empty string when the directive is suppressed (its tag is already
+  // stripped from public prose). Only governs visual_mode="auto".
+  std::string calibrate_narrative_directive_locked(
+      Record& record, const std::string& directive_kind,
+      const std::string& mapped_kind);
+  // W2 semantic admission: after the opening sentences (stream) or at EOF,
+  // admit the route's primary visual slot when the explicit user request got
+  // no model marker yet. No-op for text-only or non-explicit instructions.
+  void maybe_semantic_visual_slot_locked(const std::string& request_id,
+                                        Record& record, bool at_eof);
   // Binds a previously selected image anchor to a render request. Explicit
   // references use binary bytes; implicit mainline links keep their data URL.
   bool bind_chained_anchor_locked(Record& record, OutputLeg& leg,

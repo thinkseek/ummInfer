@@ -528,5 +528,168 @@ class NS03RoutingTest(unittest.TestCase):
         self.assertEqual(len(scorecard["misses"]), 20)
 
 
+class NS03SemanticAlignmentW2Test(unittest.TestCase):
+    """W2 deterministic semantic-alignment contract.
+
+    The executable classifier and engine scenarios live in the C++ contract
+    suite (test_narrative_semantic_route_corpus /
+    test_narrative_semantic_alignment_w2). These Python cases pin the frozen
+    40-case root-cause corpus, the generic multilingual production surface,
+    and the no-hardcoding boundary so the semantic fix cannot regress into
+    case-keyword cheating or lose its test wiring.
+    """
+
+    MISS_IDS_W2 = {
+        "dev-static-01", "dev-static-04", "dev-static-05",
+        "dev-dynamic-02", "dev-dynamic-03",
+        "hold-static-05", "hold-dynamic-02", "hold-dynamic-03",
+    }
+    # Generic modality vocabulary only; these markers prove the eight frozen
+    # misses carried explicit media semantics that a generic router can see.
+    GENERIC_MEDIA_MARKERS = (
+        "diagram", "image", "picture", "draw", "animate", "video",
+        "图", "画", "示意", "视频", "动态",
+        "図", "絵", "動画",
+        "diagramme", "dessin", "dessine", "vidéo",
+        "diagrama", "dibujo", "vídeo",
+        "diagramm", "zeichnung", "Video", "Standbild",
+        "مخطط", "صورة", "فيديو",
+    )
+    # Case-specific content must never appear in the generic production router.
+    CASE_SPECIFIC_PHRASES = (
+        "Ada faces Grace", "round-table seating", "八大惑星",
+        "墨水滴入清水", "four-stroke engine", "piston and valves",
+        "four chambers of the human heart", "月相从新月",
+        "bubble sort",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.suite = ns03.load_suite(SUITE_PATH)
+        cls.cases = {case["id"]: case for case in cls.suite["cases"]}
+        cls.evidence = ns03.load_json(
+            ROOT / "docs/evidence/ns03-frozen-prompt-reevaluation-sm90.json")
+        cls.route_header = (ROOT / "src/pipeline/narrative_route.hpp").read_text(
+            encoding="utf-8")
+        cls.unified_cpp = (ROOT / "src/pipeline/unified.cpp").read_text(
+            encoding="utf-8")
+        cls.unified_hpp = (ROOT / "include/umminfer/pipeline/unified.hpp").read_text(
+            encoding="utf-8")
+        cls.contract_test = (ROOT / "tests/unified_contract_test.cpp").read_text(
+            encoding="utf-8")
+
+    def test_frozen_before_arm_has_exactly_the_eight_w2_misses(self):
+        before_misses = {
+            case["case_id"]
+            for arm in ("development/before", "heldout/before")
+            for case in self.evidence["case_results"][arm]
+            if not case["routing_correct"]
+        }
+        self.assertEqual(before_misses, self.MISS_IDS_W2)
+        self.assertEqual(
+            self.evidence["before_after_pooled"]["before"]["routing_correct"], 32)
+        # Seven misses omitted every slot; dev-dynamic-03 emitted two wrong
+        # image slots for one expected video (the sole redundant case).
+        by_id = {
+            case["case_id"]: case
+            for arm in ("development/before", "heldout/before")
+            for case in self.evidence["case_results"][arm]
+        }
+        omitted = {cid for cid in self.MISS_IDS_W2
+                   if by_id[cid]["decision"]["images"] == 0
+                   and by_id[cid]["decision"]["videos"] == 0}
+        self.assertEqual(omitted, self.MISS_IDS_W2 - {"dev-dynamic-03"})
+        wrong = by_id["dev-dynamic-03"]
+        self.assertEqual((wrong["decision"]["images"], wrong["decision"]["videos"]),
+                         (2, 0))
+        self.assertTrue(wrong["redundant_visual_case"])
+
+    def test_eight_miss_prompts_carry_generic_explicit_media_signals(self):
+        for case_id in sorted(self.MISS_IDS_W2):
+            prompt = self.cases[case_id]["prompt"]
+            self.assertTrue(
+                any(marker in prompt for marker in self.GENERIC_MEDIA_MARKERS),
+                f"{case_id} prompt has no generic media signal: {prompt}")
+        # The ten text and ten follow-up cases stay text-routed by the same
+        # generic rules; the suite's sealed class labels are the oracle.
+        for case in self.suite["cases"]:
+            if case["class"] in ("static", "dynamic"):
+                self.assertTrue(
+                    any(marker in case["prompt"] for marker in self.GENERIC_MEDIA_MARKERS),
+                    f"{case['id']} visual prompt lost its generic signal")
+
+    def test_router_header_exposes_generic_multilingual_semantics(self):
+        for symbol in ("enum class NarrativeRoute", "NarrativeRouteDecision",
+                       "narrative_semantic_route", "narrative_opening_ready",
+                       "kStaticImage", "kDynamicVideo", "kMixedVisual"):
+            self.assertIn(symbol, self.route_header, symbol)
+        # One generic modality stem and one abstention cue per suite language.
+        required = (
+            '"diagram"', '"video"', '"do not draw"',
+            '"图"', '"视频"', '"不要生成任何图片"',
+            '"図"', '"動画"', '"動画は不要"',
+            '"diagramme"', '"vidéo"', '"pas de vidéo"',
+            '"diagrama"', '"vídeo"', '"sin imágenes"',
+            '"diagramm"', '"standbild"', '"kein video"',
+            '"مخطط"', '"فيديو"', '"من دون إنشاء صورة"',
+        )
+        for token in required:
+            self.assertIn(token, self.route_header,
+                          f"generic multilingual rule missing {token}")
+
+    def test_production_router_contains_no_frozen_case_keywords(self):
+        # Anti-cheat boundary: the generic router and all production sources
+        # must not name frozen case ids or case-specific content.
+        for case_id in self.cases:
+            self.assertNotIn(case_id, self.route_header,
+                             f"router hardcodes frozen case {case_id}")
+        src_files = list((ROOT / "src").rglob("*.cpp")) + \
+            list((ROOT / "src").rglob("*.hpp")) + \
+            list((ROOT / "include").rglob("*.hpp"))
+        for path in src_files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for case_id in self.MISS_IDS_W2:
+                self.assertNotIn(case_id, text,
+                                 f"{path.relative_to(ROOT)} hardcodes {case_id}")
+        for phrase in self.CASE_SPECIFIC_PHRASES:
+            self.assertNotIn(phrase, self.route_header,
+                             f"router hardcodes case-specific phrase: {phrase}")
+
+    def test_engine_wires_semantic_route_calibration_and_early_admission(self):
+        self.assertIn("narrative_semantic_route(record.user_text)",
+                      self.unified_cpp)
+        self.assertIn("calibrate_narrative_directive_locked", self.unified_cpp)
+        self.assertIn("maybe_semantic_visual_slot_locked", self.unified_cpp)
+        # Stream path uses the opening gate (false); EOF net bypasses it (true).
+        self.assertIn("maybe_semantic_visual_slot_locked(unified_id, record, false)",
+                      self.unified_cpp)
+        self.assertIn("maybe_semantic_visual_slot_locked(unified_id, record, true)",
+                      self.unified_cpp)
+        for field in ("narrative_semantic_route", "narrative_semantic_explicit",
+                     "narrative_semantic_single"):
+            self.assertIn(field, self.unified_hpp, field)
+        # The protected default director prompt and parser grammar are untouched
+        # by W2: the fix is the semantic layer plus engine admission, not a
+        # re-tuned prompt candidate (Task #78/#91 candidates were NOT_PROMOTED).
+        prompt_hash = ns03.sha256_file(ROOT / "src/pipeline/narrative_prompt.cpp")
+        self.assertEqual(
+            prompt_hash,
+            "0c495a8800bdf2ca351b8862299eae3c3c5adbe45d8adfb2e213650e2892dc7b")
+
+    def test_cpp_semantic_regression_is_defined_registered_and_covers_40(self):
+        self.assertIn("void test_narrative_semantic_route_corpus()",
+                      self.contract_test)
+        self.assertIn("void test_narrative_semantic_alignment_w2()",
+                      self.contract_test)
+        self.assertIn("RUN(test_narrative_semantic_route_corpus())",
+                      self.contract_test)
+        self.assertIn("RUN(test_narrative_semantic_alignment_w2())",
+                      self.contract_test)
+        # The executable corpus table names every frozen case id.
+        for case_id in self.cases:
+            self.assertIn(f'{{"{case_id}"', self.contract_test,
+                          f"C++ corpus table missing {case_id}")
+
+
 if __name__ == "__main__":
     unittest.main()
