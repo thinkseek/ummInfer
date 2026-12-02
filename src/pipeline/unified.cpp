@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "pipeline/narrative_parser.hpp"
+#include "pipeline/narrative_policy.hpp"
 #include "pipeline/narrative_route.hpp"
 #include "pipeline/unified_schema.hpp"
 #include "umminfer/obs/behavior_evidence.hpp"
@@ -21,49 +22,13 @@
 namespace umminfer {
 namespace {
 
-constexpr size_t kMaxStyleAnchorBytes = 256;
-constexpr size_t kMaxAnchorPromptBytes = 140;
 constexpr size_t kMaxI2vAnchorImageBytes = 16u << 20;
-// W2 semantic admission uses the raw user instruction as the early visual
-// prompt; bound it like other prompt-derived strings (UTF-8 safe truncation).
-constexpr size_t kSemanticRoutePromptMaxBytes = 1600;
 
 std::string trim_ascii_ws(std::string_view text) {
   const size_t first = text.find_first_not_of(" \t\r\n");
   if (first == std::string_view::npos) return {};
   const size_t last = text.find_last_not_of(" \t\r\n");
   return std::string(text.substr(first, last - first + 1));
-}
-
-// Truncates `text` to at most `max_bytes` bytes without splitting a multi-byte
-// UTF-8 codepoint.
-std::string truncate_utf8_safe(std::string_view text, size_t max_bytes) {
-  if (text.size() <= max_bytes) return std::string(text);
-  size_t len = max_bytes;
-  while (len > 0 && (static_cast<unsigned char>(text[len]) & 0xC0) == 0x80) {
-    --len;
-  }
-  return std::string(text.substr(0, len));
-}
-
-// Composes a slot's generation prompt with Stage B visual continuity context.
-// Returns `prompt` completely untouched when continuity_mode is "off".
-std::string compose_continuity_prompt(const std::string& prompt,
-                                      const std::string& continuity_mode,
-                                      const std::string& style_anchor,
-                                      const std::string& anchor_prompt,
-                                      int slot_index) {
-  if (continuity_mode.empty() || continuity_mode == "off") return prompt;
-  std::string out = prompt;
-  if (!style_anchor.empty()) {
-    out += " | Style continuity: ";
-    out += truncate_utf8_safe(style_anchor, kMaxStyleAnchorBytes);
-  }
-  if (slot_index > 0 && !anchor_prompt.empty()) {
-    out += " | Maintain character and scene continuity with opening visual: ";
-    out += truncate_utf8_safe(anchor_prompt, kMaxAnchorPromptBytes);
-  }
-  return out;
 }
 
 double ms_since(std::chrono::steady_clock::time_point started) {
@@ -258,7 +223,7 @@ std::string UnifiedEngine::submit(StagePayload payload) {
         throw ProtocolError("narrative.style_anchor must be a string");
       }
       std::string trimmed = trim_ascii_ws(anchor->as_str());
-      if (trimmed.size() > kMaxStyleAnchorBytes) {
+      if (trimmed.size() > narrative_policy::kMaxStyleAnchorBytes) {
         throw ProtocolError(
             "narrative.style_anchor must be at most 256 UTF-8 bytes");
       }
@@ -317,15 +282,11 @@ std::string UnifiedEngine::submit(StagePayload payload) {
   record.narrative_continuity_mode = std::move(narrative_continuity_mode);
   record.narrative_style_anchor = std::move(narrative_style_anchor);
   if (record.narrative_enabled) {
-    // W2 deterministic semantic alignment over the raw user instruction.
-    // This is the engine-side routing authority that does not depend on the
-    // VLM emitting a marker; the parser/directive path stays model-driven for
-    // non-explicit and mixed requests.
-    const NarrativeRouteDecision route =
+    // W6 deterministic semantic alignment over the raw user instruction.
+    // The typed decision is the routing authority the pure policy consumes;
+    // the parser/directive path stays model-driven for neutral requests.
+    record.narrative_semantic_decision =
         narrative_semantic_route(record.user_text);
-    record.narrative_semantic_route = static_cast<int>(route.route);
-    record.narrative_semantic_explicit = route.explicit_decision;
-    record.narrative_semantic_single = route.single_visual;
     record.narrative_parser = std::make_shared<NarrativeStreamParser>();
   }
   record.image_leg.modality = UnifiedModality::kImage;
@@ -708,10 +669,11 @@ void UnifiedEngine::handle_stream(const StreamMessage& msg) {
                                            directive.source_slot,
                                            directive.reference_error);
           }
-          // W2 NS-01/NS-03: when the user explicitly requested a visual and
-          // the model has not emitted a marker after the opening sentences,
-          // admit slot-0 now so image generation runs in parallel with the
-          // rest of the prose stream and streaming TTS instead of at EOF.
+          // W6: the stream-time semantic hook is deliberately a no-op in the
+          // policy (plan_semantic_visual_fallback returns nullopt unless
+          // at_eof). The VLM's own closed directives above are the only
+          // mid-stream slot source; semantic recovery runs once at EOF. The
+          // call site stays wired so the stream/EOF split is explicit.
           maybe_semantic_visual_slot_locked(unified_id, record, false);
         }
       } else if (msg.from_stage == config_.tts_stage && record.tts_enabled) {
@@ -858,93 +820,75 @@ void UnifiedEngine::start_vlm_locked(const std::string& request_id,
 
 std::string UnifiedEngine::slot_kind_locked(
     const Record& record, const std::string& directive_kind) const {
-  if (record.narrative_visual_mode == "image") {
-    return record.image_leg.enabled ? std::string(kImageStageId)
-                                    : std::string{};
-  }
-  if (record.narrative_visual_mode == "video") {
-    return record.video_leg.enabled ? std::string(kVideoStageId)
-                                    : std::string{};
-  }
-  if (directive_kind == "image" && record.image_leg.enabled) {
-    return kImageStageId;
-  }
-  if (directive_kind == "video" && record.video_leg.enabled) {
-    return kVideoStageId;
-  }
-  if (record.image_leg.enabled) return kImageStageId;
-  if (record.video_leg.enabled) return kVideoStageId;
-  return {};
+  return narrative_policy::resolve_narrative_slot_kind(
+      record.narrative_visual_mode, directive_kind,
+      record.image_leg.enabled, record.video_leg.enabled);
 }
 
 std::string UnifiedEngine::calibrate_narrative_directive_locked(
     Record& record, const std::string& directive_kind,
     const std::string& mapped_kind) {
-  (void)directive_kind;
-  // Explicit visual_mode requests keep their historical forced behavior.
-  if (record.narrative_visual_mode != "auto") return mapped_kind;
-  // Neutral prompts with no explicit modality decision stay model-driven.
-  if (!record.narrative_semantic_explicit) return mapped_kind;
-  const auto route =
-      static_cast<NarrativeRoute>(record.narrative_semantic_route);
-  if (route == NarrativeRoute::kTextOnly) {
-    // The user explicitly requested text/prose only (proof, code, follow-up
-    // expansion, or a visual-noun abstention). The parser already removed the
-    // tag from public prose; suppress the slot so a model marker cannot create
-    // a redundant visual (NS-03 text/follow-up gate).
-    return {};
-  }
-  if (route == NarrativeRoute::kMixedVisual) {
-    // A turn requesting both a still and motion keeps the marker sequence.
-    return mapped_kind;
-  }
-  const bool want_image = route == NarrativeRoute::kStaticImage;
-  const std::string preferred =
-      want_image ? std::string(kImageStageId) : std::string(kVideoStageId);
-  const bool preferred_enabled =
-      want_image ? record.image_leg.enabled : record.video_leg.enabled;
-  if (record.narrative_semantic_single) {
-    // Exact-one route: at most one slot, and it must match the requested
-    // modality. An early semantic slot or an earlier matching directive has
-    // already consumed slot-0; extras and wrong-kind markers are suppressed.
-    if (record.narrative_next_slot >= 1) return {};
-    if (preferred_enabled && mapped_kind != preferred) return {};
-  } else if (preferred_enabled && mapped_kind != preferred) {
-    // Single-modality route without an explicit cardinality: align modality
-    // but leave the count to max_slots and the marker stream.
-    return {};
-  }
-  return mapped_kind;
+  return narrative_policy::calibrate_narrative_directive(
+      record.narrative_visual_mode, record.narrative_semantic_decision,
+      directive_kind, mapped_kind, record.image_leg.enabled,
+      record.video_leg.enabled, record.narrative_next_slot);
 }
 
 void UnifiedEngine::maybe_semantic_visual_slot_locked(
     const std::string& request_id, Record& record, bool at_eof) {
-  if (record.narrative_visual_mode != "auto") return;
-  const auto route =
-      static_cast<NarrativeRoute>(record.narrative_semantic_route);
-  if (route == NarrativeRoute::kTextOnly) return;
-  // A model directive (or an earlier semantic admission) already owns slot-0.
-  if (record.narrative_next_slot > 0) return;
-  // Stream path: wait until the first 1-2 opening sentences are clean prose so
-  // the slot event positions the image after the opening rather than at offset
-  // zero. EOF admission has the complete prose and bypasses the gate.
-  if (!at_eof && !narrative_opening_ready(record.vlm_text)) return;
-  const bool want_image = route == NarrativeRoute::kStaticImage ||
-                          route == NarrativeRoute::kMixedVisual;
-  const std::string kind =
-      slot_kind_locked(record, want_image ? "image" : "video");
-  if (kind.empty()) return;
-  // The user instruction carries the concrete visual specification (diagram
-  // elements, motion, language); it is a better early prompt than the not-yet
-  // generated answer prose. Fall back to clean prose for audio turns whose
-  // user text is empty.
-  std::string prompt = trim_ascii_ws(record.user_text);
-  if (prompt.empty()) prompt = trim_ascii_ws(record.vlm_text);
-  prompt = truncate_utf8_safe(prompt, kSemanticRoutePromptMaxBytes);
-  if (prompt.empty()) return;
-  dispatch_narrative_slot_locked(
-      request_id, record, kind, prompt,
-      static_cast<size_t>(record.vlm_text.size()));
+  // W6: stream-time semantic admission is disabled by contract
+  // (narrative_policy::plan_semantic_visual_fallback returns nullopt unless
+  // at_eof). The VLM's own closed directives are the only mid-stream slot
+  // source; returning here avoids copying the accumulated prose on every
+  // delta. The call site in handle_stream stays wired so the stream/EOF
+  // split is explicit and pinned by the routing contract tests.
+  if (!at_eof) return;
+
+  // EOF semantic net: every decision is a pure policy call over plain values.
+  // The policy plans missing-modality and mixed-complement recovery; the loop
+  // emits one slot per action until the policy is satisfied or max_slots is
+  // reached.
+  narrative_policy::SemanticFallbackInput input;
+  input.at_eof = at_eof;
+  input.visual_mode = record.narrative_visual_mode;
+  input.decision = record.narrative_semantic_decision;
+  input.image_enabled = record.image_leg.enabled;
+  input.video_enabled = record.video_leg.enabled;
+  input.max_slots = record.narrative_max_slots;
+  input.user_text = record.user_text;
+  input.vlm_prose = record.vlm_text;
+  // Director prompts already admitted before this EOF net. Captured once so
+  // a recovery slot cannot become its own sibling prompt source.
+  for (const OutputLeg& leg : record.slot_legs) {
+    if (leg.modality == UnifiedModality::kImage) {
+      input.image_directive_prompts.push_back(leg.directive_prompt);
+    } else if (leg.modality == UnifiedModality::kVideo) {
+      input.video_directive_prompts.push_back(leg.directive_prompt);
+    }
+  }
+
+  auto count_slots = [&] {
+    input.image_slot_count = 0;
+    input.video_slot_count = 0;
+    for (const OutputLeg& leg : record.slot_legs) {
+      if (leg.modality == UnifiedModality::kImage) {
+        ++input.image_slot_count;
+      } else if (leg.modality == UnifiedModality::kVideo) {
+        ++input.video_slot_count;
+      }
+    }
+  };
+
+  while (record.narrative_next_slot < record.narrative_max_slots) {
+    input.next_slot_index = record.narrative_next_slot;
+    count_slots();
+    const auto action =
+        narrative_policy::plan_semantic_visual_fallback(input);
+    if (!action) break;
+    dispatch_narrative_slot_locked(
+        request_id, record, action->kind, action->prompt,
+        static_cast<size_t>(action->prose_offset));
+  }
 }
 
 bool UnifiedEngine::bind_chained_anchor_locked(
@@ -1025,10 +969,11 @@ void UnifiedEngine::dispatch_narrative_slot_locked(
   leg.slot_id = "slot-" + std::to_string(index);
   leg.slot_index = index;
   leg.child_id = request_id + ":slot:" + std::to_string(index);
+  leg.directive_prompt = prompt;
   leg.anchor_explicit = !source_slot.empty() || !reference_error.empty();
   leg.started = std::chrono::steady_clock::now();
   Value::Map options = image ? record.image_options : record.video_options;
-  options["prompt"] = Value(compose_continuity_prompt(
+  options["prompt"] = Value(narrative_policy::compose_continuity_prompt(
       prompt, record.narrative_continuity_mode, record.narrative_style_anchor,
       record.narrative_anchor_prompt, index));
 
@@ -1755,28 +1700,31 @@ void UnifiedEngine::handle_complete(const RequestInfo& info) {
             record.vlm_result = info.result;
           }
           record.vlm_done = true;
-          // No narrative slot was admitted. The non-autonomous contract keeps
-          // its EOF fallback: narrative mode renders one visual from the clean
-          // prose unless the caller opted into autonomous text-only routing
-          // (`allow_text_only: true` with visual_mode "auto", the default Web
-          // client / NS-03 shape). In that autonomous shape the W2 semantic
-          // router decides from the user instruction whether a visual was
-          // actually requested, recovering explicit diagram/video requests
-          // whose model marker was omitted while keeping proof/code/follow-up
-          // turns at zero slots.
-          if (record.narrative_enabled && record.slot_legs.empty() &&
-              !record.vlm_text.empty()) {
+          // EOF narrative admission has two contracts:
+          //  - Non-autonomous (allow_text_only=false, or a forced
+          //    visual_mode): when the marker stream admitted no slot, render
+          //    one visual from the clean VLM prose with the forced/resolved
+          //    kind. Historical behavior, unchanged.
+          //  - Autonomous (allow_text_only=true with visual_mode "auto", the
+          //    NS-03 / one-shot mixed-output shape): the W6 pure policy runs
+          //    the EOF semantic net. It recovers a missing requested modality
+          //    when the VLM omitted markers and the complementary modality of
+          //    a kMixedVisual turn when only one kind was emitted. Mid-stream
+          //    semantic preemption is gone (W6 Bug 1A).
+          if (record.narrative_enabled) {
             const bool autonomous_text_only =
                 record.narrative_allow_text_only &&
                 record.narrative_visual_mode == "auto";
             if (!autonomous_text_only) {
-              const std::string kind =
-                  record.narrative_visual_mode == "video"
-                      ? kVideoStageId
-                      : (record.image_leg.enabled ? kImageStageId
-                                                  : kVideoStageId);
-              dispatch_narrative_slot_locked(unified_id, record, kind,
-                                             record.vlm_text, 0);
+              if (record.slot_legs.empty() && !record.vlm_text.empty()) {
+                const std::string kind =
+                    record.narrative_visual_mode == "video"
+                        ? kVideoStageId
+                        : (record.image_leg.enabled ? kImageStageId
+                                                    : kVideoStageId);
+                dispatch_narrative_slot_locked(unified_id, record, kind,
+                                               record.vlm_text, 0);
+              }
             } else {
               maybe_semantic_visual_slot_locked(unified_id, record, true);
             }
