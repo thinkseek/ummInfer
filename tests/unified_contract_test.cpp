@@ -16673,6 +16673,348 @@ void test_w3_primary_failure_terminal_legs_are_terminal() {
   check(engine.release(id), "W3 primary-failure: release failed");
 }
 
+// P1 control-plane drain contract (docs/hot-reload-architecture.md 3.1):
+// POST /admin/drain sets the gate, /health reports the exact in-flight count,
+// /ready answers 503, new inference admissions get 503 + Retry-After: 1 +
+// type "draining", and the already-admitted streaming request completes to
+// "complete" while in_flight drops 1 -> 0.
+void test_public_http_admin_drain_gate() {
+  Harness h("hrdrain");
+  ApiConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model = "qwen3-unified";
+  config.request_timeout_s = 5.0;
+  OpenAIApi api(h.coordinator, config);
+  UnifiedEngine engine(h.coordinator, UnifiedConfig{});
+  api.set_unified_engine(engine, "vlm");
+  check(api.bind(), "drain server did not bind");
+  h.start_pump();
+  std::thread server_thread([&] { api.listen(); });
+  // /ready also requires the VLM stage's stage_ready heartbeat; the fake stage
+  // injects the same message a real stage sends.
+  h.event_push.send(Message{StageReadyMessage{"vlm", std::string(64, 'a')}});
+  wait_until([&] { return h.coordinator.stage_ready("vlm"); },
+             "fake vlm stage did not announce ready");
+
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(api.bound_port());
+  auto http_call = [&](test_http::HttpMethod method, const std::string& path,
+                       const std::string& body = "") {
+    test_http::HttpRequest request;
+    request.url = base + path;
+    request.method = method;
+    request.body = body;
+    request.headers.emplace("Content-Type", "application/json");
+    request.timeout = client::Milliseconds{10000};
+    request.allow_http_errors = true;
+    return test_http::perform(request);
+  };
+
+  check(http_call(test_http::HttpMethod::kGet, "/ready").status == 200,
+        "pre-drain /ready must be 200");
+
+  const std::string chat_body =
+      R"({"model":"qwen3-unified","messages":[{"role":"user","content":"hello"}],"stream":true})";
+  auto inflight = std::async(std::launch::async, [&] {
+    return http_call(test_http::HttpMethod::kPost,
+                     "/v1/chat/completions", chat_body);
+  });
+  auto vlm_submit = h.next_submit(h.vlm_recv);
+  check(vlm_submit.has_value(),
+        "the streaming request did not reach the VLM stage");
+  wait_until([&] { return engine.in_flight() == 1; },
+             "the admitted request must count as one in flight");
+
+  const auto drain = http_call(test_http::HttpMethod::kPost,
+                               "/admin/drain", "{}");
+  check(drain.status == 200, "POST /admin/drain must answer 200");
+  auto drain_json = json::parse(drain.body, nullptr, false);
+  // The ledger is an over-approximate barrier (engine + HTTP + gate tickets),
+  // so while the stream is live it must be at least the one chat admission.
+  check(!drain_json.is_discarded() && drain_json["status"] == "draining" &&
+            drain_json["draining"] == true && drain_json["in_flight"] >= 1,
+        "drain response must be {status:draining,draining:true,in_flight>=1}");
+
+  const auto health = http_call(test_http::HttpMethod::kGet, "/health");
+  check(health.status == 200, "/health must stay 200 while draining");
+  auto health_json = json::parse(health.body, nullptr, false);
+  check(!health_json.is_discarded() && health_json["status"] == "draining" &&
+            health_json["draining"] == true && health_json["in_flight"] >= 1,
+        "/health must report status=draining with in_flight>=1");
+
+  const auto ready_draining =
+      http_call(test_http::HttpMethod::kGet, "/ready");
+  check(ready_draining.status == 503, "draining /ready must answer 503");
+  check(ready_draining.body.find("\"status\":\"draining\"") !=
+            std::string::npos,
+        "draining /ready body must be {\"status\":\"draining\"}");
+
+  const auto rejected = http_call(test_http::HttpMethod::kPost,
+                                  "/v1/chat/completions", chat_body);
+  check(rejected.status == 503,
+        "a new chat request during drain must answer 503");
+  check(test_http::retry_after(rejected.headers).count() == 1000,
+        "drain rejection must carry Retry-After: 1");
+  check(rejected.body.find("\"type\":\"draining\"") != std::string::npos &&
+            rejected.body.find("server is draining for hot reload") !=
+                std::string::npos,
+        "drain rejection body must carry type=draining and the contract message");
+
+  // The rejected admission must not have reached the VLM stage inbox. Drain
+  // the inbox briefly and ignore abort frames (a server-side timeout can
+  // push one); only a SubmitMessage would mean the gate leaked.
+  bool leaked_submit = false;
+  const auto leak_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < leak_deadline) {
+    auto frame = h.vlm_recv.recv_timeout(50);
+    if (!frame) continue;
+    if (std::get_if<SubmitMessage>(&*frame) != nullptr) {
+      leaked_submit = true;
+      break;
+    }
+  }
+  check(!leaked_submit,
+        "a request rejected by the drain gate reached the VLM stage");
+
+  // The already-admitted streaming request runs to its terminal complete.
+  if (vlm_submit) {
+    h.stream(vlm_submit->request_id, "vlm", text_chunk("answer", false));
+    auto result = text_result("answer");
+    result["finish_reason"] = Value("stop");
+    h.complete(vlm_submit->request_id, "vlm", true, std::move(result));
+  }
+  test_http::HttpResponse done;
+  bool stream_threw = false;
+  try {
+    done = inflight.get();
+  } catch (const std::exception& error) {
+    stream_threw = true;
+    check(false, (std::string("the in-flight stream call threw: ") +
+                  error.what())
+                     .c_str());
+  }
+  if (!stream_threw) {
+    check(done.status == 200,
+          "the in-flight streaming request must complete with HTTP 200");
+    check(done.body.find("\"kind\":\"complete\"") != std::string::npos,
+          "the in-flight stream must emit the complete event");
+  }
+
+  // The ledger count drops to 0 only after the admitted request settles.
+  size_t observed = 1;
+  wait_until([&] {
+    auto r = http_call(test_http::HttpMethod::kGet, "/health");
+    if (r.status != 200) return false;
+    auto j = json::parse(r.body, nullptr, false);
+    if (j.is_discarded() || !j.contains("in_flight")) return false;
+    observed = j["in_flight"].get<size_t>();
+    return observed == 0;
+  }, "/health in_flight did not drop to 0 after completion");
+  check(observed == 0, "the drain ledger must report in_flight=0");
+
+  api.stop();
+  server_thread.join();
+  wait_until([&] { return engine.in_flight() == 0; },
+             "the completed request did not free the engine slot");
+}
+
+// Undrain clears the gate: /ready returns 200 and a normal chat completion is
+// admitted and served.
+void test_public_http_admin_undrain_restores_admissions() {
+  Harness h("hrundrain");
+  ApiConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model = "qwen3-unified";
+  config.request_timeout_s = 5.0;
+  OpenAIApi api(h.coordinator, config);
+  UnifiedEngine engine(h.coordinator, UnifiedConfig{});
+  api.set_unified_engine(engine, "vlm");
+  check(api.bind(), "undrain server did not bind");
+  h.start_pump();
+  std::thread server_thread([&] { api.listen(); });
+  h.event_push.send(Message{StageReadyMessage{"vlm", std::string(64, 'b')}});
+  wait_until([&] { return h.coordinator.stage_ready("vlm"); },
+             "fake vlm stage did not announce ready");
+
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(api.bound_port());
+  auto http_call = [&](test_http::HttpMethod method, const std::string& path,
+                       const std::string& body = "") {
+    test_http::HttpRequest request;
+    request.url = base + path;
+    request.method = method;
+    request.body = body;
+    request.headers.emplace("Content-Type", "application/json");
+    request.timeout = client::Milliseconds{10000};
+    request.allow_http_errors = true;
+    return test_http::perform(request);
+  };
+
+  check(http_call(test_http::HttpMethod::kGet, "/ready").status == 200,
+        "pre-drain /ready must be 200");
+  check(http_call(test_http::HttpMethod::kPost, "/admin/drain", "{}").status ==
+            200,
+        "POST /admin/drain must answer 200");
+  check(http_call(test_http::HttpMethod::kGet, "/ready").status == 503,
+        "/ready must be 503 while draining");
+
+  const auto undrain =
+      http_call(test_http::HttpMethod::kPost, "/admin/undrain", "{}");
+  check(undrain.status == 200, "POST /admin/undrain must answer 200");
+  auto undrain_json = json::parse(undrain.body, nullptr, false);
+  check(!undrain_json.is_discarded() && undrain_json["status"] == "ok" &&
+            undrain_json["draining"] == false &&
+            undrain_json["in_flight"] == 0,
+        "undrain response must be {status:ok,draining:false,in_flight:0}");
+
+  const auto ready = http_call(test_http::HttpMethod::kGet, "/ready");
+  check(ready.status == 200 &&
+            ready.body.find("\"status\":\"ready\"") != std::string::npos,
+        "/ready must return 200 ready after undrain");
+
+  const std::string chat_body =
+      R"({"model":"qwen3-unified","messages":[{"role":"user","content":"hello"}],"stream":false})";
+  auto chat_future = std::async(std::launch::async, [&] {
+    return http_call(test_http::HttpMethod::kPost,
+                     "/v1/chat/completions", chat_body);
+  });
+  auto submit = h.next_submit(h.vlm_recv);
+  check(submit.has_value(),
+        "a chat request after undrain did not reach the VLM stage");
+  if (submit) {
+    h.complete(submit->request_id, "vlm", true, text_result("answer"));
+  }
+  test_http::HttpResponse chat;
+  bool chat_threw = false;
+  try {
+    chat = chat_future.get();
+  } catch (const std::exception& error) {
+    chat_threw = true;
+    check(false, (std::string("the post-undrain chat call threw: ") +
+                  error.what())
+                     .c_str());
+  }
+  if (!chat_threw) {
+    check(chat.status == 200,
+          "normal chat completions must return 200 after undrain");
+    check(chat.body.find("draining") == std::string::npos,
+          "a restored chat response must not carry a drain marker");
+  }
+
+  api.stop();
+  server_thread.join();
+  wait_until([&] { return engine.in_flight() == 0; },
+             "the post-undrain request did not free its engine slot");
+}
+
+// Regression for review finding #1: in unified mode the /health drain ledger
+// must count direct-coordinator media routes (/v1/audio/speech here) even
+// though they never touch UnifiedEngine::admission_. While a TTS request is
+// in flight, POST /admin/drain must report in_flight >= 1 and the admitted
+// speech request must still complete; only then does the ledger return to 0.
+void test_public_http_admin_drain_counts_media_inflight() {
+  Harness h("hrdrainmedia");
+  ApiConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model = "qwen3-unified";
+  config.request_timeout_s = 10.0;
+  OpenAIApi api(h.coordinator, config);
+  UnifiedEngine engine(h.coordinator, h.mixed_config());
+  api.set_unified_engine(engine, "vlm");
+  check(api.bind(), "media-drain server did not bind");
+  h.start_pump();
+  std::thread server_thread([&] { api.listen(); });
+
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(api.bound_port());
+  auto http_call = [&](test_http::HttpMethod method, const std::string& path,
+                       const std::string& body = "") {
+    test_http::HttpRequest request;
+    request.url = base + path;
+    request.method = method;
+    request.body = body;
+    request.headers.emplace("Content-Type", "application/json");
+    request.timeout = client::Milliseconds{10000};
+    request.allow_http_errors = true;
+    return test_http::perform(request);
+  };
+
+  const std::string raw_pcm("\x10\x20\x30\x40\x50\x60", 6);
+  const std::string wav = audio::wav_from_pcm16(raw_pcm, 24000);
+  Value::Map extra;
+  extra["sample_rate"] = Value(int64_t{24000});
+  extra["channels"] = Value(int64_t{1});
+  const json speech_body = {
+      {"model", "qwen3-unified"}, {"input", "hello there"},
+      {"voice", "vivian"}, {"response_format", "wav"}};
+
+  auto speech_future = std::async(std::launch::async, [&] {
+    return http_call(test_http::HttpMethod::kPost,
+                     "/v1/audio/speech", speech_body.dump());
+  });
+  auto tts_submit = h.next_submit(h.tts_recv);
+  check(tts_submit.has_value(),
+        "the speech request did not reach the TTS stage");
+
+  const auto drain = http_call(test_http::HttpMethod::kPost,
+                               "/admin/drain", "{}");
+  check(drain.status == 200, "media-drain POST /admin/drain must answer 200");
+  auto drain_json = json::parse(drain.body, nullptr, false);
+  check(!drain_json.is_discarded() && drain_json["draining"] == true &&
+            drain_json["in_flight"] >= 1,
+        "drain ledger must count the in-flight speech request (>=1), not 0");
+
+  const auto health = http_call(test_http::HttpMethod::kGet, "/health");
+  auto health_json = json::parse(health.body, nullptr, false);
+  check(health.status == 200 && !health_json.is_discarded() &&
+            health_json["draining"] == true && health_json["in_flight"] >= 1,
+        "/health must keep counting the in-flight speech request");
+  check(http_call(test_http::HttpMethod::kGet, "/ready").status == 503,
+        "/ready must be 503 while draining");
+
+  // The admitted speech request completes normally once TTS answers.
+  if (tts_submit) {
+    h.complete(tts_submit->request_id, "tts", true,
+              artifact_result("audio", "audio/wav", wav, extra));
+  }
+  test_http::HttpResponse speech;
+  bool speech_threw = false;
+  try {
+    speech = speech_future.get();
+  } catch (const std::exception& error) {
+    speech_threw = true;
+    check(false, (std::string("the speech call threw: ") + error.what()).c_str());
+  }
+  if (!speech_threw) {
+    check(speech.status == 200,
+          "the already-admitted speech request must complete with 200");
+    check(speech.body == wav,
+          "the speech response must return the TTS bytes unchanged");
+  }
+
+  size_t observed = 1;
+  wait_until([&] {
+    auto r = http_call(test_http::HttpMethod::kGet, "/health");
+    if (r.status != 200) return false;
+    auto j = json::parse(r.body, nullptr, false);
+    if (j.is_discarded() || !j.contains("in_flight")) return false;
+    observed = j["in_flight"].get<size_t>();
+    return observed == 0;
+  }, "media-drain /health in_flight did not return to 0");
+  check(observed == 0, "the media drain ledger must reach in_flight=0");
+
+  check(http_call(test_http::HttpMethod::kPost, "/admin/undrain", "{}").status ==
+            200,
+        "undrain after media drain must answer 200");
+
+  api.stop();
+  server_thread.join();
+}
+
 int main() {
   // Hard stop for a wedged run. Measured wall time for the whole suite: 38 s
   // idle and 41 s under 13 CPU-bound processes; 300 s leaves 7x headroom for a
@@ -16827,5 +17169,8 @@ int main() {
   RUN(test_public_http_online_attestation_retry_cancel());
   RUN(test_public_http_process_bound_stage_identity());
   RUN(test_public_http_behavior_logprobs());
+  RUN(test_public_http_admin_drain_gate());
+  RUN(test_public_http_admin_undrain_restores_admissions());
+  RUN(test_public_http_admin_drain_counts_media_inflight());
   return g_failures == 0 ? 0 : 1;
 }

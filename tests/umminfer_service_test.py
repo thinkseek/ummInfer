@@ -15,6 +15,7 @@ Usage: python3 -I tests/umminfer_service_test.py
 import importlib.util
 import json
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
 import signal
@@ -132,6 +133,151 @@ while True:
     time.sleep(0.1)
 '''
 
+# Drain-aware dummy server for the P1 reload tests. It implements the same
+# /admin/drain + /admin/undrain contract as the C++ server and exposes a
+# deterministic in-flight counter driven by /_test/hold and /_test/release.
+HOT_DUMMY_SERVER = r'''#!/usr/bin/env python3
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+args = sys.argv[1:]
+
+
+def value(name, fallback):
+    try:
+        return args[args.index(name) + 1]
+    except (ValueError, IndexError):
+        return fallback
+
+
+host = value("--host", "127.0.0.1")
+port = int(value("--port", "0"))
+tag = value("--reload-tag", "v1")
+
+STATE_LOCK = threading.Lock()
+STATE = {"draining": False, "in_flight": 0, "drains": 0, "undrains": 0}
+HOLD_RELEASE = threading.Event()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/health"):
+            with STATE_LOCK:
+                body = {"status": "draining" if STATE["draining"] else "ok",
+                        "draining": STATE["draining"],
+                        "in_flight": STATE["in_flight"]}
+            self.reply(200, json.dumps(body))
+            return
+        if path.startswith("/ready"):
+            self.reply(200, json.dumps({"status": "ready"}))
+            return
+        if path == "/_test/state":
+            with STATE_LOCK:
+                self.reply(200, json.dumps(dict(STATE)))
+            return
+        self.reply(404, json.dumps({"error": "not found"}))
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/admin/drain":
+            with STATE_LOCK:
+                STATE["draining"] = True
+                STATE["drains"] += 1
+                in_flight = STATE["in_flight"]
+            self.reply(200, json.dumps(
+                {"status": "draining", "draining": True, "in_flight": in_flight}))
+            return
+        if path == "/admin/undrain":
+            with STATE_LOCK:
+                STATE["draining"] = False
+                STATE["undrains"] += 1
+                in_flight = STATE["in_flight"]
+            self.reply(200, json.dumps(
+                {"status": "ok", "draining": False, "in_flight": in_flight}))
+            return
+        if path == "/_test/hold":
+            with STATE_LOCK:
+                STATE["in_flight"] += 1
+            HOLD_RELEASE.wait(timeout=30)
+            HOLD_RELEASE.clear()
+            with STATE_LOCK:
+                STATE["in_flight"] -= 1
+            self.reply(200, json.dumps({"held": True}))
+            return
+        if path == "/_test/release":
+            HOLD_RELEASE.set()
+            self.reply(200, json.dumps({"released": True}))
+            return
+        self.reply(404, json.dumps({"error": "not found"}))
+
+
+print("hot dummy server argv: " + " ".join(args) + " tag=" + tag, flush=True)
+ThreadingHTTPServer((host, port), Handler).serve_forever()
+'''
+
+# Broken reload candidate. BROKEN_MODE=crash exits immediately; BROKEN_MODE=503
+# serves 503 on every endpoint so ready verification times out.
+BROKEN_SERVER = r'''#!/usr/bin/env python3
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+mode = os.environ.get("BROKEN_MODE", "crash")
+args = sys.argv[1:]
+port = 0
+if "--port" in args:
+    try:
+        port = int(args[args.index("--port") + 1])
+    except (ValueError, IndexError):
+        port = 0
+
+if mode == "crash":
+    print("broken server: crashing immediately mode=crash", flush=True)
+    sys.exit(2)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply_503(self):
+        body = b'{"error":{"message":"broken candidate","type":"broken"}}'
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply_503()
+
+    def do_POST(self):
+        self.reply_503()
+
+
+print("broken server: serving 503 mode=" + mode, flush=True)
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+'''
+
 
 def write_script(path, body):
     path.write_text(body)
@@ -221,6 +367,91 @@ def make_root():
     write_script(root / "dummy-server.py", DUMMY_SERVER)
     write_script(root / "stages" / "umm-native-stage-omni", DUMMY_STAGE)
     return root
+
+
+def make_hot_root():
+    root = make_root()
+    write_script(root / "hot-server.py", HOT_DUMMY_SERVER)
+    write_script(root / "broken-server.py", BROKEN_SERVER)
+    return root
+
+
+def http_json(port, path, method="GET", timeout=5):
+    """Loopback JSON call against a dummy server; returns (status, body)."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+            return response.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as error:
+        try:
+            body = json.loads(error.read().decode("utf-8", "replace"))
+        except (ValueError, OSError):
+            body = None
+        return error.code, body
+    except (urllib.error.URLError, OSError, ValueError):
+        return None, None
+
+
+def wait_healthy(root, expect_incarnation=1):
+    """Wait until server + stage are alive and health is ok; return PIDs."""
+    def healthy():
+        record = child_record(root, "server")
+        stage = child_record(root, "omni")
+        state = state_payload(root) or {}
+        if not (record and record["alive"] and record["pid"]
+                and state.get("health", {}).get("ok") is True):
+            return None
+        if not (stage and stage["alive"] and stage["pid"]):
+            return None
+        if expect_incarnation is not None and \
+                state.get("incarnation") != expect_incarnation:
+            return None
+        return record["pid"], stage["pid"]
+
+    return wait_for(healthy, START_TIMEOUT_S, "service never became healthy")
+
+
+def wait_hot_state(port, **expected):
+    """Wait until the hot dummy's /_test/state matches every key/value."""
+    def predicate():
+        status, body = http_json(port, "/_test/state")
+        if status != 200 or not isinstance(body, dict):
+            return None
+        return body if all(body.get(key) == value
+                           for key, value in expected.items()) else None
+
+    return wait_for(predicate, START_TIMEOUT_S,
+                    f"hot dummy state {expected} never reached")
+
+
+def start_hold(port):
+    """Open one blocking in-flight request on the hot dummy; return thread."""
+    def hold():
+        try:
+            http_json(port, "/_test/hold", method="POST", timeout=35)
+        except Exception:  # the test releases or tears the server down
+            pass
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    wait_for(
+        lambda: (http_json(port, "/_test/state")[1] or {}).get("in_flight") == 1,
+        START_TIMEOUT_S, "the hold request did not register in_flight=1")
+    return thread
+
+
+def release_hold(port, thread):
+    http_json(port, "/_test/release", method="POST")
+    thread.join(timeout=10)
+
+
+def best_effort_stop(config_path):
+    try:
+        run_service(config_path, "stop", timeout=25)
+    except Exception:
+        pass
 
 
 def stop(root, config_path):
@@ -959,6 +1190,477 @@ def test_inkling2_optional_vlm_registration():
         cleanup(root)
 
 
+# ---------------------------------------------------------------- P1 hot reload
+
+def hot_config(root, port, name="service.json", **overrides):
+    options = {
+        "binary": str(root / "hot-server.py"),
+        "ready_path": "/ready",
+        "health_grace_s": 0.1,
+        "health_interval_s": 0.1,
+        "reload_drain_timeout_s": 15.0,
+        "reload_ready_timeout_s": 10.0,
+    }
+    options.update(overrides)
+    config = config_for(root, port, **options)
+    return write_config(root, config, name)
+
+
+def test_hot_reload_drain_waits_for_inflight_then_commits():
+    root = make_hot_root()
+    port = free_port()
+    config_path = hot_config(root, port, server_args=["--reload-tag", "v1"])
+    hold_thread = None
+    try:
+        result = run_service(config_path, "start")
+        require(result.returncode == 0, f"start failed: {result.stderr}")
+        supervisor_pid = json.loads(result.stdout)["supervisor"]["pid"]
+        server_pid, stage_pid = wait_healthy(root)
+
+        # One admitted request is still in flight in the old server.
+        hold_thread = start_hold(port)
+
+        # New generation config: same binary, new argv tag.
+        updated_path = hot_config(
+            root, port, server_args=["--reload-tag", "v2"])
+        require(str(updated_path) == str(config_path),
+                "the reload must read the same config path")
+        os.kill(supervisor_pid, signal.SIGHUP)
+
+        # The drain POST reached the old server while the hold is open. The
+        # transaction must not swap until in_flight reaches zero: settle for
+        # 0.3 s and the original server PID must still be alive.
+        wait_hot_state(port, drains=1)
+        time.sleep(0.3)
+        require(alive(server_pid),
+                "the old server was terminated before the in-flight request drained")
+        state = http_json(port, "/_test/state")[1]
+        require(state and state.get("in_flight") == 1 and state.get("draining") is True,
+                f"old server must still be draining with the hold open: {state}")
+
+        release_hold(port, hold_thread)
+        hold_thread = None
+
+        def committed():
+            payload = state_payload(root) or {}
+            last = payload.get("last_reload") or {}
+            record = child_record(root, "server")
+            stage = child_record(root, "omni")
+            if last.get("status") != "committed":
+                return None
+            if payload.get("incarnation") != 2:
+                return None
+            if not (record and record["alive"] and record["pid"] != server_pid):
+                return None
+            if not (stage and stage["alive"] and stage["pid"] == stage_pid):
+                return None
+            return last
+
+        last = wait_for(committed, START_TIMEOUT_S,
+                        "drain reload did not commit with incarnation 1 -> 2")
+        require(last.get("incarnation") == 2, f"ledger incarnation wrong: {last}")
+        require(last.get("stages_preserved") is True,
+                "committed ledger must record stages_preserved=True")
+        for key in ("drain_ms", "swap_ms", "elapsed_ms"):
+            require(isinstance(last.get(key), int) and last[key] >= 0,
+                    f"ledger timing field {key} missing or wrong: {last}")
+
+        stage_after = child_record(root, "omni") or {}
+        require(stage_after.get("pid") == stage_pid, "stage PID changed across reload")
+        require(stage_after.get("restarts") == 0, "the stage must not be restarted")
+
+        status, body = http_json(port, "/health")
+        require(status == 200 and body.get("in_flight") == 0
+                and body.get("draining") is False and body.get("status") == "ok",
+                f"new server /health wrong: {status} {body}")
+        require(http_json(port, "/ready")[0] == 200, "new server /ready must be 200")
+
+        server_log = (root / "log" / "server.log").read_text(errors="replace")
+        require("tag=v2" in server_log,
+                f"the new server must run the v2 argv: {server_log[-400:]!r}")
+
+        stop(root, config_path)
+    finally:
+        if hold_thread is not None:
+            try:
+                http_json(port, "/_test/release", method="POST")
+            except Exception:
+                pass
+        best_effort_stop(config_path)
+        cleanup(root)
+
+
+def test_hot_reload_drain_timeout_aborts_and_keeps_server():
+    root = make_hot_root()
+    port = free_port()
+    config_path = hot_config(root, port, reload_drain_timeout_s=0.6)
+    hold_thread = None
+    try:
+        result = run_service(config_path, "start")
+        require(result.returncode == 0, f"start failed: {result.stderr}")
+        supervisor_pid = json.loads(result.stdout)["supervisor"]["pid"]
+        server_pid, stage_pid = wait_healthy(root)
+
+        hold_thread = start_hold(port)
+        hot_config(root, port, reload_drain_timeout_s=0.6,
+                   server_args=["--reload-tag", "timeout"])
+        os.kill(supervisor_pid, signal.SIGHUP)
+
+        def aborted():
+            last = (state_payload(root) or {}).get("last_reload") or {}
+            return last if last.get("status") == "drain_timeout_aborted" else None
+
+        last = wait_for(aborted, START_TIMEOUT_S,
+                        "drain timeout did not record drain_timeout_aborted")
+        require(last.get("in_flight") == 1, f"abort ledger in_flight wrong: {last}")
+        require((state_payload(root) or {}).get("incarnation") == 1,
+                "incarnation must not advance when a reload aborts")
+
+        # The abort transaction must have called /admin/undrain and left the
+        # original server process in service.
+        wait_hot_state(port, undrains=1, draining=False)
+        require(alive(server_pid), "the old server must survive drain timeout")
+        record = child_record(root, "server")
+        require(record and record.get("pid") == server_pid,
+                "state.json must still name the original server PID")
+        stage_after = child_record(root, "omni") or {}
+        require(stage_after.get("pid") == stage_pid
+                and stage_after.get("restarts") == 0,
+                "no worker may restart on drain timeout")
+
+        supervisor_log = (root / "log" / "supervisor.log").read_text(errors="replace")
+        require("drain timeout" in supervisor_log,
+                "supervisor log must record the drain timeout abort")
+
+        release_hold(port, hold_thread)
+        hold_thread = None
+        status, body = http_json(port, "/health")
+        require(status == 200 and body.get("in_flight") == 0,
+                f"old server must keep serving after abort: {status} {body}")
+
+        stop(root, config_path)
+    finally:
+        if hold_thread is not None:
+            try:
+                http_json(port, "/_test/release", method="POST")
+            except Exception:
+                pass
+        best_effort_stop(config_path)
+        cleanup(root)
+
+
+def test_hot_reload_broken_binary_triggers_atomic_rollback():
+    root = make_hot_root()
+    port = free_port()
+    config_path = hot_config(root, port, reload_ready_timeout_s=5.0)
+    try:
+        result = run_service(config_path, "start")
+        require(result.returncode == 0, f"start failed: {result.stderr}")
+        supervisor_pid = json.loads(result.stdout)["supervisor"]["pid"]
+        server_pid, stage_pid = wait_healthy(root)
+
+        def rolled_back(seq):
+            last = (state_payload(root) or {}).get("last_reload") or {}
+            return last if (last.get("status") == "rolled_back"
+                            and last.get("seq") == seq) else None
+
+        def hot_ready():
+            status, body = http_json(port, "/ready")
+            return body if status == 200 else None
+
+        # Phase A: candidate crashes immediately. Drive it through the `reload`
+        # CLI, which must print the summary and exit non-zero.
+        crash_path = write_config(root, config_for(
+            root, port, binary=str(root / "broken-server.py"),
+            ready_path="/ready", health_grace_s=0.1,
+            reload_drain_timeout_s=5.0, reload_ready_timeout_s=5.0,
+            env={"BROKEN_MODE": "crash", "PYTHONUNBUFFERED": "1"}),
+            "broken-crash.json")
+        # The supervisor watches config_path (service.json); point the reload at
+        # the broken generation by copying it over the watched path.
+        shutil.copyfile(crash_path, config_path)
+        cli = run_service(config_path, "reload",
+                          "--drain-timeout-s", "10", "--ready-timeout-s", "10",
+                          timeout=45)
+        require(cli.returncode == 1,
+                f"rollback CLI must exit 1: rc={cli.returncode} "
+                f"stdout={cli.stdout} stderr={cli.stderr}")
+        summary = json.loads(cli.stdout)
+        require(summary["reload"]["status"] == "rolled_back",
+                f"CLI summary must report rolled_back: {cli.stdout}")
+        require(summary["incarnation"] == 1,
+                "rollback must not increment incarnation")
+        require(summary["reload"].get("stages_preserved") is True,
+                "rollback ledger must preserve stages")
+
+        last = wait_for(lambda: rolled_back(1), START_TIMEOUT_S,
+                        "crash candidate rollback ledger missing")
+        require(last.get("rollback_ready") is True,
+                f"restored previous server must pass ready: {last}")
+        wait_for(hot_ready, START_TIMEOUT_S,
+                 "the previous hot server did not become ready after rollback")
+
+        stage_after = child_record(root, "omni") or {}
+        require(stage_after.get("pid") == stage_pid
+                and stage_after.get("restarts") == 0,
+                "stage PID must be untouched by rollback")
+        record = child_record(root, "server")
+        require(record and record["alive"] and record["pid"] != server_pid,
+                "rollback must respawn the previous server binary as a new PID")
+        server_log = (root / "log" / "server.log").read_text(errors="replace")
+        require("hot dummy server argv" in server_log,
+                "the rolled-back hot server must write its own startup banner")
+
+        # Phase B: candidate stays alive but answers 503; ready timeout drives
+        # the same atomic rollback. Trigger via SIGHUP directly.
+        broken_503 = write_config(root, config_for(
+            root, port, binary=str(root / "broken-server.py"),
+            ready_path="/ready", health_grace_s=0.1,
+            reload_drain_timeout_s=5.0, reload_ready_timeout_s=0.6,
+            env={"BROKEN_MODE": "503", "PYTHONUNBUFFERED": "1"}),
+            "broken-503.json")
+        shutil.copyfile(broken_503, config_path)
+        os.kill(supervisor_pid, signal.SIGHUP)
+        last2 = wait_for(lambda: rolled_back(2), START_TIMEOUT_S,
+                         "503 candidate rollback ledger missing")
+        reason = last2.get("reason", "")
+        require("503" in reason or "ready" in reason,
+                f"rollback reason must name the ready/503 failure: {last2}")
+        wait_for(hot_ready, START_TIMEOUT_S,
+                 "hot server was not restored after the 503 rollback")
+        stage_after = child_record(root, "omni") or {}
+        require(stage_after.get("pid") == stage_pid,
+                "stage PID must survive the second rollback")
+        require((state_payload(root) or {}).get("incarnation") == 1,
+                "incarnation must remain 1 after rollbacks")
+
+        stop(root, config_path)
+    finally:
+        best_effort_stop(config_path)
+        cleanup(root)
+
+
+def test_reload_cli_end_to_end():
+    root = make_hot_root()
+    port = free_port()
+    config_path = hot_config(root, port, server_args=["--reload-tag", "cli-v1"])
+    try:
+        result = run_service(config_path, "start")
+        require(result.returncode == 0, f"start failed: {result.stderr}")
+        supervisor_pid = json.loads(result.stdout)["supervisor"]["pid"]
+        server_pid, stage_pid = wait_healthy(root)
+
+        hot_config(root, port, server_args=["--reload-tag", "cli-v2"])
+        cli = run_service(config_path, "reload",
+                          "--drain-timeout-s", "8", "--ready-timeout-s", "8",
+                          timeout=40)
+        require(cli.returncode == 0,
+                f"reload CLI must exit 0: rc={cli.returncode} "
+                f"stdout={cli.stdout} stderr={cli.stderr}")
+        summary = json.loads(cli.stdout)
+        require(summary.get("supervisor_pid") == supervisor_pid,
+                f"CLI must signal the verified supervisor: {summary}")
+        require(summary.get("incarnation") == 2,
+                f"CLI summary incarnation must be 2: {summary}")
+        last = summary.get("reload") or {}
+        require(last.get("status") == "committed",
+                f"CLI reload status must be committed: {last}")
+        require(last.get("incarnation") == 2 and (last.get("seq") or 0) >= 1,
+                f"CLI reload ledger fields wrong: {last}")
+        require(last.get("stages_preserved") is True,
+                "CLI summary must report stages_preserved")
+
+        state = state_payload(root) or {}
+        require(state.get("incarnation") == 2,
+                "state.json incarnation must advance to 2")
+        require((state.get("last_reload") or {}).get("status") == "committed",
+                "state.json last_reload must be committed")
+        stage_after = child_record(root, "omni") or {}
+        require(stage_after.get("pid") == stage_pid,
+                "the stage must survive the CLI reload")
+        require((child_record(root, "server") or {}).get("pid") != server_pid,
+                "the server PID must change on commit")
+        server_log = (root / "log" / "server.log").read_text(errors="replace")
+        require("tag=cli-v2" in server_log,
+                f"CLI reload must apply the new argv: {server_log[-400:]!r}")
+
+        stop(root, config_path)
+
+        # The CLI fails closed with a structured error and exit 2 when no
+        # verified supervisor is running.
+        missing = run_service(config_path, "reload")
+        require(missing.returncode == 2,
+                f"reload without a supervisor must exit 2: {missing.stdout}")
+        require("error" in missing.stdout,
+                f"missing supervisor must print a JSON error: {missing.stdout}")
+    finally:
+        best_effort_stop(config_path)
+        cleanup(root)
+
+
+def test_reload_control_plane_api_key_resolution_and_argv():
+    # The drain call must present the same key the server enforces, and a
+    # config api_key must reach the server argv as --api-key.
+    root = make_root()
+    try:
+        cfg_key = config_for(root, free_port(), api_key="cfg-secret")
+        sup_key = SERVICE_MODULE.Supervisor(cfg_key)
+        require(sup_key._api_key() == "cfg-secret",
+                "config api_key must be used for admin calls")
+        argv = sup_key.by_name["server"].argv
+        require("--api-key" in argv and argv[argv.index("--api-key") + 1]
+                == "cfg-secret",
+                f"api_key must be forwarded as --api-key: {argv}")
+
+        cfg_env = config_for(
+            root, free_port(), env={"UMMINFER_API_KEY": "env-secret",
+                                    "PYTHONUNBUFFERED": "1"})
+        sup_env = SERVICE_MODULE.Supervisor(cfg_env)
+        require(sup_env._api_key() == "env-secret",
+                "config env UMMINFER_API_KEY must be resolved for admin calls")
+        require("--api-key" not in sup_env.by_name["server"].argv,
+                "env-based key stays in the child environment, not argv")
+
+        old = os.environ.get("UMMINFER_API_KEY")
+        os.environ["UMMINFER_API_KEY"] = "proc-secret"
+        try:
+            sup_proc = SERVICE_MODULE.Supervisor(config_for(root, free_port()))
+            require(sup_proc._api_key() == "proc-secret",
+                    "supervisor process UMMINFER_API_KEY must be the last fallback")
+        finally:
+            if old is None:
+                os.environ.pop("UMMINFER_API_KEY", None)
+            else:
+                os.environ["UMMINFER_API_KEY"] = old
+
+        # No key anywhere: admin calls send no Authorization header.
+        sup_none = SERVICE_MODULE.Supervisor(config_for(root, free_port()))
+        require(sup_none._api_key() == "", "missing key must resolve to empty")
+    finally:
+        cleanup(root)
+
+
+def test_check_health_sends_api_key():
+    # The periodic health/ready probes must carry the Bearer key; otherwise an
+    # api-key-protected healthy server is counted as failed and killed.
+    root = make_root()
+    port = free_port()
+    received = {"auth": None}
+
+    class AuthHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            received["auth"] = self.headers.get("Authorization", "")
+            if self.path.startswith("/health"):
+                if self.headers.get("Authorization") != "Bearer secret-key":
+                    body = b'{"error":"unauthorized"}'
+                    self.send_response(401)
+                else:
+                    body = json.dumps({"status": "ok", "in_flight": 0}).encode()
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b"{}"
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), AuthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        good = SERVICE_MODULE.Supervisor(config_for(root, port, api_key="secret-key"))
+        good.check_health()
+        require(good.health_ok is True and good.health_failures == 0,
+                f"authenticated /health must pass: ok={good.health_ok} "
+                f"failures={good.health_failures}")
+        require(received["auth"] == "Bearer secret-key",
+                f"check_health must send the Bearer key: {received['auth']!r}")
+
+        bad = SERVICE_MODULE.Supervisor(config_for(root, port, api_key="wrong-key"))
+        bad.check_health()
+        require(bad.health_ok is False and bad.health_failures == 1,
+                "a 401 health probe must be recorded as one failure")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        cleanup(root)
+
+
+def test_hot_reload_preflight_rejects_bad_binary_without_touching_server():
+    root = make_hot_root()
+    port = free_port()
+    config_path = hot_config(root, port)
+    try:
+        result = run_service(config_path, "start")
+        require(result.returncode == 0, f"start failed: {result.stderr}")
+        supervisor_pid = json.loads(result.stdout)["supervisor"]["pid"]
+        server_pid, stage_pid = wait_healthy(root)
+
+        def reload_expect_rejected(config_obj, phase):
+            write_config(root, config_obj, "service.json")
+            cli = run_service(config_path, "reload",
+                              "--drain-timeout-s", "2", "--ready-timeout-s", "2",
+                              timeout=40)
+            require(cli.returncode == 1,
+                    f"phase {phase}: rejected reload CLI must exit 1: "
+                    f"rc={cli.returncode} stdout={cli.stdout} stderr={cli.stderr}")
+            summary = json.loads(cli.stdout)
+            require(summary["reload"]["status"] == "rejected",
+                    f"phase {phase}: CLI summary must be rejected: {cli.stdout}")
+            state = state_payload(root) or {}
+            last = state.get("last_reload") or {}
+            require(last.get("status") == "rejected" and last.get("seq") == phase,
+                    f"phase {phase}: ledger rejected seq={phase}: {last}")
+            require(state.get("incarnation") == 1,
+                    "a rejected reload must not advance incarnation")
+            record = child_record(root, "server")
+            require(record and record.get("pid") == server_pid and alive(server_pid),
+                    f"phase {phase}: the original server PID must stay alive")
+            stage = child_record(root, "omni")
+            require(stage and stage.get("pid") == stage_pid
+                    and stage.get("restarts") == 0,
+                    f"phase {phase}: the stage must be untouched")
+            hot = http_json(port, "/_test/state")[1]
+            require(hot and hot.get("drains") == 0,
+                    f"phase {phase}: pre-flight must run before any drain: {hot}")
+            require(http_json(port, "/health")[0] == 200,
+                    f"phase {phase}: the old server must still serve /health")
+
+        # Phase 1: the candidate binary path does not exist.
+        missing = config_for(
+            root, port, binary=str(root / "does-not-exist-server"),
+            ready_path="/ready", health_grace_s=0.1,
+            reload_drain_timeout_s=2.0, reload_ready_timeout_s=2.0)
+        reload_expect_rejected(missing, 1)
+
+        # Phase 2: the binary exists but has no execute bit (even root's
+        # os.access(X_OK) reports False for a mode without any x bit).
+        noexec = root / "noexec-server.py"
+        noexec.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        noexec.chmod(0o644)
+        noexec_cfg = config_for(
+            root, port, binary=str(noexec),
+            ready_path="/ready", health_grace_s=0.1,
+            reload_drain_timeout_s=2.0, reload_ready_timeout_s=2.0)
+        reload_expect_rejected(noexec_cfg, 2)
+
+        require(alive(supervisor_pid), "supervisor must survive rejected reloads")
+        stop(root, config_path)
+    finally:
+        best_effort_stop(config_path)
+        cleanup(root)
+
+
 def main():
     tests = [
         test_config_rejects_wildcard_hosts,
@@ -977,6 +1679,13 @@ def main():
         test_sighup_reloads_server_only_and_preserves_workers,
         test_foreign_pid_is_not_signalled,
         test_rolling_log_cap,
+        test_hot_reload_drain_waits_for_inflight_then_commits,
+        test_hot_reload_drain_timeout_aborts_and_keeps_server,
+        test_hot_reload_broken_binary_triggers_atomic_rollback,
+        test_reload_cli_end_to_end,
+        test_reload_control_plane_api_key_resolution_and_argv,
+        test_check_health_sends_api_key,
+        test_hot_reload_preflight_rejects_bad_binary_without_touching_server,
     ]
     failures = 0
     for test in tests:
