@@ -1,0 +1,86 @@
+# ummInfer Hot-Reload Architecture (RSInfer-Style Microkernel + State/Logic Split)
+
+This document defines the three-phase live hot-reload architecture for `ummInfer`: updating control-plane logic, external Python stage inference logic, and native C++/CUDA kernels/schedulers in **1–5 seconds** while keeping GPU model weights (60–224+ GiB), KV/prefix cache pools, and communication groups resident in HBM.
+
+---
+
+## 1. Core Principle: Microkernel + Strict State/Logic Separation
+
+`ummInfer` already separates the thin HTTP/WS/ZMQ control plane (`umm-infer`) from independent GPU stage processes (`asr`, `tts`, `qwen38`, `video`, `h3`, `inkling2`). Live hot reload extends this physical separation inside each layer:
+
+| Layer | Resident **State Units** (Never Destroyed on Hot Reload) | Hot-Swappable **Logic Units** | Target Reload |
+|---|---|---|---|
+| **P1: Control Plane** (`umm-infer` + `umminfer_service.py`) | Live GPU worker processes (all HBM weights + KV pools), ZMQ/TCP endpoints, IPC directory, supervisor state | HTTP/WS handlers (`src/serve/*`), pipeline routing & policy (`src/pipeline/*`), static Web UI (`web/`), service config | **1–2 s** (0 MiB GPU reload) |
+| **P2: Python External Stages** (`umminfer_h3_image_stage.py`, `umminfer_h3_video_stage.py`, `umminfer_inkling2_stage.py`, `umminfer_flux2_stage.py`) | `StageStateHolder`: resident GPU `pipe` / `transformer` / `vae` / `text_encoder` weights, CUDA streams, ZMQ sockets, active request ledger | `ReloadableLogicUnit`: prompt prep, denoise/sampling loop, TeaCache/anchor policies, post-processing & muxing | **1–3 s** (127 GiB H3 weights resident) |
+| **P3: Native C++/CUDA Stages** (`native/qwen38`, `native/video`, `native/tts`, `native/asr`) | Microkernel host + `RuntimeStateHeader`: weight device pointers, KV/prefix cache pools, CUDA streams, ZMQ transport, active job ledger | Versioned CPU scheduler/sampling `.so` + CUDA Driver API `CUmodule` (`.cubin`/PTX) kernels protected by **O(1) CUDA Graph Guard** | **2–5 s** (60 GiB Qwen3.8 weights & KV resident) |
+
+---
+
+## 2. Explicit Dependency Graph & Five-Rung Action Ladder
+
+Every reload transaction declares its changed unit(s) against a static dependency graph with four typed edges (`data`, `call`, `state`, `layout`) and maps the minimal affected closure onto a deterministic Action Ladder (`L0`–`L4`):
+
+| Rung | Trigger / Change Scope | Drain Required? | CUDA Graph Action | Reload Mechanism | Failure Mode |
+|---|---|---|---|---|---|
+| **`L0_CONFIG`** | Sampling/routing/TeaCache/policy thresholds only | No | None | Atomic read-only snapshot swap (`incarnation++`) | Reject invalid config before swap |
+| **`L1_CONTROL_PLANE`** | `umm-infer` binary, `src/serve/*`, `src/pipeline/*`, `web/*`, server config | **Yes** (`POST /admin/drain` until `in_flight == 0`) | None (GPU stages untouched) | Terminate & respawn `umm-infer` ONLY; resident stages auto-re-announce `stage_ready` | Auto-rollback to previous binary + config; `undrain` on drain timeout |
+| **`L2_LOGIC_RELOAD`** | Python external stage stateless logic module | **Yes** (wait active request to finish) | None (PyTorch eager) or re-compile on gen bump | 2PC `control_reload` (`PREPARE` load+verify -> `COMMIT` atomic swap) | `ABORT` restores previous logic handler; `StateHolder` untouched |
+| **`L3_NATIVE_KERNEL`** | Native C++ scheduler `.so` or CUDA `.cubin`/`CUmodule` kernel | **Yes** (wait active decode/denoise batch to drain) | **O(1) CUDA Graph Guard** invalidates & recaptures stale `decode_graphs[slot]` | 2PC `PREPARE` -> `dlopen`/`cuModuleLoadData` -> `logic_generation++` -> `COMMIT` | `ABORT` unloads candidate, restores prior generation |
+| **`L4_COLD_RESTART`** | KV cache memory layout, weight quantization format, tensor-parallel topology, ABI major version | **Refused in-place** | Full process teardown | **Fail-closed**: hot reload explicitly refuses and reports `cold_restart_required` | Zero partial state mutation |
+
+---
+
+## 3. Protocol Contracts
+
+### 3.1 P1 Control-Plane Drain & Atomic Rollback (`src/serve/openai_api.cpp` + `python/umminfer_service.py`)
+
+1. **Admission Drain Endpoints** (protected by the same loopback/API-key boundary as `/v1/*`):
+   - `POST /admin/drain`: atomically sets `draining_ = true`.
+     - `/ready` immediately returns `503 {"status":"draining"}`.
+     - `/health` returns `200 {"status":"draining","draining":true,"in_flight":N}`.
+     - New inference requests (`/v1/chat/completions`, `/v1/audio/*`, `/v1/images/*`, `/v1/videos*`, `/v1/visual/render`, `/v1/realtime`) are rejected with `503` and `Retry-After: 1` (`{"error":{"type":"draining","message":"server is draining for hot reload"}}`).
+     - In-flight requests already admitted continue to normal completion.
+   - `POST /admin/undrain`: atomically clears `draining_ = false`, immediately restoring normal admissions (used on drain timeout or aborted reload).
+2. **Supervisor Hot-Swap State Machine** (`umminfer_service.py --config <cfg> reload` & `SIGHUP`):
+   - **Pre-flight**: validate new config & verify target `umm-infer` binary exists and is executable before disturbing traffic.
+   - **Drain**: call `POST /admin/drain`, poll `/health` until `in_flight == 0` within `drain_timeout_s`. On timeout -> call `POST /admin/undrain`, record `status="drain_timeout_aborted"`, keep old server serving with zero dropped requests.
+   - **Swap**: terminate ONLY `server` (all native and external GPU stage processes remain alive and resident). Spawn new `server`.
+   - **Verify**: poll `/ready` until `200` within `ready_timeout_s` (resident stages re-announce `stage_ready` via heartbeat).
+   - **Atomic Rollback**: if new `server` exits or fails `/ready`, kill it, restore prior config/argv, respawn prior `server`, wait for `/ready == 200`, and record `status="rolled_back"` in `state.json`.
+   - **Incarnation Ledger**: `state.json` records `incarnation` (monotonically incremented on successful commit) and `last_reload` (`status`, `elapsed_ms`, `drain_ms`, `swap_ms`, `stages_preserved`).
+
+### 3.2 P2 Python External Stage Two-Round Commit (`python/umminfer_hot_reload.py`)
+
+- **Strict State/Logic Boundary**: GPU weights, pipelines, CUDA streams, and ZMQ sockets live exclusively in `StageStateHolder`. Reloadable logic units receive a read-only `state` handle per request and store zero cross-request GPU state.
+- **Two-Round Commit Barrier (2PC)**:
+  1. **`PREPARE(tx_id, target_incarnation, unit_name, module_path, expected_sha256, rung)`**:
+     - Reject `L4_COLD_RESTART` fail-closed.
+     - Verify file SHA-256, load candidate module in an isolated namespace, run contract/signature self-check.
+     - Enter drain barrier (wait for active inference request to settle).
+     - Reply `PREPARE_OK` (or `PREPARE_REJECT` with reason).
+  2. **`COMMIT(tx_id)`**:
+     - Atomically swap active logic pointer, set `incarnation = target_incarnation`, release drain barrier, reply `COMMIT_OK` with `weights_preserved=True`.
+  3. **`ABORT(tx_id)`**:
+     - Discard staged candidate, release drain barrier, retain prior `incarnation`, reply `ABORT_OK`.
+
+### 3.3 P3 Native C++/CUDA O(1) CUDA Graph Guard (`include/umminfer/native/hot_reload_abi.hpp` + `native/qwen38/engine.cu`)
+
+- **Why Required**: Captured CUDA graphs (`decode_graphs[kMaxBatch]` in `native/qwen38/engine.cu`) bake kernel function pointers and device addresses directly into the instantiated `cudaGraphExec_t`. Replaying a graph captured under generation `g` after switching to logic generation `g + 1` causes silent precision corruption or illegal memory access.
+- **O(1) Guard Contract**:
+  - Every graph slot carries `CudaGraphGuard { uint64_t captured_logic_gen; uint64_t captured_layout_epoch; bool valid; }`.
+  - Before every `cudaGraphLaunch`:
+    ```cpp
+    if (!guard.is_valid(active_logic_gen, active_layout_epoch)) {
+      destroy_and_recapture(slot);
+    }
+    ```
+  - Steady-state overhead: **two 64-bit integer comparisons (O(1), < 1 ns)**.
+  - Safe kernel unloading: future `L3` GPU kernel swaps use CUDA Driver API `cuModuleLoadData` / `cuModuleUnload` on `.cubin`/PTX modules AFTER all active batches drain and all stale `cudaGraphExec_t` instances are destroyed — avoiding unsafe `dlclose` on CUDART shared libraries.
+
+---
+
+## 4. Implementation Roadmap & Verification Gates
+
+- **Phase P1 (Workstream H1)**: `POST /admin/drain`, `POST /admin/undrain`, draining 503 gate, `umminfer_service.py` drain + hot-swap + atomic rollback + `incarnation` telemetry + full C++/Python contract tests + live SM90 5-GPU 1–2s reload measurement.
+- **Phase P2 (Workstream H2)**: `python/umminfer_hot_reload.py` (dependency graph, `L0`–`L4` action ladder, `StageStateHolder`, `ReloadableLogicUnit`, 2PC coordinator) + wired into `umminfer_h3_image_stage.py` & `umminfer_inkling2_stage.py` + offline & real-ZMQ unit test suite (`tests/hot_reload_p2_test.py`).
+- **Phase P3 Foundation (Workstream H3)**: `include/umminfer/native/hot_reload_abi.hpp` + O(1) `CudaGraphGuard` wired into `native/qwen38/engine.hpp/.cu` + host unit tests & SM90 CUDA build verification. Follow-up P3b: `cuModule` `.cubin` kernel loader + multi-GPU 2PC TLA+ specification & TLC model checking.
