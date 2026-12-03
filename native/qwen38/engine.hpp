@@ -8,6 +8,11 @@
 #include <string>
 #include <vector>
 
+// Relative path so the host test target (which only adds native/ to its
+// include path) and the nvcc target (which also adds include/) both resolve
+// the P3 ABI header without build-file changes.
+#include "../../include/umminfer/native/hot_reload_abi.hpp"
+
 #include "image_preprocess.hpp"
 
 namespace umminfer::qwen38 {
@@ -122,6 +127,16 @@ class Engine {
   GenResult generate_batched(const BatchRequest& request);
 
   int batch_capacity() const;
+
+  // P3 hot-reload generation counters. Bumping either counter invalidates
+  // every CudaGraphGuard slot; the next decode launch destroys and
+  // recaptures the stale cudaGraphExec_t. The L3 reload contract calls these
+  // only after the decode batch has drained. Returns the new counter value.
+  uint64_t bump_logic_generation();
+  uint64_t bump_layout_epoch();
+
+  // Snapshot of the O(1) graph guard counters and active generations.
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
 
   // Opaque state; public only so the translation-unit helpers can name it.
   struct Impl;

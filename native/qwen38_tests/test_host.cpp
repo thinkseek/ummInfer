@@ -6,14 +6,20 @@
 #include "qwen38/prefix_cache.hpp"
 #include "qwen38/sampling.hpp"
 #include "qwen38_tests/independent_logsoftmax.hpp"
+// P3 ABI header lives under the repo-root include/ tree; the relative path
+// keeps this target buildable with only native/ on the include path.
+#include "../../include/umminfer/native/hot_reload_abi.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1251,6 +1257,214 @@ void test_independent_presampling_logsoftmax() {
         "independent log-softmax rejects NaN, invalid ids, and missing rows");
 }
 
+// ---- P3 Hot-Reload ABI: O(1) CUDA Graph Guard -----------------------------
+
+void test_cuda_graph_guard_lifecycle() {
+  using umminfer::native_hot_reload::CudaGraphGuard;
+
+  CudaGraphGuard guard;
+  check(!guard.captured, "fresh guard starts uncaptured");
+  check(!guard.is_valid(1, 1), "fresh guard is invalid even at gen/epoch 1");
+
+  guard.mark_captured(1, 1);
+  check(guard.captured && guard.captured_logic_gen == 1 &&
+            guard.captured_layout_epoch == 1,
+        "mark_captured records the binding generation and epoch");
+  check(guard.is_valid(1, 1), "guard is valid for the captured gen/epoch");
+
+  // A logic generation bump (L3 kernel/scheduler swap) invalidates.
+  check(!guard.is_valid(2, 1), "logic generation bump invalidates the guard");
+  // A layout epoch bump (KV/layout change) invalidates.
+  check(!guard.is_valid(1, 2), "layout epoch bump invalidates the guard");
+  check(!guard.is_valid(0, 0), "zero active counters never match a capture");
+  check(guard.is_valid(1, 1),
+        "guard remains valid when both active counters match again");
+
+  guard.reset();
+  check(!guard.captured && guard.captured_logic_gen == 0 &&
+            guard.captured_layout_epoch == 0,
+        "reset clears captured flag and counters");
+  check(!guard.is_valid(1, 1), "reset guard is invalid");
+
+  // The recapture path re-binds the slot to the new generation.
+  guard.mark_captured(3, 2);
+  check(guard.is_valid(3, 2), "re-captured guard valid at new gen/epoch");
+  check(!guard.is_valid(4, 2), "re-captured guard invalid on next gen bump");
+  check(!guard.is_valid(3, 3), "re-captured guard invalid on epoch bump");
+}
+
+void test_hot_reload_rung_invariants() {
+  using umminfer::native_hot_reload::HotReloadRung;
+  using umminfer::native_hot_reload::kHotReloadAbiVersion;
+  using umminfer::native_hot_reload::rung_allows_hot_reload;
+  using umminfer::native_hot_reload::rung_requires_graph_recapture;
+
+  check(kHotReloadAbiVersion == 1, "hot-reload ABI version is 1");
+  check(static_cast<uint8_t>(HotReloadRung::kConfig) == 0 &&
+            static_cast<uint8_t>(HotReloadRung::kControlPlane) == 1 &&
+            static_cast<uint8_t>(HotReloadRung::kLogicReload) == 2 &&
+            static_cast<uint8_t>(HotReloadRung::kNativeKernel) == 3 &&
+            static_cast<uint8_t>(HotReloadRung::kColdRestart) == 4,
+        "HotReloadRung numeric values are stable ABI");
+
+  check(rung_allows_hot_reload(HotReloadRung::kConfig),
+        "L0 config reload is allowed");
+  check(rung_allows_hot_reload(HotReloadRung::kControlPlane),
+        "L1 control-plane reload is allowed");
+  check(rung_allows_hot_reload(HotReloadRung::kLogicReload),
+        "L2 logic reload is allowed");
+  check(rung_allows_hot_reload(HotReloadRung::kNativeKernel),
+        "L3 native kernel reload is allowed");
+  check(!rung_allows_hot_reload(HotReloadRung::kColdRestart),
+        "L4 cold restart is refused in place");
+
+  check(!rung_requires_graph_recapture(HotReloadRung::kConfig),
+        "L0 does not recapture graphs");
+  check(!rung_requires_graph_recapture(HotReloadRung::kControlPlane),
+        "L1 does not recapture GPU graphs");
+  check(!rung_requires_graph_recapture(HotReloadRung::kLogicReload),
+        "L2 does not recapture native graphs");
+  check(rung_requires_graph_recapture(HotReloadRung::kNativeKernel),
+        "L3 native kernel reload requires graph recapture");
+  check(!rung_requires_graph_recapture(HotReloadRung::kColdRestart),
+        "L4 performs no graph action because the reload is refused");
+
+  // RuntimeStateHeader is a standard-layout C ABI POD with the pinned size.
+  using umminfer::native_hot_reload::RuntimeStateHeader;
+  static_assert(std::is_standard_layout<RuntimeStateHeader>::value,
+                "RuntimeStateHeader must be standard-layout for the C ABI");
+  static_assert(std::is_trivially_copyable<RuntimeStateHeader>::value,
+                "RuntimeStateHeader must be trivially copyable for the C ABI");
+  static_assert(sizeof(RuntimeStateHeader) == 32,
+                "RuntimeStateHeader ABI size is pinned to 32 bytes");
+  RuntimeStateHeader header;
+  check(header.abi_version == kHotReloadAbiVersion &&
+            header.state_layout_epoch == 1 &&
+            header.logic_generation == 1 && header.incarnation == 1,
+        "RuntimeStateHeader defaults match the initial resident state");
+}
+
+void test_two_phase_commit_machine() {
+  using umminfer::native_hot_reload::HotReloadRung;
+  using umminfer::native_hot_reload::TwoPhaseCommitMachine;
+  using umminfer::native_hot_reload::TwoPhaseState;
+
+  std::string error;
+
+  // Happy path: prepare -> commit advances generation and incarnation.
+  TwoPhaseCommitMachine machine;
+  check(machine.state() == TwoPhaseState::kIdle, "machine starts idle");
+  check(machine.active_logic_generation() == 1 && machine.incarnation() == 1,
+        "machine starts at logic gen 1 and incarnation 1");
+  check(machine.last_committed_tx_id() == 0, "no committed tx initially");
+
+  check(machine.prepare(/*tx_id=*/101, /*target_gen=*/2,
+                        /*expected_layout_epoch=*/1,
+                        HotReloadRung::kNativeKernel, error),
+        "prepare L3 transaction 101 succeeds");
+  check(error.empty(), "successful prepare clears the error string");
+  check(machine.state() == TwoPhaseState::kPrepared, "state is prepared");
+  check(machine.staged_tx_id() == 101, "staged tx id is recorded");
+  check(machine.active_logic_generation() == 1 && machine.incarnation() == 1,
+        "prepare does not advance active generation or incarnation");
+
+  check(machine.commit(101, error), "commit transaction 101 succeeds");
+  check(error.empty(), "successful commit clears the error string");
+  check(machine.active_logic_generation() == 2,
+        "commit advances active logic generation to the staged target");
+  check(machine.incarnation() == 2, "commit increments incarnation");
+  check(machine.last_committed_tx_id() == 101,
+        "last committed tx id is recorded");
+  check(machine.state() == TwoPhaseState::kIdle,
+        "commit returns the machine to idle");
+  check(machine.last_outcome() == TwoPhaseState::kCommitted,
+        "terminal outcome records commit");
+  check(machine.staged_tx_id() == 0, "commit clears the staged transaction");
+
+  // L4 fail-closed rejection mutates nothing.
+  TwoPhaseCommitMachine cold;
+  error = "stale";
+  check(!cold.prepare(201, 2, 1, HotReloadRung::kColdRestart, error),
+        "prepare rejects kColdRestart");
+  check(!error.empty() && error != "stale",
+        "cold-restart rejection writes a reason");
+  check(cold.state() == TwoPhaseState::kIdle &&
+            cold.active_logic_generation() == 1 && cold.incarnation() == 1,
+        "L4 rejection leaves state, generation, and incarnation unchanged");
+
+  // Layout epoch mismatch rejection.
+  TwoPhaseCommitMachine layout;
+  check(!layout.prepare(202, 2, /*expected_layout_epoch=*/99,
+                        HotReloadRung::kNativeKernel, error),
+        "prepare rejects a layout epoch mismatch");
+  check(!error.empty(), "layout mismatch writes a reason");
+  check(layout.state() == TwoPhaseState::kIdle &&
+            layout.active_logic_generation() == 1,
+        "layout mismatch rejection stages nothing");
+
+  // Non-monotonic target generation rejection (equal and lower).
+  TwoPhaseCommitMachine monotonic;
+  check(!monotonic.prepare(203, 1, 1, HotReloadRung::kConfig, error),
+        "prepare rejects target_gen equal to active generation");
+  check(!monotonic.prepare(204, 0, 1, HotReloadRung::kConfig, error),
+        "prepare rejects target_gen below active generation");
+  check(monotonic.active_logic_generation() == 1,
+        "non-monotonic rejection leaves the active generation");
+
+  // Concurrent overlapping transactions and wrong-id commit.
+  TwoPhaseCommitMachine overlap;
+  check(overlap.prepare(301, 2, 1, HotReloadRung::kLogicReload, error),
+        "first overlapping prepare succeeds");
+  check(!overlap.prepare(302, 3, 1, HotReloadRung::kLogicReload, error),
+        "second prepare while one is prepared is rejected");
+  check(!overlap.prepare(301, 3, 1, HotReloadRung::kLogicReload, error),
+        "duplicate prepare with the same tx id while prepared is rejected");
+  check(overlap.staged_tx_id() == 301,
+        "rejected overlapping prepare does not replace the staged tx");
+  check(!overlap.commit(999, error), "commit with a mismatched tx id rejected");
+  check(overlap.state() == TwoPhaseState::kPrepared &&
+            overlap.active_logic_generation() == 1,
+        "wrong-id commit leaves the prepared transaction and generation intact");
+  check(overlap.commit(301, error), "correct tx id commits after wrong-id fail");
+  check(overlap.active_logic_generation() == 2 &&
+            overlap.incarnation() == 2,
+        "the original prepared transaction still commits");
+
+  // Abort path leaves generation/incarnation untouched; abort is idempotent.
+  TwoPhaseCommitMachine aborting;
+  check(aborting.prepare(401, 2, 1, HotReloadRung::kConfig, error),
+        "prepare before abort succeeds");
+  aborting.abort(401);
+  check(aborting.state() == TwoPhaseState::kIdle, "abort returns to idle");
+  check(aborting.last_outcome() == TwoPhaseState::kAborted,
+        "terminal outcome records abort");
+  check(aborting.active_logic_generation() == 1 &&
+            aborting.incarnation() == 1,
+        "abort keeps active generation and incarnation unchanged");
+  check(aborting.staged_tx_id() == 0, "abort discards the staged tx");
+  aborting.abort(401);  // repeated abort of the same tx: idempotent no-op
+  aborting.abort(999);  // abort of an unknown tx: no-op
+  check(aborting.state() == TwoPhaseState::kIdle &&
+            aborting.active_logic_generation() == 1 &&
+            aborting.incarnation() == 1,
+        "repeated and unknown aborts are idempotent no-ops");
+
+  // The machine is reusable after an abort cycle.
+  check(aborting.prepare(402, 2, 1, HotReloadRung::kConfig, error),
+        "new prepare after abort succeeds");
+  check(aborting.commit(402, error), "commit after abort succeeds");
+  check(aborting.active_logic_generation() == 2 &&
+            aborting.incarnation() == 2,
+        "generation and incarnation advance after an abort-then-commit cycle");
+
+  // Commit without a prepared transaction is rejected.
+  TwoPhaseCommitMachine bare;
+  check(!bare.commit(501, error), "commit without prepare is rejected");
+  check(!error.empty(), "commit-without-prepare writes a reason");
+  check(bare.active_logic_generation() == 1 && bare.incarnation() == 1,
+        "rejected bare commit mutates nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -1275,6 +1489,9 @@ int main() {
   test_mrope_suffix_continuity();
   test_plan_vision_slice_chunks();
   test_decode_helpers();
+  test_cuda_graph_guard_lifecycle();
+  test_hot_reload_rung_invariants();
+  test_two_phase_commit_machine();
   if (g_failures != 0) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

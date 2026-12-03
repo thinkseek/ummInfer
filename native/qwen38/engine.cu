@@ -8,6 +8,7 @@
 #include "common/cuda_request_allocator.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -43,8 +44,6 @@ constexpr int kInter = 17408;
 constexpr int kVocab = 248320;
 constexpr float kEps = 1e-6f;
 constexpr int kRotaryDim = 64;  // 256 * partial_rotary_factor 0.25
-constexpr float kRopeTheta = 1e7f;
-
 constexpr int kLKH = 16;   // linear key heads
 constexpr int kLVH = 48;   // linear value heads
 constexpr int kLKD = 128;
@@ -301,6 +300,18 @@ struct Engine::Impl {
   bool use_cuda_graph = true;
   cudaGraphExec_t decode_graphs[kMaxBatch]{};
   bool decode_graph_tried[kMaxBatch]{};
+  // P3 O(1) CUDA Graph Guard (docs/hot-reload-architecture.md 3.3). Each
+  // slot guard binds the captured exec to the logic generation and layout
+  // epoch it was captured under. The active counters are bumped by the
+  // hot-reload control path under the L3 drain barrier and read on the decode
+  // thread with acquire loads.
+  umminfer::native_hot_reload::CudaGraphGuard decode_graph_guards[kMaxBatch]{};
+  std::atomic<uint64_t> active_logic_gen{1};
+  std::atomic<uint64_t> active_layout_epoch{1};
+  // Counter storage is the plain ABI DTO. Every read/write goes through the
+  // guard_stat_* atomic_ref helpers below so the public inspection snapshot
+  // is race-free against the decode thread's increments.
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats{};
   double* d_rope_inv = nullptr;  // [kTextRotaryHalf] fp64 inv_freq (256 B)
   int* d_step_meta = nullptr;    // [3]: {token_id, kv_pos, rope_pos} (12 B)
 
@@ -1594,12 +1605,72 @@ cudaGraphExec_t try_capture_decode_graph(Engine::Impl& im, int slot) {
   return exec;
 }
 
-cudaGraphExec_t ensure_decode_graph(Engine::Impl& im, int slot) {
-  if (!im.decode_graph_tried[slot]) {
-    im.decode_graph_tried[slot] = true;
-    im.decode_graphs[slot] = try_capture_decode_graph(im, slot);
+// Relaxed atomic access to the plain stats DTO counters. The decode thread
+// increments them while the public graph_guard_stats() getter snapshots them
+// from another thread, so access goes through atomic_ref (C++20). Relaxed is
+// sufficient: the counters are monotonic diagnostics, not synchronization.
+void guard_stat_add(uint64_t& counter) {
+  std::atomic_ref<uint64_t> atomic_counter(counter);
+  atomic_counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t guard_stat_load(const uint64_t& counter) {
+  // The DTO lives in heap-owned Impl; the const reference only blocks direct
+  // mutation through the getter, so the const_cast reaches a mutable object.
+  std::atomic_ref<uint64_t> atomic_counter(
+      const_cast<uint64_t&>(counter));
+  return atomic_counter.load(std::memory_order_relaxed);
+}
+
+// O(1) guard gate for one decode slot. Steady state is two acquire loads and
+// two 64-bit compares in CudaGraphGuard::is_valid. When the active logic
+// generation or layout epoch moved past the capture, the exec bakes stale
+// kernel pointers/addresses: drain the stream, destroy it, reset the guard,
+// count the invalidation, and recapture for the current generation.
+// Must be called on the thread that owns im.stream and the decode loop.
+cudaGraphExec_t refresh_decode_graph_guard(Engine::Impl& im, int slot) {
+  const uint64_t logic_gen =
+      im.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t layout_epoch =
+      im.active_layout_epoch.load(std::memory_order_acquire);
+  umminfer::native_hot_reload::CudaGraphGuard& guard =
+      im.decode_graph_guards[slot];
+
+  if (im.decode_graphs[slot] != nullptr &&
+      guard.is_valid(logic_gen, layout_epoch)) {
+    return im.decode_graphs[slot];
+  }
+
+  bool recapture_after_invalidation = false;
+  if (im.decode_graphs[slot] != nullptr) {
+    UMM_QWEN38_CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    UMM_QWEN38_CUDA_CHECK(cudaGraphExecDestroy(im.decode_graphs[slot]));
+    im.decode_graphs[slot] = nullptr;
+    guard.reset();
+    guard_stat_add(im.graph_guard_stats.guard_invalidations);
+    recapture_after_invalidation = true;
+  }
+
+  if (im.decode_graphs[slot] == nullptr) {
+    // First use keeps the historical one-shot attempt: a failed capture
+    // leaves the slot graph-less and callers use the eager path. A graph
+    // destroyed by an invalidation always retries capture for the new gen.
+    if (!im.decode_graph_tried[slot]) {
+      im.decode_graph_tried[slot] = true;
+      im.decode_graphs[slot] = try_capture_decode_graph(im, slot);
+    } else if (recapture_after_invalidation) {
+      im.decode_graphs[slot] = try_capture_decode_graph(im, slot);
+    }
+    if (im.decode_graphs[slot] != nullptr) {
+      guard.mark_captured(logic_gen, layout_epoch);
+      guard_stat_add(im.graph_guard_stats.captures);
+    }
   }
   return im.decode_graphs[slot];
+}
+
+cudaGraphExec_t ensure_decode_graph(Engine::Impl& im, int slot) {
+  return refresh_decode_graph_guard(im, slot);
 }
 
 int launch_decode_step_m1_graph(Engine::Impl& im, int slot, int token_id,
@@ -1617,7 +1688,11 @@ int launch_decode_step_m1_graph(Engine::Impl& im, int slot, int token_id,
   UMM_QWEN38_CUDA_CHECK(cudaMemcpyAsync(im.d_step_meta, im.h_step_meta,
                                         3 * sizeof(int), cudaMemcpyHostToDevice,
                                         st));
-  UMM_QWEN38_CUDA_CHECK(cudaGraphLaunch(im.decode_graphs[slot], st));
+  // Final O(1) guard check immediately before launch. A generation bump that
+  // landed after ensure_decode_graph() is caught here and recaptured.
+  cudaGraphExec_t graph = refresh_decode_graph_guard(im, slot);
+  UMM_QWEN38_CUDA_CHECK(cudaGraphLaunch(graph, st));
+  guard_stat_add(im.graph_guard_stats.replays);
   const bool greedy = !(sampling.temperature > 0.0f);
   const bool need_host_logits =
       behavior_logprob != nullptr || sampling.pre_sampling_logits_observer != nullptr;
@@ -2200,5 +2275,31 @@ GenResult Engine::generate_batched(const BatchRequest& request) {
 }
 
 int Engine::batch_capacity() const { return impl_->batch_capacity; }
+
+uint64_t Engine::bump_logic_generation() {
+  Impl& im = *impl_;
+  // Atomic RMW so concurrent control callers cannot lose an increment; the
+  // L3 2PC/drain contract normally serializes this to one committer.
+  return im.active_logic_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t Engine::bump_layout_epoch() {
+  Impl& im = *impl_;
+  return im.active_layout_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+umminfer::native_hot_reload::CudaGraphGuardStats Engine::graph_guard_stats()
+    const {
+  const Impl& im = *impl_;
+  umminfer::native_hot_reload::CudaGraphGuardStats out;
+  out.replays = guard_stat_load(im.graph_guard_stats.replays);
+  out.captures = guard_stat_load(im.graph_guard_stats.captures);
+  out.guard_invalidations =
+      guard_stat_load(im.graph_guard_stats.guard_invalidations);
+  out.active_logic_gen = im.active_logic_gen.load(std::memory_order_acquire);
+  out.active_layout_epoch =
+      im.active_layout_epoch.load(std::memory_order_acquire);
+  return out;
+}
 
 }  // namespace umminfer::qwen38
