@@ -11,6 +11,8 @@
 // request fields are rejected with HTTP 400 instead of being ignored.
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -72,6 +74,16 @@ struct ApiConfig {
   // immediately answer 503 so dead paid APIs are not hammered.
   int upstream_circuit_breaker_failures = 0;
   double upstream_circuit_breaker_cooldown_s = 10.0;
+
+  // Internal P1 hot-reload drain bridge. The OpenAIApi constructor points
+  // these at its own drain atomics so the route lambdas in OpenAIApi::Impl
+  // (whose layout is fixed in src/serve/openai_internal.hpp) share one gate.
+  // Callers leave them null; OpenAIApi always wires them. The members are
+  // declared before impl_, so impl_ is destroyed first and the pointers stay
+  // valid. drain_flag is the draining boolean; gate_count counts route
+  // entries that have passed the gate ticket (admission barrier).
+  std::atomic<bool>* drain_flag = nullptr;
+  std::atomic<uint64_t>* gate_count = nullptr;
 };
 
 // Returns an empty string when the upstream configuration is usable, otherwise
@@ -95,8 +107,26 @@ class OpenAIApi {
   void stop();
   int bound_port() const;
 
+  // P1 control-plane hot-reload drain gate. begin_drain() makes /ready answer
+  // 503 and every new inference admission answer 503 with Retry-After: 1;
+  // requests already admitted run to completion. end_drain() restores normal
+  // admissions. The POST /admin/drain and /admin/undrain routes drive this
+  // same atomic for the supervisor.
+  bool is_draining() const {
+    return draining_.load(std::memory_order_acquire);
+  }
+  void begin_drain() { draining_.store(true, std::memory_order_release); }
+  void end_drain() { draining_.store(false, std::memory_order_release); }
+
  private:
   class Impl;
+  // Declared before impl_: Impl route lambdas hold ApiConfig bridge pointers
+  // here, and reverse destruction frees impl_ (and its server threads) first.
+  std::atomic<bool> draining_{false};
+  // Number of gated inference route entries currently inside their route
+  // lambda (GateTicket). Covers the admission window before the downstream
+  // engine/coordinator/HTTP counters become visible.
+  std::atomic<uint64_t> gate_active_{0};
   std::unique_ptr<Impl> impl_;
 };
 

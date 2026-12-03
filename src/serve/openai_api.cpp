@@ -89,6 +89,53 @@ bool loopback_host_header_ok(std::string_view header, int bound_port) {
   return !has_port || port == bound_port;
 }
 
+// P1 drain rejection for NEW inference admissions. The status, Retry-After
+// header and error body are the supervisor contract in
+// docs/hot-reload-architecture.md section 3.1. Already-admitted requests never
+// pass through this gate again.
+void reject_draining(httplib::Response& res) {
+  res.status = 503;
+  res.set_header("Retry-After", "1");
+  res.set_content(
+      R"({"error":{"message":"server is draining for hot reload","type":"draining"}})",
+      "application/json");
+}
+
+// Carries the owning OpenAIApi drain atomics into the Impl config copy. The
+// Impl class layout is declared in openai_internal.hpp and is outside the P1
+// file ownership, so ApiConfig is the seam shared by the route lambdas.
+ApiConfig wire_drain_bridges(ApiConfig config, std::atomic<bool>* flag,
+                             std::atomic<uint64_t>* gate_count) {
+  config.drain_flag = flag;
+  config.gate_count = gate_count;
+  return config;
+}
+
+// One ticket per gated inference route entry. It is constructed as the first
+// statement of every gated lambda, BEFORE the draining check, so a request
+// that is admitted (flag still false) is already visible to the drain ledger
+// for the whole route-lambda lifetime. Downstream counters (unified engine
+// admissions, coordinator in-flight, HTTP AdmissionGuard) cover the longer
+// async tails such as the chunked SSE provider that outlives the handler.
+class GateTicket {
+ public:
+  explicit GateTicket(std::atomic<uint64_t>* counter) : counter_(counter) {
+    if (counter_ != nullptr) {
+      counter_->fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+  ~GateTicket() {
+    if (counter_ != nullptr) {
+      counter_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+  GateTicket(const GateTicket&) = delete;
+  GateTicket& operator=(const GateTicket&) = delete;
+
+ private:
+  std::atomic<uint64_t>* counter_;
+};
+
 }  // namespace
 
 using namespace openai_detail;
@@ -157,23 +204,84 @@ void OpenAIApi::Impl::install_routes() {
         return httplib::Server::HandlerResponse::Handled;
       });
 
-  server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
-    const size_t in_flight =
-        unified_engine_
-            ? unified_engine_->in_flight()
-            : (!config_.upstream_kind.empty()
-                   ? active_http_requests_.load(std::memory_order_relaxed)
-                   : coordinator_.in_flight());
-    json body = {{"status", "ok"}, {"in_flight", in_flight}};
-    res.set_content(body.dump(), "application/json");
-  });
+  // One in-flight definition for /health and the /admin/* ledger responses.
+  // The count is an over-approximate barrier: it sums every tracker that can
+  // hold an admitted request. unified_engine_ counts UnifiedEngine submit
+  // routes (chat); coordinator_ counts the in-process single-stage demo;
+  // active_http_requests_ counts the direct-coordinator media/render routes
+  // (audio transcriptions/speech, visual render) and fixed-upstream proxy
+  // routes, which never touch UnifiedEngine::admission_; gate_count covers
+  // the admission window before those trackers register. Summing disjoint (or
+  // briefly overlapping) trackers can only keep the count positive longer,
+  // which is the fail-safe direction for drain.
+  auto in_flight_count = [this]() -> size_t {
+    size_t count = 0;
+    if (unified_engine_) {
+      count += static_cast<size_t>(unified_engine_->in_flight());
+    } else if (config_.upstream_kind.empty()) {
+      count += static_cast<size_t>(coordinator_.in_flight());
+    }
+    count += active_http_requests_.load(std::memory_order_relaxed);
+    if (config_.gate_count != nullptr) {
+      count += static_cast<size_t>(
+          config_.gate_count->load(std::memory_order_acquire));
+    }
+    return count;
+  };
+  auto drain_is_active = [this]() -> bool {
+    return config_.drain_flag != nullptr &&
+           config_.drain_flag->load(std::memory_order_acquire);
+  };
+
+  server_.Get("/health",
+               [this, in_flight_count, drain_is_active](
+                   const httplib::Request&, httplib::Response& res) {
+                 const size_t in_flight = in_flight_count();
+                 const bool draining = drain_is_active();
+                 // When not draining, status stays exactly "ok" for backward
+                 // compatibility; the added "draining" field is additive.
+                 json body = {{"status", draining ? "draining" : "ok"},
+                              {"draining", draining},
+                              {"in_flight", in_flight}};
+                 res.set_content(body.dump(), "application/json");
+               });
+
+  server_.Post("/admin/drain",
+               [this, in_flight_count](const httplib::Request&,
+                                       httplib::Response& res) {
+                 if (config_.drain_flag != nullptr) {
+                   config_.drain_flag->store(true, std::memory_order_release);
+                 }
+                 json body = {{"status", "draining"},
+                              {"draining", true},
+                              {"in_flight", in_flight_count()}};
+                 res.set_content(body.dump(), "application/json");
+               });
+
+  server_.Post("/admin/undrain",
+               [this, in_flight_count](const httplib::Request&,
+                                        httplib::Response& res) {
+                 if (config_.drain_flag != nullptr) {
+                   config_.drain_flag->store(false, std::memory_order_release);
+                 }
+                 json body = {{"status", "ok"},
+                              {"draining", false},
+                              {"in_flight", in_flight_count()}};
+                 res.set_content(body.dump(), "application/json");
+               });
 
   server_.Get("/metrics", [](const httplib::Request&, httplib::Response& res) {
     res.set_content(obs::Metrics::instance().render(),
                     "text/plain; version=0.0.4; charset=utf-8");
   });
 
-  server_.Get("/ready", [this](const httplib::Request&, httplib::Response& res) {
+  server_.Get("/ready", [this, drain_is_active](const httplib::Request&,
+                                                httplib::Response& res) {
+    if (drain_is_active()) {
+      res.status = 503;
+      res.set_content(R"({"status":"draining"})", "application/json");
+      return;
+    }
     const bool entry_ready = !config_.external_entry_stage ||
                              coordinator_.stage_ready(config_.entry_stage);
     const bool ready = entry_ready &&
@@ -194,7 +302,12 @@ void OpenAIApi::Impl::install_routes() {
   });
 
   server_.Post("/v1/chat/completions",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  if (config_.upstream_kind == "qwen") {
                    AdmissionGuard guard(active_http_requests_,
                                         config_.max_in_flight);
@@ -213,7 +326,12 @@ void OpenAIApi::Impl::install_routes() {
                });
 
   server_.Post("/v1/audio/transcriptions",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  if (!config_.upstream_kind.empty()) {
                    proxy_.reject_route(res, "audio transcriptions");
                    return;
@@ -222,7 +340,12 @@ void OpenAIApi::Impl::install_routes() {
                });
 
   server_.Post("/v1/images/generations",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  if (config_.upstream_variant != "image") {
                    proxy_.reject_route(res, "image generation");
                    return;
@@ -237,7 +360,12 @@ void OpenAIApi::Impl::install_routes() {
                });
 
   server_.Post("/v1/images/edits",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  if (config_.upstream_variant != "image") {
                    proxy_.reject_route(res, "image editing");
                    return;
@@ -252,7 +380,12 @@ void OpenAIApi::Impl::install_routes() {
                });
 
   server_.Post("/v1/videos",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  if (config_.upstream_variant != "video") {
                    proxy_.reject_route(res, "video creation");
                    return;
@@ -267,7 +400,12 @@ void OpenAIApi::Impl::install_routes() {
                });
 
   server_.Get(R"(/v1/videos/([A-Za-z0-9_\-]{1,128})/content)",
-              [this](const httplib::Request& req, httplib::Response& res) {
+              [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                GateTicket gate_ticket(config_.gate_count);
+                if (drain_is_active()) {
+                  reject_draining(res);
+                  return;
+                }
                 if (config_.upstream_variant != "video") {
                   proxy_.reject_route(res, "video content");
                   return;
@@ -282,7 +420,12 @@ void OpenAIApi::Impl::install_routes() {
               });
 
   server_.Get(R"(/v1/videos/([A-Za-z0-9_\-]{1,128}))",
-              [this](const httplib::Request& req, httplib::Response& res) {
+              [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                GateTicket gate_ticket(config_.gate_count);
+                if (drain_is_active()) {
+                  reject_draining(res);
+                  return;
+                }
                 if (config_.upstream_variant != "video") {
                   proxy_.reject_route(res, "video status");
                   return;
@@ -297,7 +440,12 @@ void OpenAIApi::Impl::install_routes() {
               });
 
   server_.Delete(R"(/v1/videos/([A-Za-z0-9_\-]{1,128}))",
-                 [this](const httplib::Request& req, httplib::Response& res) {
+                 [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                   GateTicket gate_ticket(config_.gate_count);
+                   if (drain_is_active()) {
+                     reject_draining(res);
+                     return;
+                   }
                    if (config_.upstream_variant != "video") {
                      proxy_.reject_route(res, "video deletion");
                      return;
@@ -363,12 +511,22 @@ void OpenAIApi::Impl::install_routes() {
   });
 
   server_.Post("/v1/audio/speech",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  handle_speech(req, res);
                });
 
   server_.Post("/v1/visual/render",
-               [this](const httplib::Request& req, httplib::Response& res) {
+               [this, drain_is_active](const httplib::Request& req, httplib::Response& res) {
+                 GateTicket gate_ticket(config_.gate_count);
+                 if (drain_is_active()) {
+                   reject_draining(res);
+                   return;
+                 }
                  handle_visual_render(req, res);
                });
 
@@ -534,7 +692,11 @@ void OpenAIApi::Impl::on_complete(const RequestInfo& info) {
 }
 
 OpenAIApi::OpenAIApi(Coordinator& coordinator, ApiConfig config)
-    : impl_(std::make_unique<Impl>(coordinator, std::move(config))) {
+    : draining_(false),
+      gate_active_(0),
+      impl_(std::make_unique<Impl>(
+          coordinator,
+          wire_drain_bridges(std::move(config), &draining_, &gate_active_))) {
   impl_->install_routes();
   coordinator.on_stream = [this](const StreamMessage& msg) { impl_->on_stream(msg); };
   coordinator.on_complete = [this](const RequestInfo& info) { impl_->on_complete(info); };
