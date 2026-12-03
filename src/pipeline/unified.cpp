@@ -201,39 +201,6 @@ std::string UnifiedEngine::submit(StagePayload payload) {
   unified_detail::ValidatedSubmission parsed =
       unified_detail::validate_submission(payload.request.inputs, config_);
 
-  std::string narrative_continuity_mode = "off";
-  std::string narrative_style_anchor;
-  if (const Value* narrative = parsed.original_inputs.find("narrative");
-      narrative != nullptr && narrative->is_map()) {
-    bool explicit_continuity_mode = false;
-    if (const Value* cmode = narrative->find("continuity_mode");
-        cmode != nullptr && !cmode->is_nil()) {
-      if (!cmode->is_str() ||
-          (cmode->as_str() != "off" && cmode->as_str() != "prompt_anchor" &&
-           cmode->as_str() != "i2v_chain")) {
-        throw ProtocolError(
-            "narrative.continuity_mode must be 'off', 'prompt_anchor', or 'i2v_chain'");
-      }
-      narrative_continuity_mode = cmode->as_str();
-      explicit_continuity_mode = true;
-    }
-    if (const Value* anchor = narrative->find("style_anchor");
-        anchor != nullptr && !anchor->is_nil()) {
-      if (!anchor->is_str()) {
-        throw ProtocolError("narrative.style_anchor must be a string");
-      }
-      std::string trimmed = trim_ascii_ws(anchor->as_str());
-      if (trimmed.size() > narrative_policy::kMaxStyleAnchorBytes) {
-        throw ProtocolError(
-            "narrative.style_anchor must be at most 256 UTF-8 bytes");
-      }
-      narrative_style_anchor = std::move(trimmed);
-    }
-    if (!explicit_continuity_mode && !narrative_style_anchor.empty()) {
-      narrative_continuity_mode = "prompt_anchor";
-    }
-  }
-
   auto vlm_params = payload.request.params;
   auto vlm_metadata = payload.request.metadata;
   if (parsed.has_audio) {
@@ -279,8 +246,8 @@ std::string UnifiedEngine::submit(StagePayload payload) {
   record.narrative_visual_mode = parsed.narrative_visual_mode;
   record.narrative_max_slots = parsed.narrative_max_slots;
   record.narrative_allow_text_only = parsed.narrative_allow_text_only;
-  record.narrative_continuity_mode = std::move(narrative_continuity_mode);
-  record.narrative_style_anchor = std::move(narrative_style_anchor);
+  record.narrative_continuity_mode = std::move(parsed.narrative_continuity_mode);
+  record.narrative_style_anchor = std::move(parsed.narrative_style_anchor);
   if (record.narrative_enabled) {
     // W6 deterministic semantic alignment over the raw user instruction.
     // The typed decision is the routing authority the pure policy consumes;
