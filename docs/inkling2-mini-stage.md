@@ -235,7 +235,7 @@ Contract and build gates on the final reviewed code:
   `test_inkling2_optional_vlm_registration` (kind registration, launcher argv,
   launcher-only rejection, `vlm_entry_endpoint` TCP override, shipped config
   unchanged).
-- `/root/umm-c6rt-ckl/zig/zig build test` with the project dependency prefixes
+- `zig build test` with the project dependency prefixes
   and `LD_LIBRARY_PATH`: **exit 0** on the final tree; the registered
   `inkling2-stage-test` step ran `Ran 32 tests in 5.366s ... OK`.
 - `python3 -I tools/run_offline_python_tests.py`: **47 passed, 2 failed,
