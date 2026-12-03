@@ -56,6 +56,12 @@ from umminfer_flux2_stage import (
     pack_message,
     unpack_message,
 )
+from umminfer_hot_reload import (
+    ReloadableLogicUnit,
+    StageReloadParticipant,
+    StageStateHolder,
+    validate_state_request_entry,
+)
 
 try:  # pyzmq is present on every deployment host; the guard keeps pure unit
     # tests importable on a machine without it.
@@ -941,6 +947,16 @@ class _Finished:
         self.request_id = request_id
 
 
+def inkling_default_prompt_hook(state, request):
+    """Resident identity prompt-prep hook for the P2 reload seam."""
+    return request
+
+
+def validate_inkling_logic_module(module):
+    """Contract for an Inkling2 hot-reload logic module: run_inference(state, request)."""
+    validate_state_request_entry(module, "run_inference")
+
+
 class Inkling2Stage:
     """Persistent Inkling-2-Mini VLM stage speaking ummInfer ZMQ/msgpack."""
 
@@ -971,6 +987,50 @@ class Inkling2Stage:
         self.inflight = set()
         self.local = threading.local()
         self.running = True
+        # P2 state/logic split: the backend owns the resident VLM weights and
+        # streams; the holder is stable across every logic reload.
+        self.state_holder = StageStateHolder(
+            weights=backend, device=getattr(backend, "gpu", None),
+            metadata={"stage": name,
+                      "backend": getattr(backend, "backend_name", "unknown")})
+        self.reload_logic = ReloadableLogicUnit(
+            name=f"{name}:prompt_hook",
+            entry_symbol="run_inference",
+            initial_handler=inkling_default_prompt_hook,
+            contract_validator=validate_inkling_logic_module)
+        self.reload_participant = StageReloadParticipant(
+            name=name, logic_unit=self.reload_logic,
+            state_holder=self.state_holder,
+            drain_tick=self._pump_abort_frames)
+
+    def _pump_abort_frames(self):
+        """Drain every queued abort SUB frame without blocking.
+
+        Shared by the poll loop and the PREPARE drain tick so abort delivery
+        stays live while the control thread waits for an active stream. Runs
+        on the single ZMQ control thread.
+        """
+        if self.abort_socket is None or zmq is None:
+            return
+        while True:
+            try:
+                message = unpack_message(
+                    self.abort_socket.recv(zmq.NOBLOCK))
+            except zmq.Again:
+                return
+            except Exception as exc:
+                print(f"inkling2 stage discarded malformed abort: {exc}",
+                      file=sys.stderr)
+                return
+            try:
+                request_id = message["request_id"]
+                if message.get("type") != "abort" or \
+                        not isinstance(request_id, str):
+                    raise ValueError("invalid abort message")
+                self.record_abort(request_id)
+            except Exception as exc:
+                print(f"inkling2 stage discarded malformed abort: {exc}",
+                      file=sys.stderr)
 
     def write_perf(self, record):
         """Append one JSON line. Measurement must never stop a request."""
@@ -1065,6 +1125,17 @@ class Inkling2Stage:
         except zmq.Again:
             pass
 
+    def handle_control_reload(self, msg):
+        """Process one control_reload frame and emit its ack on the coordinator."""
+        ack = self.reload_participant.handle_control_reload(msg)
+        if self.coordinator_socket is not None:
+            try:
+                self.coordinator_socket.send(pack_message(ack))
+            except Exception as exc:
+                print(f"inkling2 stage control_reload ack send failed: {exc}",
+                      file=sys.stderr)
+        return ack
+
     def complete_message(self, request_id, success, text="", error=None,
                          generated_tokens=None, finish_reason=None,
                          prompt_tokens=None):
@@ -1107,16 +1178,7 @@ class Inkling2Stage:
             if not events:
                 return
             if self.abort_socket in events:
-                try:
-                    message = self.receive(self.abort_socket)
-                    request_id = message["request_id"]
-                    if message.get("type") != "abort" \
-                            or not isinstance(request_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(request_id)
-                except Exception as exc:
-                    print(f"inkling2 stage discarded malformed abort: {exc}",
-                          file=sys.stderr)
+                self._pump_abort_frames()
             if self.recv_socket not in events:
                 continue
             if len(self.pending) >= 128:
@@ -1142,6 +1204,8 @@ class Inkling2Stage:
                         if isinstance(request_id, str) and request_id:
                             self.write_perf({"event": "queue_enqueue",
                                               "request_id": request_id})
+                elif message_type == "control_reload":
+                    self.handle_control_reload(message)
                 else:
                     print(f"inkling2 stage ignored message type "
                           f"{message_type!r}", file=sys.stderr)
@@ -1188,6 +1252,8 @@ class Inkling2Stage:
         stream_iter = None
         try:
             request = parse_submit(message)
+            # Stateless prompt-prep logic seam; default handler is identity.
+            request = self.reload_logic.invoke(self.state_holder, request)
             self.write_perf({
                 "event": "request_start", "request_id": request_id,
                 "images": len(request.image_refs),
@@ -1291,7 +1357,10 @@ class Inkling2Stage:
         self.local.pool_thread = True
         self.local.abort_flag = flag
         try:
-            self.process(message)
+            # Drain barrier covers the whole backend stream; PREPARE waits
+            # for this guard to leave before the commit swap.
+            with self.reload_participant.inference_guard():
+                self.process(message)
         finally:
             self.local.pool_thread = False
             self.local.abort_flag = None

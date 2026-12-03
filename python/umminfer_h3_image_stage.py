@@ -23,6 +23,7 @@ from pathlib import Path
 import queue
 import random
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -40,12 +41,33 @@ from umminfer_flux2_stage import (
     png_dimensions,
     unpack_message,
 )
+from umminfer_hot_reload import (
+    ReloadableLogicUnit,
+    StageReloadParticipant,
+    StageStateHolder,
+    validate_state_request_entry,
+)
 
 
 H3_INFERENCE_STEPS = 6
 # Diffusers pipelines disable classifier-free guidance at the neutral scale 1.
 H3_CFG_FREE_GUIDANCE_SCALE = 1.0
 H3_MAX_REFERENCES = 16
+
+
+def h3_default_prompt_hook(state, request):
+    """Resident identity prompt-prep hook.
+
+    The P2 hot-reload seam replaces only this stateless logic unit. The
+    ``StageStateHolder`` wrapping the backend (all H3 weights and pipelines)
+    is never recreated.
+    """
+    return request
+
+
+def validate_h3_logic_module(module):
+    """Contract for an H3 hot-reload logic module: run_inference(state, request)."""
+    validate_state_request_entry(module, "run_inference")
 
 
 def move_tensors_to_device(value, device, torch):
@@ -496,6 +518,110 @@ class H3ImageStage(Flux2Stage):
             default_width=default_width, default_height=default_height,
             default_steps=H3_INFERENCE_STEPS, max_steps=H3_INFERENCE_STEPS,
             default_guidance=H3_CFG_FREE_GUIDANCE_SCALE, perf_log=perf_log)
+        # P2 state/logic split: the backend object owns the resident H3 weights
+        # and pipelines and is wrapped once in the stable state holder.
+        self.state_holder = StageStateHolder(
+            weights=backend, device=getattr(backend, "gpu", None),
+            metadata={"stage": name,
+                      "backend": getattr(backend, "backend_name", "unknown")})
+        self.reload_logic = ReloadableLogicUnit(
+            name=f"{name}:prompt_hook",
+            entry_symbol="run_inference",
+            initial_handler=h3_default_prompt_hook,
+            contract_validator=validate_h3_logic_module)
+        self.reload_participant = StageReloadParticipant(
+            name=name, logic_unit=self.reload_logic,
+            state_holder=self.state_holder,
+            drain_tick=self._pump_abort_frames)
+
+    def _pump_abort_frames(self):
+        """Drain every queued abort SUB frame without blocking.
+
+        Used both by the poll loop and as the PREPARE drain tick, so abort
+        delivery stays live while the control thread waits for a request to
+        finish. Runs on the single ZMQ control thread.
+        """
+        if self.abort_socket is None:
+            return
+        try:
+            import zmq
+        except ImportError:  # pragma: no cover - transport is optional here
+            return
+        while True:
+            try:
+                msg = unpack_message(self.abort_socket.recv(zmq.NOBLOCK))
+            except zmq.Again:
+                return
+            except Exception as exc:
+                print(f"image stage discarded malformed abort: {exc}",
+                      file=sys.stderr)
+                return
+            try:
+                req_id = msg.get("request_id")
+                if msg.get("type") != "abort" or not isinstance(req_id, str):
+                    raise ValueError("invalid abort message")
+                self.record_abort(req_id)
+            except Exception as exc:
+                print(f"image stage discarded malformed abort: {exc}",
+                      file=sys.stderr)
+
+    def process(self, message, abort_flag):
+        # The drain barrier counts the whole request; a PREPARE waits for this
+        # guard to leave before the commit swap window.
+        with self.reload_participant.inference_guard():
+            super().process(message, abort_flag)
+
+    def handle_control_reload(self, msg):
+        """Process one control_reload frame and emit its ack on the coordinator."""
+        ack = self.reload_participant.handle_control_reload(msg)
+        if self.coordinator_socket is not None:
+            try:
+                self.coordinator_socket.send(pack_message(ack))
+            except Exception as exc:
+                print(f"image stage control_reload ack send failed: {exc}",
+                      file=sys.stderr)
+        return ack
+
+    def poll_events(self, timeout_ms=0):
+        # Same receive loop as the shared Flux2Stage, plus the P2
+        # control_reload branch. The shared transport module is outside this
+        # workstream's file ownership, so the loop is overridden here.
+        if self.poller is None:
+            return
+        for index in range(64):
+            events = dict(self.poller.poll(timeout_ms if index == 0 else 0))
+            if not events:
+                return
+            if self.abort_socket in events:
+                self._pump_abort_frames()
+            if self.recv_socket not in events:
+                continue
+            if len(self.pending) >= 128:
+                return
+            try:
+                msg = unpack_message(self.recv_socket.recv())
+                if not isinstance(msg, dict):
+                    raise ValueError("control message must be a map")
+                mtype = msg.get("type")
+                if mtype == "control_reload":
+                    self.handle_control_reload(msg)
+                elif mtype == "shutdown":
+                    self.running = False
+                    for flag in list(self.abort_flags.values()):
+                        flag.set()
+                elif mtype == "abort":
+                    req_id = msg.get("request_id")
+                    if not isinstance(req_id, str):
+                        raise ValueError("invalid abort message")
+                    self.record_abort(req_id)
+                elif mtype == "submit":
+                    self.pending.append(msg)
+                else:
+                    print(f"image stage ignored message type {mtype!r}",
+                          file=sys.stderr)
+            except Exception as exc:
+                print(f"image stage discarded malformed control message: {exc}",
+                      file=sys.stderr)
 
     def parse_request(self, message):
         data = message.get("data")
@@ -585,10 +711,12 @@ class H3ImageStage(Flux2Stage):
             if not isinstance(anchor_hash, str) or anchor_hash != reference_hashes[0]:
                 raise ValueError("image does not match anchor_sha256")
 
-        return H3ImageRequest(
+        request = H3ImageRequest(
             prompt=prompt.strip(), width=width, height=height, seed=seed,
             reference_bytes=reference_bytes, reference_sha256=reference_hashes,
             anchor_slot_index=anchor_index, anchor_sha256=anchor_hash)
+        # Stateless prompt-prep logic seam; default handler is identity.
+        return self.reload_logic.invoke(self.state_holder, request)
 
     def complete_artifact(self, request_id, res):
         message = super().complete_artifact(request_id, res)
