@@ -438,9 +438,6 @@ def processor_messages(messages, image_opener=None):
     Shared by the transformers and mlx backends. Inline refs are decoded with
     PIL; URL refs are rejected here because local backends never fetch.
     """
-    if image_opener is None:
-        from PIL import Image
-        image_opener = Image.open
     images = []
     rendered = []
     for message in messages:
@@ -459,6 +456,9 @@ def processor_messages(messages, image_opener=None):
                     "local transformers/mlx backend requires inline image "
                     "bytes or a data: URL; http(s) image URLs are supported "
                     "only by --backend openai")
+            if image_opener is None:
+                from PIL import Image
+                image_opener = Image.open
             image = image_opener(io.BytesIO(ref["bytes"])).convert("RGB")
             images.append(image)
             parts.append({"type": "image", "image": image})

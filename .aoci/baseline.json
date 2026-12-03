@@ -17,7 +17,7 @@
       "size": 701,
       "normalized_sha256": "5c343b92f83cf2f5b9783eeb1848e532591b4548d0dac5820656d31fff430112"
     },
-    ".github/workflows/test.yml": "ccd2be5032672da9aea598229e1a0cf41c535889f3fdb5cb6a9e08bc53ee7b0e",
+    ".github/workflows/test.yml": "ba46dd02896d2b8e518af82e833b74914ff70fa088fe8051ac50d05db489f39b",
     ".gitignore": {
       "role": "index",
       "sha256": "2d5256b9f453148ae3ada052c58a9bfb19d1aca9e2782ec887a42856b51b49bf",
@@ -1356,9 +1356,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/AudioPlayback.swift": {
       "role": "index",
-      "sha256": "ea7bafde91037aa3ab4d3caa78ccc8e301b02cad13dc383c6d3eb16df3212ba4",
-      "size": 14650,
-      "normalized_sha256": "ea7bafde91037aa3ab4d3caa78ccc8e301b02cad13dc383c6d3eb16df3212ba4"
+      "sha256": "3aafdffc4efa45b8d84ebb28182babcbc94daacfe5c2babd8777ebae5f7ee4bb",
+      "size": 15643,
+      "normalized_sha256": "3aafdffc4efa45b8d84ebb28182babcbc94daacfe5c2babd8777ebae5f7ee4bb"
     },
     "clients/ummmlx/Sources/ummmlx/Automation.swift": {
       "role": "index",
@@ -1447,9 +1447,9 @@
     "clients/ummmlx/Tests/ummmlxTests/CrossLayerSchemaContractTests.swift": "e596d5c3f71a66e88128dac6609adf78ff871878223fc367a3bc85a7c09979c7",
     "clients/ummmlx/Tests/ummmlxTests/JitterPlaybackTests.swift": {
       "role": "index",
-      "sha256": "b53ac5f5c4acb77697c0d4e4df5a59ae1bcd29599122a39cb912e9d043b7ec67",
-      "size": 2506,
-      "normalized_sha256": "b53ac5f5c4acb77697c0d4e4df5a59ae1bcd29599122a39cb912e9d043b7ec67"
+      "sha256": "496bf6c2c9dbe82b7aae91e0eafe8db4e7849ec50ad765f6e388c86317b4d7d0",
+      "size": 2696,
+      "normalized_sha256": "496bf6c2c9dbe82b7aae91e0eafe8db4e7849ec50ad765f6e388c86317b4d7d0"
     },
     "clients/ummmlx/Tests/ummmlxTests/JitterPolicyTests.swift": {
       "role": "index",
@@ -5559,7 +5559,7 @@
     "docs/inkling2-mini-stage.md": "f0a945a9c651cfb4d1ebb11a059afb287cf195a8c1a251689cafcb1e89f8d3be",
     "include/umminfer/pipeline/narrative_types.hpp": "261697f90c1e608d226b0c80fe45459e96881843748dedf15cd279254860ad40",
     "include/umminfer/proto/frame_selection.hpp": "8c376675a8d78dd18cecd5fe1b1d2f6a976245e76ba3e67bbfbae8be1caf9cf0",
-    "python/umminfer_inkling2_stage.py": "09716e1635635fb520d8b0345fd1dc2266f4de8d63d8e9e13a6b28acf08c16ab",
+    "python/umminfer_inkling2_stage.py": "8c59f8ef25722d3ff052784976989b31584a70fdfc4b755be61cddfec40b9b02",
     "src/pipeline/narrative_policy.hpp": "f8043954a742b73450deda2138596e91355166a0364eb037f2febb73d3900b5b",
     "tests/inkling2_stage_test.py": "4bd389009915a63f9be11e546c239edc229ac59cf8b679fba2b8fe9921e34438"
   },

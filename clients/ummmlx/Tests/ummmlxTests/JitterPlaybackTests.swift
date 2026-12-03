@@ -13,6 +13,9 @@ final class JitterPlaybackTests: XCTestCase {
         pcm16: Data(repeating: 0, count: 4_800), sampleRate: 24_000, channels: 1)
 
     private func waitForEngine(_ player: LiveAudioStreamPlayer) throws {
+        if ProcessInfo.processInfo.environment["UMM_SKIP_HARDWARE_AUDIO_TESTS"] == "1" {
+            throw XCTSkip("hardware audio playback tests skipped in headless environment")
+        }
         player.beginStream()
         player.enqueue(chunk)
         if player.outputDeviceUnavailable {

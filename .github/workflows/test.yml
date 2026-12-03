@@ -83,4 +83,6 @@ jobs:
 
       - name: Build and test ummmlx
         working-directory: clients/ummmlx
+        env:
+          UMM_SKIP_HARDWARE_AUDIO_TESTS: "1"
         run: swift test

@@ -303,6 +303,28 @@ final class LiveAudioStreamPlayer: AudioStreamPlaying {
             return false
         }
 
+        var isAlive: UInt32 = 0
+        var aliveSize = UInt32(MemoryLayout<UInt32>.size)
+        address.mSelector = kAudioDevicePropertyDeviceIsAlive
+        address.mScope = kAudioObjectPropertyScopeGlobal
+        address.mElement = kAudioObjectPropertyElementMain
+        guard AudioObjectGetPropertyData(
+            deviceID, &address, 0, nil, &aliveSize, &isAlive) == noErr,
+            isAlive != 0 else {
+            return false
+        }
+
+        var sampleRate: Float64 = 0
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        address.mSelector = kAudioDevicePropertyNominalSampleRate
+        address.mScope = kAudioObjectPropertyScopeGlobal
+        address.mElement = kAudioObjectPropertyElementMain
+        guard AudioObjectGetPropertyData(
+            deviceID, &address, 0, nil, &rateSize, &sampleRate) == noErr,
+            sampleRate.isFinite, sampleRate > 0 else {
+            return false
+        }
+
         address.mSelector = kAudioDevicePropertyStreamConfiguration
         address.mScope = kAudioDevicePropertyScopeOutput
         address.mElement = kAudioObjectPropertyElementMain
@@ -333,7 +355,8 @@ final class LiveAudioStreamPlayer: AudioStreamPlaying {
                                  channels: Int) -> Bool {
         guard Self.hasAvailableOutputAudioDevice() else { return false }
         let newEngine = AVAudioEngine()
-        guard newEngine.outputNode.outputFormat(forBus: 0).channelCount > 0 else {
+        let outFormat = newEngine.outputNode.outputFormat(forBus: 0)
+        guard outFormat.channelCount > 0, outFormat.sampleRate > 0 else {
             return false
         }
         let node = AVAudioPlayerNode()
