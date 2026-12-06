@@ -16,9 +16,10 @@ find_package(ZLIB REQUIRED)
 
 # Sources are relative to this directory (native/image).
 add_library(umm_image_host STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/../common/safetensors_shard.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../common/image_bpe_tokenizer.cpp
   scheduler.cpp
   png.cpp
-  safetensors_shard.cpp
   tokenizer.cpp
   packing.cpp
 )

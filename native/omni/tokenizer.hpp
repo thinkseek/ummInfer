@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <cstdint>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
+#include "../common/qwen_bpe_tokenizer.hpp"
 
 namespace umminfer::omni {
 
-// Qwen2 byte-level BPE tokenizer, encode + decode slice.
-// Vocabulary and merges come from the checkpoint's vocab.json / merges.txt.
+// Qwen2 byte-level BPE tokenizer, encode + decode slice. The parse/BPE engine
+// is shared in native_common; this adapter pins this checkpoint's token ids
+// and its vocab shape check.
 class Qwen2BpeTokenizer {
  public:
   Qwen2BpeTokenizer(const std::string& vocab_json, const std::string& merges_txt,
@@ -28,19 +25,14 @@ class Qwen2BpeTokenizer {
   static constexpr int kNewline = 198;
 
   // Full text -> ids. Special tokens (<|...|>) are recognized and protected.
-  std::vector<int> encode(const std::string& text) const;
+  std::vector<int> encode(const std::string& text) const { return core_.encode(text); }
   // Inverse byte-level decode; special ids are skipped.
-  std::string decode(const std::vector<int>& ids) const;
+  std::string decode(const std::vector<int>& ids) const { return core_.decode(ids); }
 
   bool is_eos(int id) const { return id == kImEnd || id == kEndOfText; }
 
  private:
-  std::unordered_map<std::string, int> token_to_id_;
-  std::vector<std::string> id_to_token_;
-  std::unordered_map<std::string, int> merge_rank_;
-  std::unordered_map<std::string, int> specials_;  // literal -> id
-  std::unordered_map<uint32_t, unsigned char> unicode_to_byte_;
-  std::unordered_map<unsigned char, uint32_t> byte_to_unicode_;
+  native_common::Qwen2BpeCore core_;
 };
 
 }  // namespace umminfer::omni

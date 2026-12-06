@@ -53,8 +53,9 @@ endif()
 option(UMM_QWEN38_CUDA "Build the native Qwen3.8-27B executor" OFF)
 
 add_library(qwen38_host STATIC
-  qwen38/safetensors_mmap.cpp
-  qwen38/tokenizer.cpp
+  common/safetensors_mmap.cpp
+  common/qwen_bpe_tokenizer.cpp
+  common/image_preprocess_common.cpp
   qwen38/image_preprocess.cpp
   qwen38/prompt.cpp
   qwen38/video_sampling.cpp

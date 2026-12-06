@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../common/image_preprocess_common.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,15 +26,7 @@ static_assert(kMaxImageTokens * 4 == kMaxImagePatchRows,
 static_assert(kMaxImageTokens * 32 * 32 == kMaxImagePixels,
               "image pixel bound is not a whole number of merged patches");
 
-struct PreprocessedImage {
-  // Pre-merge patch rows: grid_t * grid_h * grid_w rows of 1536 (864 for the
-  // reference image). The vision tower merger does the 2x2 merge.
-  std::vector<float> pixel_values;
-  int grid_t = 0, grid_h = 0, grid_w = 0;
-  int resized_h = 0, resized_w = 0;
-  int rows() const { return grid_t * grid_h * grid_w; }
-  static constexpr int kPatchDim = 3 * 2 * 16 * 16;  // 1536
-};
+using PreprocessedImage = native_common::PreprocessedImage;
 
 // Qwen2-VL/Qwen3-Omni image path: decode (RGB), smart_resize to a multiple of
 // 32 within the configured pixel bounds, bicubic resize, rescale/normalize by

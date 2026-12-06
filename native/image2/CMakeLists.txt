@@ -15,9 +15,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(ZLIB REQUIRED)
 
 add_library(umm_image2_host STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/../common/safetensors_shard.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../common/image_bpe_tokenizer.cpp
   scheduler.cpp
   png.cpp
-  safetensors_shard.cpp
   tokenizer.cpp
 )
 target_include_directories(umm_image2_host PUBLIC

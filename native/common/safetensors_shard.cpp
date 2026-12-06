@@ -13,7 +13,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace umminfer::image2 {
+namespace umminfer::native_common {
 namespace {
 
 size_t dtype_size(std::string_view dtype) {
@@ -121,4 +121,4 @@ ShardedSafeTensors::~ShardedSafeTensors() {
   }
 }
 
-}  // namespace umminfer::image2
+}  // namespace umminfer::native_common

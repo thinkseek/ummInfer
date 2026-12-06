@@ -71,6 +71,23 @@ target_include_directories(umm_stage_common PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${NATIVE_DIR})
 target_link_libraries(umm_stage_common PUBLIC umm_stage_core)
 
+# Shared native core consolidated from the per-stage duplicated readers,
+# tokenizers and image preprocessing. One static library keeps the image
+# executable's two backend OBJECT libraries from defining these symbols twice.
+add_library(umm_native_common STATIC
+  ${NATIVE_DIR}/common/safetensors_mmap.cpp
+  ${NATIVE_DIR}/common/safetensors_shard.cpp
+  ${NATIVE_DIR}/common/qwen_bpe_tokenizer.cpp
+  ${NATIVE_DIR}/common/image_bpe_tokenizer.cpp
+  ${NATIVE_DIR}/common/image_preprocess_common.cpp
+)
+target_include_directories(umm_native_common PUBLIC ${NATIVE_DIR})
+if(nlohmann_json_FOUND)
+  target_link_libraries(umm_native_common PUBLIC nlohmann_json::nlohmann_json)
+else()
+  target_include_directories(umm_native_common PUBLIC ${NLOHMANN_JSON_INCLUDE})
+endif()
+
 # Trailing-noise trim self-check. No CUDA, so it runs on any host.
 enable_testing()
 add_executable(tts_tail_trim_test
@@ -214,7 +231,6 @@ if(UMM_STAGE_CUDA)
   # ---- Omni ----
   add_executable(umm-native-stage-omni
     main.cpp omni_stage.cpp
-    ${NATIVE_DIR}/omni/safetensors_mmap.cpp
     ${NATIVE_DIR}/omni/image_preprocess.cpp
     ${NATIVE_DIR}/omni/tokenizer.cpp
     ${NATIVE_DIR}/omni/mrope.cpp
@@ -225,18 +241,16 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/omni/text_decoder.cu
     ${NATIVE_DIR}/omni/omni_engine.cu
   )
-  target_link_libraries(umm-native-stage-omni PRIVATE umm_stage_common CUDA::cudart)
+  target_link_libraries(umm-native-stage-omni PRIVATE umm_stage_common umm_native_common CUDA::cudart)
   set_target_properties(umm-native-stage-omni PROPERTIES CUDA_ARCHITECTURES 90)
 
   # ---- Qwen3.8-27B ----
   add_executable(umm-native-stage-qwen38
     main.cpp qwen38_stage.cpp
     ${NATIVE_DIR}/common/cuda_request_allocator.cpp
-    ${NATIVE_DIR}/qwen38/safetensors_mmap.cpp
     ${NATIVE_DIR}/qwen38/image_preprocess.cpp
     ${NATIVE_DIR}/qwen38/video_sampling.cpp
     ${NATIVE_DIR}/qwen38/video_input.cpp
-    ${NATIVE_DIR}/qwen38/tokenizer.cpp
     ${NATIVE_DIR}/qwen38/prompt.cpp
     ${NATIVE_DIR}/qwen38/engine.cu
     ${NATIVE_DIR}/qwen38/qwen38_kernels.cu
@@ -244,7 +258,7 @@ if(UMM_STAGE_CUDA)
   )
   target_include_directories(umm-native-stage-qwen38 PRIVATE ${NATIVE_DIR})
   target_compile_definitions(umm-native-stage-qwen38 PRIVATE UMM_NATIVE_REQUEST_ALLOCATOR=1)
-  target_link_libraries(umm-native-stage-qwen38 PRIVATE umm_stage_common CUDA::cudart)
+  target_link_libraries(umm-native-stage-qwen38 PRIVATE umm_stage_common umm_native_common CUDA::cudart)
   set_target_properties(umm-native-stage-qwen38 PROPERTIES CUDA_ARCHITECTURES 90)
 
   # ---- TTS ----
@@ -286,7 +300,6 @@ if(UMM_STAGE_CUDA)
   add_library(umm_image2512_backend OBJECT
     ${NATIVE_DIR}/image/scheduler.cpp
     ${NATIVE_DIR}/image/png.cpp
-    ${NATIVE_DIR}/image/safetensors_shard.cpp
     ${NATIVE_DIR}/image/tokenizer.cpp
     ${NATIVE_DIR}/image/packing.cpp
     ${NATIVE_DIR}/image/tensor.cpp
@@ -300,7 +313,7 @@ if(UMM_STAGE_CUDA)
   target_include_directories(umm_image2512_backend PRIVATE
     ${NATIVE_DIR}/image ${NATIVE_DIR} ${CUDAToolkit_INCLUDE_DIRS})
   target_link_libraries(umm_image2512_backend PRIVATE
-    CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
+    umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
   if(nlohmann_json_FOUND)
     target_link_libraries(umm_image2512_backend PRIVATE nlohmann_json::nlohmann_json)
   else()
@@ -311,7 +324,6 @@ if(UMM_STAGE_CUDA)
   add_library(umm_image21_backend OBJECT
     ${NATIVE_DIR}/image2/scheduler.cpp
     ${NATIVE_DIR}/image2/png.cpp
-    ${NATIVE_DIR}/image2/safetensors_shard.cpp
     ${NATIVE_DIR}/image2/tokenizer.cpp
     ${NATIVE_DIR}/image2/tensor.cpp
     ${NATIVE_DIR}/image2/weights.cpp
@@ -326,7 +338,7 @@ if(UMM_STAGE_CUDA)
   target_compile_definitions(umm_image21_backend PRIVATE
     UMM_NATIVE_REQUEST_ALLOCATOR=1)
   target_link_libraries(umm_image21_backend PRIVATE
-    CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
+    umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
   if(nlohmann_json_FOUND)
     target_link_libraries(umm_image21_backend PRIVATE nlohmann_json::nlohmann_json)
   else()
@@ -357,6 +369,6 @@ if(UMM_STAGE_CUDA)
   target_compile_definitions(umm-native-stage-image PRIVATE
     UMM_NATIVE_REQUEST_ALLOCATOR=1)
   target_link_libraries(umm-native-stage-image PRIVATE
-    umm_stage_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
   set_target_properties(umm-native-stage-image PROPERTIES CUDA_ARCHITECTURES 90)
 endif()

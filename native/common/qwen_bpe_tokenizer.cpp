@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "tokenizer.hpp"
+#include "qwen_bpe_tokenizer.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -12,7 +12,7 @@
 
 #include "unicode_ranges.hpp"
 
-namespace umminfer::qwen38 {
+namespace umminfer::native_common {
 namespace {
 
 std::string read_text(const std::string& path) {
@@ -246,21 +246,24 @@ std::vector<std::string> pretokenize(const std::string& s) {
 
 }  // namespace
 
-Qwen2BpeTokenizerSource Qwen2BpeTokenizerSource::from_files(
+QwenBpeTokenizerSource QwenBpeTokenizerSource::from_files(
     const std::string& vocab_json_path, const std::string& merges_txt_path,
     const std::string& tokenizer_config_json_path) {
-  return Qwen2BpeTokenizerSource{read_text(vocab_json_path),
-                                 read_text(merges_txt_path),
-                                 read_text(tokenizer_config_json_path)};
+  return QwenBpeTokenizerSource{read_text(vocab_json_path),
+                                read_text(merges_txt_path),
+                                read_text(tokenizer_config_json_path)};
 }
 
-Qwen2BpeTokenizer::Qwen2BpeTokenizer(const std::string& vocab_json,
-                                     const std::string& merges_txt,
-                                     const std::string& tokenizer_config_json)
-    : Qwen2BpeTokenizer(Qwen2BpeTokenizerSource::from_files(
+Qwen2BpeCore::Qwen2BpeCore(const std::string& vocab_json, const std::string& merges_txt,
+                           const std::string& tokenizer_config_json)
+    : Qwen2BpeCore(QwenBpeTokenizerSource::from_files(
           vocab_json, merges_txt, tokenizer_config_json)) {}
 
-Qwen2BpeTokenizer::Qwen2BpeTokenizer(Qwen2BpeTokenizerSource source) {
+Qwen2BpeCore::Qwen2BpeCore(QwenBpeTokenizerSource source) {
+  load(std::move(source));
+}
+
+void Qwen2BpeCore::load(QwenBpeTokenizerSource source) {
   const nlohmann::json vocab = nlohmann::json::parse(source.vocab_json);
   int max_id = 0;
   for (auto it = vocab.begin(); it != vocab.end(); ++it) {
@@ -268,7 +271,7 @@ Qwen2BpeTokenizer::Qwen2BpeTokenizer(Qwen2BpeTokenizerSource source) {
     token_to_id_.emplace(it.key(), id);
     max_id = std::max(max_id, id);
   }
-  // The 33 added tokens live in tokenizer_config.json, not vocab.json.
+  // The added tokens live in tokenizer_config.json, not vocab.json.
   const nlohmann::json cfg = nlohmann::json::parse(source.tokenizer_config_json);
   for (auto it = cfg.at("added_tokens_decoder").begin();
        it != cfg.at("added_tokens_decoder").end(); ++it) {
@@ -310,9 +313,9 @@ Qwen2BpeTokenizer::Qwen2BpeTokenizer(Qwen2BpeTokenizerSource source) {
   }
 }
 
-std::vector<int> Qwen2BpeTokenizer::encode(const std::string& text) const {
-  // ponytail: NFC normalization is skipped; prompts are already NFC. Golden
-  // vectors pin the supported input set; add a mini-UNFC pass if needed.
+std::vector<int> Qwen2BpeCore::encode(const std::string& text) const {
+  // NFC normalization is skipped; prompts are already NFC. Golden vectors pin
+  // the supported input set; add a mini-UNFC pass if a prompt needs it.
   std::vector<int> ids;
   size_t pos = 0;
   while (pos < text.size()) {
@@ -366,13 +369,13 @@ std::vector<int> Qwen2BpeTokenizer::encode(const std::string& text) const {
   return ids;
 }
 
-int Qwen2BpeTokenizer::id_of(const std::string& token) const {
+int Qwen2BpeCore::id_of(const std::string& token) const {
   auto it = specials_.find(token);
   if (it == specials_.end()) throw std::invalid_argument("unknown special token: " + token);
   return it->second;
 }
 
-bool Qwen2BpeTokenizer::is_eos(int id) const {
+bool Qwen2BpeCore::is_eos(int id) const {
   auto it = specials_.find("<|im_end|>");
   const int im_end = it == specials_.end() ? -1 : it->second;
   it = specials_.find("<|endoftext|>");
@@ -380,7 +383,7 @@ bool Qwen2BpeTokenizer::is_eos(int id) const {
   return id == im_end || id == eot;
 }
 
-std::string Qwen2BpeTokenizer::decode(const std::vector<int>& ids) const {
+std::string Qwen2BpeCore::decode(const std::vector<int>& ids) const {
   std::string bytes;
   for (int id : ids) {
     if (id < 0 || id >= static_cast<int>(id_to_token_.size()) ||
@@ -399,4 +402,4 @@ std::string Qwen2BpeTokenizer::decode(const std::vector<int>& ids) const {
   return bytes;
 }
 
-}  // namespace umminfer::qwen38
+}  // namespace umminfer::native_common
