@@ -150,11 +150,20 @@ cmake --build build-image2 -j
 ctest --test-dir build-image2
 ```
 
-`image2_gpu_tests MODEL_DIR GOLDEN_DIR` ran the three stage comparisons when
-the development-time golden dumps were present. `native/image2_tests/` was
-removed in `ab51cf5`, so the target no longer builds. `native/image2/CMakeLists.txt`
-still names the removed directory; that is a known build break outside this
-document.
+The current CTest target is the GPU-free `image2_host_tests`, built from
+`native/image2_tests/test_host.cpp` (the 2026-11-23 host-coverage pass
+`f29d05e` expanded it with preprocess RGB normalization and PNG chunk-structure
+assertions) and registered in `native/image2/CMakeLists.txt`, so the
+`ctest --test-dir build-image2` step above runs it without CUDA or model
+weights.
+
+The older `image2_gpu_tests MODEL_DIR GOLDEN_DIR` stage-comparison suite ran the
+three stage comparisons when development-time golden dumps were present; that
+GPU golden target and its dumps were removed with the historical
+`native/image2_tests` golden tree in `ab51cf5` and stay retired (the current
+`test_host.cpp` is the host suite above, not the GPU golden harness). The
+numerical parity gates in this document are the recorded evidence from that
+suite, not a current runnable target.
 
 ## Request-owned allocator telemetry
 
