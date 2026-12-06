@@ -584,6 +584,12 @@ class UnifiedEngine {
                              Value result);
   std::map<std::string, Record>::iterator find_record_locked(
       const std::string& event_request_id);
+  // Monotonic elapsed-milliseconds helper shared by the engine TUs that settle
+  // leg timing (unified.cpp and unified_tts.cpp).
+  static double ms_since(std::chrono::steady_clock::time_point started);
+  // Upper bound for an image accepted as an i2v chain anchor. Shared by the
+  // anchor binding TU and the completion-time anchor capture in unified.cpp.
+  static constexpr size_t kMaxI2vAnchorImageBytes = 16u << 20;
 
   Coordinator& coordinator_;
   UnifiedConfig config_;

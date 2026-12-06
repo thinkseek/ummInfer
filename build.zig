@@ -94,6 +94,8 @@ pub fn build(b: *std.Build) void {
             "src/pipeline/narrative_parser.cpp",
             "src/pipeline/narrative_prompt.cpp",
             "src/pipeline/unified.cpp",
+            "src/pipeline/unified_anchor.cpp",
+            "src/pipeline/unified_tts.cpp",
             "src/serve/upstream_proxy.cpp",
             "src/serve/online_attestation.cpp",
             "src/serve/openai_helpers.cpp",
@@ -138,7 +140,23 @@ pub fn build(b: *std.Build) void {
     test_exe.root_module.sanitize_thread = tsan;
     test_exe.root_module.linkLibrary(core);
     test_exe.root_module.addCSourceFiles(.{
-        .files = &.{"tests/unified_contract_test.cpp"},
+        .files = &.{
+            "tests/unified_contract_test.cpp",
+            "tests/unified_contract/harness.cpp",
+            "tests/unified_contract/domain_asr_vlm.cpp",
+            "tests/unified_contract/domain_cancel_reentry.cpp",
+            "tests/unified_contract/domain_control_vad_stage.cpp",
+            "tests/unified_contract/domain_http_core.cpp",
+            "tests/unified_contract/domain_mixed.cpp",
+            "tests/unified_contract/domain_multiturn_anchor.cpp",
+            "tests/unified_contract/domain_narrative.cpp",
+            "tests/unified_contract/domain_observability_attestation.cpp",
+            "tests/unified_contract/domain_realtime.cpp",
+            "tests/unified_contract/domain_session.cpp",
+            "tests/unified_contract/domain_tts_scheduler.cpp",
+            "tests/unified_contract/domain_video.cpp",
+            "tests/unified_contract/domain_w3_admin_governance.cpp",
+        },
         .flags = &.{"-std=c++20"},
     });
     const run_test = b.addRunArtifact(test_exe);
