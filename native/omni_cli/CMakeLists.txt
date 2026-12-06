@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 set(OMNI_SOURCES
-  ${OMNI_DIR}/safetensors_mmap.cpp
   ${OMNI_DIR}/image_preprocess.cpp
   ${OMNI_DIR}/tokenizer.cpp
   ${OMNI_DIR}/cuda_kernels_omni.cu

@@ -17,7 +17,9 @@ set(OMNI_TESTS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../omni_tests)
 set(OMNI_CLI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../omni_cli)
 
 add_library(umm_omni_host STATIC
-  ${OMNI_DIR}/safetensors_mmap.cpp
+  ${OMNI_DIR}/../common/safetensors_mmap.cpp
+  ${OMNI_DIR}/../common/qwen_bpe_tokenizer.cpp
+  ${OMNI_DIR}/../common/image_preprocess_common.cpp
   ${OMNI_DIR}/image_preprocess.cpp
   ${OMNI_DIR}/tokenizer.cpp
   ${OMNI_DIR}/mrope.cpp

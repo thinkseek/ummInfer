@@ -13,7 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace umminfer::qwen38 {
+namespace umminfer::native_common {
 namespace {
 
 std::string read_text(const std::string& path) {
@@ -76,7 +76,7 @@ ShardedSafetensors::ShardedSafetensors(const std::string& model_dir) : dir_(mode
     for (auto it = header.begin(); it != header.end(); ++it) {
       if (it.key() == "__metadata__") continue;
       const auto& entry = it.value();
-      OmniTensorInfo info;
+      MmapTensorInfo info;
       info.dtype = entry.at("dtype").get<std::string>();
       info.shape = entry.at("shape").get<std::vector<size_t>>();
       const auto offsets = entry.at("data_offsets").get<std::vector<size_t>>();
@@ -108,16 +108,16 @@ ShardedSafetensors::~ShardedSafetensors() {
     if (s.addr && s.addr != MAP_FAILED) munmap(s.addr, s.length);
 }
 
-const OmniTensorInfo& ShardedSafetensors::info(const std::string& name) const {
+const MmapTensorInfo& ShardedSafetensors::info(const std::string& name) const {
   auto it = infos_.find(name);
   if (it == infos_.end()) throw std::invalid_argument("missing tensor: " + name);
   return it->second;
 }
 
 const void* ShardedSafetensors::tensor_bytes(const std::string& name) const {
-  const OmniTensorInfo& t = info(name);
+  const MmapTensorInfo& t = info(name);
   const ShardMapping& s = shards_.at(t.shard);
   return static_cast<const unsigned char*>(s.addr) + s.data_region_offset + t.byte_offset;
 }
 
-}  // namespace umminfer::qwen38
+}  // namespace umminfer::native_common
