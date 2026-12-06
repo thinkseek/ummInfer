@@ -1,8 +1,17 @@
 # Native stages behind the UnifiedEngine
 
-The five accepted native executors run as external stage processes. At
-runtime the deployment loads no Python, PyTorch or SGLang: the stage binary
-holds the engine, the server holds the `Coordinator` and `UnifiedEngine`.
+The native stage tree builds six `umm-native-stage-<kind>` executors —
+`asr`, `omni`, `qwen38`, `tts`, `image` and `video` — each run as an external
+stage process. The committed `service/native-service.json` starts four
+resident native stages (`asr`, `qwen38`, `image`, `tts`); `omni` and the
+native video stage (`video-native`, `umm-native-stage-video`) are registered
+under `optional_stages` and validated but not started by default (a Python
+Diffusers video stage is optional as well). At runtime the native stage
+processes load no Python, PyTorch or SGLang: the stage binary holds the
+engine, the server holds the `Coordinator` and `UnifiedEngine`.
+
+The diagram below shows the four default resident legs; the optional `omni`
+and `video` binaries are listed in the table and notes after it.
 
 ```
 HTTP / SSE client -> umm-infer serve (Coordinator + UnifiedEngine)
@@ -20,8 +29,19 @@ Each process loads one model on one GPU and registers with the existing
 No wire message, endpoint type or payload schema is new.
 
 `umm-native-stage-omni` is still built and runs on the same GPU 3, but the
-default deployment does not start it. Exactly one VLM stage runs at a time.
-`vlm_stage` in the service config selects it.
+default deployment does not start it; it is the `omni` entry under
+`optional_stages`, kept as a rollback VLM leg. Exactly one VLM stage runs at a
+time. `vlm_stage` in the service config selects it (`qwen38` by default).
+
+The sixth binary, `umm-native-stage-video` (`--kind video`, the Wan2.2
+UMT5/DiT/VAE C++/CUDA pipeline), is built by `native/stage_cli/CMakeLists.txt`
+with process-level CTest checks (`stage_video_help` and flag-rejection tests).
+The committed service config registers it as the optional `video-native` stage
+(SM90 GPU 6, `--video-backend cuda --size 704x480 --fps 16 --steps 15`); the
+separate optional `video` entry launches the Python Diffusers stage. Real-weight
+SM90 stage and HTTP E2E evidence (including the resident `43301` deployment in
+later waves) is recorded in [docs/model-support.md](../docs/model-support.md);
+the externally authorized `/v1/videos` upstream remains `NOT_RUN`.
 
 ## Binaries
 
@@ -32,6 +52,7 @@ default deployment does not start it. Exactly one VLM stage runs at a time.
 | `umm-native-stage-qwen38` | `qwen38` | `qwen38::Engine` | 256 (`--max-new-tokens`); the native-service launcher sets 96 |
 | `umm-native-stage-tts` | `tts` | `native::TtsEngine` | 8192 (`--max-frames`) |
 | `umm-native-stage-image` | `image` | `image::ImageEngine` (`2512`, default) / `image2::Image2Engine` (`2.1`) via `--image-backend` | 50 (`2512`) / 40 (`2.1`) (`--steps`) |
+| `umm-native-stage-video` | `video` | `video::VideoEngine` (Wan2.2 UMT5/DiT/VAE; `--video-backend cuda`) | `--steps` 20 and `--size` 480x320 defaults; `--fps` 16; `--max-seconds` 10 (service `video-native` overrides to 704x480 / 15 steps) |
 
 The compute function runs on the `Stage` scheduler thread, whose CUDA current
 device defaults to 0. Every kind calls `cudaSetDevice(--gpu)` at the start of

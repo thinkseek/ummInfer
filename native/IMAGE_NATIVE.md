@@ -19,8 +19,14 @@ produce reference golden tensors for numerical verification.
     GQA causal attention, RoPE, norms, 2D convs, Philox RNG), `text_encoder`,
     `dit`, `vae`, `engine` orchestration.
 - `image_cli/` — `umm-image-native` CLI.
-- `image_tests/` — REMOVED in `ab51cf5`; host tests, tokenizer parity dump and
-  GPU golden parity tests no longer exist.
+- `image_tests/` — GPU-free host suite `test_host.cpp` (scheduler math, PNG
+  chunk/CRC + inflate, sharded safetensors mmap, latent pack/unpack, synthetic
+  BPE), present in the tree and wired as the `image_host_tests` CTest target in
+  `native/image/CMakeLists.txt` (the 2026-11-23 `f29d05e` host-coverage pass
+  restored/expanded the sibling omni/image2/tts/ASR suites after the `ab51cf5`
+  removal). The earlier tokenizer parity dump (`tok_dump`) and GPU
+  golden-parity (`image_gpu_tests`) suites stay retired; the GPU numbers below
+  are recorded evidence.
 
 ## Pipeline facts implemented (all traced to diffusers 0.36.0 source)
 
@@ -62,6 +68,13 @@ All engine code is original, derived from reading the Apache-2.0 diffusers and
 Apache-2.0 transformers source. See `THIRD_PARTY_NOTICES.md`.
 
 ## Verification
+
+The **Host** bullet below is the current, GPU-free `image_host_tests` CTest
+suite (`cmake -S native/image -B native/image/build && cmake --build
+native/image/build -j && ctest --test-dir native/image/build`). The tokenizer
+parity dump, `image_gpu_tests`, kernel known-answer and end-to-end GPU bullets
+describe the retired `ab51cf5`-era golden suites and the SM90 evidence they
+produced; those GPU targets and golden blobs are not in the tree.
 
 All GPU numbers come from offline diffusers 0.36 bf16 golden blobs on GPU 4
 of an NVIDIA Hopper (SM90) GPU host. Deep bf16 networks diverge in elementwise
