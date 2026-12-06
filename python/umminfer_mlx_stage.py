@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Persistent single-request MLX-LM stage for the C++ coordinator."""
+"""Persistent single-request MLX-LM stage for the C++ coordinator.
+
+The MLX-specific model loading, greedy generation and QKV fusion stay here.
+The ZMQ/MessagePack transport, abort registry and request pool come from
+:mod:`umminfer_stage_runtime`.
+"""
 
 import argparse
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-import json
 import math
-import queue
+from pathlib import Path
 import signal
 import sys
-import threading
 import time
 
-import msgpack
-import zmq
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
+import msgpack  # noqa: F401  hard requirement for the MLX stage process
+import zmq  # noqa: F401
 
-# An abort that arrives before its submit leaves a tombstone. The tombstone is
-# removed when the submit arrives, or by this deadline if no submit follows.
-# A capacity limit would make a cancellation depend on unrelated traffic.
-ABORT_TOMBSTONE_TTL_S = 60.0
+from umminfer_stage_runtime import (
+    ABORT_TOMBSTONE_TTL_S,
+    ExternalStageServer,
+    pack_message,
+    unpack_message,
+)
 
 
 def _cache_vocabulary(tokenizer):
@@ -305,63 +311,33 @@ def load_mlx_backend(path):
     return tokenizer, generate
 
 
-def pack_message(message):
-    return msgpack.packb(message, use_bin_type=True)
+class MLXStage(ExternalStageServer):
+    # Text stage: process(message) reads the worker-local abort flag itself.
+    _PROCESS_TAKES_FLAG = False
+    # Historical MLX behavior: one blocking initial ready, no heartbeats,
+    # shutdown only flips running, enqueue perf on submit, 1s send timeout.
+    _BLOCKING_INITIAL_READY = True
+    _SHUTDOWN_SIGNALS_FLAGS = False
+    _ABORT_PERF_INFLIGHT = False
+    _ENQUEUE_PERF = True
+    _THREAD_PREFIX = "request"
 
-
-def unpack_message(data):
-    return msgpack.unpackb(data, raw=False, strict_map_key=False)
-
-
-class _Finished:
-    """Control-thread marker that a request thread left the pool."""
-
-    __slots__ = ("request_id",)
-
-    def __init__(self, request_id):
-        self.request_id = request_id
-
-
-class MLXStage:
     def __init__(self, name, recv_endpoint, coordinator_endpoint, abort_endpoint,
                  model_path, loader=load_mlx_backend, perf_log=None,
                  concurrency=1):
-        if (isinstance(concurrency, bool) or not isinstance(concurrency, int)
-                or concurrency < 1):
-            raise ValueError("concurrency must be a positive integer")
-        self.concurrency = concurrency
-        self.name = name
-        self.recv_endpoint = recv_endpoint
-        self.coordinator_endpoint = coordinator_endpoint
-        self.abort_endpoint = abort_endpoint
+        super().__init__(
+            name, recv_endpoint, coordinator_endpoint, abort_endpoint,
+            perf_log=perf_log, concurrency=concurrency,
+            heartbeat_s=None, send_timeout_ms=1000)
         self.model_path = model_path
         self.loader = loader
-        # Optional JSON-lines measurement sink. When None, nothing is written.
-        self.perf_log = perf_log
-        self.perf_sink = None
-        # A stage that generates on several threads writes one sink.
-        self.perf_lock = threading.Lock()
         self.tokenizer = None
         self.generate = None
-        self.context = None
-        self.recv_socket = None
-        self.coordinator_socket = None
-        self.abort_socket = None
-        self.poller = None
-        self.pending = deque()
-        # request id -> tombstone deadline. See ABORT_TOMBSTONE_TTL_S.
-        self.aborted = {}
-        # Request threads never touch a ZeroMQ socket. They queue frames, and
-        # the one control thread owns recv, abort, and coordinator send.
-        self.outbox = queue.Queue()
-        # Control-thread state: request id -> cancel flag; running set.
-        self.abort_flags = {}
-        self.inflight = set()
-        # Pool threads mark themselves here: no ZeroMQ, abort by flag only.
-        self.local = threading.local()
-        self.running = True
 
-    def load(self):
+    def _ready_line(self):
+        return f"MLX stage {self.name} ready"
+
+    def load_resources(self):
         if self.generate is not None:
             return
         started = time.perf_counter()
@@ -386,65 +362,6 @@ class MLXStage:
         if isinstance(stats, dict):
             record["detokenizer_builds"] = stats["builds"]
             record["detokenizer_copies"] = stats["copies"]
-
-    def write_perf(self, record):
-        """Append one JSON line. Measurement must never stop a request."""
-        try:
-            with self.perf_lock:
-                if self.perf_sink is None:
-                    self.perf_sink = open(self.perf_log, "a", encoding="utf-8")
-                self.perf_sink.write(json.dumps(record, sort_keys=True) + "\n")
-                self.perf_sink.flush()
-        except OSError as exc:
-            print(f"MLX stage perf log write failed: {exc}", file=sys.stderr)
-
-    def start(self):
-        self.load()
-        if not self.running:
-            return
-        self.context = zmq.Context()
-        self.recv_socket = self.context.socket(zmq.PULL)
-        self.recv_socket.RCVHWM = 128
-        self.recv_socket.LINGER = 0
-        self.recv_socket.bind(self.recv_endpoint)
-        self.coordinator_socket = self.context.socket(zmq.PUSH)
-        self.coordinator_socket.SNDHWM = 128
-        self.coordinator_socket.SNDTIMEO = 1000
-        self.coordinator_socket.LINGER = 0
-        self.coordinator_socket.connect(self.coordinator_endpoint)
-        self.abort_socket = self.context.socket(zmq.SUB)
-        self.abort_socket.RCVHWM = 128
-        self.abort_socket.LINGER = 0
-        self.abort_socket.connect(self.abort_endpoint)
-        self.abort_socket.setsockopt(zmq.SUBSCRIBE, b"")
-        self.poller = zmq.Poller()
-        self.poller.register(self.recv_socket, zmq.POLLIN)
-        self.poller.register(self.abort_socket, zmq.POLLIN)
-        self.emit({"type": "stage_ready", "from_stage": self.name})
-        print(f"MLX stage {self.name} ready", flush=True)
-
-    def close(self):
-        self.running = False
-        sink = self.perf_sink
-        self.perf_sink = None
-        if sink is not None:
-            sink.close()
-        sockets = (self.recv_socket, self.coordinator_socket, self.abort_socket)
-        self.recv_socket = self.coordinator_socket = self.abort_socket = None
-        context = self.context
-        self.context = None
-        for socket in sockets:
-            if socket is not None:
-                socket.close(linger=0)
-        if context is not None:
-            context.term()
-
-    def emit(self, message):
-        if getattr(self.local, "pool_thread", False):
-            # Only the control thread owns the coordinator socket.
-            self.outbox.put(message)
-            return
-        self.coordinator_socket.send(pack_message(message))
 
     def result_metadata(self, parts, max_tokens, last_response):
         """Count and finish reason for one request.
@@ -499,99 +416,6 @@ class MLXStage:
             generated_tokens=generated_tokens,
             finish_reason=finish_reason,
             prompt_tokens=prompt_tokens))
-
-    def receive(self, socket):
-        return unpack_message(socket.recv())
-
-    def poll_events(self, timeout_ms=0):
-        # Request threads never touch ZeroMQ. The control thread polls for them
-        # and delivers cancellation through the request's own flag.
-        if getattr(self.local, "pool_thread", False):
-            return
-        if self.poller is None:
-            return
-        for index in range(64):
-            events = dict(self.poller.poll(timeout_ms if index == 0 else 0))
-            if not events:
-                return
-            if self.abort_socket in events:
-                try:
-                    message = self.receive(self.abort_socket)
-                    request_id = message["request_id"]
-                    if message.get("type") != "abort" or not isinstance(request_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(request_id)
-                except Exception as exc:
-                    print(f"MLX stage discarded malformed abort: {exc}", file=sys.stderr)
-            if self.recv_socket not in events:
-                continue
-            if len(self.pending) >= 128:
-                return
-            try:
-                message = self.receive(self.recv_socket)
-                if not isinstance(message, dict):
-                    raise ValueError("control message must be a map")
-                message_type = message.get("type")
-                if message_type == "shutdown":
-                    self.running = False
-                elif message_type == "abort":
-                    request_id = message["request_id"]
-                    if not isinstance(request_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(request_id)
-                elif message_type == "submit":
-                    self.pending.append(message)
-                    if self.perf_log is not None:
-                        request_id = message.get("request_id")
-                        if isinstance(request_id, str) and request_id:
-                            # The submit is in this stage's own queue. An abort
-                            # record names whether it removed one of these.
-                            self.write_perf({"event": "queue_enqueue",
-                                             "request_id": request_id})
-                else:
-                    print(f"MLX stage ignored message type {message_type!r}", file=sys.stderr)
-            except Exception as exc:
-                print(f"MLX stage discarded malformed control message: {exc}", file=sys.stderr)
-
-    def expire_aborts(self):
-        """Release tombstones whose submit never arrived.
-
-        The deadline is the explicit release point. Without it, an abort for a
-        request that is never submitted would keep the map growing.
-        """
-        now = time.monotonic()
-        for request_id in [key for key, deadline in self.aborted.items()
-                           if deadline <= now]:
-            del self.aborted[request_id]
-
-    def record_abort(self, request_id):
-        """Cancel a queued submit at once, and keep a tombstone for a submit
-        that arrives later. Capacity is not a cancellation condition."""
-        self.expire_aborts()
-        # A running request owns no queue entry, so it is cancelled by flag.
-        # The tombstone is recorded for it as well: a cancel is registered once
-        # per request whatever its state, and drain_outbox removes it when the
-        # request thread finishes.
-        flag = self.abort_flags.get(request_id)
-        if flag is not None:
-            flag.set()
-        removed = any(message.get("request_id") == request_id
-                      for message in self.pending)
-        self.pending = deque(message for message in self.pending
-                             if message.get("request_id") != request_id)
-        self.aborted[request_id] = time.monotonic() + ABORT_TOMBSTONE_TTL_S
-        if self.perf_log is not None:
-            # Separate fact from `queue_enqueue`: a cancellation that removed a
-            # real queued submit, not one that only left a tombstone.
-            self.write_perf({"event": "abort", "request_id": request_id,
-                             "removed_pending": removed})
-
-    def consume_abort(self, request_id):
-        if getattr(self.local, "pool_thread", False):
-            flag = getattr(self.local, "abort_flag", None)
-            return flag is not None and flag.is_set()
-        self.expire_aborts()
-        return self.aborted.pop(request_id, None) is not None
 
     def parse_request(self, message):
         data = message["data"]
@@ -676,8 +500,8 @@ class MLXStage:
                     "event": "request",
                     "request_id": request_id,
                     "stream": stream,
-                    "stage_ttft_seconds": (None if first_token_at is None else
-                                           first_token_at - started),
+                    "stage_ttft_seconds": (None if first_token_at is None
+                                           else first_token_at - started),
                     "stage_total_seconds": finished - started,
                     "generation_tokens": generated_tokens,
                     "finish_reason": finish_reason,
@@ -699,67 +523,6 @@ class MLXStage:
             error = str(exc) or type(exc).__name__
             print(f"MLX request {request_id} failed: {error}", file=sys.stderr)
             self.complete(request_id, False, error=error)
-
-    def dispatch(self, pool):
-        """Move queued submits to request threads, up to the concurrency cap."""
-        while self.pending and len(self.inflight) < self.concurrency:
-            message = self.pending.popleft()
-            request_id = message.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                print("MLX stage discarded submit without a request id",
-                      file=sys.stderr)
-                continue
-            # A tombstone means the cancel arrived before the submit.
-            if self.consume_abort(request_id):
-                continue
-            flag = threading.Event()
-            self.abort_flags[request_id] = flag
-            self.inflight.add(request_id)
-            pool.submit(self.process_pool_request, message, flag)
-
-    def process_pool_request(self, message, flag):
-        """One request thread. It reuses process() with ZeroMQ disabled."""
-        self.local.pool_thread = True
-        self.local.abort_flag = flag
-        try:
-            self.process(message)
-        finally:
-            self.local.pool_thread = False
-            self.local.abort_flag = None
-            self.outbox.put(_Finished(message.get("request_id")))
-
-    def drain_outbox(self):
-        """Forward frames queued by request threads from the control thread."""
-        while True:
-            try:
-                item = self.outbox.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(item, _Finished):
-                self.inflight.discard(item.request_id)
-                self.abort_flags.pop(item.request_id, None)
-                # A cancel of a running request left a tombstone. The
-                # request thread is gone, so the control thread, which owns
-                # this map, releases it here instead of waiting for the TTL.
-                self.aborted.pop(item.request_id, None)
-            else:
-                self.emit(item)
-
-    def run(self):
-        # The control thread owns every socket. Request threads only generate
-        # and queue frames, so the upstream backend can batch them.
-        pool = ThreadPoolExecutor(max_workers=self.concurrency,
-                                  thread_name_prefix=f"{self.name}-request")
-        try:
-            while self.running:
-                self.poll_events(5 if self.inflight else 100)
-                self.dispatch(pool)
-                self.drain_outbox()
-        finally:
-            self.running = False
-            pool.shutdown(wait=True)
-            self.drain_outbox()
-            self.close()
 
 
 def main():

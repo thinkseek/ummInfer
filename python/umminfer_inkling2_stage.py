@@ -21,15 +21,13 @@ Three pluggable backends share one transport:
 * ``mlx`` — Apple Silicon path through ``mlx_vlm`` (with an ``mlx_lm``
   text-only fallback), local offline.
 
-The stage is an optional replacement for the shipped ``qwen38`` VLM leg. It is
-registered as ``kind="inkling2"`` in ``umminfer_service.STAGE_KINDS``; the
-shipped service config keeps ``vlm_stage="qwen38"``.
+The transport, cancellation, heartbeat and P2 hot-reload machinery lives in
+:mod:`umminfer_stage_runtime`; this module keeps the request contract and the
+three backends.
 """
 
 import argparse
 import base64
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import ipaddress
 import io
@@ -37,7 +35,6 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
 import signal
 import socket
 import sys
@@ -47,9 +44,15 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urljoin, urlparse
 
-from umminfer_flux2_stage import (
-    MAX_INPUT_IMAGE_BYTES,
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
+
+from umminfer_stage_runtime import (
+    READY_HEARTBEAT_S,
+    ExternalStageServer,
     RequestAborted,
+    _Finished,
     decode_data_url,
     decode_image_input,
     detect_model_revision,
@@ -58,7 +61,6 @@ from umminfer_flux2_stage import (
 )
 from umminfer_hot_reload import (
     ReloadableLogicUnit,
-    StageReloadParticipant,
     StageStateHolder,
     validate_state_request_entry,
 )
@@ -69,14 +71,6 @@ try:  # pyzmq is present on every deployment host; the guard keeps pure unit
 except ImportError:  # pragma: no cover
     zmq = None
 
-
-# An abort that arrives before its submit leaves a tombstone. The tombstone is
-# removed when the submit arrives, or by this deadline if no submit follows.
-ABORT_TOMBSTONE_TTL_S = 60.0
-
-# Periodic stage_ready re-registration; a restarted gateway rebuilds its ready
-# set from these frames without a stage restart.
-READY_HEARTBEAT_S = 1.0
 
 DEFAULT_MAX_NEW_TOKENS = 256
 DEFAULT_TEMPERATURE = 0.0
@@ -938,15 +932,6 @@ def build_backend(args):
     return TransformersInklingBackend(args.model, gpu=args.gpu)
 
 
-class _Finished:
-    """Control-thread marker that a request thread left the pool."""
-
-    __slots__ = ("request_id",)
-
-    def __init__(self, request_id):
-        self.request_id = request_id
-
-
 def inkling_default_prompt_hook(state, request):
     """Resident identity prompt-prep hook for the P2 reload seam."""
     return request
@@ -957,36 +942,20 @@ def validate_inkling_logic_module(module):
     validate_state_request_entry(module, "run_inference")
 
 
-class Inkling2Stage:
+class Inkling2Stage(ExternalStageServer):
     """Persistent Inkling-2-Mini VLM stage speaking ummInfer ZMQ/msgpack."""
+
+    # Text stage: process(message) reads the worker-local abort flag itself.
+    _PROCESS_TAKES_FLAG = False
+    _ENQUEUE_PERF = True
+    _THREAD_PREFIX = "request"
 
     def __init__(self, name, recv_endpoint, coordinator_endpoint, abort_endpoint,
                  backend, perf_log=None, heartbeat_s=READY_HEARTBEAT_S):
-        self.name = name
-        self.recv_endpoint = recv_endpoint
-        self.coordinator_endpoint = coordinator_endpoint
-        self.abort_endpoint = abort_endpoint
-        self.backend = backend
-        self.perf_log = perf_log
-        self.heartbeat_s = float(heartbeat_s)
-        self.perf_sink = None
-        self.perf_lock = threading.Lock()
-
-        self.context = None
-        self.recv_socket = None
-        self.coordinator_socket = None
-        self.abort_socket = None
-        self.poller = None
-        self.pending = deque()
-        # request id -> tombstone deadline. See ABORT_TOMBSTONE_TTL_S.
-        self.aborted = {}
-        # Request threads never touch a ZeroMQ socket. They queue frames, and
-        # the one control thread owns recv, abort and coordinator send.
-        self.outbox = queue.Queue()
-        self.abort_flags = {}
-        self.inflight = set()
-        self.local = threading.local()
-        self.running = True
+        super().__init__(
+            name, recv_endpoint, coordinator_endpoint, abort_endpoint,
+            backend=backend, perf_log=perf_log, heartbeat_s=heartbeat_s,
+            send_timeout_ms=1000)
         # P2 state/logic split: the backend owns the resident VLM weights and
         # streams; the holder is stable across every logic reload.
         self.state_holder = StageStateHolder(
@@ -998,55 +967,15 @@ class Inkling2Stage:
             entry_symbol="run_inference",
             initial_handler=inkling_default_prompt_hook,
             contract_validator=validate_inkling_logic_module)
-        self.reload_participant = StageReloadParticipant(
-            name=name, logic_unit=self.reload_logic,
-            state_holder=self.state_holder,
-            drain_tick=self._pump_abort_frames)
+        self.enable_reload(self.reload_logic, self.state_holder)
 
-    def _pump_abort_frames(self):
-        """Drain every queued abort SUB frame without blocking.
+    def _ready_line(self):
+        return (
+            f"Inkling2 stage {self.name} ready "
+            f"backend={getattr(self.backend, 'backend_name', '?')} "
+            f"model={getattr(self.backend, 'model_id', 'UNKNOWN')}")
 
-        Shared by the poll loop and the PREPARE drain tick so abort delivery
-        stays live while the control thread waits for an active stream. Runs
-        on the single ZMQ control thread.
-        """
-        if self.abort_socket is None or zmq is None:
-            return
-        while True:
-            try:
-                message = unpack_message(
-                    self.abort_socket.recv(zmq.NOBLOCK))
-            except zmq.Again:
-                return
-            except Exception as exc:
-                print(f"inkling2 stage discarded malformed abort: {exc}",
-                      file=sys.stderr)
-                return
-            try:
-                request_id = message["request_id"]
-                if message.get("type") != "abort" or \
-                        not isinstance(request_id, str):
-                    raise ValueError("invalid abort message")
-                self.record_abort(request_id)
-            except Exception as exc:
-                print(f"inkling2 stage discarded malformed abort: {exc}",
-                      file=sys.stderr)
-
-    def write_perf(self, record):
-        """Append one JSON line. Measurement must never stop a request."""
-        if self.perf_log is None:
-            return
-        try:
-            with self.perf_lock:
-                if self.perf_sink is None:
-                    Path(self.perf_log).parent.mkdir(parents=True, exist_ok=True)
-                    self.perf_sink = open(self.perf_log, "a", encoding="utf-8")
-                self.perf_sink.write(json.dumps(record, sort_keys=True) + "\n")
-                self.perf_sink.flush()
-        except OSError as exc:
-            print(f"inkling2 stage perf log write failed: {exc}", file=sys.stderr)
-
-    def start(self):
+    def load_resources(self):
         started = time.perf_counter()
         self.backend.load()
         self.write_perf({
@@ -1055,86 +984,6 @@ class Inkling2Stage:
             "model": getattr(self.backend, "model_id", "UNKNOWN"),
             "revision": getattr(self.backend, "revision", "UNKNOWN"),
             "seconds": round(time.perf_counter() - started, 3)})
-        if not self.running:
-            return
-        if zmq is None:
-            raise RuntimeError("pyzmq is required to run the Inkling2 stage")
-        self.context = zmq.Context()
-        self.recv_socket = self.context.socket(zmq.PULL)
-        self.recv_socket.RCVHWM = 128
-        self.recv_socket.LINGER = 0
-        self.recv_socket.bind(self.recv_endpoint)
-        self.coordinator_socket = self.context.socket(zmq.PUSH)
-        self.coordinator_socket.SNDHWM = 128
-        self.coordinator_socket.SNDTIMEO = 1000
-        self.coordinator_socket.LINGER = 0
-        self.coordinator_socket.connect(self.coordinator_endpoint)
-        self.abort_socket = self.context.socket(zmq.SUB)
-        self.abort_socket.RCVHWM = 128
-        self.abort_socket.LINGER = 0
-        self.abort_socket.connect(self.abort_endpoint)
-        self.abort_socket.setsockopt(zmq.SUBSCRIBE, b"")
-        self.poller = zmq.Poller()
-        self.poller.register(self.recv_socket, zmq.POLLIN)
-        self.poller.register(self.abort_socket, zmq.POLLIN)
-        self.announce_ready()
-        print(
-            f"Inkling2 stage {self.name} ready "
-            f"backend={getattr(self.backend, 'backend_name', '?')} "
-            f"model={getattr(self.backend, 'model_id', 'UNKNOWN')}",
-            flush=True)
-
-    def close(self):
-        self.running = False
-        for flag in list(self.abort_flags.values()):
-            flag.set()
-        sink = self.perf_sink
-        self.perf_sink = None
-        if sink is not None:
-            sink.close()
-        sockets = (self.recv_socket, self.coordinator_socket, self.abort_socket)
-        self.recv_socket = self.coordinator_socket = self.abort_socket = None
-        context = self.context
-        self.context = None
-        for socket in sockets:
-            if socket is not None:
-                socket.close(linger=0)
-        if context is not None:
-            context.term()
-        close_backend = getattr(self.backend, "close", None)
-        if callable(close_backend):
-            try:
-                close_backend()
-            except Exception as exc:  # cleanup must not mask shutdown
-                print(f"inkling2 backend close failed: {exc}", file=sys.stderr)
-
-    def emit(self, message):
-        if getattr(self.local, "pool_thread", False):
-            self.outbox.put(message)
-            return
-        self.coordinator_socket.send(pack_message(message))
-
-    def announce_ready(self):
-        """Re-register without blocking the loop; the heartbeat retries."""
-        if self.coordinator_socket is None or zmq is None:
-            return
-        try:
-            self.coordinator_socket.send(
-                pack_message({"type": "stage_ready", "from_stage": self.name}),
-                zmq.NOBLOCK)
-        except zmq.Again:
-            pass
-
-    def handle_control_reload(self, msg):
-        """Process one control_reload frame and emit its ack on the coordinator."""
-        ack = self.reload_participant.handle_control_reload(msg)
-        if self.coordinator_socket is not None:
-            try:
-                self.coordinator_socket.send(pack_message(ack))
-            except Exception as exc:
-                print(f"inkling2 stage control_reload ack send failed: {exc}",
-                      file=sys.stderr)
-        return ack
 
     def complete_message(self, request_id, success, text="", error=None,
                          generated_tokens=None, finish_reason=None,
@@ -1163,83 +1012,11 @@ class Inkling2Stage:
             generated_tokens=generated_tokens, finish_reason=finish_reason,
             prompt_tokens=prompt_tokens))
 
-    def receive(self, socket):
-        return unpack_message(socket.recv())
-
-    def poll_events(self, timeout_ms=0):
-        # Request threads never touch ZeroMQ. The control thread polls and
-        # delivers cancellation through the request's own flag.
-        if getattr(self.local, "pool_thread", False):
-            return
-        if self.poller is None:
-            return
-        for index in range(64):
-            events = dict(self.poller.poll(timeout_ms if index == 0 else 0))
-            if not events:
-                return
-            if self.abort_socket in events:
-                self._pump_abort_frames()
-            if self.recv_socket not in events:
-                continue
-            if len(self.pending) >= 128:
-                return
-            try:
-                message = self.receive(self.recv_socket)
-                if not isinstance(message, dict):
-                    raise ValueError("control message must be a map")
-                message_type = message.get("type")
-                if message_type == "shutdown":
-                    self.running = False
-                    for flag in list(self.abort_flags.values()):
-                        flag.set()
-                elif message_type == "abort":
-                    request_id = message["request_id"]
-                    if not isinstance(request_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(request_id)
-                elif message_type == "submit":
-                    self.pending.append(message)
-                    if self.perf_log is not None:
-                        request_id = message.get("request_id")
-                        if isinstance(request_id, str) and request_id:
-                            self.write_perf({"event": "queue_enqueue",
-                                              "request_id": request_id})
-                elif message_type == "control_reload":
-                    self.handle_control_reload(message)
-                else:
-                    print(f"inkling2 stage ignored message type "
-                          f"{message_type!r}", file=sys.stderr)
-            except Exception as exc:
-                print(f"inkling2 stage discarded malformed control "
-                      f"message: {exc}", file=sys.stderr)
-
-    def expire_aborts(self):
-        now = time.monotonic()
-        for request_id in [key for key, deadline in self.aborted.items()
-                           if deadline <= now]:
-            del self.aborted[request_id]
-
-    def record_abort(self, request_id):
-        """Cancel a queued submit at once and tombstone a later submit."""
-        self.expire_aborts()
-        flag = self.abort_flags.get(request_id)
-        if flag is not None:
-            flag.set()
-        removed = any(message.get("request_id") == request_id
-                      for message in self.pending)
-        self.pending = deque(message for message in self.pending
-                              if message.get("request_id") != request_id)
-        self.aborted[request_id] = time.monotonic() + ABORT_TOMBSTONE_TTL_S
-        self.write_perf({"event": "abort", "request_id": request_id,
-                         "removed_pending": removed,
-                         "in_flight": flag is not None})
-
-    def consume_abort(self, request_id):
-        if getattr(self.local, "pool_thread", False):
-            flag = getattr(self.local, "abort_flag", None)
-            return flag is not None and flag.is_set()
-        self.expire_aborts()
-        return self.aborted.pop(request_id, None) is not None
+    def _should_suppress_outbox(self, item):
+        # Frames for an aborted request or a stopped stage are dropped so a
+        # frame already queued cannot become a late stream/complete output.
+        request_id = item.get("request_id")
+        return not self.running or request_id in self.aborted
 
     def process(self, message):
         request_id = message.get("request_id")
@@ -1335,83 +1112,6 @@ class Inkling2Stage:
                 except Exception:
                     pass
 
-    def dispatch(self, pool):
-        """Move queued submits to request threads, one at a time."""
-        while self.pending and len(self.inflight) < 1:
-            message = self.pending.popleft()
-            request_id = message.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                print("inkling2 stage discarded submit without a request id",
-                      file=sys.stderr)
-                continue
-            # A tombstone means the cancel arrived before the submit.
-            if self.consume_abort(request_id):
-                continue
-            flag = threading.Event()
-            self.abort_flags[request_id] = flag
-            self.inflight.add(request_id)
-            pool.submit(self.process_pool_request, message, flag)
-
-    def process_pool_request(self, message, flag):
-        """One request thread. It reuses process() with ZeroMQ disabled."""
-        self.local.pool_thread = True
-        self.local.abort_flag = flag
-        try:
-            # Drain barrier covers the whole backend stream; PREPARE waits
-            # for this guard to leave before the commit swap.
-            with self.reload_participant.inference_guard():
-                self.process(message)
-        finally:
-            self.local.pool_thread = False
-            self.local.abort_flag = None
-            self.outbox.put(_Finished(message.get("request_id")))
-
-    def drain_outbox(self):
-        """Forward frames queued by request threads from the control thread.
-
-        Frames for an aborted request or a stopped stage are dropped here so a
-        frame already queued cannot become a late stream/complete output.
-        """
-        while True:
-            try:
-                item = self.outbox.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(item, _Finished):
-                self.inflight.discard(item.request_id)
-                self.abort_flags.pop(item.request_id, None)
-                # The request thread is gone; release the tombstone here instead
-                # of waiting for the TTL.
-                self.aborted.pop(item.request_id, None)
-                continue
-            request_id = item.get("request_id")
-            if not self.running or request_id in self.aborted:
-                continue
-            self.emit(item)
-
-    def run(self):
-        # The control thread owns every socket. The single request thread
-        # generates and queues frames; the model is a single resident copy.
-        pool = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix=f"{self.name}-request")
-        next_ready = time.monotonic() + self.heartbeat_s
-        try:
-            while self.running:
-                self.poll_events(5 if self.inflight else 100)
-                self.dispatch(pool)
-                self.drain_outbox()
-                now = time.monotonic()
-                if now >= next_ready:
-                    next_ready = now + self.heartbeat_s
-                    self.announce_ready()
-        finally:
-            self.running = False
-            for flag in list(self.abort_flags.values()):
-                flag.set()
-            pool.shutdown(wait=True)
-            self.drain_outbox()
-            self.close()
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1454,8 +1154,7 @@ def main(argv=None):
 
     def stop(signum, frame):
         stage.running = False
-        for flag in list(stage.abort_flags.values()):
-            flag.set()
+        stage.aborts.signal_all()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)

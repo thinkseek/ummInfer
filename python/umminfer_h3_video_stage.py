@@ -10,6 +10,10 @@ accepted; pipeline and component loading always use local_files_only=True.
 Real model execution is not exercised by the offline contract tests. The tests
 use stub pipelines and CPU-generated media to validate the process contract and
 FFmpeg muxing without downloading weights or touching an accelerator.
+
+The shared transport, cancellation and heartbeat machinery lives in
+:mod:`umminfer_stage_runtime`; this module keeps the H3 request contract,
+media normalization and its Diffusers backend.
 """
 
 import argparse
@@ -18,13 +22,10 @@ import binascii
 from dataclasses import dataclass
 import hashlib
 import hmac
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
-import queue
-import signal
 import subprocess
 import sys
 import tempfile
@@ -32,27 +33,19 @@ import threading
 import time
 import wave
 
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
-def _load_video_stage_contract():
-    """Load the accepted sibling contract, including under ``python -I``."""
-    path = Path(__file__).resolve().with_name("umminfer_video_stage.py")
-    spec = importlib.util.spec_from_file_location("umminfer_video_stage", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load external video stage contract from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-_VIDEO = _load_video_stage_contract()
-VideoStageContract = _VIDEO.VideoStage
-RequestAborted = _VIDEO.RequestAborted
-MAX_VIDEO_ARTIFACT_BYTES = _VIDEO.MAX_VIDEO_ARTIFACT_BYTES
-pack_message = _VIDEO.pack_message
-unpack_message = _VIDEO.unpack_message
-detect_model_revision = _VIDEO.detect_model_revision
-is_valid_mp4_header = _VIDEO.is_valid_mp4_header
+from umminfer_video_stage import (
+    MAX_VIDEO_ARTIFACT_BYTES,
+    RequestAborted,
+    VideoStage as VideoStageContract,
+    detect_model_revision,
+    is_valid_mp4_header,
+    pack_message,
+    unpack_message,
+)
 
 H3_FPS = 24
 H3_AUDIO_SAMPLE_RATE = 32000
@@ -840,25 +833,17 @@ class H3VideoStage(VideoStageContract):
             self.write_perf({"event": "error", "request_id": request_id, "error": error})
             self.emit(self.complete_error(request_id, error))
 
-    def drain_outbox(self):
-        """Drop queued progress/artifacts after abort or shutdown ownership ends."""
-        while True:
-            try:
-                item = self.outbox.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(item, _VIDEO._Finished):
-                self.inflight.discard(item.request_id)
-                self.abort_flags.pop(item.request_id, None)
-                self.aborted.pop(item.request_id, None)
-                continue
-            if not self.running:
-                continue
-            request_id = item.get("request_id") if isinstance(item, dict) else None
-            flag = self.abort_flags.get(request_id)
-            if request_id in self.aborted or (flag is not None and flag.is_set()):
-                continue
-            self.emit(item)
+    def _should_suppress_outbox(self, item):
+        # Drop queued progress/artifacts after abort or shutdown ownership ends.
+        # The live abort flag counts too: a cancel can arrive between the last
+        # poll and the control-thread send without leaving a fresh tombstone.
+        if not self.running:
+            return True
+        if not isinstance(item, dict):
+            return False
+        request_id = item.get("request_id")
+        flag = self.abort_flags.get(request_id)
+        return request_id in self.aborted or (flag is not None and flag.is_set())
 
 
 def main(argv=None):
@@ -887,7 +872,7 @@ def main(argv=None):
     backend = DiffusersH3Backend(
         model_path=args.model, gpu=args.gpu, model_id=args.model_id or None,
         revision=args.revision or None, ffmpeg_bin=args.ffmpeg,
-        memory_reserve_margin=args.memory_reserve_margin)
+        memory_reserve_margin=args.memory_reserve)
     stage = H3VideoStage(
         name=args.name, recv_endpoint=args.recv,
         coordinator_endpoint=args.coordinator, abort_endpoint=args.abort,
@@ -896,19 +881,7 @@ def main(argv=None):
         max_seconds=args.max_seconds, default_steps=args.default_steps,
         max_steps=args.max_steps, default_seed=args.default_seed,
         perf_log=args.perf_log)
-
-    def stop(signum, frame):
-        stage.running = False
-        for flag in list(stage.abort_flags.values()):
-            flag.set()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    try:
-        stage.start()
-        stage.run()
-    finally:
-        stage.close()
+    stage.serve()
 
 
 if __name__ == "__main__":
