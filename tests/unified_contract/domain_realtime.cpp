@@ -1,0 +1,1828 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modular slice of the unified engine contract suite.
+#include "harness.hpp"
+
+namespace umminfer {
+namespace uctest {
+
+void run_realtime_spoken_audio_format_and_leg_error_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& realtime) {
+  std::atomic<bool> cancel{false};
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  test_http::WebSocket ws(ws_url, client::Milliseconds{5000}, &cancel);
+
+  std::mutex ws_mu;
+  std::condition_variable ws_cv;
+  std::deque<json> ws_events;
+  std::thread ws_reader([&] {
+    try {
+      ws.run([&](std::string_view msg) {
+        json parsed = json::parse(msg, nullptr, false);
+        if (parsed.is_discarded()) return;
+        {
+          std::lock_guard<std::mutex> lock(ws_mu);
+          ws_events.push_back(std::move(parsed));
+        }
+        ws_cv.notify_all();
+      });
+    } catch (...) {
+    }
+  });
+
+  auto next_ws_event = [&](double timeout_s = 5.0) -> std::optional<json> {
+    std::unique_lock<std::mutex> lock(ws_mu);
+    if (!ws_cv.wait_for(lock, std::chrono::duration<double>(timeout_s),
+                        [&] { return !ws_events.empty(); })) {
+      return std::nullopt;
+    }
+    json ev = std::move(ws_events.front());
+    ws_events.pop_front();
+    return ev;
+  };
+
+  ws.send_text(json{{"type", "session.update"},
+                    {"session",
+                     {{"input_audio_format", "pcm16"},
+                      {"turn_detection",
+                       {{"type", "server_vad"}, {"silence_ms", 100}}},
+                      {"audio_output", {{"voice", "vivian"}}}}}}
+                   .dump());
+  auto updated = next_ws_event();
+  if (updated.has_value() &&
+      (*updated).value("type", "") == "transcription_session.created") {
+    updated = next_ws_event();
+  }
+  check(updated.has_value() &&
+            (*updated)["type"] == "transcription_session.updated",
+        "realtime session.update did not echo transcription_session.updated");
+  check(updated.has_value() &&
+            !(*updated)["session"]["turn_detection"].contains("echo_suppression"),
+        "default echo protection changed the session.updated wire shape");
+
+  // 120 ms voiced 440 Hz PCM16 at 16 kHz (3840 bytes, < 6400 preview window)
+  // followed by 150 ms digital silence (4800 bytes) to commit one VAD turn.
+  std::string voiced(3840, '\0');
+  for (int i = 0; i < 1920; ++i) {
+    const auto sample = static_cast<int16_t>(
+        6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+    voiced[static_cast<size_t>(i) * 2] = static_cast<char>(sample & 0xff);
+    voiced[static_cast<size_t>(i) * 2 + 1] =
+        static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+  }
+  const std::string quiet(4800, '\0');
+
+  auto send_utterance = [&] {
+    ws.send_text(json{{"type", "input_audio_buffer.append"},
+                      {"audio", util::base64_encode(voiced)}}
+                     .dump());
+    ws.send_text(json{{"type", "input_audio_buffer.append"},
+                      {"audio", util::base64_encode(quiet)}}
+                     .dump());
+    while (auto req = h.next_submit(h.asr_recv)) {
+      if (req->request_id.rfind("realtime-preview-", 0) == 0) {
+        h.complete(req->request_id, "asr", true, text_result("he"));
+        continue;
+      }
+      h.complete(req->request_id, "asr", true, text_result("hello"));
+      break;
+    }
+    auto vlm_req = h.next_submit(h.vlm_recv);
+    check(vlm_req.has_value(), "realtime spoken turn did not submit to VLM");
+    if (vlm_req) {
+      h.complete(vlm_req->request_id, "vlm", true, text_result("world"));
+    }
+    return h.next_submit(h.tts_recv);
+  };
+
+  // Turn 0: non-streaming TTS stage returns a RIFF WAV without streamed=true.
+  // RealtimeApi must unwrap the RIFF header and emit genuine headerless PCM16.
+  if (auto tts_req = send_utterance()) {
+    const std::string raw_pcm = "\x11\x22\x33\x44\x55\x66\x77\x08";
+    const std::string wav = audio::wav_from_pcm16(raw_pcm, 24000);
+    Value::Map extra;
+    extra["format"] = Value("wav");
+    extra["sample_rate"] = Value(int64_t{24000});
+    extra["channels"] = Value(int64_t{1});
+    h.complete(tts_req->request_id, "tts", true,
+               artifact_result("audio", "audio/wav", wav, std::move(extra)));
+
+    std::string collected_pcm;
+    bool saw_audio_done = false;
+    bool saw_completed = false;
+    while (auto ev = next_ws_event()) {
+      const std::string type = ev->value("type", "");
+      if (type == "audio.delta") {
+        check(ev->value("format", "") == "pcm16",
+              "fallback WAV turn did not label audio.delta as pcm16");
+        check(ev->value("sample_rate", 0) == 24000 &&
+                  ev->value("channels", 0) == 1,
+              "fallback WAV turn did not report WAV sample_rate/channels");
+        collected_pcm +=
+            util::base64_decode(ev->at("audio").get<std::string>(), 1u << 20);
+      } else if (type == "audio.done") {
+        saw_audio_done = true;
+      } else if (type == "response.completed") {
+        saw_completed = true;
+        break;
+      } else if (type == "response.failed") {
+        check(false, "fallback WAV turn unexpectedly failed");
+        break;
+      }
+    }
+    check(collected_pcm == raw_pcm && collected_pcm.rfind("RIFF", 0) != 0,
+          "fallback WAV turn leaked RIFF header bytes into pcm16 audio.delta");
+    check(saw_audio_done && saw_completed,
+          "fallback WAV turn did not emit audio.done and response.completed");
+  } else {
+    check(false, "turn 0 did not submit to TTS");
+  }
+
+  // Turn 1: streaming TTS stage emits PCM16 chunks and sets streamed=true on
+  // its terminal WAV. RealtimeApi must emit the streamed chunks once and skip
+  // the terminal WAV.
+  if (auto tts_req = send_utterance()) {
+    const std::string c0("\x01\x00\x02\x00", 4);
+    const std::string c1("\x03\x00\x04\x00", 4);
+    auto pcm_chunk = [](const std::string& bytes, int64_t idx) {
+      Value::Map m;
+      m["audio"] = Value::bin(bytes);
+      m["index"] = Value(idx);
+      m["sample_rate"] = Value(int64_t{24000});
+      m["channels"] = Value(int64_t{1});
+      m["format"] = Value("pcm16");
+      return Value(std::move(m));
+    };
+    h.stream(tts_req->request_id, "tts", pcm_chunk(c0, 0));
+    h.stream(tts_req->request_id, "tts", pcm_chunk(c1, 1));
+    Value::Map extra;
+    extra["format"] = Value("wav");
+    extra["sample_rate"] = Value(int64_t{24000});
+    extra["channels"] = Value(int64_t{1});
+    extra["streamed"] = Value(true);
+    h.complete(
+        tts_req->request_id, "tts", true,
+        artifact_result("audio", "audio/wav",
+                        audio::wav_from_pcm16(c0 + c1, 24000),
+                        std::move(extra)));
+
+    std::string collected_pcm;
+    bool saw_completed = false;
+    while (auto ev = next_ws_event()) {
+      const std::string type = ev->value("type", "");
+      if (type == "audio.delta") {
+        collected_pcm +=
+            util::base64_decode(ev->at("audio").get<std::string>(), 1u << 20);
+      } else if (type == "response.completed") {
+        saw_completed = true;
+        break;
+      }
+    }
+    check(saw_completed && collected_pcm == c0 + c1,
+          "streamed TTS turn duplicated or altered PCM16 audio");
+  } else {
+    check(false, "turn 1 did not submit to TTS");
+  }
+
+  // Turn 2: TTS leg fails after VLM succeeds (kLegError). RealtimeApi must
+  // report response.failed instead of claiming audio.done/response.completed.
+  if (auto tts_req = send_utterance()) {
+    h.complete(tts_req->request_id, "tts", false, Value(),
+               std::string("tts worker crashed"));
+    bool saw_audio_done = false;
+    bool saw_completed = false;
+    std::string failed_error;
+    while (auto ev = next_ws_event()) {
+      const std::string type = ev->value("type", "");
+      if (type == "audio.done") {
+        saw_audio_done = true;
+      } else if (type == "response.completed") {
+        saw_completed = true;
+        break;
+      } else if (type == "response.failed") {
+        failed_error = ev->value("error", "");
+        break;
+      }
+    }
+    check(!saw_audio_done && !saw_completed &&
+              failed_error == "tts worker crashed",
+          "TTS leg failure did not surface as realtime response.failed");
+  } else {
+    check(false, "turn 2 did not submit to TTS");
+  }
+
+  // Turn 3: actual audio.delta emission seeds this session's far-end ring.
+  // Echoed assistant audio alone must not cancel the response; adding an
+  // independent near-end signal during playback must cancel it immediately.
+  if (auto tts_req = send_utterance()) {
+    constexpr size_t kFrames = 50;
+    constexpr size_t kSamples = kFrames * 160;
+    auto bytes_of = [](const std::vector<int16_t>& samples) {
+      std::string bytes(samples.size() * 2, '\0');
+      for (size_t i = 0; i < samples.size(); ++i) {
+        const auto value = static_cast<uint16_t>(samples[i]);
+        bytes[i * 2] = static_cast<char>(value & 0xff);
+        bytes[i * 2 + 1] = static_cast<char>((value >> 8) & 0xff);
+      }
+      return bytes;
+    };
+    auto append_pcm = [&](const std::string& pcm) {
+      ws.send_text(json{{"type", "input_audio_buffer.append"},
+                        {"audio", util::base64_encode(pcm)}}
+                       .dump());
+    };
+    auto send_reference = [&](const std::vector<int16_t>& pcm, int64_t index) {
+      Value::Map chunk;
+      chunk["audio"] = Value::bin(bytes_of(pcm));
+      chunk["index"] = Value(index);
+      chunk["sample_rate"] = Value(int64_t{16000});
+      chunk["channels"] = Value(int64_t{1});
+      chunk["format"] = Value("pcm16");
+      h.stream(tts_req->request_id, "tts", Value(std::move(chunk)));
+      bool delivered = false;
+      while (auto event = next_ws_event()) {
+        if (event->value("type", "") == "audio.delta") {
+          delivered = true;
+          break;
+        }
+      }
+      check(delivered, "synthetic far-end PCM was not emitted as audio.delta");
+    };
+
+    std::vector<int16_t> reference(kSamples);
+    std::vector<int16_t> echo(kSamples, 0);
+    constexpr size_t kDelay = 800;  // 50 ms, deliberately not frame aligned.
+    for (size_t i = 0; i < kSamples; ++i) {
+      reference[i] = static_cast<int16_t>(
+          7000.0 * std::sin(2.0 * 3.14159265358979323846 * 397.0 * i / 16000.0) +
+          4000.0 * std::sin(2.0 * 3.14159265358979323846 * 1153.0 * i / 16000.0));
+      if (i >= kDelay) echo[i] = static_cast<int16_t>(0.6 * reference[i - kDelay]);
+    }
+    send_reference(reference, 0);
+    const std::string echo_bytes = bytes_of(echo);
+    for (size_t frame = 0; frame < kFrames; ++frame) {
+      append_pcm(echo_bytes.substr(frame * 320, 320));
+    }
+    bool false_barge_in = false;
+    while (auto event = next_ws_event(0.25)) {
+      const std::string type = event->value("type", "");
+      if (type == "input_audio_buffer.speech_started" ||
+          type == "response.cancelled") {
+        false_barge_in = true;
+      }
+    }
+    check(!false_barge_in,
+          "wire-level assistant echo falsely interrupted the active response");
+
+    std::vector<int16_t> double_talk(kSamples);
+    for (size_t i = 0; i < kSamples; ++i) {
+      const int16_t near = static_cast<int16_t>(
+          6500.0 * std::sin(2.0 * 3.14159265358979323846 * 733.0 * i / 16000.0) +
+          3500.0 * std::sin(2.0 * 3.14159265358979323846 * 1297.0 * i / 16000.0));
+      double_talk[i] = static_cast<int16_t>(std::clamp(
+          static_cast<int>(0.6 * reference[i] + near), -32768, 32767));
+    }
+    send_reference(reference, 1);
+    const std::string double_bytes = bytes_of(double_talk);
+    append_pcm(double_bytes.substr(0, 320));
+    bool saw_speech_start = false;
+    bool saw_response_cancel = false;
+    for (int i = 0; i < 16 && !(saw_speech_start && saw_response_cancel); ++i) {
+      auto event = next_ws_event();
+      if (!event) break;
+      saw_speech_start |=
+          event->value("type", "") == "input_audio_buffer.speech_started";
+      saw_response_cancel |= event->value("type", "") == "response.cancelled";
+    }
+    check(saw_speech_start && saw_response_cancel,
+          "wire-level double-talk did not promptly cancel the response");
+    append_pcm(quiet);
+    bool drained_final = false;
+    while (auto req = h.next_submit(h.asr_recv)) {
+      if (req->request_id.rfind("realtime-preview-", 0) == 0) {
+        h.complete(req->request_id, "asr", true, text_result(""));
+        continue;
+      }
+      h.complete(req->request_id, "asr", true, text_result(""));
+      drained_final = true;
+      break;
+    }
+    check(drained_final,
+          "double-talk cleanup did not drain its preview and final ASR requests");
+    std::cout << "REALTIME_ECHO_WIRE echo_only_false_barge_ins=0/50 "
+                 "double_talk_cancel=PASS\n";
+  } else {
+    check(false, "turn 3 echo-robustness turn did not submit to TTS");
+  }
+
+  // Turn 4: the real-model A/B harness toggles only echo_suppression while an
+  // acknowledged response remains active. Prove that this narrow update keeps
+  // the response alive, reports the effective baseline, and replays exactly the
+  // same PCM into the old energy-VAD behavior. Default suppression stayed on
+  // for the first half and no other active-session setting is changed.
+  if (auto tts_req = send_utterance()) {
+    auto bytes_of = [](const std::vector<int16_t>& samples) {
+      std::string bytes(samples.size() * 2, '\0');
+      for (size_t i = 0; i < samples.size(); ++i) {
+        const auto value = static_cast<uint16_t>(samples[i]);
+        bytes[i * 2] = static_cast<char>(value & 0xff);
+        bytes[i * 2 + 1] = static_cast<char>((value >> 8) & 0xff);
+      }
+      return bytes;
+    };
+    auto append_pcm = [&](const std::string& pcm) {
+      ws.send_text(json{{"type", "input_audio_buffer.append"},
+                        {"audio", util::base64_encode(pcm)}}
+                       .dump());
+    };
+    constexpr size_t kFrames = 50;
+    constexpr size_t kDelay = 800;
+    std::vector<int16_t> reference(kFrames * 160);
+    std::vector<int16_t> echo(kFrames * 160, 0);
+    for (size_t i = 0; i < reference.size(); ++i) {
+      reference[i] = static_cast<int16_t>(
+          7000.0 * std::sin(2.0 * 3.14159265358979323846 * 397.0 * i / 16000.0) +
+          4000.0 * std::sin(2.0 * 3.14159265358979323846 * 1153.0 * i / 16000.0));
+      if (i >= kDelay) echo[i] = static_cast<int16_t>(0.6 * reference[i - kDelay]);
+    }
+    Value::Map chunk;
+    chunk["audio"] = Value::bin(bytes_of(reference));
+    chunk["index"] = Value(int64_t{0});
+    chunk["sample_rate"] = Value(int64_t{16000});
+    chunk["channels"] = Value(int64_t{1});
+    chunk["format"] = Value("pcm16");
+    h.stream(tts_req->request_id, "tts", Value(std::move(chunk)));
+    bool delivered = false;
+    while (auto event = next_ws_event()) {
+      if (event->value("type", "") == "audio.delta") {
+        delivered = true;
+        break;
+      }
+    }
+    check(delivered, "A/B real-response fixture did not emit audio.delta");
+    const std::string echo_bytes = bytes_of(echo);
+    for (size_t frame = 0; frame < kFrames; ++frame) {
+      append_pcm(echo_bytes.substr(frame * 320, 320));
+    }
+    bool protected_cutin = false;
+    while (auto event = next_ws_event(0.25)) {
+      const std::string type = event->value("type", "");
+      protected_cutin |= type == "input_audio_buffer.speech_started" ||
+                         type == "response.cancelled";
+    }
+    check(!protected_cutin, "protected A/B echo cut into its own response");
+
+    ws.send_text(json{{"type", "session.update"},
+                      {"session",
+                       {{"turn_detection",
+                         {{"type", "server_vad"}, {"silence_ms", 100},
+                          {"echo_suppression", false}}}}}}
+                     .dump());
+    std::optional<json> baseline_update;
+    while (auto event = next_ws_event()) {
+      if (event->value("type", "") == "transcription_session.updated") {
+        baseline_update = *event;
+        break;
+      }
+    }
+    check(baseline_update.has_value() &&
+              (*baseline_update)["session"]["turn_detection"].value(
+                  "echo_suppression", true) == false,
+          "active echo-only A/B update was not applied and reported");
+
+    for (size_t frame = 0; frame < kFrames; ++frame) {
+      append_pcm(echo_bytes.substr(frame * 320, 320));
+    }
+    bool baseline_start = false;
+    bool baseline_cancel = false;
+    for (int i = 0; i < 16 && !(baseline_start && baseline_cancel); ++i) {
+      auto event = next_ws_event();
+      if (!event) break;
+      baseline_start |=
+          event->value("type", "") == "input_audio_buffer.speech_started";
+      baseline_cancel |= event->value("type", "") == "response.cancelled";
+    }
+    check(baseline_start && baseline_cancel,
+          "identical PCM did not exercise the echo-disabled A/B baseline");
+    append_pcm(quiet);
+    bool drained_final = false;
+    while (auto req = h.next_submit(h.asr_recv)) {
+      h.complete(req->request_id, "asr", true, text_result(""));
+      if (req->request_id.rfind("realtime-preview-", 0) != 0) {
+        drained_final = true;
+        break;
+      }
+    }
+    check(drained_final, "echo A/B baseline did not endpoint and drain ASR");
+    std::cout << "REALTIME_ECHO_ACTIVE_AB same_pcm=1 protected_cutins=0 "
+                 "baseline_cutins=1 default_unchanged=1\n";
+  } else {
+    check(false, "turn 4 active echo A/B turn did not submit to TTS");
+  }
+
+  wait_until([&] { return engine.in_flight() == 0; },
+             "realtime spoken requests stayed in flight");
+  cancel.store(true, std::memory_order_relaxed);
+  ws.close();
+  if (ws_reader.joinable()) ws_reader.join();
+}
+
+
+void run_realtime_barge_in_playback_ack_wire_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& realtime) {
+
+  struct Client {
+    std::atomic<bool> cancel{false};
+    test_http::WebSocket ws;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<json> events;
+    std::vector<json> observed;
+    std::thread reader;
+
+    explicit Client(const std::string& url)
+        : ws(url, client::Milliseconds{5000}, &cancel),
+          reader([this] {
+            try {
+              ws.run([this](std::string_view message) {
+                json event = json::parse(message, nullptr, false);
+                if (event.is_discarded()) return;
+                {
+                  std::lock_guard<std::mutex> lock(mu);
+                  events.push_back(std::move(event));
+                }
+                cv.notify_all();
+              });
+            } catch (...) {
+            }
+          }) {}
+    ~Client() {
+      cancel.store(true, std::memory_order_relaxed);
+      ws.close();
+      if (reader.joinable()) reader.join();
+    }
+    void send(const json& event) { ws.send_text(event.dump()); }
+    std::optional<json> next() {
+      std::unique_lock<std::mutex> lock(mu);
+      if (!cv.wait_for(lock, std::chrono::seconds(5),
+                       [&] { return !events.empty(); })) {
+        return std::nullopt;
+      }
+      json event = std::move(events.front());
+      events.pop_front();
+      lock.unlock();
+      observed.push_back(event);
+      return event;
+    }
+  };
+
+  auto wait_event = [](Client& client, const std::string& type,
+                       const std::function<bool(const json&)>& predicate =
+                           [](const json&) { return true; }) {
+    for (int i = 0; i < 128; ++i) {
+      auto event = client.next();
+      if (!event) return std::optional<json>{};
+      if (event->value("type", "") == type && predicate(*event)) return event;
+    }
+    return std::optional<json>{};
+  };
+
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  std::string voiced(3840, '\0');
+  for (int i = 0; i < 1920; ++i) {
+    const auto sample = static_cast<int16_t>(
+        6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+    voiced[static_cast<size_t>(i) * 2] = static_cast<char>(sample & 0xff);
+    voiced[static_cast<size_t>(i) * 2 + 1] =
+        static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+  }
+  const std::string quiet(4800, '\0');
+  auto append = [](Client& client, const std::string& pcm) {
+    client.send({{"type", "input_audio_buffer.append"},
+                 {"audio", util::base64_encode(pcm)}});
+  };
+  auto configure = [&](Client& client) {
+    client.send({{"type", "session.update"},
+                 {"session",
+                  {{"input_audio_format", "pcm16"},
+                   {"turn_detection",
+                    {{"type", "server_vad"}, {"silence_ms", 100}}},
+                   {"audio_output",
+                    {{"voice", "vivian"}, {"playback_ack", true}}}}}});
+    auto updated = wait_event(client, "transcription_session.updated");
+    check(updated.has_value() &&
+              (*updated)["session"]["audio_output"]["playback_ack"] == true,
+          "realtime playback acknowledgement mode was not negotiated");
+  };
+  auto start_turn = [&](Client& client, const std::string& transcript)
+      -> std::optional<SubmitMessage> {
+    append(client, voiced);
+    append(client, quiet);
+    auto asr = h.next_submit(h.asr_recv);
+    check(asr.has_value(), "barge-in turn did not submit final ASR");
+    if (asr) h.complete(asr->request_id, "asr", true, text_result(transcript));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "barge-in turn did not submit VLM");
+    return vlm;
+  };
+  auto pcm_chunk = [](const std::string& bytes, int64_t index) {
+    Value::Map chunk;
+    chunk["audio"] = Value::bin(bytes);
+    chunk["index"] = Value(index);
+    chunk["sample_rate"] = Value(int64_t{24000});
+    chunk["channels"] = Value(int64_t{1});
+    chunk["format"] = Value("pcm16");
+    return Value(std::move(chunk));
+  };
+  auto ack = [](Client& client, const std::string& response_id, size_t cursor) {
+    client.send({{"type", "output_audio_buffer.playback_ack"},
+                 {"response_id", response_id},
+                 {"text_cursor", cursor}});
+  };
+
+  {
+    Client a(ws_url);
+    configure(a);
+
+    // Partial TTS: the second sentence's audio carries the end of the first
+    // sentence as its safe acknowledgement cursor. The generated suffix is
+    // deliberately longer than anything the client acknowledged.
+    auto first_vlm = start_turn(a, "first question");
+    StagePayload first_payload;
+    if (first_vlm) first_payload = StagePayload::from_value(first_vlm->data);
+    check(prompt_roles(first_payload).size() == 1,
+          "the first realtime prompt unexpectedly contained history");
+    const std::string first_id = first_vlm ? first_vlm->request_id : "";
+    const std::string answer =
+        "First sentence. Second sentence. unplayed suffix";
+    const std::string acknowledged = "First sentence.";
+    h.stream(first_id, "vlm", text_chunk(answer, false));
+    auto tts0 = h.next_submit(h.tts_recv);
+    auto tts1 = h.next_submit(h.tts_recv);
+    check(tts0.has_value() && tts1.has_value(),
+          "partial TTS did not create the first two sentence legs");
+    if (tts0) {
+      h.stream(tts0->request_id, "tts",
+               pcm_chunk(std::string("\x01\x00\x02\x00", 4), 0));
+    }
+    if (tts1) {
+      h.stream(tts1->request_id, "tts",
+               pcm_chunk(std::string("\x03\x00\x04\x00", 4), 0));
+    }
+    auto audio = wait_event(a, "audio.delta", [&](const json& event) {
+      return event.value("response_id", "") == first_id &&
+             event.value("text_cursor", size_t{0}) == acknowledged.size();
+    });
+    check(audio.has_value() &&
+              audio->value("text_end_cursor", size_t{0}) >
+                  acknowledged.size(),
+          "audio.delta did not carry a conservative playback text cursor");
+    ack(a, first_id, acknowledged.size());
+    auto acked = wait_event(a, "response.playback_ack", [&](const json& event) {
+      return event.value("response_id", "") == first_id &&
+             event.value("text_cursor", size_t{0}) == acknowledged.size() &&
+             !event.value("final", true);
+    });
+    check(acked.has_value(), "the server did not accept the playback cursor");
+
+    append(a, voiced);  // barge-in while VLM and partial TTS are active
+    auto cancelled = wait_event(a, "response.cancelled", [&](const json& event) {
+      return event.value("response_id", "") == first_id;
+    });
+    check(cancelled.has_value() &&
+              cancelled->value("acknowledged_text", "") == acknowledged &&
+              cancelled->value("text_cursor", size_t{0}) == acknowledged.size() &&
+              cancelled->value("history_recorded", false),
+          "barge-in did not report exactly the acknowledged history prefix");
+    const size_t after_cancel = a.observed.size();
+
+    // Late VLM/TTS events and a late ack belong to the released response and
+    // must not reach the next turn or change its acknowledged prefix.
+    h.stream(first_id, "vlm", text_chunk("LATE UNPLAYED", false));
+    if (tts1) {
+      h.stream(tts1->request_id, "tts",
+               pcm_chunk(std::string("\x05\x00\x06\x00", 4), 1));
+    }
+    h.complete(first_id, "vlm", false, Value{}, std::string("aborted"));
+    if (tts0) h.complete(tts0->request_id, "tts", false, Value{}, "aborted");
+    if (tts1) h.complete(tts1->request_id, "tts", false, Value{}, "aborted");
+    ack(a, first_id, answer.size());
+
+    append(a, quiet);
+    auto second_asr = h.next_submit(h.asr_recv);
+    check(second_asr.has_value(), "the turn after barge-in did not reach ASR");
+    if (second_asr) {
+      h.complete(second_asr->request_id, "asr", true, text_result("second question"));
+    }
+    auto second_vlm = h.next_submit(h.vlm_recv);
+    check(second_vlm.has_value(), "the turn after barge-in did not reach VLM");
+    StagePayload second_payload;
+    if (second_vlm) second_payload = StagePayload::from_value(second_vlm->data);
+    auto roles = prompt_roles(second_payload);
+    check(roles.size() == 3 && roles[0].second == "first question" &&
+              roles[1].second == acknowledged && roles[2].second == "second question",
+          "the next VLM prompt did not preserve exactly the acknowledged prefix");
+    check(std::none_of(roles.begin(), roles.end(), [](const auto& role) {
+            return role.second.find("Second sentence") != std::string::npos ||
+                   role.second.find("unplayed suffix") != std::string::npos ||
+                   role.second.find("LATE UNPLAYED") != std::string::npos;
+          }),
+          "the next VLM prompt leaked unplayed or late assistant text");
+    for (size_t i = after_cancel; i < a.observed.size(); ++i) {
+      const json& event = a.observed[i];
+      check(!(event.value("response_id", "") == first_id &&
+              (event.value("type", "") == "audio.delta" ||
+               event.value("type", "") == "response.text.delta" ||
+               event.value("type", "") == "audio.done" ||
+               event.value("type", "") == "response.completed")),
+            "stale response audio or text arrived after response.cancelled");
+    }
+
+    // Barge-in before any VLM delta: retain the second user turn once, with an
+    // empty assistant prefix rather than the whole or a fabricated answer.
+    const std::string second_id = second_vlm ? second_vlm->request_id : "";
+    append(a, voiced);
+    auto second_cancel = wait_event(a, "response.cancelled", [&](const json& event) {
+      return event.value("response_id", "") == second_id;
+    });
+    check(second_cancel.has_value() &&
+              second_cancel->value("acknowledged_text", "nonempty").empty() &&
+              second_cancel->value("history_recorded", false),
+          "pre-VLM barge-in did not retain an empty assistant prefix");
+    append(a, quiet);
+    auto third_asr = h.next_submit(h.asr_recv);
+    if (third_asr) {
+      h.complete(third_asr->request_id, "asr", true, text_result("third question"));
+    }
+    auto third_vlm = h.next_submit(h.vlm_recv);
+    check(third_vlm.has_value(), "the third turn did not reach VLM");
+    StagePayload third_payload;
+    if (third_vlm) third_payload = StagePayload::from_value(third_vlm->data);
+    roles = prompt_roles(third_payload);
+    check(roles.size() == 5 && roles[1].second == acknowledged &&
+              roles[2].second == "second question" && roles[3].second.empty() &&
+              roles[4].second == "third question",
+          "repeated barge-in duplicated or reordered interrupted turns");
+
+    // Complete the third response, then acknowledge its audio.done cursor.
+    // This releases the retained terminal record and commits the full answer.
+    const std::string third_id = third_vlm ? third_vlm->request_id : "";
+    const std::string third_answer = "fully played answer";
+    h.complete(third_id, "vlm", true, text_result(third_answer));
+    auto third_tts = h.next_submit(h.tts_recv);
+    check(third_tts.has_value(), "the completed response had no TTS tail");
+    Value::Map extra;
+    extra["streamed"] = Value(true);
+    if (third_tts) {
+      h.complete(third_tts->request_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                                 extra));
+    }
+    auto done = wait_event(a, "audio.done", [&](const json& event) {
+      return event.value("response_id", "") == third_id;
+    });
+    check(done.has_value() &&
+              done->value("text_cursor", size_t{0}) == third_answer.size(),
+          "audio.done did not carry the final playback cursor");
+    wait_until([&] { return engine.in_flight() == 0; },
+               "generation stayed in flight after response.completed");
+    ack(a, third_id, third_answer.size());
+    auto final_ack = wait_event(a, "response.playback_ack", [&](const json& event) {
+      return event.value("response_id", "") == third_id &&
+             event.value("final", false);
+    });
+    check(final_ack.has_value(), "final playback acknowledgement did not finish");
+
+    // A separate WebSocket/session must not see either interrupted turn or the
+    // completed one, even though all requests share one UnifiedEngine store.
+    Client b(ws_url);
+    configure(b);
+    auto other_vlm = start_turn(b, "other session question");
+    StagePayload other_payload;
+    if (other_vlm) other_payload = StagePayload::from_value(other_vlm->data);
+    check(prompt_roles(other_payload).size() == 1,
+          "realtime playback history leaked across WebSocket sessions");
+    ack(b, third_id, third_answer.size());  // stale cross-session ack: ignored
+  }
+}
+
+
+void run_realtime_early_warmup_wire_subtests(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& realtime) {
+  struct WarmClient {
+    std::atomic<bool> cancel{false};
+    test_http::WebSocket ws;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<json> queue;
+    std::vector<json> seen;
+    std::thread reader;
+
+    explicit WarmClient(const std::string& url)
+        : ws(url, client::Milliseconds{5000}, &cancel),
+          reader([this] {
+            try {
+              ws.run([this](std::string_view message) {
+                json event = json::parse(message, nullptr, false);
+                if (event.is_discarded()) return;
+                {
+                  std::lock_guard<std::mutex> lock(mu);
+                  seen.push_back(event);
+                  queue.push_back(std::move(event));
+                }
+                cv.notify_all();
+              });
+            } catch (...) {
+            }
+          }) {}
+    ~WarmClient() {
+      cancel.store(true, std::memory_order_relaxed);
+      ws.close();
+      if (reader.joinable()) reader.join();
+    }
+    void send(const json& event) { ws.send_text(event.dump()); }
+    std::vector<json> snapshot() {
+      std::lock_guard<std::mutex> lock(mu);
+      return seen;
+    }
+    std::optional<json> wait_for(
+        const std::string& type,
+        const std::function<bool(const json&)>& predicate =
+            [](const json&) { return true; },
+        double timeout_s = 15.0) {
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(timeout_s));
+      while (std::chrono::steady_clock::now() < deadline) {
+        json event;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          if (queue.empty()) {
+            cv.wait_for(lock, std::chrono::milliseconds(20));
+            continue;
+          }
+          event = std::move(queue.front());
+          queue.pop_front();
+        }
+        if (event.value("type", "") == type && predicate(event)) return event;
+      }
+      return std::nullopt;
+    }
+    bool seen_response(const std::string& response_id,
+                       const std::string& type) {
+      std::lock_guard<std::mutex> lock(mu);
+      return std::any_of(seen.begin(), seen.end(), [&](const json& event) {
+        return event.value("response_id", "") == response_id &&
+               event.value("type", "") == type;
+      });
+    }
+  };
+
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  const std::string cmd = "停一下，直接讲土星环。";
+  const std::string revised = "停一下，直接讲木星环。";
+  const std::string english = "换成英文讲。";
+  const std::string answer = "土星环由冰粒组成。";
+  const std::string revised_answer = "木星环由尘埃组成。";
+
+  auto voiced_window = []() {
+    // 6400 bytes = 200 ms of 16 kHz PCM16, exactly one preview window.
+    std::string pcm(6400, '\0');
+    for (int i = 0; i < 3200; ++i) {
+      const auto sample = static_cast<int16_t>(
+          6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+      pcm[static_cast<size_t>(i) * 2] = static_cast<char>(sample & 0xff);
+      pcm[static_cast<size_t>(i) * 2 + 1] =
+          static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+    }
+    return pcm;
+  };
+  std::string voiced_short(3840, '\0');
+  {
+    for (int i = 0; i < 1920; ++i) {
+      const auto sample = static_cast<int16_t>(
+          6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+      voiced_short[static_cast<size_t>(i) * 2] =
+          static_cast<char>(sample & 0xff);
+      voiced_short[static_cast<size_t>(i) * 2 + 1] =
+          static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+    }
+  }
+  const std::string quiet(4800, '\0');
+  auto append = [](WarmClient& client, const std::string& pcm) {
+    client.send({{"type", "input_audio_buffer.append"},
+                 {"audio", util::base64_encode(pcm)}});
+  };
+  auto configure = [&](WarmClient& client) {
+    client.send({{"type", "session.update"},
+                 {"session",
+                  {{"input_audio_format", "pcm16"},
+                   {"turn_detection",
+                    {{"type", "server_vad"}, {"silence_ms", 100}}},
+                   {"audio_output",
+                    {{"voice", "vivian"}, {"playback_ack", true}}}}}});
+    auto updated = client.wait_for("transcription_session.updated");
+    check(updated.has_value() &&
+              (*updated)["session"]["audio_output"]["playback_ack"] == true,
+          "warmup test: playback_ack session was not negotiated");
+  };
+  auto pcm_stream_chunk = [](const std::string& bytes) {
+    Value::Map chunk;
+    chunk["audio"] = Value::bin(bytes);
+    chunk["index"] = Value(0);
+    chunk["sample_rate"] = Value(int64_t{24000});
+    chunk["channels"] = Value(int64_t{1});
+    chunk["format"] = Value("pcm16");
+    return Value(std::move(chunk));
+  };
+  auto ack_playback = [](WarmClient& client, const std::string& id,
+                         size_t cursor) {
+    client.send({{"type", "output_audio_buffer.playback_ack"},
+                 {"response_id", id},
+                 {"text_cursor", cursor}});
+  };
+  // Services one ordinary final ASR turn (short audio, no preview cycle) and
+  // drives its VLM/TTS to a fully acknowledged completion. Returns the VLM
+  // submit payload so the caller can assert the exact prompt history.
+  auto complete_plain_turn = [&](WarmClient& client,
+                                 const std::string& transcript,
+                                 const std::string& reply)
+      -> std::optional<StagePayload> {
+    append(client, voiced_short);
+    append(client, quiet);
+    auto asr = h.next_submit(h.asr_recv);
+    check(asr.has_value() &&
+              asr->request_id.rfind("realtime-preview-", 0) != 0,
+          "plain turn did not commit a final ASR");
+    if (asr) h.complete(asr->request_id, "asr", true, text_result(transcript));
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "plain turn did not submit VLM");
+    if (!vlm) return std::nullopt;
+    StagePayload payload = StagePayload::from_value(vlm->data);
+    const std::string id = vlm->request_id;
+    h.complete(vlm->request_id, "vlm", true, text_result(reply));
+    auto tts = h.next_submit(h.tts_recv);
+    check(tts.has_value(), "plain turn did not submit TTS");
+    if (tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(tts->request_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                                 std::move(extra)));
+    }
+    auto done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == id;
+    });
+    check(done.has_value() &&
+              done->value("text_cursor", size_t{0}) == reply.size(),
+          "plain turn audio.done cursor mismatch");
+    ack_playback(client, id, reply.size());
+    auto final_ack = client.wait_for("response.playback_ack",
+                                     [&](const json& event) {
+                                       return event.value("response_id", "") == id &&
+                                              event.value("final", false);
+                                     });
+    check(final_ack.has_value(), "plain turn final playback ack missing");
+    return payload;
+  };
+
+  // Scenario A: two stable previews arm warmup; the provisional response runs
+  // ahead of the final ASR but stays invisible until exact final confirmation.
+  {
+    WarmClient client(ws_url);
+    configure(client);
+
+    append(client, voiced_window());
+    auto preview1 = h.next_submit(h.asr_recv);
+    check(preview1.has_value() &&
+              preview1->request_id.rfind("realtime-preview-", 0) == 0,
+          "warmup scenario A: first audio window did not submit a preview");
+    if (preview1) {
+      h.complete(preview1->request_id, "asr", true, text_result(cmd));
+    }
+    auto segment1 = client.wait_for("transcription.segment",
+                                    [](const json& event) {
+                                      return !event.value("is_final", true);
+                                    });
+    check(segment1.has_value() && segment1->value("text", "") == cmd,
+          "warmup scenario A: first stable preview text mismatch");
+
+    append(client, voiced_window());
+    auto preview2 = h.next_submit(h.asr_recv);
+    check(preview2.has_value() &&
+              preview2->request_id.rfind("realtime-preview-", 0) == 0 &&
+              preview2->request_id != preview1->request_id,
+          "warmup scenario A: second preview was not a distinct request");
+    if (preview2) {
+      h.complete(preview2->request_id, "asr", true, text_result(cmd));
+    }
+    auto segment2 = client.wait_for("transcription.segment",
+                                     [](const json& event) {
+                                       return !event.value("is_final", true);
+                                     });
+    check(segment2.has_value() && segment2->value("text", "") == cmd,
+          "warmup scenario A: second stable preview text mismatch");
+
+    auto warm_vlm = h.next_submit(h.vlm_recv);
+    check(warm_vlm.has_value(),
+          "two identical complete previews did not arm the warmup VLM");
+    const std::string warm_id = warm_vlm ? warm_vlm->request_id : "";
+    if (warm_vlm) {
+      StagePayload payload = StagePayload::from_value(warm_vlm->data);
+      auto roles = prompt_roles(payload);
+      check(roles.size() == 1 && roles[0].second == cmd,
+            "warmup VLM prompt must be the eligible command itself");
+    }
+    // The endpoint/final ASR must not exist yet: warmup overlaps the tail.
+    check(h.no_submit(h.asr_recv),
+          "final ASR was submitted before the endpoint while warmup was armed");
+
+    // Run the provisional VLM/TTS ahead of final confirmation. Its frames must
+    // be held server-side and never reach the client.
+    h.stream(warm_id, "vlm", text_chunk(answer, false));
+    auto warm_tts = h.next_submit(h.tts_recv);
+    check(warm_tts.has_value(), "warmup VLM did not fan out a TTS leg");
+    const std::string warm_tts_id = warm_tts ? warm_tts->request_id : "";
+    if (warm_tts) {
+      h.stream(warm_tts_id, "tts", pcm_stream_chunk(std::string("\x01\x00\x02\x00", 4)));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(!client.seen_response(warm_id, "audio.delta") &&
+              !client.seen_response(warm_id, "response.text.delta"),
+          "provisional warmup frames reached the client before final confirmation");
+
+    // Endpoint commits the authoritative final ASR with the same command.
+    append(client, quiet);
+    auto final_asr = h.next_submit(h.asr_recv);
+    check(final_asr.has_value() &&
+              final_asr->request_id.rfind("realtime-preview-", 0) != 0,
+          "warmup scenario A: endpoint did not commit the final ASR");
+    if (final_asr) {
+      h.complete(final_asr->request_id, "asr", true, text_result(cmd));
+    }
+
+    auto flushed_audio = client.wait_for(
+        "audio.delta", [&](const json& event) {
+          return event.value("response_id", "") == warm_id;
+        });
+    check(flushed_audio.has_value(),
+          "confirmed warmup did not flush held audio after the final ASR");
+    if (flushed_audio) {
+      const std::string pcm = util::base64_decode(
+          flushed_audio->at("audio").get<std::string>(), 1u << 20);
+      check(pcm == std::string("\x01\x00\x02\x00", 4),
+            "flushed warmup PCM bytes changed while held");
+    }
+    // Wire order: the final transcription events precede the warmup response.
+    {
+      const auto seen = client.snapshot();
+      size_t completed_index = seen.size();
+      size_t response_index = seen.size();
+      for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i].value("type", "") == "transcription.completed" &&
+            completed_index == seen.size()) {
+          completed_index = i;
+        }
+        if (seen[i].value("response_id", "") == warm_id &&
+            (seen[i].value("type", "") == "audio.delta" ||
+             seen[i].value("type", "") == "response.text.delta") &&
+            response_index == seen.size()) {
+          response_index = i;
+        }
+      }
+      check(completed_index < response_index,
+            "warmup response frames were flushed before transcription.completed");
+    }
+
+    h.complete(warm_id, "vlm", true, text_result(answer));
+    if (warm_tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(warm_tts_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                                 std::move(extra)));
+    }
+    auto audio_done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == warm_id;
+    });
+    check(audio_done.has_value() &&
+              audio_done->value("text_cursor", size_t{0}) == answer.size(),
+          "committed warmup audio.done cursor mismatch");
+    ack_playback(client, warm_id, answer.size());
+    auto warm_ack = client.wait_for("response.playback_ack",
+                                    [&](const json& event) {
+                                      return event.value("response_id", "") == warm_id &&
+                                             event.value("final", false);
+                                    });
+    check(warm_ack.has_value(), "committed warmup final playback ack missing");
+
+    // The next ordinary turn must see exactly the committed warmup turn in
+    // session history: eligible command as user, full answer as assistant.
+    auto english_payload = complete_plain_turn(client, english, "English Saturn answer");
+    check(english_payload.has_value(),
+          "post-warmup English turn VLM payload missing");
+    if (english_payload) {
+      auto roles = prompt_roles(*english_payload);
+      check(roles.size() == 3 && roles[0].second == cmd &&
+                roles[1].second == answer && roles[2].second == english,
+            "committed warmup history was not exact in the next VLM prompt");
+    }
+    wait_until([&] { return engine.in_flight() == 0; },
+               "warmup commit scenario left requests in flight");
+  }
+
+  // Scenario B: the authoritative final revises the command. The provisional
+  // response is cancelled silently (no wire event for its id) and the ordinary
+  // final path submits a fresh VLM with the revised text.
+  {
+    WarmClient client(ws_url);
+    configure(client);
+
+    append(client, voiced_window());
+    auto preview1 = h.next_submit(h.asr_recv);
+    check(preview1.has_value(), "warmup revision: preview 1 missing");
+    if (preview1) h.complete(preview1->request_id, "asr", true, text_result(cmd));
+    client.wait_for("transcription.segment",
+                    [](const json& event) { return !event.value("is_final", true); });
+
+    append(client, voiced_window());
+    auto preview2 = h.next_submit(h.asr_recv);
+    check(preview2.has_value(), "warmup revision: preview 2 missing");
+    if (preview2) h.complete(preview2->request_id, "asr", true, text_result(cmd));
+    client.wait_for("transcription.segment",
+                    [](const json& event) { return !event.value("is_final", true); });
+
+    auto warm_vlm = h.next_submit(h.vlm_recv);
+    check(warm_vlm.has_value(), "warmup revision: provisional VLM missing");
+    const std::string warm_id = warm_vlm ? warm_vlm->request_id : "";
+
+    append(client, quiet);
+    auto final_asr = h.next_submit(h.asr_recv);
+    check(final_asr.has_value(), "warmup revision: final ASR missing");
+    if (final_asr) {
+      h.complete(final_asr->request_id, "asr", true, text_result(revised));
+    }
+
+    // The next VLM submit skips the abort frame for the discarded provisional.
+    auto revised_vlm = h.next_submit(h.vlm_recv);
+    check(revised_vlm.has_value(),
+          "revision fallback did not submit the ordinary final VLM");
+    const std::string revised_id = revised_vlm ? revised_vlm->request_id : "";
+    if (revised_vlm) {
+      StagePayload payload = StagePayload::from_value(revised_vlm->data);
+      auto roles = prompt_roles(payload);
+      check(!roles.empty() && roles.back().second == revised,
+            "revision fallback VLM did not use the authoritative final text");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto seen = client.snapshot();
+    check(std::none_of(seen.begin(), seen.end(), [&](const json& event) {
+            return event.value("response_id", "") == warm_id;
+          }),
+          "discarded provisional warmup id reached the client");
+
+    h.complete(revised_id, "vlm", true, text_result(revised_answer));
+    auto revised_tts = h.next_submit(h.tts_recv);
+    check(revised_tts.has_value(), "revision fallback TTS missing");
+    if (revised_tts) {
+      Value::Map extra;
+      extra["streamed"] = Value(true);
+      h.complete(revised_tts->request_id, "tts", true,
+                 artifact_result("audio", "audio/wav",
+                                 audio::wav_from_pcm16(std::string(4, '\x02'), 24000),
+                                 std::move(extra)));
+    }
+    auto done = client.wait_for("audio.done", [&](const json& event) {
+      return event.value("response_id", "") == revised_id;
+    });
+    check(done.has_value() &&
+              done->value("text_cursor", size_t{0}) == revised_answer.size(),
+          "revision fallback audio.done cursor mismatch");
+    ack_playback(client, revised_id, revised_answer.size());
+    auto final_ack = client.wait_for("response.playback_ack",
+                                     [&](const json& event) {
+                                       return event.value("response_id", "") == revised_id &&
+                                              event.value("final", false);
+                                     });
+    check(final_ack.has_value(), "revision fallback final ack missing");
+    wait_until([&] { return engine.in_flight() == 0; },
+               "warmup revision scenario left requests in flight");
+  }
+}
+
+
+void run_realtime_transport_validity_lifecycle_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& realtime) {
+  std::atomic<bool> cancel{false};
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  struct WireLog {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<json> events;
+    size_t next = 0;
+    bool done = false;
+  };
+  auto start_reader = [](test_http::WebSocket& ws, WireLog& log) {
+    return std::thread([&] {
+      ws.run([&](std::string_view message) {
+        json event = json::parse(message, nullptr, false);
+        if (event.is_discarded()) return;
+        {
+          std::lock_guard<std::mutex> lock(log.mu);
+          log.events.push_back(std::move(event));
+        }
+        log.cv.notify_all();
+      });
+      {
+        std::lock_guard<std::mutex> lock(log.mu);
+        log.done = true;
+      }
+      log.cv.notify_all();
+    });
+  };
+  auto wait_type = [](WireLog& log, const std::string& type,
+                      double timeout_s = 5.0) -> std::optional<json> {
+    std::unique_lock<std::mutex> lock(log.mu);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(timeout_s));
+    while (true) {
+      for (size_t i = log.next; i < log.events.size(); ++i) {
+        if (log.events[i].value("type", "") != type) continue;
+        json found = log.events[i];
+        log.next = i + 1;
+        return found;
+      }
+      if (log.done || log.cv.wait_until(lock, deadline) == std::cv_status::timeout) {
+        return std::nullopt;
+      }
+    }
+  };
+  auto wait_done = [](WireLog& log, double timeout_s) {
+    std::unique_lock<std::mutex> lock(log.mu);
+    return log.cv.wait_for(lock, std::chrono::duration<double>(timeout_s),
+                           [&] { return log.done; });
+  };
+  auto count_type = [](WireLog& log, const std::string& type) {
+    std::lock_guard<std::mutex> lock(log.mu);
+    return static_cast<size_t>(std::count_if(
+        log.events.begin(), log.events.end(), [&](const json& event) {
+          return event.value("type", "") == type;
+        }));
+  };
+
+  std::string voiced(3840, '\0');
+  for (int i = 0; i < 1920; ++i) {
+    const auto sample = static_cast<int16_t>(
+        6000.0 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+    voiced[static_cast<size_t>(i) * 2] = static_cast<char>(sample & 0xff);
+    voiced[static_cast<size_t>(i) * 2 + 1] =
+        static_cast<char>((static_cast<uint16_t>(sample) >> 8) & 0xff);
+  }
+  const std::string quiet(4800, '\0');
+  auto drive_turn = [&](test_http::WebSocket& ws) {
+    ws.send_text(json{{"type", "session.update"},
+                      {"session",
+                       {{"input_audio_format", "pcm16"},
+                        {"turn_detection",
+                         {{"type", "server_vad"}, {"silence_ms", 100}}},
+                        {"audio_output",
+                         {{"voice", "vivian"}, {"playback_ack", true}}}}}}
+                     .dump());
+    ws.send_text(json{{"type", "input_audio_buffer.append"},
+                      {"audio", util::base64_encode(voiced)}}
+                     .dump());
+    ws.send_text(json{{"type", "input_audio_buffer.append"},
+                      {"audio", util::base64_encode(quiet)}}
+                     .dump());
+    while (auto request = h.next_submit(h.asr_recv)) {
+      if (request->request_id.rfind("realtime-preview-", 0) == 0) {
+        h.complete(request->request_id, "asr", true, text_result("he"));
+        continue;
+      }
+      h.complete(request->request_id, "asr", true, text_result("hello"));
+      break;
+    }
+    auto vlm = h.next_submit(h.vlm_recv);
+    check(vlm.has_value(), "transport-validity turn did not reach VLM");
+    if (vlm) {
+      h.stream(vlm->request_id, "vlm", text_chunk("world", false));
+      h.complete(vlm->request_id, "vlm", true, text_result("world"));
+    }
+    return h.next_submit(h.tts_recv);
+  };
+  auto pcm_chunk = [](const std::string& bytes, int64_t index) {
+    Value::Map chunk;
+    chunk["audio"] = Value::bin(bytes);
+    chunk["index"] = Value(index);
+    chunk["sample_rate"] = Value(int64_t{24000});
+    chunk["channels"] = Value(int64_t{1});
+    chunk["format"] = Value("pcm16");
+    return Value(std::move(chunk));
+  };
+
+  // Active response work must survive beyond PING=1s / hangup=2s even when the
+  // consumer intentionally sends no PONG. request_timeout_s remains 10s.
+  test_http::WebSocket paused(ws_url, client::Milliseconds{120000}, &cancel);
+  auto paused_tts = drive_turn(paused);
+  std::this_thread::sleep_for(std::chrono::milliseconds(3200));
+  check(engine.in_flight() == 1,
+        "transport idle expiry released an active response before terminal");
+  const std::string c0("\x01\x00\x02\x00", 4);
+  const std::string c1("\x03\x00\x04\x00", 4);
+  // One delayed long narration exceeds the 1,024-frame per-socket high-water
+  // boundary. Backpressure must retain and later drain every event, not reset.
+  constexpr size_t kDelayedAudioChunks = 1025;
+  std::string delayed_pcm;
+  if (paused_tts && engine.in_flight() != 0) {
+    for (size_t index = 0; index < kDelayedAudioChunks; ++index) {
+      std::string bytes(8192, static_cast<char>(index));
+      const uint16_t first = static_cast<uint16_t>(index);
+      const uint16_t second = static_cast<uint16_t>(index ^ 0x5a5a);
+      bytes[0] = static_cast<char>(first & 0xff);
+      bytes[1] = static_cast<char>(first >> 8);
+      bytes[2] = static_cast<char>(second & 0xff);
+      bytes[3] = static_cast<char>(second >> 8);
+      delayed_pcm += bytes;
+      h.stream(paused_tts->request_id, "tts", pcm_chunk(bytes, index));
+    }
+    Value::Map extra;
+    extra["streamed"] = Value(true);
+    h.complete(paused_tts->request_id, "tts", true,
+               artifact_result("audio", "audio/wav",
+                               audio::wav_from_pcm16(delayed_pcm, 24000), extra));
+  }
+  WireLog paused_log;
+  auto paused_reader = start_reader(paused, paused_log);
+  auto completed = wait_type(paused_log, "response.completed", 60.0);
+  check(completed.has_value(),
+        "active response lost response.completed after delayed reads");
+  if (completed) {
+    check(completed->value("text_cursor", size_t{0}) == 5,
+          "active response terminal carried the wrong final cursor");
+    paused.send_text(json{{"type", "output_audio_buffer.playback_ack"},
+                          {"response_id", completed->at("response_id")},
+                          {"text_cursor", 5}}
+                         .dump());
+    auto final_ack = wait_type(paused_log, "response.playback_ack", 2.0);
+    check(final_ack && final_ack->value("final", false) &&
+              final_ack->value("text_cursor", size_t{0}) == 5,
+          "active response did not finish with one final playback ACK");
+    if (final_ack) {
+      paused.send_text(json{{"type", "output_audio_buffer.playback_ack"},
+                            {"response_id", completed->at("response_id")},
+                            {"text_cursor", 5}}
+                           .dump());
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  std::string joined_pcm;
+  std::string joined_text;
+  size_t previous_cursor = 0;
+  {
+    std::lock_guard<std::mutex> lock(paused_log.mu);
+    for (const json& event : paused_log.events) {
+      const std::string type = event.value("type", "");
+      if (type == "audio.delta") {
+        joined_pcm += util::base64_decode(event.at("audio").get<std::string>(),
+                                         1u << 20);
+        const size_t cursor = event.value("text_cursor", size_t{0});
+        check(cursor >= previous_cursor, "realtime PCM cursors decreased");
+        previous_cursor = cursor;
+      } else if (type == "response.text.delta") {
+        joined_text += event.value("text", "");
+      }
+    }
+  }
+  if (joined_pcm != delayed_pcm || joined_text != "world") {
+    std::cerr << "DIAG: transport reconstruction pcm_bytes=" << joined_pcm.size()
+              << " expected_bytes=" << delayed_pcm.size()
+              << " text=" << json(joined_text).dump() << "\n";
+  }
+  check(joined_pcm == delayed_pcm && joined_text == "world",
+        "active response changed or lost native text/PCM after idle hold");
+  check(count_type(paused_log, "audio.delta") == kDelayedAudioChunks,
+        "delayed long narration did not drain all 1,025 public audio events");
+  check(count_type(paused_log, "response.completed") == 1 &&
+            count_type(paused_log, "response.failed") == 0 &&
+            count_type(paused_log, "response.playback_ack") == 1,
+        "active response emitted duplicate or failed terminal events");
+  paused.close();
+  paused_reader.join();
+  wait_until([&] { return engine.in_flight() == 0; },
+             "active response stayed in flight after final ACK");
+
+  // With no response activity, the unchanged 10s application deadline must
+  // still win; the transport hold must not refresh response_deadline.
+  test_http::WebSocket stalled(ws_url, client::Milliseconds{5000}, &cancel);
+  auto stalled_tts = drive_turn(stalled);
+  const auto stall_started = std::chrono::steady_clock::now();
+  wait_until([&] { return engine.in_flight() == 0; },
+             "stalled response did not leave flight at its application deadline");
+  const double stall_s = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - stall_started).count();
+  check(stall_s >= 8.0 && stall_s <= 20.0,
+        "transport lifecycle changed the 10s response-stall deadline");
+  WireLog stalled_log;
+  auto stalled_reader = start_reader(stalled, stalled_log);
+  auto failed = wait_type(stalled_log, "response.failed", 2.0);
+  check(failed && failed->value("error", "") == "spoken response timed out",
+        "stalled response did not emit its application timeout terminal");
+  if (stalled_tts) {
+    h.complete(stalled_tts->request_id, "tts", true,
+               artifact_result("audio", "audio/wav",
+                               audio::wav_from_pcm16(c0, 24000)));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  check(count_type(stalled_log, "response.completed") == 0 &&
+            count_type(stalled_log, "audio.delta") == 0 &&
+            count_type(stalled_log, "response.failed") == 1,
+        "stalled response emitted stale audio or duplicate terminals");
+  stalled.close();
+  stalled_reader.join();
+
+  // Once no request/response work is owned, ordinary idle expiry must return.
+  test_http::WebSocket idle(ws_url, client::Milliseconds{5000}, &cancel);
+  std::this_thread::sleep_for(std::chrono::milliseconds(3200));
+  WireLog idle_log;
+  auto idle_reader = start_reader(idle, idle_log);
+  check(wait_done(idle_log, 5.0),
+        "idle session remained open after active-work ownership ended");
+  idle.close();
+  idle_reader.join();
+  check(count_type(idle_log, "response.completed") == 0 &&
+            count_type(idle_log, "response.failed") == 0,
+        "idle validity cleanup emitted a synthetic response terminal");
+}
+
+
+void test_realtime_spoken_audio_format_and_leg_error() {
+  Harness h("rtspoken");
+  ApiConfig rt_config;
+  rt_config.host = "127.0.0.1";
+  rt_config.port = 0;
+  rt_config.model = "qwen3-unified";
+  rt_config.entry_stage = "asr";
+  rt_config.request_timeout_s = 10.0;
+  rt_config.realtime_validity_ping_s = 1;
+  rt_config.realtime_validity_hangup_s = 2;
+  UnifiedEngine engine(h.coordinator, realtime_history_config(h));
+  RealtimeApi realtime(h.coordinator, rt_config);
+  realtime.attach_unified(engine);
+  engine.on_event = [&](const UnifiedEvent& event) {
+    realtime.forward_event(event);
+  };
+  realtime.install_stream_sink();
+  check(realtime.bind(), "realtime server did not bind");
+  h.start_pump();
+  std::thread rt_thread([&] { realtime.listen(); });
+
+  run_realtime_spoken_audio_format_and_leg_error_subtest(h, engine, realtime);
+  run_realtime_barge_in_playback_ack_wire_subtest(h, engine, realtime);
+  run_realtime_early_warmup_wire_subtests(h, engine, realtime);
+  run_realtime_transport_validity_lifecycle_subtest(h, engine, realtime);
+
+  realtime.stop();
+  rt_thread.join();
+  wait_until([&] { return engine.in_flight() == 0; },
+             "realtime wire tests ended with requests in flight");
+}
+
+
+StagePayload realtime_audio_playback_request(const std::string& session_id) {
+  StagePayload payload = audio_leg_request(true);
+  Value::Map inputs = payload.request.inputs.as_map();
+  Value::Array outputs{Value("text"), Value("audio")};
+  inputs["output_modalities"] = Value(std::move(outputs));
+  Value::Map audio;
+  audio["voice"] = Value("vivian");
+  audio["stream"] = Value(true);
+  inputs["audio_options"] = Value(std::move(audio));
+  inputs["session_id"] = Value(session_id);
+  inputs["session_history"] = Value(true);
+  inputs["realtime_playback_ack"] = Value(true);
+  payload.request.inputs = Value(std::move(inputs));
+  return payload;
+}
+
+
+std::vector<size_t> realtime_stress_permutation(uint64_t seed, size_t count) {
+  std::vector<size_t> order(count);
+  for (size_t i = 0; i < count; ++i) order[i] = i;
+  auto next = [&seed] {
+    uint64_t z = (seed += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  };
+  for (size_t i = count; i > 1; --i) {
+    std::swap(order[i - 1], order[static_cast<size_t>(next() % i)]);
+  }
+  return order;
+}
+
+
+StagePayload inspect_history_probe(Harness& h, UnifiedEngine& engine,
+                                   const std::string& session_id) {
+  StagePayload request = vlm_only_request(true, false);
+  Value::Map inputs = request.request.inputs.as_map();
+  inputs["session_id"] = Value(session_id);
+  inputs["session_history"] = Value(true);
+  request.request.inputs = Value(std::move(inputs));
+  const std::string id = engine.submit(std::move(request));
+  auto vlm = h.next_submit(h.vlm_recv);
+  check(vlm.has_value(), "history probe did not reach the VLM");
+  StagePayload payload;
+  if (vlm) payload = StagePayload::from_value(vlm->data);
+  check(engine.cancel(id), "history probe cancellation was rejected");
+  h.complete(id, "vlm", false, Value{}, std::string("aborted"));
+  check(engine.wait(id, 5.0), "history probe did not settle");
+  engine.release(id);
+  return payload;
+}
+
+
+void test_realtime_barge_in_history_before_and_after_vlm() {
+  Harness h("rt-history-engine");
+  UnifiedEngine engine(h.coordinator, realtime_history_config(h));
+  h.start_pump();
+
+  const std::string before = engine.submit(realtime_playback_request("rt-before"));
+  check(h.next_submit(h.vlm_recv).has_value(),
+        "pre-VLM barge-in request did not reach the VLM inbox");
+  auto first = engine.cancel_realtime_barge_in(before, "rt-before", 0);
+  check(first.accepted && first.generation_cancelled && first.history_recorded &&
+            first.assistant_prefix.empty(),
+        "pre-VLM barge-in did not retain an empty acknowledged prefix");
+  auto repeated = engine.cancel_realtime_barge_in(before, "rt-before", 0);
+  check(repeated.accepted && !repeated.history_recorded,
+        "repeated pre-VLM cancellation recorded a duplicate turn");
+  h.complete(before, "vlm", false, Value{}, std::string("aborted"));
+  check(engine.wait(before, 5.0), "pre-VLM barge-in did not settle");
+  engine.release(before);
+
+  StagePayload probe = inspect_history_probe(h, engine, "rt-before");
+  auto roles = prompt_roles(probe);
+  check(roles.size() == 3 && roles[0].first == "user" &&
+            roles[0].second == "describe the scene" &&
+            roles[1].first == "assistant" && roles[1].second.empty() &&
+            roles[2].first == "user",
+        "pre-VLM barge-in history is missing, duplicated, or out of order");
+
+  const std::string after = engine.submit(realtime_playback_request("rt-after"));
+  auto vlm = h.next_submit(h.vlm_recv);
+  check(vlm.has_value(), "post-VLM barge-in request did not reach the VLM");
+  const std::string answer = "Played prefix. unplayed suffix";
+  const std::string acknowledged = "Played prefix. ";
+  h.stream(after, "vlm", text_chunk(answer, false));
+  check(h.next_submit(h.tts_recv).has_value(),
+        "post-VLM barge-in did not observe the streamed answer");
+  auto cancelled = engine.cancel_realtime_barge_in(
+      after, "rt-after", acknowledged.size());
+  check(cancelled.accepted && cancelled.history_recorded &&
+            cancelled.assistant_prefix == acknowledged,
+        "post-VLM barge-in did not retain the exact acknowledged prefix");
+  auto cancelled_again = engine.cancel_realtime_barge_in(
+      after, "rt-after", answer.size());
+  check(!cancelled_again.history_recorded &&
+            cancelled_again.assistant_prefix == acknowledged,
+        "repeated cancellation extended the already acknowledged prefix");
+  h.complete(after, "vlm", false, Value{}, std::string("aborted"));
+  check(engine.wait(after, 5.0), "post-VLM barge-in did not settle");
+  engine.release(after);
+
+  probe = inspect_history_probe(h, engine, "rt-after");
+  roles = prompt_roles(probe);
+  check(roles.size() == 3 && roles[0].second == "describe the scene" &&
+            roles[1].second == acknowledged && roles[2].first == "user",
+        "the next prompt does not contain exactly one acknowledged prefix");
+  check(std::none_of(roles.begin(), roles.end(), [](const auto& role) {
+          return role.second.find("unplayed suffix") != std::string::npos;
+        }),
+        "the next prompt leaked the unplayed assistant suffix");
+}
+
+
+void test_realtime_playback_completion_and_default_exclusion() {
+  Harness h("rt-playback-engine");
+  UnifiedEngine engine(h.coordinator, realtime_history_config(h));
+  h.start_pump();
+
+  const std::string id = engine.submit(realtime_playback_request("rt-complete"));
+  check(h.next_submit(h.vlm_recv).has_value(), "completion request missing VLM");
+  const std::string answer = "complete but not yet played";
+  h.complete(id, "vlm", true, text_result(answer));
+  auto tts = h.next_submit(h.tts_recv);
+  check(tts.has_value(), "completion request missing its TTS tail");
+  Value::Map extra;
+  extra["streamed"] = Value(true);
+  if (tts) {
+    h.complete(tts->request_id, "tts", true,
+               artifact_result("audio", "audio/wav",
+                               audio::wav_from_pcm16(std::string(4, '\x01'), 24000),
+                               extra));
+  }
+  check(engine.wait(id, 5.0), "completion request did not settle");
+  check(!engine.complete_realtime_playback(id, "rt-complete", 4),
+        "a partial playback cursor committed a complete answer");
+
+  StagePayload probe = inspect_history_probe(h, engine, "rt-complete");
+  check(prompt_roles(probe).size() == 1,
+        "server emission entered history before playback acknowledgement");
+  check(engine.complete_realtime_playback(id, "rt-complete", answer.size()),
+        "the final playback cursor did not commit the completed turn");
+  check(engine.complete_realtime_playback(id, "rt-complete", answer.size()),
+        "repeating a final playback ack was not idempotent");
+  engine.release(id);
+  probe = inspect_history_probe(h, engine, "rt-complete");
+  auto roles = prompt_roles(probe);
+  check(roles.size() == 3 && roles[1].second == answer,
+        "final playback acknowledgement did not record exactly one full turn");
+
+  const std::string ordinary =
+      engine.submit(realtime_playback_request("rt-default-cancel"));
+  check(h.next_submit(h.vlm_recv).has_value(), "ordinary cancel missing VLM");
+  h.stream(ordinary, "vlm", text_chunk("must not be retained", false));
+  check(engine.cancel(ordinary), "ordinary cancellation was rejected");
+  h.complete(ordinary, "vlm", false, Value{}, std::string("aborted"));
+  check(engine.wait(ordinary, 5.0), "ordinary cancellation did not settle");
+  engine.release(ordinary);
+  probe = inspect_history_probe(h, engine, "rt-default-cancel");
+  check(prompt_roles(probe).size() == 1,
+        "ordinary cancel globally enabled cancelled-request history");
+
+  const std::string foreign =
+      engine.submit(realtime_playback_request("rt-session-a"));
+  check(h.next_submit(h.vlm_recv).has_value(), "foreign-session request missing VLM");
+  auto wrong = engine.cancel_realtime_barge_in(foreign, "rt-session-b", 0);
+  check(!wrong.accepted && !wrong.history_recorded,
+        "a foreign session accepted a realtime barge-in cancellation");
+  check(engine.cancel(foreign), "cleanup cancellation failed");
+  h.complete(foreign, "vlm", false, Value{}, std::string("aborted"));
+  check(engine.wait(foreign, 5.0), "foreign-session request did not settle");
+  engine.release(foreign);
+  probe = inspect_history_probe(h, engine, "rt-session-b");
+  check(prompt_roles(probe).size() == 1,
+        "realtime history leaked across session ids");
+}
+
+
+void test_realtime_deterministic_coordinator_history_stress() {
+  constexpr size_t kSessions = 6;
+  constexpr size_t kRounds = 3;
+  constexpr uint64_t kSeed = 0x38c001dULL;
+  Harness h("rt-history-stress");
+  UnifiedConfig config = realtime_history_config(h);
+  config.max_in_flight = kSessions;
+  config.session_history.max_sessions = 16;
+  config.session_history.max_turns = 64;
+  config.session_history.max_chars = 65536;
+  UnifiedEngine engine(h.coordinator, config);
+  h.start_pump();
+  EventLog log;
+  engine.on_event = [&](const UnifiedEvent& event) { log.add(event); };
+  engine.on_terminal = [&](const UnifiedEvent& event) { log.finish(event); };
+
+  struct ExpectedTurn {
+    std::string user;
+    std::string assistant;
+  };
+  struct Turn {
+    size_t session = 0;
+    size_t round = 0;
+    std::string id;
+    std::string vlm_id;
+    std::string transcript;
+    std::string answer;
+    size_t acknowledged = 0;
+    bool cancel = false;
+    std::vector<std::string> tts_ids;
+  };
+  std::vector<std::vector<ExpectedTurn>> expected(kSessions);
+  std::vector<std::pair<std::string, size_t>> owners;
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    std::vector<Turn> turns(kSessions);
+    const auto submit_order =
+        realtime_stress_permutation(kSeed + round * 101 + 1, kSessions);
+    for (const size_t session : submit_order) {
+      Turn& turn = turns[session];
+      turn.session = session;
+      turn.round = round;
+      turn.cancel = ((session + round) % 2) == 0;
+      const std::string tag = "s" + std::to_string(session) + "r" +
+                              std::to_string(round);
+      turn.transcript = tag + " microphone transcript";
+      turn.answer = tag + " played. " + tag + " unplayed suffix.";
+      turn.acknowledged = turn.answer.find(tag + " unplayed");
+      turn.id = engine.submit(realtime_audio_playback_request("stress-s" +
+          std::to_string(session)));
+      owners.emplace_back(turn.id, session);
+    }
+
+    if (round == 0) {
+      bool full = false;
+      try {
+        (void)engine.submit(realtime_audio_playback_request("stress-overflow"));
+      } catch (const QueueFullError&) {
+        full = true;
+      }
+      check(full, "saturated unified admission did not fail closed");
+    }
+
+    std::vector<SubmitMessage> asr_submits;
+    for (size_t i = 0; i < kSessions; ++i) {
+      auto submit = h.next_submit(h.asr_recv);
+      check(submit.has_value(), "stress ASR submit was not received");
+      if (!submit) return;
+      asr_submits.push_back(*submit);
+    }
+    if (round == 0) {
+      check(h.no_submit(h.asr_recv),
+            "an over-capacity realtime request reached the ASR backend");
+    }
+    const auto asr_finish_order =
+        realtime_stress_permutation(kSeed + round * 101 + 2, kSessions);
+    for (const size_t index : asr_finish_order) {
+      const SubmitMessage& submit = asr_submits[index];
+      // Locate by public request id rather than relying on completion order.
+      auto owner = std::find_if(turns.begin(), turns.end(), [&](const Turn& turn) {
+        return turn.id == submit.request_id;
+      });
+      check(owner != turns.end(), "ASR submit has a foreign request id");
+      if (owner == turns.end()) return;
+      h.stream(submit.request_id, "asr", text_chunk(owner->transcript, false));
+      h.complete(submit.request_id, "asr", true, text_result(owner->transcript));
+    }
+
+    // Completion messages ride one ordered PUSH socket. Consume each resulting
+    // VLM submit, but permute which ASR final was sent above.
+    for (size_t index = 0; index < kSessions; ++index) {
+      auto submit = h.next_submit(h.vlm_recv);
+      check(submit.has_value(), "stress VLM submit was not received");
+      if (!submit) return;
+      auto owner = std::find_if(turns.begin(), turns.end(), [&](const Turn& turn) {
+        return turn.id + ":vlm" == submit->request_id;
+      });
+      check(owner != turns.end(), "VLM submit has a foreign or duplicate request id");
+      if (owner == turns.end()) return;
+      owner->vlm_id = submit->request_id;
+      StagePayload payload = StagePayload::from_value(submit->data);
+      const auto roles = prompt_roles(payload);
+      const auto& history = expected[owner->session];
+      check(roles.size() == history.size() * 2 + 1,
+            "realtime history has a missing or duplicate turn");
+      if (roles.size() != history.size() * 2 + 1) return;
+      for (size_t item = 0; item < history.size(); ++item) {
+        check(roles[item * 2].first == "user" &&
+                  roles[item * 2].second == history[item].user &&
+                  roles[item * 2 + 1].first == "assistant" &&
+                  roles[item * 2 + 1].second == history[item].assistant,
+              "realtime history order/content differs from its acknowledged model");
+        check(roles[item * 2].second.find("stress-s") == std::string::npos ||
+                  roles[item * 2].second.find(
+                      "s" + std::to_string(owner->session) + "r") == 0,
+              "history text crossed realtime sessions");
+      }
+      check(roles.back().first == "user" &&
+                roles.back().second == owner->transcript,
+            "ASR final did not become exactly the current VLM user turn");
+    }
+
+    const auto stream_order =
+        realtime_stress_permutation(kSeed + round * 101 + 4, kSessions);
+    for (const size_t session : stream_order) {
+      Turn& turn = turns[session];
+      h.stream(turn.vlm_id, "vlm", text_chunk(turn.answer, false));
+      for (size_t sentence = 0; sentence < 2; ++sentence) {
+        auto tts = h.next_submit(h.tts_recv);
+        check(tts.has_value(), "streamed response did not create both TTS legs");
+        if (!tts) return;
+        check(tts->request_id.rfind(turn.id + ":tts:", 0) == 0,
+              "TTS leg crossed request ownership");
+        turn.tts_ids.push_back(tts->request_id);
+        Value::Map chunk;
+        const std::string bytes = "PCM-" + std::to_string(session) + "-" +
+                                  std::to_string(round) + "-" +
+                                  std::to_string(sentence);
+        chunk["audio"] = Value::bin(bytes);
+        chunk["index"] = Value(int64_t{0});
+        chunk["sample_rate"] = Value(int64_t{16000});
+        chunk["channels"] = Value(int64_t{1});
+        chunk["format"] = Value("pcm16");
+        h.stream(tts->request_id, "tts", Value(std::move(chunk)));
+      }
+    }
+
+    const auto settle_order =
+        realtime_stress_permutation(kSeed + round * 101 + 5, kSessions);
+    for (const size_t session : settle_order) {
+      Turn& turn = turns[session];
+      const std::string session_id = "stress-s" + std::to_string(session);
+      if (turn.cancel) {
+        auto foreign = engine.cancel_realtime_barge_in(
+            turn.id, "stress-s-other", turn.acknowledged);
+        check(!foreign.accepted && !foreign.history_recorded,
+              "foreign realtime session cancelled or recorded history");
+        auto cancelled = engine.cancel_realtime_barge_in(
+            turn.id, session_id, turn.acknowledged);
+        check(cancelled.accepted && cancelled.history_recorded &&
+                  cancelled.assistant_prefix ==
+                      turn.answer.substr(0, turn.acknowledged),
+              "barge-in did not retain the exact acknowledged prefix");
+        auto repeated = engine.cancel_realtime_barge_in(
+            turn.id, session_id, turn.answer.size());
+        check(repeated.accepted && !repeated.history_recorded &&
+                  repeated.assistant_prefix == cancelled.assistant_prefix,
+              "delayed duplicate barge-in extended or duplicated history");
+        expected[session].push_back(
+            ExpectedTurn{turn.transcript, cancelled.assistant_prefix});
+        // RealtimeApi releases immediately after sending response.cancelled.
+        // Backend work is deliberately still in flight at this point.
+        engine.release(turn.id);
+        h.stream(turn.vlm_id, "vlm", text_chunk("LATE-TEXT-" + session_id, false));
+        for (const std::string& tts : turn.tts_ids) {
+          Value::Map late;
+          late["audio"] = Value::bin("LATE-PCM-" + session_id);
+          late["index"] = Value(int64_t{1});
+          late["sample_rate"] = Value(int64_t{16000});
+          late["channels"] = Value(int64_t{1});
+          late["format"] = Value("pcm16");
+          h.stream(tts, "tts", Value(std::move(late)));
+          h.complete(tts, "tts", false, Value{}, "aborted");
+        }
+        h.complete(turn.vlm_id, "vlm", false, Value{}, "aborted");
+        h.complete(turn.vlm_id, "vlm", true, text_result("LATE-COMPLETE"));
+      } else {
+        h.complete(turn.vlm_id, "vlm", true, text_result(turn.answer));
+        h.complete(turn.vlm_id, "vlm", true, text_result("DUPLICATE-COMPLETE"));
+        for (const std::string& tts : turn.tts_ids) {
+          Value::Map extra;
+          extra["streamed"] = Value(true);
+          h.complete(tts, "tts", true,
+                     artifact_result("audio", "audio/wav",
+                                     audio::wav_from_pcm16(std::string(4, '\x01'), 16000),
+                                     extra));
+          h.complete(tts, "tts", true, Value{});
+        }
+        check(engine.wait(turn.id, 5.0), "completed stress response did not settle");
+        check(!engine.complete_realtime_playback(
+                  turn.id, session_id, turn.acknowledged),
+              "partial playback cursor committed a complete answer");
+        check(engine.complete_realtime_playback(turn.id, session_id, turn.answer.size()),
+              "monotonic final playback cursor was rejected");
+        check(engine.complete_realtime_playback(turn.id, session_id, turn.answer.size()),
+              "delayed duplicate final playback cursor was not idempotent");
+        expected[session].push_back(ExpectedTurn{turn.transcript, turn.answer});
+        engine.release(turn.id);
+      }
+    }
+  }
+
+  wait_until([&] { return engine.in_flight() == 0; },
+             "realtime history stress left unified requests in flight");
+  check(h.coordinator.in_flight() == 0,
+        "realtime history stress left Coordinator requests in flight");
+  std::set<std::string> counted;
+  for (const auto& [id, session] : owners) {
+    check(log.terminal_count(id) <= 1,
+          "duplicate backend terminal produced double completion");
+    counted.insert(id + ":" + std::to_string(session));
+  }
+  check(counted.size() == kSessions * kRounds,
+        "request ids were reused or crossed sessions");
+  for (const UnifiedEvent& event : log.snapshot()) {
+    const auto owner = std::find_if(owners.begin(), owners.end(), [&](const auto& item) {
+      return item.first == event.request_id;
+    });
+    check(owner != owners.end(), "an event has no realtime session owner");
+    if (owner == owners.end()) continue;
+    check(event.session_id == "stress-s" + std::to_string(owner->second),
+          "an event crossed realtime session ids");
+    check(event.text.find("LATE-") == std::string::npos &&
+              event.text.find("DUPLICATE-COMPLETE") == std::string::npos,
+          "stale or duplicate backend text was emitted after cancellation/terminal");
+    if (event.artifact_bytes != nullptr) {
+      check(event.artifact_bytes->find("LATE-PCM-") == std::string::npos,
+            "stale TTS PCM was emitted after cancellation/release");
+    }
+  }
+  std::cout << "REALTIME_COORDINATOR_STRESS PASS seed=" << kSeed
+            << " sessions=" << kSessions << " rounds=" << kRounds
+            << " requests=" << owners.size()
+            << " history_exact=1 terminal_double=0 stale_after_release=0\n";
+}
+
+
+}  // namespace uctest
+}  // namespace umminfer
