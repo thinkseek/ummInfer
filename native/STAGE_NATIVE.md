@@ -245,8 +245,13 @@ API impact:
 
 - Request `params`: `max_new_tokens` reaches `qwen38` and `omni` via
   `bound_request_params()` (clamped to `max_seq`), and `inputs.stream` reaches
-  `tts`. `temperature`, sampling controls and `asr_partials` are ignored by the
-  native stages; the ASR leg delivers its final transcript (realtime previews
+  `tts`. Sampling controls are stage-specific: only the `qwen38` stage parses
+  and applies `temperature` / `top_p` / signed-int64 `seed`
+  (`parse_sampling()` in `native/stage_cli/qwen38_stage.cpp`; omitted fields
+  retain greedy decoding, and `temperature <= 0` stays bitwise argmax). The
+  ASR, Omni, TTS, image and video stages ignore sampling controls (their
+  decoders are fixed/greedy or deterministic). Every native stage ignores
+  `asr_partials`; the ASR leg delivers its final transcript (realtime previews
   are driven by the server's 200 ms preview loop in `realtime_api.cpp`).
 - Stages default to one request at a time (`SimpleScheduler` `kSerial`);
   `qwen38` supports opt-in decode continuous batching via `--batch-size N`

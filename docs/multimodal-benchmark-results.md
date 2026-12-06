@@ -73,10 +73,14 @@ section 6 are Python-only and do not change the C++ binary.
   the forward-compatibility library at `/usr/local/cuda-13/compat`. Add it to
   `LD_LIBRARY_PATH` for any SGLang or Torch process; without it, Torch reports
   `driver too old (found version 12020)` and sees no device.
-- `umm-infer` comes from `zig build`. The five `umm-native-stage-*` binaries
-  come from the separate CMake project `native/stage_cli`
-  (`-DUMM_STAGE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90`). `zig build` does not
-  build them.
+- `umm-infer` comes from `zig build`. For this 2026-11-15 benchmark snapshot
+  (service commit `a83ae44`, data manifest `2026-11-15.1`) the five
+  `umm-native-stage-*` binaries (`asr`, `omni`, `qwen38`, `tts`, `image`)
+  came from the separate CMake project `native/stage_cli`
+  (`-DUMM_STAGE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90`); `zig build` does not
+  build them. The "five" count is historical: Wave 5 (2026-11-24) added the
+  sixth binary, `umm-native-stage-video`, so current `native/stage_cli` builds
+  six `umm-native-stage-*` executables.
 
 ## 4. Data
 
