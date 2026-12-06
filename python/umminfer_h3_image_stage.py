@@ -2,14 +2,18 @@
 """Optional MiniMax-H3-Image external stage for the ummInfer control plane.
 
 The transport and cancellation ownership are the same as the FLUX.2 external
-stage: ZeroMQ + MessagePack carry ``stage_ready``, ``submit``, ``abort``,
-``shutdown`` and final ``complete`` messages. The coordinator owns the public
+stage: ZeroMQ + MessagePack carry `stage_ready`, `submit`, `abort`,
+`shutdown` and final `complete` messages. The coordinator owns the public
 abort terminal; this stage suppresses aborted work and every late artifact.
 
 A real backend requires an explicitly supplied, already-downloaded local model
-root. Loading always uses ``local_files_only=True``. Remote component locations
-in ``modular_model_index.json`` are rebound to that root in a temporary symlink
+root. Loading always uses `local_files_only=True`. Remote component locations
+in `modular_model_index.json` are rebound to that root in a temporary symlink
 overlay, so loading never needs to fetch weights or alter the model snapshot.
+
+The shared transport, cancellation, heartbeat and P2 hot-reload machinery lives
+in :mod:`umminfer_stage_runtime`; this module keeps the H3 request contract and
+its Diffusers backend.
 """
 
 from dataclasses import dataclass
@@ -20,13 +24,15 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
 import random
-import signal
 import sys
 import tempfile
 import threading
 import time
+
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
 from umminfer_flux2_stage import (
     Flux2Result,
@@ -43,7 +49,6 @@ from umminfer_flux2_stage import (
 )
 from umminfer_hot_reload import (
     ReloadableLogicUnit,
-    StageReloadParticipant,
     StageStateHolder,
     validate_state_request_entry,
 )
@@ -529,99 +534,7 @@ class H3ImageStage(Flux2Stage):
             entry_symbol="run_inference",
             initial_handler=h3_default_prompt_hook,
             contract_validator=validate_h3_logic_module)
-        self.reload_participant = StageReloadParticipant(
-            name=name, logic_unit=self.reload_logic,
-            state_holder=self.state_holder,
-            drain_tick=self._pump_abort_frames)
-
-    def _pump_abort_frames(self):
-        """Drain every queued abort SUB frame without blocking.
-
-        Used both by the poll loop and as the PREPARE drain tick, so abort
-        delivery stays live while the control thread waits for a request to
-        finish. Runs on the single ZMQ control thread.
-        """
-        if self.abort_socket is None:
-            return
-        try:
-            import zmq
-        except ImportError:  # pragma: no cover - transport is optional here
-            return
-        while True:
-            try:
-                msg = unpack_message(self.abort_socket.recv(zmq.NOBLOCK))
-            except zmq.Again:
-                return
-            except Exception as exc:
-                print(f"image stage discarded malformed abort: {exc}",
-                      file=sys.stderr)
-                return
-            try:
-                req_id = msg.get("request_id")
-                if msg.get("type") != "abort" or not isinstance(req_id, str):
-                    raise ValueError("invalid abort message")
-                self.record_abort(req_id)
-            except Exception as exc:
-                print(f"image stage discarded malformed abort: {exc}",
-                      file=sys.stderr)
-
-    def process(self, message, abort_flag):
-        # The drain barrier counts the whole request; a PREPARE waits for this
-        # guard to leave before the commit swap window.
-        with self.reload_participant.inference_guard():
-            super().process(message, abort_flag)
-
-    def handle_control_reload(self, msg):
-        """Process one control_reload frame and emit its ack on the coordinator."""
-        ack = self.reload_participant.handle_control_reload(msg)
-        if self.coordinator_socket is not None:
-            try:
-                self.coordinator_socket.send(pack_message(ack))
-            except Exception as exc:
-                print(f"image stage control_reload ack send failed: {exc}",
-                      file=sys.stderr)
-        return ack
-
-    def poll_events(self, timeout_ms=0):
-        # Same receive loop as the shared Flux2Stage, plus the P2
-        # control_reload branch. The shared transport module is outside this
-        # workstream's file ownership, so the loop is overridden here.
-        if self.poller is None:
-            return
-        for index in range(64):
-            events = dict(self.poller.poll(timeout_ms if index == 0 else 0))
-            if not events:
-                return
-            if self.abort_socket in events:
-                self._pump_abort_frames()
-            if self.recv_socket not in events:
-                continue
-            if len(self.pending) >= 128:
-                return
-            try:
-                msg = unpack_message(self.recv_socket.recv())
-                if not isinstance(msg, dict):
-                    raise ValueError("control message must be a map")
-                mtype = msg.get("type")
-                if mtype == "control_reload":
-                    self.handle_control_reload(msg)
-                elif mtype == "shutdown":
-                    self.running = False
-                    for flag in list(self.abort_flags.values()):
-                        flag.set()
-                elif mtype == "abort":
-                    req_id = msg.get("request_id")
-                    if not isinstance(req_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(req_id)
-                elif mtype == "submit":
-                    self.pending.append(msg)
-                else:
-                    print(f"image stage ignored message type {mtype!r}",
-                          file=sys.stderr)
-            except Exception as exc:
-                print(f"image stage discarded malformed control message: {exc}",
-                      file=sys.stderr)
+        self.enable_reload(self.reload_logic, self.state_holder)
 
     def parse_request(self, message):
         data = message.get("data")
@@ -724,30 +637,21 @@ class H3ImageStage(Flux2Stage):
         message["result"]["bytes"] = len(res.png_bytes)
         return message
 
-    def drain_outbox(self):
-        """Drop a result if abort/shutdown won the race before the main send."""
-        while True:
-            try:
-                item = self.outbox.get_nowait()
-            except queue.Empty:
-                return
-            if not isinstance(item, dict):
-                # _Finished is private to the shared transport; preserving its
-                # original cleanup here avoids importing an implementation type.
-                self.inflight.discard(item.request_id)
-                self.abort_flags.pop(item.request_id, None)
-                self.aborted.pop(item.request_id, None)
-                continue
-            request_id = item.get("request_id")
-            if not self.running or request_id in self.aborted:
-                continue
-            self.emit(item)
+    def _should_suppress_outbox(self, item):
+        # Drop a result if abort/shutdown won the race before the main send.
+        request_id = item.get("request_id")
+        return not self.running or request_id in self.aborted
 
-    def close(self):
-        close_backend = getattr(self.backend, "close", None)
-        if close_backend is not None:
-            close_backend()
-        super().close()
+    def handle_control_reload(self, msg):
+        """Process one control_reload frame and emit its ack on the coordinator."""
+        ack = self.reload_participant.handle_control_reload(msg)
+        if self.coordinator_socket is not None:
+            try:
+                self.coordinator_socket.send(pack_message(ack))
+            except Exception as exc:
+                print(f"image stage control_reload ack send failed: {exc}",
+                      file=sys.stderr)
+        return ack
 
 
 def main(argv=None):
@@ -787,19 +691,7 @@ def main(argv=None):
         coordinator_endpoint=args.coordinator, abort_endpoint=args.abort,
         backend=backend, default_width=default_width,
         default_height=default_height, perf_log=args.perf_log)
-
-    def stop(signum, frame):
-        stage.running = False
-        for flag in list(stage.abort_flags.values()):
-            flag.set()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    try:
-        stage.start()
-        stage.run()
-    finally:
-        stage.close()
+    stage.serve()
 
 
 if __name__ == "__main__":

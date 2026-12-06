@@ -7,12 +7,14 @@ example Wan2.2-TI2V-5B-Diffusers or Wan2.1-T2V-1.3B-Diffusers) or an authorized
 OpenAI-compatible `/v1/videos` upstream plugs into `umm-infer serve
 --video-entry video --video-entry-endpoint ipc://...` without changing the
 C++ control plane.
+
+The transport, cancellation and heartbeat machinery lives in
+:mod:`umminfer_stage_runtime`; this module keeps only the video request
+contract, frame alignment and its two backends.
 """
 
 import argparse
 import base64
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import io
@@ -20,43 +22,29 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
-import signal
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-try:
-    import msgpack
-except ImportError:  # pragma: no cover - optional for pure-Python unit tests
-    msgpack = None
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
-try:
-    import zmq
-except ImportError:  # pragma: no cover - optional for pure-Python unit tests
-    zmq = None
-
-
-# An abort that arrives before its submit leaves a tombstone. The tombstone is
-# removed when the submit arrives, or by this deadline if no submit follows.
-ABORT_TOMBSTONE_TTL_S = 60.0
-
-# Mirror UnifiedEngine kMaxArtifactVideoBytes (48 MiB) so oversized encodings
-# fail fast inside the stage with a clear error message.
-MAX_VIDEO_ARTIFACT_BYTES = 48 * 1024 * 1024
-
-# Periodic stage_ready re-registration. A restarted gateway rebuilds its ready
-# set from these frames, so a server restart never requires a stage restart.
-READY_HEARTBEAT_S = 1.0
-
-
-class RequestAborted(Exception):
-    """Raised inside a backend when the stage receives a coordinator abort."""
+from umminfer_stage_runtime import (
+    MAX_VIDEO_ARTIFACT_BYTES,
+    ExternalStageServer,
+    RequestAborted,
+    align_frame_count,
+    detect_model_revision,
+    encode_frames_mp4,
+    is_valid_mp4_header,
+    pack_message,
+    parse_size,
+    unpack_message,
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +62,7 @@ class VideoRequest:
     output_format: str
     init_image_bytes: bytes | None = None
 
+
 @dataclass(frozen=True)
 class VideoGenerationResult:
     mp4_bytes: bytes
@@ -85,164 +74,6 @@ class VideoGenerationResult:
     model: str
     revision: str
     elapsed_s: float
-
-
-def pack_message(message):
-    return msgpack.packb(message, use_bin_type=True)
-
-
-def unpack_message(data):
-    return msgpack.unpackb(data, raw=False, strict_map_key=False)
-
-
-def parse_size(size_str, default_width, default_height, align=32,
-               min_dim=128, max_dim=1280):
-    """Parse a WxH string and validate alignment and bounds."""
-    if size_str is None:
-        width, height = default_width, default_height
-    else:
-        if not isinstance(size_str, str) or "x" not in size_str.lower():
-            raise ValueError("video.size must be formatted as WIDTHxHEIGHT")
-        parts = size_str.lower().split("x")
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            raise ValueError("video.size must contain positive integers WIDTHxHEIGHT")
-        width, height = int(parts[0]), int(parts[1])
-    if width < min_dim or height < min_dim or width > max_dim or height > max_dim:
-        raise ValueError(
-            f"video.size {width}x{height} is outside [{min_dim}, {max_dim}]")
-    if align > 1 and (width % align != 0 or height % align != 0):
-        raise ValueError(
-            f"video.size {width}x{height} must be divisible by {align}")
-    return width, height
-
-
-def align_frame_count(seconds, fps, max_frames, temporal_stride=4):
-    """Compute a valid Wan/DiT frame count (k * temporal_stride + 1)."""
-    if seconds < 1:
-        raise ValueError("video.seconds must be a positive integer")
-    if fps < 1 or fps > 60:
-        raise ValueError("video.fps must be between 1 and 60")
-    raw = int(seconds) * int(fps)
-    target = max(temporal_stride + 1, min(raw, max_frames))
-    if temporal_stride > 1:
-        steps = max(1, (target - 1) // temporal_stride)
-        target = steps * temporal_stride + 1
-        while target > max_frames and steps > 1:
-            steps -= 1
-            target = steps * temporal_stride + 1
-    return target
-
-
-def is_valid_mp4_header(data):
-    """Quick structural check for an ISO BMFF ftyp box before returning bytes."""
-    return isinstance(data, (bytes, bytearray)) and len(data) >= 12 and data[4:8] == b"ftyp"
-
-
-def detect_model_revision(model_path, explicit_revision=None):
-    """Return explicit revision, git HEAD, HF snapshot SHA, or UNKNOWN."""
-    if explicit_revision:
-        return explicit_revision
-    path = Path(model_path)
-    if path.exists():
-        # HF cache layout: .../snapshots/<40-hex-sha>
-        if path.parent.name == "snapshots" and len(path.name) == 40:
-            try:
-                int(path.name, 16)
-                return path.name
-            except ValueError:
-                pass
-        git_dir = path / ".git"
-        if git_dir.exists():
-            try:
-                out = subprocess.check_output(
-                    ["git", "-C", str(path), "rev-parse", "HEAD"],
-                    stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
-                if out:
-                    return out
-            except Exception:
-                pass
-    return "UNKNOWN"
-
-
-def encode_frames_mp4(frames, fps, abort_flag=None, ffmpeg_bin="ffmpeg"):
-    """Encode a sequence of uint8 RGB frames into a faststart H.264 MP4."""
-    import numpy as np
-
-    if len(frames) == 0:
-        raise ValueError("video pipeline produced zero frames")
-    first = np.asarray(frames[0])
-    if first.ndim != 3 or first.shape[2] != 3:
-        raise ValueError(f"expected RGB frames (H, W, 3), got shape {first.shape}")
-    height, width = int(first.shape[0]), int(first.shape[1])
-
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
-        out_path = Path(tmp.name)
-
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel", "error",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "-s", f"{width}x{height}",
-        "-r", str(fps),
-        "-i", "-",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        "-f", "mp4",
-        str(out_path),
-    ]
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        for frame in frames:
-            if abort_flag is not None and abort_flag.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                raise RequestAborted("aborted during MP4 encoding")
-            arr = np.asarray(frame)
-            if arr.dtype != np.uint8:
-                arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-            proc.stdin.write(arr.tobytes())
-        proc.stdin.close()
-        proc.stdin = None
-        while proc.poll() is None:
-            if abort_flag is not None and abort_flag.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                raise RequestAborted("aborted while finalizing MP4")
-            time.sleep(0.02)
-        stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {stderr}")
-        mp4_bytes = out_path.read_bytes()
-        if not is_valid_mp4_header(mp4_bytes):
-            raise RuntimeError("ffmpeg produced invalid MP4 output (missing ftyp box)")
-        return mp4_bytes, width, height
-    finally:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=3)
-        try:
-            out_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 class DiffusersVideoBackend:
@@ -477,14 +308,7 @@ class UpstreamVideoBackend:
         )
 
 
-class _Finished:
-    __slots__ = ("request_id",)
-
-    def __init__(self, request_id):
-        self.request_id = request_id
-
-
-class VideoStage:
+class VideoStage(ExternalStageServer):
     """Persistent single-request video stage speaking ummInfer ZMQ/msgpack."""
 
     def __init__(self, name, recv_endpoint, coordinator_endpoint, abort_endpoint,
@@ -492,11 +316,9 @@ class VideoStage:
                  default_seconds=2, max_seconds=6, default_fps=16,
                  max_frames=81, default_steps=20, max_steps=50,
                  default_guidance=5.0, perf_log=None):
-        self.name = name
-        self.recv_endpoint = recv_endpoint
-        self.coordinator_endpoint = coordinator_endpoint
-        self.abort_endpoint = abort_endpoint
-        self.backend = backend
+        super().__init__(
+            name, recv_endpoint, coordinator_endpoint, abort_endpoint,
+            backend=backend, perf_log=perf_log)
         self.default_width = int(default_width)
         self.default_height = int(default_height)
         self.default_seconds = int(default_seconds)
@@ -506,139 +328,12 @@ class VideoStage:
         self.default_steps = int(default_steps)
         self.max_steps = int(max_steps)
         self.default_guidance = float(default_guidance)
-        self.perf_log = perf_log
-        self.perf_sink = None
-        self.perf_lock = threading.Lock()
 
-        self.context = None
-        self.recv_socket = None
-        self.coordinator_socket = None
-        self.abort_socket = None
-        self.poller = None
-        self.pending = deque()
-        self.aborted = {}
-        self.outbox = queue.Queue()
-        self.abort_flags = {}
-        self.inflight = set()
-        self.local = threading.local()
-        self.running = True
-
-    def write_perf(self, record):
-        if self.perf_log is None:
-            return
-        try:
-            with self.perf_lock:
-                if self.perf_sink is None:
-                    Path(self.perf_log).parent.mkdir(parents=True, exist_ok=True)
-                    self.perf_sink = open(self.perf_log, "a", encoding="utf-8")
-                self.perf_sink.write(json.dumps(record, sort_keys=True) + "\n")
-                self.perf_sink.flush()
-        except OSError as exc:
-            print(f"video stage perf log write failed: {exc}", file=sys.stderr)
-
-    def start(self):
-        started = time.perf_counter()
-        self.backend.load()
-        self.write_perf({
-            "event": "load",
-            "stage": self.name,
-            "model": getattr(self.backend, "model_id", getattr(self.backend, "model", "UNKNOWN")),
-            "revision": getattr(self.backend, "revision", "UNKNOWN"),
-            "seconds": round(time.perf_counter() - started, 3),
-        })
-        if not self.running:
-            return
-        self.context = zmq.Context()
-        self.recv_socket = self.context.socket(zmq.PULL)
-        self.recv_socket.RCVHWM = 128
-        self.recv_socket.LINGER = 0
-        self.recv_socket.bind(self.recv_endpoint)
-        self.coordinator_socket = self.context.socket(zmq.PUSH)
-        self.coordinator_socket.SNDHWM = 128
-        self.coordinator_socket.SNDTIMEO = 5000
-        self.coordinator_socket.LINGER = 0
-        self.coordinator_socket.connect(self.coordinator_endpoint)
-        self.abort_socket = self.context.socket(zmq.SUB)
-        self.abort_socket.RCVHWM = 128
-        self.abort_socket.LINGER = 0
-        self.abort_socket.connect(self.abort_endpoint)
-        self.abort_socket.setsockopt(zmq.SUBSCRIBE, b"")
-        self.poller = zmq.Poller()
-        self.poller.register(self.recv_socket, zmq.POLLIN)
-        self.poller.register(self.abort_socket, zmq.POLLIN)
-        self.announce_ready()
-        print(
+    def _ready_line(self):
+        return (
             f"ready kind=video name={self.name} "
             f"model={getattr(self.backend, 'model_id', getattr(self.backend, 'model', 'UNKNOWN'))} "
-            f"revision={getattr(self.backend, 'revision', 'UNKNOWN')}",
-            flush=True,
-        )
-
-    def close(self):
-        self.running = False
-        for flag in list(self.abort_flags.values()):
-            flag.set()
-        sink = self.perf_sink
-        self.perf_sink = None
-        if sink is not None:
-            sink.close()
-        sockets = (self.recv_socket, self.coordinator_socket, self.abort_socket)
-        self.recv_socket = self.coordinator_socket = self.abort_socket = None
-        context = self.context
-        self.context = None
-        for sock in sockets:
-            if sock is not None:
-                sock.close(linger=0)
-        if context is not None:
-            context.term()
-
-    def emit(self, message):
-        if getattr(self.local, "pool_thread", False):
-            self.outbox.put(message)
-            return
-        self.coordinator_socket.send(pack_message(message))
-
-    def announce_ready(self):
-        """Re-register with the coordinator without ever blocking the loop.
-
-        A dead or restarting gateway fills the PUSH queue; NOBLOCK drops this
-        frame and the next heartbeat retries.
-        """
-        if self.coordinator_socket is None:
-            return
-        try:
-            self.coordinator_socket.send(
-                pack_message({"type": "stage_ready", "from_stage": self.name}),
-                zmq.NOBLOCK)
-        except zmq.Again:
-            pass
-
-    def expire_aborts(self):
-        now = time.monotonic()
-        for request_id in [k for k, deadline in self.aborted.items() if deadline <= now]:
-            del self.aborted[request_id]
-
-    def record_abort(self, request_id):
-        self.expire_aborts()
-        flag = self.abort_flags.get(request_id)
-        if flag is not None:
-            flag.set()
-        removed = any(m.get("request_id") == request_id for m in self.pending)
-        self.pending = deque(m for m in self.pending if m.get("request_id") != request_id)
-        self.aborted[request_id] = time.monotonic() + ABORT_TOMBSTONE_TTL_S
-        self.write_perf({
-            "event": "abort",
-            "request_id": request_id,
-            "removed_pending": removed,
-            "in_flight": flag is not None,
-        })
-
-    def consume_abort(self, request_id):
-        if getattr(self.local, "pool_thread", False):
-            flag = getattr(self.local, "abort_flag", None)
-            return flag is not None and flag.is_set()
-        self.expire_aborts()
-        return self.aborted.pop(request_id, None) is not None
+            f"revision={getattr(self.backend, 'revision', 'UNKNOWN')}")
 
     def parse_request(self, message) -> VideoRequest:
         data = message.get("data")
@@ -660,7 +355,8 @@ class VideoStage:
 
         align = getattr(self.backend, "spatial_align", 32)
         width, height = parse_size(
-            inputs.get("size"), self.default_width, self.default_height, align=align)
+            inputs.get("size"), self.default_width, self.default_height,
+            align=align, min_dim=128, max_dim=1280)
 
         seconds = inputs.get("seconds", self.default_seconds)
         if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 1:
@@ -767,16 +463,6 @@ class VideoStage:
             "error": None,
         }
 
-    def complete_error(self, request_id, error):
-        return {
-            "type": "complete",
-            "request_id": request_id,
-            "from_stage": self.name,
-            "success": False,
-            "result": {},
-            "error": str(error),
-        }
-
     def process(self, message, abort_flag: threading.Event):
         request_id = message.get("request_id")
         if not isinstance(request_id, str) or not request_id:
@@ -845,105 +531,6 @@ class VideoStage:
             )
             self.emit(self.complete_error(request_id, error))
 
-    def poll_events(self, timeout_ms=0):
-        if self.poller is None:
-            return
-        for index in range(64):
-            events = dict(self.poller.poll(timeout_ms if index == 0 else 0))
-            if not events:
-                return
-            if self.abort_socket in events:
-                try:
-                    msg = unpack_message(self.abort_socket.recv())
-                    req_id = msg.get("request_id")
-                    if msg.get("type") != "abort" or not isinstance(req_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(req_id)
-                except Exception as exc:
-                    print(f"video stage discarded malformed abort: {exc}", file=sys.stderr)
-            if self.recv_socket not in events:
-                continue
-            if len(self.pending) >= 128:
-                return
-            try:
-                msg = unpack_message(self.recv_socket.recv())
-                if not isinstance(msg, dict):
-                    raise ValueError("control message must be a map")
-                mtype = msg.get("type")
-                if mtype == "shutdown":
-                    self.running = False
-                    for flag in list(self.abort_flags.values()):
-                        flag.set()
-                elif mtype == "abort":
-                    req_id = msg.get("request_id")
-                    if not isinstance(req_id, str):
-                        raise ValueError("invalid abort message")
-                    self.record_abort(req_id)
-                elif mtype == "submit":
-                    self.pending.append(msg)
-                else:
-                    print(f"video stage ignored message type {mtype!r}", file=sys.stderr)
-            except Exception as exc:
-                print(f"video stage discarded malformed control message: {exc}", file=sys.stderr)
-
-    def dispatch(self, pool):
-        while self.pending and len(self.inflight) < 1:
-            message = self.pending.popleft()
-            request_id = message.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                continue
-            if self.consume_abort(request_id):
-                continue
-            flag = threading.Event()
-            self.abort_flags[request_id] = flag
-            self.inflight.add(request_id)
-            pool.submit(self._run_worker, message, flag)
-
-    def _run_worker(self, message, flag):
-        self.local.pool_thread = True
-        self.local.abort_flag = flag
-        try:
-            self.process(message, flag)
-        finally:
-            self.local.pool_thread = False
-            self.local.abort_flag = None
-            self.outbox.put(_Finished(message.get("request_id")))
-
-    def drain_outbox(self):
-        while True:
-            try:
-                item = self.outbox.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(item, _Finished):
-                self.inflight.discard(item.request_id)
-                self.abort_flags.pop(item.request_id, None)
-                self.aborted.pop(item.request_id, None)
-            else:
-                self.emit(item)
-
-    def run(self):
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"{self.name}-worker")
-        next_ready = time.monotonic() + READY_HEARTBEAT_S
-        try:
-            while self.running:
-                self.poll_events(5 if self.inflight else 100)
-                self.dispatch(pool)
-                self.drain_outbox()
-                # Re-announce readiness so a restarted gateway re-learns this
-                # stage without the supervisor killing it.
-                now = time.monotonic()
-                if now >= next_ready:
-                    next_ready = now + READY_HEARTBEAT_S
-                    self.announce_ready()
-        finally:
-            self.running = False
-            for flag in list(self.abort_flags.values()):
-                flag.set()
-            pool.shutdown(wait=True)
-            self.drain_outbox()
-            self.close()
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1009,19 +596,7 @@ def main(argv=None):
         default_guidance=args.default_guidance,
         perf_log=args.perf_log,
     )
-
-    def stop(signum, frame):
-        stage.running = False
-        for flag in list(stage.abort_flags.values()):
-            flag.set()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    try:
-        stage.start()
-        stage.run()
-    finally:
-        stage.close()
+    stage.serve()
 
 
 if __name__ == "__main__":

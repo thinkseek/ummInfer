@@ -5,23 +5,17 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
 from types import SimpleNamespace
-
-import importlib.util
 
 import mlx.core as mx
 import numpy as np
 
+_PYTHON_DIR = str(Path(__file__).resolve().parent)
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
-def load_pipeline_stage():
-    path = Path(__file__).resolve().with_name("umminfer_mlx_stage.py")
-    spec = importlib.util.spec_from_file_location("umminfer_mlx_stage", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.MLXStage
-
-
-MLXStage = load_pipeline_stage()
+from umminfer_mlx_stage import MLXStage
 
 
 ALPHABET = " abcdefghijklmnopqrstuvwxyz0123456789.,!?"
