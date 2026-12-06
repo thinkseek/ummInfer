@@ -49,6 +49,51 @@ the default-off gate; evidence is in
 were validated in the same window with the repository image served from a local
 HTTP server.
 
+### Wave 2–5 native hardening status — 2026-11-24
+
+The 2026-11-14 snapshot above predates the Wave 2–5 native integration work. On
+the `docs/wave5-drift` line those waves are recorded in the single-source ledger
+[feature-map.md](feature-map.md) (147 rows / 611 anchors against baseline
+`de76e8f8`, checked by `tools/check_feature_map.py`) and in the layered status
+of [model-support.md](model-support.md); stage-level detail lives in
+[../native/STAGE_NATIVE.md](../native/STAGE_NATIVE.md).
+
+- **qwen38 sampling and seed (Wave 5).** The served `umm-native-stage-qwen38`
+  stage maps `temperature` / `top_p` / a signed-int64 `seed` into the engine
+  sampler (`native/stage_cli/qwen38_stage.cpp`). `temperature <= 0` (or
+  non-finite) stays on the exact strict argmax, i.e. bitwise greedy, and a
+  fixed seed is byte-reproducible including `seed = -42`. SM90 sampling/seed
+  evidence ran on GPU 0 (port 43393). The standalone
+  `native/qwen38_cli` remains greedy-only; the CLI-vs-stage scope is stated in
+  [../native/qwen38/README.md](../native/qwen38/README.md#known-limitations).
+- **Real TTS 1.7B and ASR 1.7B (Wave 5).** The config-driven CustomVoice
+  0.6B/1.7B TTS stage serves `/v1/audio/speech` with real-weight SM90 evidence
+  on GPU 7 (port 43395); the sharded Qwen3-ASR-1.7B checkpoint serves
+  `/v1/audio/transcriptions` on GPU 1 (port 43392). ASR / Omni / TTS remain
+  greedy decoders.
+- **Native Wan2.2 video (Wave 5).** A sixth native binary,
+  `umm-native-stage-video`, links the full UMT5 / DiT (M3 CUDA backbone) / VAE
+  pipeline and passed stage-level real-weight E2E on GPU 6 (352×256 9-frame
+  H.264 MP4). It is intentionally absent from `service/native-service.json`,
+  which keeps the five resident accepted stages.
+- **GPU-free host CTest suites present.** `native/{omni,image,image2,qwen38,tts,video}_tests`
+  and `native/umm_asr_native/` each carry a GPU-free `test_host.cpp` wired into
+  the respective CMake/CTest target. The 2026-11-23 `f29d05e` host-coverage
+  pass restored/expanded the omni/image2/tts/ASR/stage-common suites after the
+  `ab51cf5` removal; the qwen38 host suite (sampling/prefix reuse) and the video
+  host tests ship with their Wave 5 slices, and `native/image_tests` dates to
+  the initial tree. The older GPU golden/evidence scaffolding and
+  `native/stage_tests/` remain deleted; the engine docs now mark the retired GPU
+  suites as historical.
+- **Still `NOT_RUN`.** The resident `43301` supervisor redeploy onto the
+  Waves 1–5 topology, the end-to-end `UnifiedEngine` video acceptance gate
+  (HTTP/SSE + MP4 reassembly), and the externally authorized `/v1/videos`
+  upstream test have not run. Deterministic contract and host-CTest passes do
+  not substitute for those gates.
+
+The Phase 0–6 plan below is unchanged; Waves 2–5 are the native executor and
+real-evidence wave that advances Phases 1–4 rather than adding a new phase.
+
 ### Integration status — 2026-11-13 (historical snapshot)
 
 Phases 0–3 were **partial**, not complete, as of this date. The integrated

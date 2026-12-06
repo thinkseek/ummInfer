@@ -123,8 +123,14 @@ false, which makes the assistant answer immediately.
 
 ## Reference parity harness (development only)
 
-RETIRED. `native/qwen38_tests/` was removed in `ab51cf5`. The scripts and
-commands below are a historical record and do not run on the current source.
+The Python reference-parity scripts that originally lived under
+`native/qwen38_tests/` (`reference.py`, `compare_layers.py`, `op_parity.py`,
+`fp32_dump.py`) were removed in `ab51cf5`; the commands below are a historical
+record and do not run on the current source. The directory now holds the
+GPU-free C++ host suite `native/qwen38_tests/test_host.cpp`, built by
+`native/CMakeLists.txt` as the `qwen38_host_tests` CTest target (Wave 5 added
+its sampling-parameter and prefix-snapshot coverage); it needs no CUDA or model
+weights.
 
 `reference.py` runs the same prompt and image through transformers on one GPU
 (or CPU for the FP32 anchor) and dumps the embedding, every layer/mixer
@@ -266,9 +272,24 @@ cross-block state would be O(1).
 
 ## Known limitations
 
-- Greedy decoding only. Sampling (`temperature`, `top_k`, `top_p`) is not
-  implemented; the delivered use cases are deterministic.
-- One image per request, still images only (no video, no temporal merge).
+The bullets below describe the engine slice and the **standalone CLI**
+`umm-qwen38-native` (`native/qwen38_cli/main.cpp`), which is what the parity
+and measurement sections exercise (one process per request). The **served
+stage** `umm-native-stage-qwen38` (`native/stage_cli/qwen38_stage.cpp`, Wave 5)
+is a different entry point and already exposes sampling and batching that the
+standalone CLI does not (see the first and batching bullets).
+
+- The standalone CLI is greedy-only: it has no sampling flags and calls the
+  engine's default argmax `generate` path, so the delivered CLI use cases are
+  deterministic. The engine sampler (`native/qwen38/sampling.hpp`) and the
+  served stage instead accept `temperature`, `top_p` and a signed-int64
+  `seed` (mapped in `qwen38_stage.cpp` via `parse_sampling_params`). With
+  `temperature <= 0` (or non-finite) the sampler stays on the exact strict
+  argmax, i.e. bitwise greedy; a fixed seed is byte-reproducible, including
+  `seed = -42` (SM90 evidence in `docs/feature-map.md`). `top_k` is not a
+  sampler parameter on either path. ASR / Omni / TTS stages remain greedy.
+- One image per request, still images only (no video, no temporal merge; video
+  is the separate `umm-native-stage-video` stage).
 - The vision workspace is capped at 4096 pre-merge patch tokens (1024×1024).
 - `max_seq` is 8192 (prompt + generated).
 - Attention is a two-pass FP32 softmax with per-(head, token) blocks; it is
@@ -277,7 +298,11 @@ cross-block state would be O(1).
   pretokenizer; Unicode NFC normalisation and combining-mark (M) grouping are
   not implemented. ASCII, Chinese and the tested prompts match the HF ids
   exactly.
-- No weight quantisation, no multi-GPU, no batching.
+- No weight quantisation and no multi-GPU; the engine pins one CUDA device.
+  The standalone CLI has no batching (one request per process). The served
+  stage accepts `--batch-size N` and, for `N > 1`, drives the engine's
+  continuous-batching `generate_batched` path; the CLI parity measurements
+  still use batch size 1.
 - Load time is dominated by reading 55.6 GB from disk and copying it over PCIe;
   it is reported as `load_ms` and excluded from `prefill_ms`.
 
