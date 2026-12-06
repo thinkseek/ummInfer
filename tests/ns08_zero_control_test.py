@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("ns08_zero_control", ROOT / "tests/ns08_zero_control.py")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-PARENT = "b23f6fd1f2b3c50165ddcc5cac86dc5aa7723dc4"
+PARENT = "de2ca4279ee7952e87ad5cca3174f0b129951422"
 
 
 class ZeroControlTests(unittest.TestCase):
