@@ -123,8 +123,16 @@ false, which makes the assistant answer immediately.
 
 ## Reference parity harness (development only)
 
-RETIRED. `native/qwen38_tests/` was removed in `ab51cf5`. The scripts and
-commands below are a historical record and do not run on the current source.
+The Python reference-parity scripts that originally lived under
+`native/qwen38_tests/` (`reference.py`, `compare_layers.py`, `op_parity.py`,
+`fp32_dump.py`) were removed in `ab51cf5`; the commands below are a historical
+record and do not run on the current source. The directory itself is present and
+holds the current GPU-free C++ host checks — `test_host.cpp` (sampling and
+prefix-reuse assertions, wired as the `qwen38_host_tests` CTest target in
+`native/CMakeLists.txt`), plus `test_video_input.cpp`,
+`prompt_position_audit.cpp`, `history_prompt_replay.cpp` and
+`video_decode_profile.cpp` (built by the stage/qwen38 CMake targets). The
+retired Python parity harness is gone; the C++ host suites are not.
 
 `reference.py` runs the same prompt and image through transformers on one GPU
 (or CPU for the FP32 anchor) and dumps the embedding, every layer/mixer

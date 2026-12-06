@@ -11,7 +11,7 @@ talker and code2wav are not loaded and audio/video inputs are unsupported.
 |---|---|
 | `native/omni/` | Engine: multi-shard mmap loader, image preprocessing, Qwen2 BPE tokenizer, CUDA kernels, vision tower, MoE text decoder, engine |
 | `native/omni_cli/` | The `umm-omni-native` command line |
-| `native/omni_tests/` | REMOVED in `ab51cf5`; host tests, Unicode generator and fixtures no longer exist |
+| `native/omni_tests/` | GPU-free host suite `test_omni_host.cpp` plus mini BPE fixtures, restored/expanded in the 2026-11-23 host-coverage pass (`f29d05e`) and wired as the `omni_host_tests` CTest target. The earlier GPU golden/evidence suite removed in `ab51cf5` stays retired (see "Tests and golden data"). |
 | `native/OMNI_NATIVE.md` | This document |
 
 The pre-existing `native/umm_asr_native/` ASR slice is untouched. This build is
@@ -130,24 +130,35 @@ CUDA_VISIBLE_DEVICES=6 ./build/omni_cli/umm-omni-bench \
 
 ## Tests and golden data
 
-RETIRED. `native/omni_tests/` was removed in `ab51cf5`. The `omni_host_tests`
-and `omni_moe_down_test` targets named below, the golden data and the committed
-evidence no longer exist. `native/omni/CMakeLists.txt` still names the removed
-`omni_tests` directory; that is a known build break outside this document.
+**Current host suite (restored/expanded 2026-11-23, `f29d05e`).**
+`native/omni_tests/test_omni_host.cpp` is a GPU-free assert-based suite built by
+`native/omni/CMakeLists.txt` as the `omni_host_tests` CTest target (run the host
+build in "Build and run": `cmake -S native/omni -B native/omni/build &&
+cmake --build native/omni/build -j && ctest --test-dir native/omni/build`). It
+covers smart-resize / image error paths, the host-testable M-RoPE position math
+(`omni/mrope.*`), and the synthetic BPE mini fixtures (`mini_vocab.json` /
+`mini_merges.txt` / `mini_config.json`), so tokenizer coverage needs no model
+weights.
 
-`omni_host_tests` covered smart_resize, image error paths, bicubic resize
+**Retired GPU golden suite (historical).** The original `native/omni_tests/`
+tree — the broader `omni_host_tests` golden vectors, the `omni_moe_down_test`
+GPU target, the golden data and the committed evidence — was removed in
+`ab51cf5`; those targets and artifacts no longer exist. The descriptions below
+record what that retired suite covered and are not current run instructions.
+
+The retired `omni_host_tests` covered smart_resize, image error paths, bicubic resize
 against a torchvision dump, the full pixel buffer against the HF
 `AutoImageProcessor` output, synthetic and real-tokenizer BPE golden vectors,
-and decode round-trips. Golden data under `omni_tests/golden/` is downloaded
+and decode round-trips. Golden data under `omni_tests/golden/` was downloaded
 from the GPU reference host and is git-ignored; the dump scripts live outside
 the repository. On the GPU host, vision-tower intermediates (pooler,
 deepstack, q pre/post rope, position embeddings) were compared against the
 real HF `Qwen3OmniMoeVisionEncoder` and match at BF16 tolerance
 (pooler cosine ~0.91 across 27 blocks; early tensors cosine > 0.9999).
 
-`omni_moe_down_test` runs on the GPU and guards the FP32 expert activation
-(see "Matmul kernels"). `omni_tests/evidence/` holds the before/after runs as
-committed text: `run_measurement.sh host|gpu` regenerates them, recording each
+`omni_moe_down_test` ran on the GPU and guarded the FP32 expert activation
+(see "Matmul kernels"). `omni_tests/evidence/` held the before/after runs as
+committed text: `run_measurement.sh host|gpu` regenerated them, recording each
 command line, its real exit code, and its full stdout/stderr in files that are
 hard-capped at 64 KiB each. No weights, audio, images or build outputs are
 stored there.
