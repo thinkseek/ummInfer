@@ -82,5 +82,19 @@ Every reload transaction declares its changed unit(s) against a static dependenc
 ## 4. Implementation Roadmap & Verification Gates
 
 - **Phase P1 (Workstream H1)**: `POST /admin/drain`, `POST /admin/undrain`, draining 503 gate, `umminfer_service.py` drain + hot-swap + atomic rollback + `incarnation` telemetry + full C++/Python contract tests + live SM90 5-GPU 1–2s reload measurement.
-- **Phase P2 (Workstream H2)**: `python/umminfer_hot_reload.py` (dependency graph, `L0`–`L4` action ladder, `StageStateHolder`, `ReloadableLogicUnit`, 2PC coordinator) + wired into `umminfer_h3_image_stage.py` & `umminfer_inkling2_stage.py` + offline & real-ZMQ unit test suite (`tests/hot_reload_p2_test.py`).
+- **Phase P2 (Workstream H2)**: `python/umminfer_hot_reload.py` (dependency graph, `L0`–`L4` action ladder, `StageStateHolder`, `ReloadableLogicUnit`, 2PC coordinator) + wired into `umminfer_h3_image_stage.py`, `umminfer_inkling2_stage.py`, and shared `umminfer_stage_runtime.py` + offline & real-ZMQ unit test suite (`tests/hot_reload_p2_test.py`).
 - **Phase P3 Foundation (Workstream H3)**: `include/umminfer/native/hot_reload_abi.hpp` + O(1) `CudaGraphGuard` wired into `native/qwen38/engine.hpp/.cu` + host unit tests & SM90 CUDA build verification. Follow-up P3b: `cuModule` `.cubin` kernel loader + multi-GPU 2PC TLA+ specification & TLC model checking.
+
+---
+
+## 5. Live SM90 5-GPU Verification (P1 Zero-Weight-Reload)
+
+Measured on the live 5-GPU resident serving stack (`ASR` + `TTS` on GPU 2, `Qwen3.8-27B` on GPU 3, `MiniMax-H3-Image` dual-GPU on GPUs 4–5, `Wan2.2-TI2V-5B` on GPU 6; **~224 GiB total HBM resident**):
+
+| Metric | Full Cold Start (5-GPU 224 GiB) | Live P1 Hot Reload (`umminfer_service.py reload`) |
+|---|---|---|
+| Ready latency | **406,000 ms** (6m 46s) | **`361 ms`** (`drain_ms=51`, `swap_ms=202`, CLI wall `834.2 ms` — **1,125× faster**) |
+| GPU weight reload | 224 GiB | **0 MiB** (`stages_preserved=true`) |
+| Incarnation / status | `1` | `2` / `committed` |
+| Control plane (`server`) | Swapped atomically | New PID, uptime `0.5 s`, immediate `/v1/chat/completions` 200 OK |
+| Resident GPU stages (5/5) | Cold-loaded | All 5 PIDs (`asr`, `tts`, `qwen38`, `video`, `h3-image` container) & HBM allocations **100% unchanged** (`restarts=0`) |
