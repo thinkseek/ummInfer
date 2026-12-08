@@ -233,6 +233,20 @@ inline bool wan_dit_use_cuda_graph(const char* disable_env) noexcept {
   return wan_dit_use_flash_attn(disable_env);
 }
 
+// Selects opt-in Hopper FP8 E4M3 Tensor-Core cuBLASLt GEMMs for the 30-layer
+// Wan2.2-TI2V-5B DiT linear projections (default: false). Enabled when
+// UMM_VIDEO_FP8 is set to a truthy value ("1", "true", "yes", or "on",
+// case-insensitive). When unset or falsy, the default BF16 path is untouched.
+inline bool wan_dit_use_fp8(const char* enable_env) noexcept {
+  return !wan_dit_use_flash_attn(enable_env);
+}
+
+// Pads row counts up to the 16-row alignment required by Hopper cuBLASLt FP8
+// E4M3 Tensor-Core matmuls (K and N are already multiples of 1024 in Wan2.2).
+inline constexpr int wan_dit_fp8_pad_rows(int rows) noexcept {
+  return rows > 0 ? ((rows + 15) & ~15) : 0;
+}
+
 inline constexpr size_t kWanDitBlockGraphCacheSlots = 2;
 
 // Cache key identifying all fixed device pointers and static shapes baked into

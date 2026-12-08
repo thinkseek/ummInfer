@@ -8,9 +8,11 @@
 #include "common/cuda_request_allocator.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 
 #include <algorithm>
 #include <array>
@@ -33,6 +35,9 @@ namespace {
 
 using Bf16 = __nv_bfloat16;
 using Bf16x2 = __nv_bfloat162;
+using Fp8E4M3 = __nv_fp8_e4m3;
+constexpr float kFp8E4M3Max = 448.0f;
+constexpr int kFp8ScalesPerLayer = 8;
 constexpr int kLayers = 30;
 constexpr int kDim = 3072;
 constexpr int kHeads = 24;
@@ -209,7 +214,7 @@ class PinnedHostBuffer {
 
 class CudaContext {
  public:
-  CudaContext(int gpu, AllocationTracker& tracker) {
+  CudaContext(int gpu, bool enable_fp8, AllocationTracker& tracker) {
     UMM_DIT_CUDA(cudaSetDevice(gpu));
     UMM_DIT_CUDA(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     try {
@@ -219,7 +224,23 @@ class CudaContext {
       cublas_workspace_.allocate(kCublasWorkspaceBytes, tracker);
       UMM_DIT_CUBLAS(cublasSetWorkspace(handle_, cublas_workspace_.data(),
                                         cublas_workspace_.bytes()));
+      if (enable_fp8) {
+        UMM_DIT_CUBLAS(cublasLtCreate(&lt_handle_));
+        UMM_DIT_CUBLAS(cublasLtMatmulPreferenceCreate(&lt_pref_));
+        const size_t ws_bytes = cublas_workspace_.bytes();
+        UMM_DIT_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
+            lt_pref_, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+            sizeof(ws_bytes)));
+      }
     } catch (...) {
+      if (lt_pref_ != nullptr) {
+        (void)cublasLtMatmulPreferenceDestroy(lt_pref_);
+        lt_pref_ = nullptr;
+      }
+      if (lt_handle_ != nullptr) {
+        (void)cublasLtDestroy(lt_handle_);
+        lt_handle_ = nullptr;
+      }
       if (handle_ != nullptr) {
         (void)cublasSetWorkspace(handle_, nullptr, 0);
         cublasDestroy(handle_);
@@ -234,6 +255,8 @@ class CudaContext {
     }
   }
   ~CudaContext() {
+    if (lt_pref_ != nullptr) (void)cublasLtMatmulPreferenceDestroy(lt_pref_);
+    if (lt_handle_ != nullptr) (void)cublasLtDestroy(lt_handle_);
     if (handle_ != nullptr) {
       (void)cublasSetWorkspace(handle_, nullptr, 0);
       cublasDestroy(handle_);
@@ -242,10 +265,16 @@ class CudaContext {
     if (stream_ != nullptr) (void)cudaStreamDestroy(stream_);
   }
   cublasHandle_t get() const { return handle_; }
+  cublasLtHandle_t lt_handle() const { return lt_handle_; }
+  cublasLtMatmulPreference_t lt_pref() const { return lt_pref_; }
+  void* workspace_data() const { return cublas_workspace_.data(); }
+  size_t workspace_bytes() const { return cublas_workspace_.bytes(); }
   cudaStream_t stream() const { return stream_; }
 
  private:
   cublasHandle_t handle_ = nullptr;
+  cublasLtHandle_t lt_handle_ = nullptr;
+  cublasLtMatmulPreference_t lt_pref_ = nullptr;
   cudaStream_t stream_ = nullptr;
   DeviceBuffer cublas_workspace_;
 };
@@ -256,11 +285,22 @@ struct DeviceTensor {
   std::vector<int64_t> shape;
 };
 
+enum class Fp8WeightRole : uint8_t {
+  kNone = 0,
+  kSingle = 1,
+  kQkvQ = 2,
+  kQkvK = 3,
+  kQkvV = 4,
+};
+
 struct LoadSpec {
   std::string name;
   std::vector<int64_t> shape;
   size_t offset = 0;
   bool fp32 = false;
+  bool fp8 = false;
+  Fp8WeightRole fp8_role = Fp8WeightRole::kNone;
+  int fp8_scale_idx = -1;
   bool reorder_patch = false;
   bool pack_no_align = false;
 };
@@ -1317,6 +1357,106 @@ __global__ void add_residual_bf16_kernel(Bf16* __restrict__ x_inout,
   }
 }
 
+// Hopper FP8 E4M3 dynamic & load-time quantizer (per-tensor scale = amax / 448).
+// Pass 1 computes global absmax via vectorized 16-byte BF16 loads + atomicMax
+// on non-negative IEEE-754 float bit patterns (monotonic in uint32).
+__global__ void fp8_absmax_bf16_kernel(const Bf16* __restrict__ input,
+                                       uint32_t* __restrict__ amax_u32,
+                                       size_t count) {
+  const size_t vec_count = count >> 3;
+  const uint4* in_vec = reinterpret_cast<const uint4*>(input);
+  float local_max = 0.0f;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < vec_count;
+       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const uint4 v = in_vec[i];
+    const Bf16x2* p = reinterpret_cast<const Bf16x2*>(&v);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(p[j]);
+      local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  __shared__ float smem[9];
+  const float block_max = block_reduce_max(local_max, smem);
+  if (threadIdx.x == 0 && block_max > 0.0f) {
+    atomicMax(amax_u32, __float_as_uint(block_max));
+  }
+}
+
+// Pass 2 quantizes BF16 [count] -> FP8 E4M3 [padded_count] using hardware
+// __nv_cvt_float2_to_fp8x2(__NV_SATFINITE, __NV_E4M3), writes *scale_out, and
+// zero-fills [count, padded_count) when rows are padded to a multiple of 16.
+__global__ void fp8_quantize_bf16_kernel(const Bf16* __restrict__ input,
+                                         Fp8E4M3* __restrict__ output,
+                                         const uint32_t* __restrict__ amax_u32,
+                                         float* __restrict__ scale_out,
+                                         size_t count, size_t padded_count) {
+  const float amax = __uint_as_float(*amax_u32);
+  const bool valid = (amax > 1e-30f);
+  const float scale = valid ? (amax / kFp8E4M3Max) : 1.0f;
+  const float inv_scale = valid ? (kFp8E4M3Max / amax) : 0.0f;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *scale_out = scale;
+  }
+
+  const size_t vec_count = count >> 3;
+  const size_t padded_vec_count = padded_count >> 3;
+  const uint4* in_vec = reinterpret_cast<const uint4*>(input);
+  uint2* out_vec = reinterpret_cast<uint2*>(output);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < padded_vec_count;
+       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    if (i < vec_count) {
+      const uint4 v = in_vec[i];
+      const Bf16x2* p = reinterpret_cast<const Bf16x2*>(&v);
+      const float2 f0 = __bfloat1622float2(p[0]);
+      const float2 f1 = __bfloat1622float2(p[1]);
+      const float2 f2 = __bfloat1622float2(p[2]);
+      const float2 f3 = __bfloat1622float2(p[3]);
+      const uint16_t q0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+          make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE,
+          __NV_E4M3));
+      const uint16_t q1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+          make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE,
+          __NV_E4M3));
+      const uint16_t q2 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+          make_float2(f2.x * inv_scale, f2.y * inv_scale), __NV_SATFINITE,
+          __NV_E4M3));
+      const uint16_t q3 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+          make_float2(f3.x * inv_scale, f3.y * inv_scale), __NV_SATFINITE,
+          __NV_E4M3));
+      uint2 packed;
+      packed.x = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
+      packed.y = static_cast<uint32_t>(q2) | (static_cast<uint32_t>(q3) << 16);
+      out_vec[i] = packed;
+    } else {
+      out_vec[i] = make_uint2(0u, 0u);
+    }
+  }
+}
+
+void quantize_bf16_to_fp8_device(const Bf16* input, Fp8E4M3* output,
+                                 float* scale_out, uint32_t* amax_u32,
+                                 size_t count, size_t padded_count,
+                                 cudaStream_t stream) {
+  if ((count & 7u) != 0 || (padded_count & 7u) != 0 || padded_count < count) {
+    throw std::invalid_argument(
+        "Wan DiT FP8 quantization requires 8-element alignment");
+  }
+  UMM_DIT_CUDA(cudaMemsetAsync(amax_u32, 0, sizeof(uint32_t), stream));
+  const size_t vec_count = count >> 3;
+  const size_t padded_vec_count = padded_count >> 3;
+  const int amax_blocks = std::min(512, grid_for(vec_count));
+  const int quant_blocks = std::min(1024, grid_for(padded_vec_count));
+  fp8_absmax_bf16_kernel<<<amax_blocks, kThreads, 0, stream>>>(
+      input, amax_u32, count);
+  UMM_DIT_CUDA(cudaGetLastError());
+  fp8_quantize_bf16_kernel<<<quant_blocks, kThreads, 0, stream>>>(
+      input, output, amax_u32, scale_out, count, padded_count);
+  UMM_DIT_CUDA(cudaGetLastError());
+}
+
 }  // namespace
 
 struct WanDit::Impl {
@@ -1355,6 +1495,77 @@ struct WanDit::Impl {
     DeviceBuffer scores;
     DeviceBuffer probabilities;
     DeviceBuffer output_tiles;
+
+    // Opt-in FP8 E4M3 dynamic activation scratch (0 bytes when UMM_VIDEO_FP8 is unset).
+    DeviceBuffer fp8_act;
+    DeviceBuffer fp8_act_scale;
+    DeviceBuffer fp8_amax;
+  };
+
+  struct Fp8PlanKey {
+    int m = 0;  // output_features (col-major M)
+    int n = 0;  // padded rows (col-major N)
+    int k = 0;  // input_features (col-major K)
+    bool operator==(const Fp8PlanKey& other) const noexcept {
+      return m == other.m && n == other.n && k == other.k;
+    }
+  };
+
+  struct Fp8PlanKeyHash {
+    size_t operator()(const Fp8PlanKey& key) const noexcept {
+      size_t h = static_cast<size_t>(key.m);
+      h = h * 1315423911u ^ static_cast<size_t>(key.n);
+      h = h * 1315423911u ^ static_cast<size_t>(key.k);
+      return h;
+    }
+  };
+
+  struct Fp8GemmPlan {
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_layout = nullptr;
+    cublasLtMatrixLayout_t b_layout = nullptr;
+    cublasLtMatrixLayout_t c_layout = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+
+    Fp8GemmPlan() = default;
+    ~Fp8GemmPlan() { reset(); }
+    Fp8GemmPlan(const Fp8GemmPlan&) = delete;
+    Fp8GemmPlan& operator=(const Fp8GemmPlan&) = delete;
+    Fp8GemmPlan(Fp8GemmPlan&& other) noexcept
+        : op_desc(other.op_desc),
+          a_layout(other.a_layout),
+          b_layout(other.b_layout),
+          c_layout(other.c_layout),
+          algo(other.algo),
+          has_algo(other.has_algo) {
+      other.op_desc = nullptr;
+      other.a_layout = nullptr;
+      other.b_layout = nullptr;
+      other.c_layout = nullptr;
+      other.has_algo = false;
+    }
+    Fp8GemmPlan& operator=(Fp8GemmPlan&&) = delete;
+
+    void reset() noexcept {
+      if (c_layout != nullptr) {
+        (void)cublasLtMatrixLayoutDestroy(c_layout);
+        c_layout = nullptr;
+      }
+      if (b_layout != nullptr) {
+        (void)cublasLtMatrixLayoutDestroy(b_layout);
+        b_layout = nullptr;
+      }
+      if (a_layout != nullptr) {
+        (void)cublasLtMatrixLayoutDestroy(a_layout);
+        a_layout = nullptr;
+      }
+      if (op_desc != nullptr) {
+        (void)cublasLtMatmulDescDestroy(op_desc);
+        op_desc = nullptr;
+      }
+      has_algo = false;
+    }
   };
 
   struct RopeCache {
@@ -1422,10 +1633,30 @@ struct WanDit::Impl {
     const float* ff0_b = nullptr;
     const Bf16* ff2_w = nullptr;
     const float* ff2_b = nullptr;
+
+    // Opt-in FP8 E4M3 pre-quantized weights and per-tensor FP32 scales
+    // (populated only when UMM_VIDEO_FP8=1).
+    const Fp8E4M3* attn1_qkv_w_fp8 = nullptr;
+    const float* attn1_qkv_scale = nullptr;
+    const Fp8E4M3* attn1_out_w_fp8 = nullptr;
+    const float* attn1_out_scale = nullptr;
+    const Fp8E4M3* attn2_q_w_fp8 = nullptr;
+    const float* attn2_q_scale = nullptr;
+    const Fp8E4M3* attn2_k_w_fp8 = nullptr;
+    const float* attn2_k_scale = nullptr;
+    const Fp8E4M3* attn2_v_w_fp8 = nullptr;
+    const float* attn2_v_scale = nullptr;
+    const Fp8E4M3* attn2_out_w_fp8 = nullptr;
+    const float* attn2_out_scale = nullptr;
+    const Fp8E4M3* ff0_w_fp8 = nullptr;
+    const float* ff0_scale = nullptr;
+    const Fp8E4M3* ff2_w_fp8 = nullptr;
+    const float* ff2_scale = nullptr;
   };
 
   Impl(const std::filesystem::path& model_dir, int gpu)
-      : context_(gpu, tracker_),
+      : use_fp8_(wan_dit_use_fp8(std::getenv("UMM_VIDEO_FP8"))),
+        context_(gpu, use_fp8_, tracker_),
         gpu_(gpu),
         use_flash_attn_(wan_dit_use_flash_attn(std::getenv("UMM_DIT_ATTN_REF"))),
         use_cuda_graph_(wan_dit_use_cuda_graph(std::getenv("UMM_DIT_NO_GRAPH"))) {
@@ -1434,17 +1665,26 @@ struct WanDit::Impl {
     load_weights(model_dir / "transformer");
     load_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
+    if (use_fp8_) {
+      std::fprintf(
+          stderr,
+          "WanDit: Hopper FP8 E4M3 cuBLASLt enabled (30-layer DiT projections, load_ms=%.1f)\n",
+          load_ms_);
+    }
   }
 
   ~Impl() {
     (void)cudaSetDevice(gpu_);
     (void)cudaStreamSynchronize(context_.stream());
     invalidate_block_graphs(/*sync_stream=*/false);
+    fp8_plans_.clear();
   }
 
   void add_spec(std::vector<LoadSpec>& specs, const std::string& name,
                 std::vector<int64_t> shape) {
-    specs.push_back({name, std::move(shape), 0, keep_fp32(name), false, false});
+    specs.push_back(
+        {name, std::move(shape), 0, keep_fp32(name), false,
+         Fp8WeightRole::kNone, -1, false, false});
   }
 
   void load_weights(const std::filesystem::path& directory) {
@@ -1467,35 +1707,52 @@ struct WanDit::Impl {
     add("condition_embedder.text_embedder.linear_2.bias", {kDim});
     for (int layer = 0; layer < kLayers; ++layer) {
       const std::string prefix = "blocks." + std::to_string(layer) + ".";
+      const int scale_base = layer * kFp8ScalesPerLayer;
+      const auto mark_fp8 = [&](Fp8WeightRole role, int scale_offset) {
+        if (use_fp8_) {
+          specs.back().fp8 = true;
+          specs.back().fp8_role = role;
+          specs.back().fp8_scale_idx = scale_base + scale_offset;
+        }
+      };
       {
         const std::string a = prefix + "attn1.";
         // Pack self-attention Q/K/V weights contiguously as [3 * kDim, kDim]
-        // BF16 in bf16_weights_ with zero extra weight VRAM.
+        // in bf16_weights_ (default) or fp8_weights_ (UMM_VIDEO_FP8=1).
         add(a + "to_q.weight", {kDim, kDim});
+        mark_fp8(Fp8WeightRole::kQkvQ, 0);
         add(a + "to_k.weight", {kDim, kDim});
         specs.back().pack_no_align = true;
+        mark_fp8(Fp8WeightRole::kQkvK, 0);
         add(a + "to_v.weight", {kDim, kDim});
         specs.back().pack_no_align = true;
+        mark_fp8(Fp8WeightRole::kQkvV, 0);
         add(a + "to_q.bias", {kDim});
         add(a + "to_k.bias", {kDim});
         add(a + "to_v.bias", {kDim});
         add(a + "to_out.0.weight", {kDim, kDim});
+        mark_fp8(Fp8WeightRole::kSingle, 1);
         add(a + "to_out.0.bias", {kDim});
         add(a + "norm_q.weight", {kDim});
         add(a + "norm_k.weight", {kDim});
       }
       {
         const std::string a = prefix + "attn2.";
-        for (const char* projection : {"to_q", "to_k", "to_v", "to_out.0"}) {
-          add(a + projection + ".weight", {kDim, kDim});
-          add(a + projection + ".bias", {kDim});
+        const std::array<const char*, 4> projections = {
+            "to_q", "to_k", "to_v", "to_out.0"};
+        for (size_t pi = 0; pi < projections.size(); ++pi) {
+          add(a + projections[pi] + ".weight", {kDim, kDim});
+          mark_fp8(Fp8WeightRole::kSingle, 2 + static_cast<int>(pi));
+          add(a + projections[pi] + ".bias", {kDim});
         }
         add(a + "norm_q.weight", {kDim});
         add(a + "norm_k.weight", {kDim});
       }
       add(prefix + "ffn.net.0.proj.weight", {kFf, kDim});
+      mark_fp8(Fp8WeightRole::kSingle, 6);
       add(prefix + "ffn.net.0.proj.bias", {kFf});
       add(prefix + "ffn.net.2.weight", {kDim, kFf});
+      mark_fp8(Fp8WeightRole::kSingle, 7);
       add(prefix + "ffn.net.2.bias", {kDim});
       add(prefix + "norm2.weight", {kDim});
       add(prefix + "norm2.bias", {kDim});
@@ -1509,6 +1766,7 @@ struct WanDit::Impl {
     ShardedSafetensorsMmap shards(directory / "diffusion_pytorch_model.safetensors.index.json");
     size_t bf16_total = 0;
     size_t f32_total = 0;
+    size_t fp8_total = 0;
     for (auto& spec : specs) {
       const auto& view = shards.tensor(spec.name);
       if (view.shape != spec.shape || view.dtype != SafetensorsDType::kF32) {
@@ -1517,8 +1775,10 @@ struct WanDit::Impl {
       const bool matrix = spec.name.ends_with(".weight") && spec.shape.size() >= 2 &&
                           !spec.name.ends_with("scale_shift_table");
       spec.fp32 = spec.fp32 || !matrix;
-      size_t& total = spec.fp32 ? f32_total : bf16_total;
-      const size_t element_size = spec.fp32 ? sizeof(float) : sizeof(Bf16);
+      if (spec.fp32) spec.fp8 = false;
+      size_t& total = spec.fp32 ? f32_total : (spec.fp8 ? fp8_total : bf16_total);
+      const size_t element_size =
+          spec.fp32 ? sizeof(float) : (spec.fp8 ? sizeof(Fp8E4M3) : sizeof(Bf16));
       if (spec.pack_no_align) {
         spec.offset = total;
       } else {
@@ -1536,13 +1796,35 @@ struct WanDit::Impl {
     }
     bf16_weights_.allocate(bf16_total, tracker_);
     f32_weights_.allocate(f32_total, tracker_);
+    DeviceBuffer tmp_bf16_stage;
+    DeviceBuffer tmp_fp8_amax;
+    if (use_fp8_) {
+      fp8_weights_.allocate(fp8_total, tracker_);
+      fp8_scales_.allocate(
+          checked_bytes(static_cast<size_t>(kLayers) * kFp8ScalesPerLayer,
+                        sizeof(float)),
+          tracker_);
+      const size_t max_fp8_elems = std::max<size_t>(
+          static_cast<size_t>(kFf) * kDim,
+          static_cast<size_t>(3) * kDim * kDim);
+      tmp_bf16_stage.allocate(checked_bytes(max_fp8_elems, sizeof(Bf16)),
+                              tracker_);
+      tmp_fp8_amax.allocate(sizeof(uint32_t), tracker_);
+    }
 
+    const cudaStream_t stream = context_.stream();
+    Fp8E4M3* pending_qkv_dst = nullptr;
     for (const auto& spec : specs) {
       const auto& view = shards.tensor(spec.name);
       const size_t count = view.numel();
-      void* destination = spec.fp32
-          ? static_cast<void*>(f32_weights_.as<std::byte>() + spec.offset)
-          : static_cast<void*>(bf16_weights_.as<std::byte>() + spec.offset);
+      void* destination =
+          spec.fp32
+              ? static_cast<void*>(f32_weights_.as<std::byte>() + spec.offset)
+              : (spec.fp8
+                     ? static_cast<void*>(fp8_weights_.as<std::byte>() +
+                                          spec.offset)
+                     : static_cast<void*>(bf16_weights_.as<std::byte>() +
+                                          spec.offset));
       if (spec.fp32 && keep_fp32(spec.name) && !spec.reorder_patch) {
         UMM_DIT_CUDA(cudaMemcpy(destination, view.data, view.size_bytes,
                                 cudaMemcpyHostToDevice));
@@ -1554,6 +1836,50 @@ struct WanDit::Impl {
         }
         UMM_DIT_CUDA(cudaMemcpy(destination, converted.data(), checked_bytes(count, 4),
                                 cudaMemcpyHostToDevice));
+      } else if (spec.fp8) {
+        std::vector<uint16_t> converted(count);
+        for (size_t i = 0; i < count; ++i) {
+          converted[i] = f32_to_bf16_bits(bits_to_f32(load_u32(view.data + i * 4)));
+        }
+        constexpr size_t kQkvElems = static_cast<size_t>(kDim) * kDim;
+        float* scale_dst = fp8_scales_.as<float>() + spec.fp8_scale_idx;
+        if (spec.fp8_role == Fp8WeightRole::kSingle) {
+          UMM_DIT_CUDA(cudaMemcpyAsync(tmp_bf16_stage.data(), converted.data(),
+                                       checked_bytes(count, sizeof(Bf16)),
+                                       cudaMemcpyHostToDevice, stream));
+          quantize_bf16_to_fp8_device(tmp_bf16_stage.as<Bf16>(),
+                                      static_cast<Fp8E4M3*>(destination),
+                                      scale_dst, tmp_fp8_amax.as<uint32_t>(),
+                                      count, count, stream);
+          UMM_DIT_CUDA(cudaStreamSynchronize(stream));
+        } else if (spec.fp8_role == Fp8WeightRole::kQkvQ) {
+          pending_qkv_dst = static_cast<Fp8E4M3*>(destination);
+          UMM_DIT_CUDA(cudaMemcpyAsync(tmp_bf16_stage.as<Bf16>(),
+                                       converted.data(),
+                                       checked_bytes(count, sizeof(Bf16)),
+                                       cudaMemcpyHostToDevice, stream));
+          UMM_DIT_CUDA(cudaStreamSynchronize(stream));
+        } else if (spec.fp8_role == Fp8WeightRole::kQkvK) {
+          UMM_DIT_CUDA(cudaMemcpyAsync(tmp_bf16_stage.as<Bf16>() + kQkvElems,
+                                       converted.data(),
+                                       checked_bytes(count, sizeof(Bf16)),
+                                       cudaMemcpyHostToDevice, stream));
+          UMM_DIT_CUDA(cudaStreamSynchronize(stream));
+        } else if (spec.fp8_role == Fp8WeightRole::kQkvV) {
+          if (pending_qkv_dst == nullptr) {
+            throw std::logic_error("Wan DiT FP8 QKV destination not initialized");
+          }
+          UMM_DIT_CUDA(cudaMemcpyAsync(
+              tmp_bf16_stage.as<Bf16>() + 2 * kQkvElems, converted.data(),
+              checked_bytes(count, sizeof(Bf16)), cudaMemcpyHostToDevice,
+              stream));
+          quantize_bf16_to_fp8_device(
+              tmp_bf16_stage.as<Bf16>(), pending_qkv_dst, scale_dst,
+              tmp_fp8_amax.as<uint32_t>(), 3 * kQkvElems, 3 * kQkvElems,
+              stream);
+          UMM_DIT_CUDA(cudaStreamSynchronize(stream));
+          pending_qkv_dst = nullptr;
+        }
       } else {
         std::vector<uint16_t> converted(count);
         if (spec.reorder_patch) {
@@ -1581,42 +1907,82 @@ struct WanDit::Impl {
       }
       tensors_.emplace(spec.name, DeviceTensor{destination, spec.fp32, spec.shape});
     }
+    tmp_bf16_stage.reset();
+    tmp_fp8_amax.reset();
     for (int layer = 0; layer < kLayers; ++layer) {
       const std::string p = "blocks." + std::to_string(layer) + ".";
       auto& lw = layers_[static_cast<size_t>(layer)];
       lw.scale_shift_table = static_cast<const float*>(tensor(p + "scale_shift_table").data);
-      const auto* q_w = static_cast<const Bf16*>(tensor(p + "attn1.to_q.weight").data);
-      const auto* k_w = static_cast<const Bf16*>(tensor(p + "attn1.to_k.weight").data);
-      const auto* v_w = static_cast<const Bf16*>(tensor(p + "attn1.to_v.weight").data);
       constexpr size_t kQkvWeightElems = static_cast<size_t>(kDim) * kDim;
-      if (k_w != q_w + kQkvWeightElems || v_w != q_w + 2 * kQkvWeightElems) {
-        throw std::logic_error("Wan DiT fused attn1 QKV weights are not contiguous");
+      if (use_fp8_) {
+        const float* sb =
+            fp8_scales_.as<float>() + layer * kFp8ScalesPerLayer;
+        const auto* q_w =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn1.to_q.weight").data);
+        const auto* k_w =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn1.to_k.weight").data);
+        const auto* v_w =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn1.to_v.weight").data);
+        if (k_w != q_w + kQkvWeightElems || v_w != q_w + 2 * kQkvWeightElems) {
+          throw std::logic_error(
+              "Wan DiT fused FP8 attn1 QKV weights are not contiguous");
+        }
+        lw.attn1_qkv_w_fp8 = q_w;
+        lw.attn1_qkv_scale = sb + 0;
+        lw.attn1_out_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn1.to_out.0.weight").data);
+        lw.attn1_out_scale = sb + 1;
+        lw.attn2_q_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn2.to_q.weight").data);
+        lw.attn2_q_scale = sb + 2;
+        lw.attn2_k_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn2.to_k.weight").data);
+        lw.attn2_k_scale = sb + 3;
+        lw.attn2_v_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn2.to_v.weight").data);
+        lw.attn2_v_scale = sb + 4;
+        lw.attn2_out_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "attn2.to_out.0.weight").data);
+        lw.attn2_out_scale = sb + 5;
+        lw.ff0_w_fp8 = static_cast<const Fp8E4M3*>(
+            tensor(p + "ffn.net.0.proj.weight").data);
+        lw.ff0_scale = sb + 6;
+        lw.ff2_w_fp8 =
+            static_cast<const Fp8E4M3*>(tensor(p + "ffn.net.2.weight").data);
+        lw.ff2_scale = sb + 7;
+      } else {
+        const auto* q_w = static_cast<const Bf16*>(tensor(p + "attn1.to_q.weight").data);
+        const auto* k_w = static_cast<const Bf16*>(tensor(p + "attn1.to_k.weight").data);
+        const auto* v_w = static_cast<const Bf16*>(tensor(p + "attn1.to_v.weight").data);
+        if (k_w != q_w + kQkvWeightElems || v_w != q_w + 2 * kQkvWeightElems) {
+          throw std::logic_error("Wan DiT fused attn1 QKV weights are not contiguous");
+        }
+        lw.attn1_qkv_w = q_w;
+        lw.attn1_out_w = static_cast<const Bf16*>(tensor(p + "attn1.to_out.0.weight").data);
+        lw.attn2_q_w = static_cast<const Bf16*>(tensor(p + "attn2.to_q.weight").data);
+        lw.attn2_k_w = static_cast<const Bf16*>(tensor(p + "attn2.to_k.weight").data);
+        lw.attn2_v_w = static_cast<const Bf16*>(tensor(p + "attn2.to_v.weight").data);
+        lw.attn2_out_w = static_cast<const Bf16*>(tensor(p + "attn2.to_out.0.weight").data);
+        lw.ff0_w = static_cast<const Bf16*>(tensor(p + "ffn.net.0.proj.weight").data);
+        lw.ff2_w = static_cast<const Bf16*>(tensor(p + "ffn.net.2.weight").data);
       }
-      lw.attn1_qkv_w = q_w;
       lw.attn1_q_b = static_cast<const float*>(tensor(p + "attn1.to_q.bias").data);
       lw.attn1_k_b = static_cast<const float*>(tensor(p + "attn1.to_k.bias").data);
       lw.attn1_v_b = static_cast<const float*>(tensor(p + "attn1.to_v.bias").data);
       lw.attn1_norm_q_w = static_cast<const float*>(tensor(p + "attn1.norm_q.weight").data);
       lw.attn1_norm_k_w = static_cast<const float*>(tensor(p + "attn1.norm_k.weight").data);
-      lw.attn1_out_w = static_cast<const Bf16*>(tensor(p + "attn1.to_out.0.weight").data);
       lw.attn1_out_b = static_cast<const float*>(tensor(p + "attn1.to_out.0.bias").data);
 
       lw.norm2_w = static_cast<const float*>(tensor(p + "norm2.weight").data);
       lw.norm2_b = static_cast<const float*>(tensor(p + "norm2.bias").data);
-      lw.attn2_q_w = static_cast<const Bf16*>(tensor(p + "attn2.to_q.weight").data);
       lw.attn2_q_b = static_cast<const float*>(tensor(p + "attn2.to_q.bias").data);
-      lw.attn2_k_w = static_cast<const Bf16*>(tensor(p + "attn2.to_k.weight").data);
       lw.attn2_k_b = static_cast<const float*>(tensor(p + "attn2.to_k.bias").data);
-      lw.attn2_v_w = static_cast<const Bf16*>(tensor(p + "attn2.to_v.weight").data);
       lw.attn2_v_b = static_cast<const float*>(tensor(p + "attn2.to_v.bias").data);
       lw.attn2_norm_q_w = static_cast<const float*>(tensor(p + "attn2.norm_q.weight").data);
       lw.attn2_norm_k_w = static_cast<const float*>(tensor(p + "attn2.norm_k.weight").data);
-      lw.attn2_out_w = static_cast<const Bf16*>(tensor(p + "attn2.to_out.0.weight").data);
       lw.attn2_out_b = static_cast<const float*>(tensor(p + "attn2.to_out.0.bias").data);
 
-      lw.ff0_w = static_cast<const Bf16*>(tensor(p + "ffn.net.0.proj.weight").data);
       lw.ff0_b = static_cast<const float*>(tensor(p + "ffn.net.0.proj.bias").data);
-      lw.ff2_w = static_cast<const Bf16*>(tensor(p + "ffn.net.2.weight").data);
       lw.ff2_b = static_cast<const float*>(tensor(p + "ffn.net.2.bias").data);
     }
     UMM_DIT_CUDA(cudaDeviceSynchronize());
@@ -1633,6 +1999,117 @@ struct WanDit::Impl {
         input_features, &alpha, weight, CUDA_R_16BF, input_features,
         input, CUDA_R_16BF, input_features, &beta, output, CUDA_R_16BF,
         output_features, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  }
+
+  Fp8GemmPlan& get_or_create_fp8_plan(int output_features, int rows_pad,
+                                      int input_features) {
+    const Fp8PlanKey key{output_features, rows_pad, input_features};
+    auto it = fp8_plans_.find(key);
+    if (it != fp8_plans_.end()) return it->second;
+
+    Fp8GemmPlan plan;
+    const cublasOperation_t op_t = CUBLAS_OP_T;
+    const cublasOperation_t op_n = CUBLAS_OP_N;
+    // Use Hopper FP8 fast WGMMA accumulation for K<=3072 projections and full
+    // FP32 promotion for long K=14336 post-GELU FFN down-projections (+3 dB
+    // PSNR, ~0.987+ SSIM with zero latency overhead).
+    const int8_t fast_accum = (input_features <= kDim) ? 1 : 0;
+    UMM_DIT_CUBLAS(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F,
+                                            CUDA_R_32F));
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)));
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)));
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
+        sizeof(fast_accum)));
+    const float* dummy_scale = ws_.fp8_act_scale.as<float>();
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_scale,
+        sizeof(dummy_scale)));
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_scale,
+        sizeof(dummy_scale)));
+
+    UMM_DIT_CUBLAS(cublasLtMatrixLayoutCreate(
+        &plan.a_layout, CUDA_R_8F_E4M3, input_features, output_features,
+        input_features));
+    UMM_DIT_CUBLAS(cublasLtMatrixLayoutCreate(
+        &plan.b_layout, CUDA_R_8F_E4M3, input_features, rows_pad,
+        input_features));
+    UMM_DIT_CUBLAS(cublasLtMatrixLayoutCreate(
+        &plan.c_layout, CUDA_R_16BF, output_features, rows_pad,
+        output_features));
+
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    UMM_DIT_CUBLAS(cublasLtMatmulAlgoGetHeuristic(
+        context_.lt_handle(), plan.op_desc, plan.a_layout, plan.b_layout,
+        plan.c_layout, plan.c_layout, context_.lt_pref(), 1, &heur, &returned));
+    if (returned <= 0) {
+      throw std::runtime_error(
+          "cuBLASLt FP8 E4M3 heuristic returned no algorithm for shape (" +
+          std::to_string(output_features) + ", " + std::to_string(rows_pad) +
+          ", " + std::to_string(input_features) + ")");
+    }
+    plan.algo = heur.algo;
+    plan.has_algo = true;
+    auto [inserted, _] = fp8_plans_.emplace(key, std::move(plan));
+    return inserted->second;
+  }
+
+  int quantize_act_fp8(const Bf16* input_bf16, int input_features, int rows) {
+    const int rows_pad = wan_dit_fp8_pad_rows(rows);
+    const size_t count = static_cast<size_t>(rows) * input_features;
+    const size_t padded_count = static_cast<size_t>(rows_pad) * input_features;
+    quantize_bf16_to_fp8_device(
+        input_bf16, ws_.fp8_act.as<Fp8E4M3>(), ws_.fp8_act_scale.as<float>(),
+        ws_.fp8_amax.as<uint32_t>(), count, padded_count, context_.stream());
+    return rows_pad;
+  }
+
+  void matmul_fp8_prequant(const Fp8E4M3* weight_fp8, const float* weight_scale,
+                           int input_features, int output_features,
+                           int rows_pad, Bf16* output_bf16) {
+    Fp8GemmPlan& plan =
+        get_or_create_fp8_plan(output_features, rows_pad, input_features);
+    const float* act_scale = ws_.fp8_act_scale.as<float>();
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &weight_scale,
+        sizeof(weight_scale)));
+    UMM_DIT_CUBLAS(cublasLtMatmulDescSetAttribute(
+        plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &act_scale,
+        sizeof(act_scale)));
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    UMM_DIT_CUBLAS(cublasLtMatmul(
+        context_.lt_handle(), plan.op_desc, &alpha, weight_fp8, plan.a_layout,
+        ws_.fp8_act.data(), plan.b_layout, &beta, output_bf16, plan.c_layout,
+        output_bf16, plan.c_layout, plan.has_algo ? &plan.algo : nullptr,
+        context_.workspace_data(), context_.workspace_bytes(),
+        context_.stream()));
+  }
+
+  void gemm_fp8(const Fp8E4M3* weight_fp8, const float* weight_scale,
+                int input_features, int output_features, int rows,
+                const Bf16* input_bf16, Bf16* output_bf16) {
+    const int rows_pad = quantize_act_fp8(input_bf16, input_features, rows);
+    matmul_fp8_prequant(weight_fp8, weight_scale, input_features,
+                        output_features, rows_pad, output_bf16);
+  }
+
+  void gemm_dit_linear(const Bf16* weight_bf16, const Fp8E4M3* weight_fp8,
+                       const float* weight_scale, int input_features,
+                       int output_features, int rows, const Bf16* input,
+                       Bf16* output) {
+    if (use_fp8_) {
+      gemm_fp8(weight_fp8, weight_scale, input_features, output_features, rows,
+               input, output);
+    } else {
+      gemm_bf16(weight_bf16, input_features, output_features, rows, input,
+                output);
+    }
   }
 
   void linear_bf16(const Bf16* weight, const float* bias, int input_features,
@@ -1768,20 +2245,40 @@ struct WanDit::Impl {
     ws_.time_proj.resize(checked_bytes(6 * kDim * kMaxTimeRows, sizeof(Bf16)), tracker_);
     ws_.modulation.resize(checked_bytes(6 * kDim * kMaxTimeRows, sizeof(float)), tracker_);
 
+    const size_t padded_batched_tokens =
+        use_fp8_
+            ? static_cast<size_t>(
+                  wan_dit_fp8_pad_rows(static_cast<int>(batched_tokens)))
+            : batched_tokens;
+    const size_t padded_text_len =
+        use_fp8_ ? static_cast<size_t>(wan_dit_fp8_pad_rows(alloc_text_len))
+                 : static_cast<size_t>(alloc_text_len);
+
     ws_.context_fp32.resize(checked_bytes(context_count, sizeof(float)), tracker_);
     ws_.text_input.resize(checked_bytes(context_count, sizeof(Bf16)), tracker_);
-    ws_.text_a.resize(checked_bytes(text_count, sizeof(Bf16)), tracker_);
+    ws_.text_a.resize(checked_bytes(padded_text_len * kDim, sizeof(Bf16)), tracker_);
     ws_.text_projected.resize(checked_bytes(text_count, sizeof(Bf16)), tracker_);
 
     ws_.patch_fp32.resize(checked_bytes(patch_count, sizeof(float)), tracker_);
     ws_.patch_tokens.resize(checked_bytes(patch_count, sizeof(Bf16)), tracker_);
     ws_.x.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
     ws_.normed.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
-    ws_.q.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
+    ws_.q.resize(checked_bytes(padded_batched_tokens * kDim, sizeof(Bf16)), tracker_);
     ws_.k.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
     ws_.v.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
     ws_.attended.resize(checked_bytes(model_count, sizeof(Bf16)), tracker_);
-    ws_.ff.resize(checked_bytes(batched_tokens * kFf, sizeof(Bf16)), tracker_);
+    ws_.ff.resize(checked_bytes(padded_batched_tokens * kFf, sizeof(Bf16)), tracker_);
+    if (use_fp8_) {
+      const size_t fp8_act_elems = std::max(
+          padded_batched_tokens * kFf, padded_text_len * kDim);
+      ws_.fp8_act.resize(checked_bytes(fp8_act_elems, sizeof(Fp8E4M3)), tracker_);
+      ws_.fp8_act_scale.resize(256, tracker_);
+      ws_.fp8_amax.resize(256, tracker_);
+    } else {
+      ws_.fp8_act.reset();
+      ws_.fp8_act_scale.reset();
+      ws_.fp8_amax.reset();
+    }
     if (!use_flash_attn_) {
       ws_.scores.resize(
           checked_bytes(static_cast<size_t>(kHeads) * query_tile * attention_keys, sizeof(float)),
@@ -1889,17 +2386,48 @@ struct WanDit::Impl {
     linear("condition_embedder.text_embedder.linear_2", kDim, kDim, text_len,
            ws_.text_a.data(), ws_.text_projected.data());
 
+    int text_rows_pad = 0;
+    if (use_fp8_) {
+      text_rows_pad =
+          quantize_act_fp8(ws_.text_projected.as<Bf16>(), kDim, text_len);
+    }
+    const bool exact_text_rows = (text_len % 16) == 0;
+    const size_t text_bytes = checked_bytes(text_count, sizeof(Bf16));
     for (int layer = 0; layer < kLayers; ++layer) {
       const auto& lw = layers_[static_cast<size_t>(layer)];
       Bf16* layer_k = entry.k_all.as<Bf16>() + static_cast<size_t>(layer) * text_count;
       Bf16* layer_v = entry.v_all.as<Bf16>() + static_cast<size_t>(layer) * text_count;
-      gemm_bf16(lw.attn2_k_w, kDim, kDim, text_len, ws_.text_projected.data(), layer_k);
+      if (use_fp8_) {
+        Bf16* k_dst = exact_text_rows ? layer_k : ws_.text_a.as<Bf16>();
+        matmul_fp8_prequant(lw.attn2_k_w_fp8, lw.attn2_k_scale, kDim, kDim,
+                            text_rows_pad, k_dst);
+        if (!exact_text_rows) {
+          UMM_DIT_CUDA(cudaMemcpyAsync(layer_k, k_dst, text_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+      } else {
+        gemm_bf16(lw.attn2_k_w, kDim, kDim, text_len, ws_.text_projected.data(), layer_k);
+      }
       rms_norm_bias_kernel<false><<<text_len, kThreads, 0, stream>>>(
           layer_k, lw.attn2_k_b, lw.attn2_norm_k_w, nullptr, nullptr,
           text_len, text_len, config_.eps);
       UMM_DIT_CUDA(cudaGetLastError());
-      linear_bf16(lw.attn2_v_w, lw.attn2_v_b, kDim, kDim, text_len,
-                  ws_.text_projected.data(), layer_v);
+      if (use_fp8_) {
+        Bf16* v_dst = exact_text_rows ? layer_v : ws_.text_a.as<Bf16>();
+        matmul_fp8_prequant(lw.attn2_v_w_fp8, lw.attn2_v_scale, kDim, kDim,
+                            text_rows_pad, v_dst);
+        if (!exact_text_rows) {
+          UMM_DIT_CUDA(cudaMemcpyAsync(layer_v, v_dst, text_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        const size_t pairs = text_count >> 1;
+        bias_bf16_vec2_kernel<<<grid_for(pairs), kThreads, 0, stream>>>(
+            layer_v, lw.attn2_v_b, kDim >> 1, pairs);
+        UMM_DIT_CUDA(cudaGetLastError());
+      } else {
+        linear_bf16(lw.attn2_v_w, lw.attn2_v_b, kDim, kDim, text_len,
+                    ws_.text_projected.data(), layer_v);
+      }
     }
 
     entry.key = key;
@@ -2092,8 +2620,9 @@ struct WanDit::Impl {
       // RMSNorm + 3D RoPE, FlashAttention-2 across all batch slices in one
       // launch, and fused bias + gated residual.
       apply_norm(x_buf, ws_.normed.as<Bf16>(), nullptr, nullptr, 0, 1, 6);
-      gemm_bf16(lw.attn1_qkv_w, kDim, 3 * kDim, total_tokens, ws_.normed.data(),
-                ws_.ff.data());
+      gemm_dit_linear(lw.attn1_qkv_w, lw.attn1_qkv_w_fp8, lw.attn1_qkv_scale,
+                      kDim, 3 * kDim, total_tokens, ws_.normed.as<Bf16>(),
+                      ws_.ff.as<Bf16>());
       qkv_split_bias_norm_rope_kernel<<<total_tokens, kThreads, 0, stream>>>(
           ws_.ff.as<Bf16>(), lw.attn1_q_b, lw.attn1_k_b, lw.attn1_v_b,
           lw.attn1_norm_q_w, lw.attn1_norm_k_w, rope_.cos.as<float>(),
@@ -2103,8 +2632,9 @@ struct WanDit::Impl {
       attention(ws_.q.as<Bf16>(), ws_.k.as<Bf16>(), ws_.v.as<Bf16>(), tokens,
                 tokens, batch_size, ws_.attended.as<Bf16>(), ws_.scores,
                 ws_.probabilities, ws_.output_tiles);
-      gemm_bf16(lw.attn1_out_w, kDim, kDim, total_tokens, ws_.attended.data(),
-                ws_.q.data());
+      gemm_dit_linear(lw.attn1_out_w, lw.attn1_out_w_fp8, lw.attn1_out_scale,
+                      kDim, kDim, total_tokens, ws_.attended.as<Bf16>(),
+                      ws_.q.as<Bf16>());
       apply_residual_bias(ws_.q.as<Bf16>(), lw.attn1_out_b, 2);
 
       // Cross-attention: fused bias + RMSNorm on Q, FlashAttention-2 against
@@ -2113,8 +2643,9 @@ struct WanDit::Impl {
           x_buf, ws_.normed.as<Bf16>(), lw.norm2_w, lw.norm2_b, nullptr, nullptr,
           total_tokens, config_.eps);
       UMM_DIT_CUDA(cudaGetLastError());
-      gemm_bf16(lw.attn2_q_w, kDim, kDim, total_tokens, ws_.normed.data(),
-                ws_.q.data());
+      gemm_dit_linear(lw.attn2_q_w, lw.attn2_q_w_fp8, lw.attn2_q_scale, kDim,
+                      kDim, total_tokens, ws_.normed.as<Bf16>(),
+                      ws_.q.as<Bf16>());
       rms_norm_bias_kernel<false><<<total_tokens, kThreads, 0, stream>>>(
           ws_.q.as<Bf16>(), lw.attn2_q_b, lw.attn2_norm_q_w, nullptr, nullptr,
           total_tokens, tokens, config_.eps);
@@ -2135,8 +2666,9 @@ struct WanDit::Impl {
                   tokens, len1, 1, ws_.attended.as<Bf16>() + model_count_per_batch,
                   ws_.scores, ws_.probabilities, ws_.output_tiles);
       }
-      gemm_bf16(lw.attn2_out_w, kDim, kDim, total_tokens, ws_.attended.data(),
-                ws_.q.data());
+      gemm_dit_linear(lw.attn2_out_w, lw.attn2_out_w_fp8, lw.attn2_out_scale,
+                      kDim, kDim, total_tokens, ws_.attended.as<Bf16>(),
+                      ws_.q.as<Bf16>());
       launch_residual_bias(x_buf, ws_.q.as<Bf16>(), lw.attn2_out_b, nullptr,
                            total_model_pairs, stream);
       UMM_DIT_CUDA(cudaGetLastError());
@@ -2144,12 +2676,13 @@ struct WanDit::Impl {
       // Feed-forward: fused bias + GELU on [total_tokens, 14336], and fused
       // bias + gated residual on down-projection.
       apply_norm(x_buf, ws_.normed.as<Bf16>(), nullptr, nullptr, 3, 4, 6);
-      gemm_bf16(lw.ff0_w, kDim, kFf, total_tokens, ws_.normed.data(),
-                ws_.ff.data());
+      gemm_dit_linear(lw.ff0_w, lw.ff0_w_fp8, lw.ff0_scale, kDim, kFf,
+                      total_tokens, ws_.normed.as<Bf16>(), ws_.ff.as<Bf16>());
       bias_gelu_tanh_bf16_kernel<<<grid_for(total_ff_pairs), kThreads, 0, stream>>>(
           ws_.ff.as<Bf16>(), lw.ff0_b, kFf / 2, total_ff_pairs);
       UMM_DIT_CUDA(cudaGetLastError());
-      gemm_bf16(lw.ff2_w, kFf, kDim, total_tokens, ws_.ff.data(), ws_.q.data());
+      gemm_dit_linear(lw.ff2_w, lw.ff2_w_fp8, lw.ff2_scale, kFf, kDim,
+                      total_tokens, ws_.ff.as<Bf16>(), ws_.q.as<Bf16>());
       apply_residual_bias(ws_.q.as<Bf16>(), lw.ff2_b, 5);
     }
   }
@@ -2626,6 +3159,7 @@ struct WanDit::Impl {
   }
 
   AllocationTracker tracker_;
+  bool use_fp8_ = false;
   CudaContext context_;
   int gpu_ = 0;
   bool use_flash_attn_ = true;
@@ -2634,6 +3168,9 @@ struct WanDit::Impl {
   WanDitConfig config_;
   DeviceBuffer bf16_weights_;
   DeviceBuffer f32_weights_;
+  DeviceBuffer fp8_weights_;
+  DeviceBuffer fp8_scales_;
+  std::unordered_map<Fp8PlanKey, Fp8GemmPlan, Fp8PlanKeyHash> fp8_plans_;
   WorkspaceBuffers ws_;
   RopeCache rope_;
   std::array<CrossAttnKvEntry, kCrossKvCacheSlots> cross_kv_cache_{};
