@@ -100,6 +100,7 @@ struct ArenaBuilder {
 
 struct Engine::Impl {
   int gpu_ = 0;
+  int num_sms_ = 0;
   int max_seq_ = 4096;
   bool enable_mtp_ = false;
   bool use_cuda_graph_ = true;
@@ -195,15 +196,24 @@ struct Engine::Impl {
   dev_bf16* moe_inter_ = nullptr;
   float* moe_partial_ = nullptr;
   dev_bf16* moe_out_ = nullptr;
+  float* argmax_part_val_ = nullptr;   // [max(num_sms * 4, kMtpBlockSize * 256)]
+  int* argmax_part_idx_ = nullptr;     // [max(num_sms * 4, kMtpBlockSize * 256)]
+  int* moe_g_expert_id_ = nullptr;     // [64] grouped MoE unique expert IDs
+  int* moe_g_cnt_ = nullptr;           // [64] grouped MoE per-expert token counts
+  int* moe_g_pairs_ = nullptr;         // [64 * 8] grouped MoE packed (mi<<3)|kslot
+  int* moe_g_num_uniq_ = nullptr;      // [1] grouped MoE unique expert count
   float* logits_f32_ = nullptr;  // [8, kVocabOut]
 
   int cur_pos_ = 0;
   int mtp_ctx_len_ = 0;
 
-  // CUDA Graph for single-stream m=1 decode.
+  // CUDA Graphs for single-stream m=1 decode and m=8 MTP verify.
   bool graph_captured_ = false;
   cudaGraph_t decode_graph_ = nullptr;
   cudaGraphExec_t decode_graph_exec_ = nullptr;
+  bool mtp_graph_captured_ = false;
+  cudaGraph_t mtp_verify_graph_ = nullptr;
+  cudaGraphExec_t mtp_verify_graph_exec_ = nullptr;
 
   Impl(const std::string& model_dir, int gpu, int max_seq, bool enable_mtp,
        bool use_cuda_graph)
@@ -213,6 +223,8 @@ struct Engine::Impl {
         use_cuda_graph_(use_cuda_graph) {
     const auto t0 = std::chrono::steady_clock::now();
     INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    INK_CUDA_CHECK(
+        cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, gpu_));
     INK_CUDA_CHECK(cudaStreamCreate(&stream_));
     INK_CUBLAS_CHECK(cublasCreate(&cublas_));
     INK_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
@@ -221,6 +233,13 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_pos_, sizeof(int)));
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_argmax_, sizeof(int) * 8));
     INK_CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int) * 8));
+    const int arg_cap = std::max(num_sms_ * 4, kMtpBlockSize * 256);
+    INK_CUDA_CHECK(cudaMalloc(&argmax_part_val_, sizeof(float) * arg_cap));
+    INK_CUDA_CHECK(cudaMalloc(&argmax_part_idx_, sizeof(int) * arg_cap));
+    INK_CUDA_CHECK(cudaMalloc(&moe_g_expert_id_, sizeof(int) * 128));
+    INK_CUDA_CHECK(cudaMalloc(&moe_g_cnt_, sizeof(int) * 128));
+    INK_CUDA_CHECK(cudaMalloc(&moe_g_pairs_, sizeof(int) * 128 * 64));
+    INK_CUDA_CHECK(cudaMalloc(&moe_g_num_uniq_, sizeof(int)));
     INK_CUDA_CHECK(
         cudaMalloc(&logits_f32_, sizeof(float) * kMtpBlockSize * kVocabOut));
 
@@ -275,6 +294,12 @@ struct Engine::Impl {
     cf(mtp_arena_);
     cf(weight_arena_);
     cf(d_argmax_);
+    cf(argmax_part_val_);
+    cf(argmax_part_idx_);
+    cf(moe_g_expert_id_);
+    cf(moe_g_cnt_);
+    cf(moe_g_pairs_);
+    cf(moe_g_num_uniq_);
     cf(logits_f32_);
     if (h_pinned_id_) cudaFreeHost(h_pinned_id_);
     if (h_pinned_pos_) cudaFreeHost(h_pinned_pos_);
@@ -293,6 +318,15 @@ struct Engine::Impl {
       decode_graph_ = nullptr;
     }
     graph_captured_ = false;
+    if (mtp_verify_graph_exec_) {
+      cudaGraphExecDestroy(mtp_verify_graph_exec_);
+      mtp_verify_graph_exec_ = nullptr;
+    }
+    if (mtp_verify_graph_) {
+      cudaGraphDestroy(mtp_verify_graph_);
+      mtp_verify_graph_ = nullptr;
+    }
+    mtp_graph_captured_ = false;
   }
 
   void load_weights(const std::string& model_dir) {
@@ -351,6 +385,7 @@ struct Engine::Impl {
            gw_.message_queries);
 
     // 24 physical layers.
+    std::vector<std::vector<uint16_t>> rel_proj_t_host(kLayers);
     static const char* kCtrlNames[4] = {"attn", "k", "v", "mlp"};
     for (int i = 0; i < kLayers; ++i) {
       auto& lw = lw_[i];
@@ -366,6 +401,19 @@ struct Engine::Impl {
       add_bf16(p + ".attn.attn_sink_proj.weight", lw.wsink);
       add_bf16(p + ".attn.wr_du.weight", lw.wrel);
       add_bf16(p + ".attn.rel_logits_proj.proj", lw.rel_proj);
+      // Pre-transpose rel_proj [16, 1024] -> rel_proj_t [1024, 16] BF16 for coalesced attention loads.
+      {
+        const auto& rp_info = mf.info(p + ".attn.rel_logits_proj.proj");
+        const uint16_t* src = static_cast<const uint16_t*>(mf.host_ptr(rp_info));
+        auto& dst = rel_proj_t_host[i];
+        dst.resize(static_cast<size_t>(kRelExtent) * kRelDim);
+        for (int r = 0; r < kRelDim; ++r) {
+          for (int c = 0; c < kRelExtent; ++c) {
+            dst[c * kRelDim + r] = src[r * kRelExtent + c];
+          }
+        }
+        ab.add(dst.data(), dst.size() * sizeof(uint16_t), lw.rel_proj_t);
+      }
       add_bf16(p + ".attn.q_l2_clip.scale", lw.q_clip_scale);
       add_bf16(p + ".attn.rel_l2_clip.scale", lw.rel_clip_scale);
 
@@ -644,7 +692,7 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMalloc(&k_conv_, M * kKVWidth * sizeof(dev_bf16)));
     INK_CUDA_CHECK(cudaMalloc(&v_conv_, M * kKVWidth * sizeof(dev_bf16)));
     INK_CUDA_CHECK(
-        cudaMalloc(&dyn_w_buf_, M * kKVHeads * kConvK * sizeof(dev_bf16)));
+        cudaMalloc(&dyn_w_buf_, 2 * M * kKVHeads * kConvK * sizeof(dev_bf16)));
     INK_CUDA_CHECK(
         cudaMalloc(&rel_s_buf_, M * kQHeads * kRelDim * sizeof(dev_bf16)));
     INK_CUDA_CHECK(cudaMalloc(&sink_buf_, M * kQHeads * sizeof(dev_bf16)));
@@ -713,7 +761,7 @@ struct Engine::Impl {
 
   void run_layer(int layer_idx, int slot, int m, int start_pos,
                  const int* d_pos_scalar, int K_bs, const float* msg4,
-                 bool save_snaps) {
+                 bool save_snaps, bool ar_precomputed = false) {
     const auto& lw = lw_[layer_idx];
     const bool is_boundary = (layer_idx % kBlockBoundary == 0);
     const int bs_stride = cap_m_ * kHidden;
@@ -725,47 +773,92 @@ struct Engine::Impl {
     if (layer_idx == 0) {
       launch_rmsnorm(h_cur_, lw.attn_norm, q_in_, m, kHidden, stream_);
     } else if (!lw.is_full) {
-      launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
-                      gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1, m,
-                      kHidden, stream_);
       if (msg4 == nullptr) {
-        launch_rmsnorm_f32_to_bf16(ar_out_, lw.attn_norm, q_in_, m, kHidden,
-                                   stream_);
+        if (m <= kMtpBlockSize) {
+          launch_attn_res_rmsnorm_m1(
+              bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
+              gw_.attn_queries[layer_idx - 1], lw.attn_norm, nullptr, nullptr,
+              q_in_, nullptr, nullptr, /*R=*/1, stream_, m);
+        } else {
+          launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                          /*partial_is_bf16=*/true,
+                          gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1, m,
+                          kHidden, stream_);
+          launch_rmsnorm_f32_to_bf16(ar_out_, lw.attn_norm, q_in_, m, kHidden,
+                                     stream_);
+        }
       } else {
-        for (int c = 0; c < 3; ++c) {
-          float* go = gate_out_ + static_cast<size_t>(c) * m * kHidden;
-          apply_message_gate(ar_out_,
-                             msg4 + static_cast<size_t>(c) * m * kHidden,
-                             lw.ctrl[c], go, m);
-          dev_bf16* dst = (c == 0) ? q_in_ : (c == 1 ? k_in_ : v_in_);
-          launch_rmsnorm_f32_to_bf16(go, lw.attn_norm, dst, m, kHidden, stream_);
+        if (!ar_precomputed) {
+          launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                          /*partial_is_bf16=*/true,
+                          gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1, m,
+                          kHidden, stream_);
+        }
+        if (m == 1) {
+          launch_batched_msg_gate_rmsnorm3_m1(
+              ar_out_, ar_out_, ar_out_, msg4, msg4 + kHidden,
+              msg4 + 2 * kHidden, lw.ctrl[0].down, lw.ctrl[0].forget,
+              lw.ctrl[0].gain, lw.ctrl[1].down, lw.ctrl[1].forget,
+              lw.ctrl[1].gain, lw.ctrl[2].down, lw.ctrl[2].forget,
+              lw.ctrl[2].gain, lw.attn_norm, lw.attn_norm, lw.attn_norm, q_in_,
+              k_in_, v_in_, cat_buf_, g_rank_buf_, gate_out_, stream_);
+        } else {
+          for (int c = 0; c < 3; ++c) {
+            float* go = gate_out_ + static_cast<size_t>(c) * m * kHidden;
+            apply_message_gate(ar_out_,
+                               msg4 + static_cast<size_t>(c) * m * kHidden,
+                               lw.ctrl[c], go, m);
+            dev_bf16* dst = (c == 0) ? q_in_ : (c == 1 ? k_in_ : v_in_);
+            launch_rmsnorm_f32_to_bf16(go, lw.attn_norm, dst, m, kHidden,
+                                       stream_);
+          }
         }
         k_ptr = k_in_;
         v_ptr = v_in_;
       }
     } else {
-      launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
-                      gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/3, m,
-                      kHidden, stream_);
-      const float* q0 = ar_out_;
-      const float* k0 = ar_out_ + static_cast<size_t>(m) * kHidden;
-      const float* v0 = ar_out_ + static_cast<size_t>(2) * m * kHidden;
-      if (msg4 != nullptr) {
-        float* gq = gate_out_;
-        float* gk = gate_out_ + static_cast<size_t>(m) * kHidden;
-        float* gv = gate_out_ + static_cast<size_t>(2) * m * kHidden;
-        apply_message_gate(q0, msg4, lw.ctrl[0], gq, m);
-        apply_message_gate(k0, msg4 + static_cast<size_t>(m) * kHidden,
-                           lw.ctrl[1], gk, m);
-        apply_message_gate(v0, msg4 + static_cast<size_t>(2) * m * kHidden,
-                           lw.ctrl[2], gv, m);
-        q0 = gq;
-        k0 = gk;
-        v0 = gv;
+      if (msg4 == nullptr && m <= kMtpBlockSize) {
+        launch_attn_res_rmsnorm_m1(
+            bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
+            gw_.attn_queries[layer_idx - 1], lw.q_norm, lw.k_norm, lw.v_norm,
+            q_in_, k_in_, v_in_, /*R=*/3, stream_, m);
+      } else {
+        if (!ar_precomputed) {
+          launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                          /*partial_is_bf16=*/true,
+                          gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/3, m,
+                          kHidden, stream_);
+        }
+        const float* q0 = ar_out_;
+        const float* k0 = ar_out_ + static_cast<size_t>(m) * kHidden;
+        const float* v0 = ar_out_ + static_cast<size_t>(2) * m * kHidden;
+        if (msg4 != nullptr && m == 1) {
+          launch_batched_msg_gate_rmsnorm3_m1(
+              q0, k0, v0, msg4, msg4 + kHidden, msg4 + 2 * kHidden,
+              lw.ctrl[0].down, lw.ctrl[0].forget, lw.ctrl[0].gain,
+              lw.ctrl[1].down, lw.ctrl[1].forget, lw.ctrl[1].gain,
+              lw.ctrl[2].down, lw.ctrl[2].forget, lw.ctrl[2].gain, lw.q_norm,
+              lw.k_norm, lw.v_norm, q_in_, k_in_, v_in_, cat_buf_, g_rank_buf_,
+              gate_out_, stream_);
+        } else {
+          if (msg4 != nullptr) {
+            float* gq = gate_out_;
+            float* gk = gate_out_ + static_cast<size_t>(m) * kHidden;
+            float* gv = gate_out_ + static_cast<size_t>(2) * m * kHidden;
+            apply_message_gate(q0, msg4, lw.ctrl[0], gq, m);
+            apply_message_gate(k0, msg4 + static_cast<size_t>(m) * kHidden,
+                               lw.ctrl[1], gk, m);
+            apply_message_gate(v0, msg4 + static_cast<size_t>(2) * m * kHidden,
+                               lw.ctrl[2], gv, m);
+            q0 = gq;
+            k0 = gk;
+            v0 = gv;
+          }
+          launch_rmsnorm_f32_to_bf16(q0, lw.q_norm, q_in_, m, kHidden, stream_);
+          launch_rmsnorm_f32_to_bf16(k0, lw.k_norm, k_in_, m, kHidden, stream_);
+          launch_rmsnorm_f32_to_bf16(v0, lw.v_norm, v_in_, m, kHidden, stream_);
+        }
       }
-      launch_rmsnorm_f32_to_bf16(q0, lw.q_norm, q_in_, m, kHidden, stream_);
-      launch_rmsnorm_f32_to_bf16(k0, lw.k_norm, k_in_, m, kHidden, stream_);
-      launch_rmsnorm_f32_to_bf16(v0, lw.v_norm, v_in_, m, kHidden, stream_);
       k_ptr = k_in_;
       v_ptr = v_in_;
     }
@@ -793,150 +886,228 @@ struct Engine::Impl {
                                            kMtpBlockSize * kHidden * kConvK)
                    : nullptr;
 
-    // Q
-    launch_linear_bf16(cublas_, q_ptr, lw.wq, q_buf_, m, kHidden, kQWidth,
-                       stream_);
-    launch_scaled_l2_clip(q_buf_, lw.q_clip_scale, q_buf_, m, kQHeads, kHeadDim,
-                          kQkL2Clip, stream_);
-    if (lw.is_full) {
-      if (d_pos_scalar != nullptr) {
-        launch_log_scale_devpos(q_buf_, q_buf_, d_pos_scalar, kQHeads, kHeadDim,
-                                kLogScaleAlpha, kLogScaleFloor, stream_);
-      } else {
-        launch_log_scale(q_buf_, q_buf_, d_pos_, m, kQHeads, kHeadDim,
-                         kLogScaleAlpha, kLogScaleFloor, stream_);
-      }
-    }
-
-    // K
-    launch_linear_bf16(cublas_, k_ptr, lw.wk, k_buf_, m, kHidden, kKVWidth,
-                       stream_);
-    if (!lw.is_full) {
-      launch_static_sconv4(k_buf_, lw.k_sconv, ck, k_conv_, m, kKVWidth,
-                           stream_, ck_snap);
-    } else {
-      launch_linear_bf16(cublas_, k_ptr, lw.k_sconv_proj, dyn_w_buf_, m,
-                         kHidden, kKVHeads * kConvK, stream_);
-      launch_dynamic_sconv4(k_buf_, dyn_w_buf_, lw.k_sconv, ck, k_conv_, m,
-                            kKVHeads, kHeadDim, stream_, ck_snap);
-    }
-    launch_l2_clip(k_conv_, k_conv_, m, kKVHeads, kHeadDim, kQkL2Clip, stream_);
-
-    // V
-    launch_linear_bf16(cublas_, v_ptr, lw.wv, v_buf_, m, kHidden, kKVWidth,
-                       stream_);
-    if (!lw.is_full) {
-      launch_static_sconv4(v_buf_, lw.v_sconv, cv, v_conv_, m, kKVWidth,
-                           stream_, cv_snap);
-    } else {
-      launch_linear_bf16(cublas_, v_ptr, lw.v_sconv_proj, dyn_w_buf_, m,
-                         kHidden, kKVHeads * kConvK, stream_);
-      launch_dynamic_sconv4(v_buf_, dyn_w_buf_, lw.v_sconv, cv, v_conv_, m,
-                            kKVHeads, kHeadDim, stream_, cv_snap);
-    }
-    launch_head_rmsnorm(v_conv_, v_conv_, m * kKVHeads, kHeadDim, stream_);
-
-    // KV Cache write.
     dev_bf16* kc = k_cache_ + static_cast<size_t>(slot) * max_seq_ * kKVWidth;
     dev_bf16* vc = v_cache_ + static_cast<size_t>(slot) * max_seq_ * kKVWidth;
-    if (d_pos_scalar != nullptr) {
-      launch_kv_write_devpos(k_conv_, v_conv_, kc, vc, d_pos_scalar, kKVHeads,
-                             kHeadDim, stream_);
-    } else {
-      launch_kv_write(k_conv_, v_conv_, kc, vc, start_pos, m, kKVHeads,
-                      kHeadDim, stream_);
-    }
-
-    // Relative position bias states & sinks.
-    launch_linear_bf16(cublas_, q_ptr, lw.wrel, rel_s_buf_, m, kHidden,
-                       kQHeads * kRelDim, stream_);
-    launch_scaled_l2_clip(rel_s_buf_, lw.rel_clip_scale, rel_s_buf_, m, kQHeads,
-                          kRelDim, kRelL2Clip, stream_);
-    if (lw.is_full) {
-      if (d_pos_scalar != nullptr) {
-        launch_log_scale_devpos(rel_s_buf_, rel_s_buf_, d_pos_scalar, kQHeads,
-                                kRelDim, kLogScaleAlpha, kLogScaleFloor,
-                                stream_);
-      } else {
-        launch_log_scale(rel_s_buf_, rel_s_buf_, d_pos_, m, kQHeads, kRelDim,
-                         kLogScaleAlpha, kLogScaleFloor, stream_);
-      }
-    }
-    launch_linear_bf16(cublas_, q_ptr, lw.wsink, sink_buf_, m, kHidden, kQHeads,
-                       stream_);
-
-    // Attention.
-    launch_attention(q_buf_, kc, vc, rel_s_buf_, lw.rel_proj, sink_buf_,
-                     attn_out_, m, start_pos, d_pos_scalar, !lw.is_full,
-                     kSwaWindow, kRelExtent, stream_);
-
-    // Output gate & Wo.
-    launch_linear_bf16(cublas_, q_ptr, lw.wgate, gate_raw_, m, kHidden, kQWidth,
-                       stream_);
-    launch_sigmoid_gate_mul_bf16(attn_out_, gate_raw_, attn_out_, m * kQWidth,
-                                 stream_);
-    launch_linear_bf16(cublas_, attn_out_, lw.wo, o_buf_, m, kQWidth, kHidden,
-                       stream_);
-
-    // 3. Post-attention short conv.
-    launch_static_sconv4(o_buf_, lw.attn_sconv, ca, sconv_out_, m, kHidden,
-                         stream_, ca_snap);
-
-    // 4. Residual & block boundary update.
     int K_mlp = K_bs;
-    if (is_boundary) {
-      launch_bf16_to_f32(sconv_out_, residual_f32_, m * kHidden, stream_);
-      // Append pre-layer h_cur_ to bs_buf_[K_bs] (shared with outer loop!).
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          bs_buf_ + static_cast<size_t>(K_bs) * bs_stride, h_cur_,
-          static_cast<size_t>(m) * kHidden * sizeof(dev_bf16),
-          cudaMemcpyDeviceToDevice, stream_));
-      K_mlp = K_bs + 1;
+
+    if (m == 1 && !save_snaps) {
+      const int* pos_dev = (d_pos_scalar != nullptr) ? d_pos_scalar : d_pos_;
+      dev_bf16* dyn_wk = dyn_w_buf_;
+      dev_bf16* dyn_wv = dyn_w_buf_ + kKVHeads * kConvK;
+
+      // 2a. Fused Q + K + V + Gate + Rel + Sink (+ K/V dyn_sconv_proj) GEMV.
+      launch_fused_qkv_gate_rel_sink_m1(
+          q_ptr, k_ptr, v_ptr, lw.wq, lw.wk, lw.wv, lw.wgate, lw.wrel, lw.wsink,
+          lw.k_sconv_proj, lw.v_sconv_proj, q_buf_, k_buf_, v_buf_, gate_raw_,
+          rel_s_buf_, sink_buf_, dyn_wk, dyn_wv, lw.is_full, stream_);
+
+      // 2b. Fused Q/K/V/Rel post-ops (sconv + l2_clip + head_rmsnorm + log_scale) + KV cache write.
+      launch_fused_qkv_rel_post_kvwrite_m1(
+          q_buf_, lw.q_clip_scale, k_buf_, lw.k_sconv, dyn_wk, ck, kc, v_buf_,
+          lw.v_sconv, dyn_wv, cv, vc, rel_s_buf_, lw.rel_clip_scale, pos_dev,
+          lw.is_full, kQkL2Clip, kRelL2Clip, kLogScaleAlpha, kLogScaleFloor,
+          stream_);
+
+      // 2c. Vectorized GQA attention with coalesced rel_proj_t + fused sigmoid gate epilogue!
+      launch_attention(q_buf_, kc, vc, rel_s_buf_, lw.rel_proj_t, sink_buf_,
+                       attn_out_, /*m=*/1, start_pos, pos_dev, !lw.is_full,
+                       kSwaWindow, kRelExtent, stream_, gate_raw_);
+
+      // 2d+3+4. Zero-SMEM fused Wo + attn_sconv + residual (+ bs_buf copy).
+      dev_bf16* bs_dst =
+          is_boundary ? (bs_buf_ + static_cast<size_t>(K_bs) * bs_stride)
+                      : nullptr;
+      launch_fused_wo_sconv_res_m1(attn_out_, lw.wo, lw.attn_sconv, ca, h_cur_,
+                                   residual_f32_, bs_dst, stream_);
+      if (is_boundary) K_mlp = K_bs + 1;
     } else {
-      launch_add_bf16_to_f32(h_cur_, sconv_out_, residual_f32_, m * kHidden,
-                             stream_);
+      // Q
+      launch_linear_bf16(cublas_, q_ptr, lw.wq, q_buf_, m, kHidden, kQWidth,
+                         stream_);
+      launch_scaled_l2_clip(q_buf_, lw.q_clip_scale, q_buf_, m, kQHeads,
+                            kHeadDim, kQkL2Clip, stream_);
+      if (lw.is_full) {
+        if (d_pos_scalar != nullptr) {
+          launch_log_scale_devpos(q_buf_, q_buf_, d_pos_scalar, kQHeads,
+                                  kHeadDim, kLogScaleAlpha, kLogScaleFloor,
+                                  stream_, m);
+        } else {
+          launch_log_scale(q_buf_, q_buf_, d_pos_, m, kQHeads, kHeadDim,
+                           kLogScaleAlpha, kLogScaleFloor, stream_);
+        }
+      }
+
+      // K
+      launch_linear_bf16(cublas_, k_ptr, lw.wk, k_buf_, m, kHidden, kKVWidth,
+                         stream_);
+      if (!lw.is_full) {
+        launch_static_sconv4(k_buf_, lw.k_sconv, ck, k_conv_, m, kKVWidth,
+                             stream_, ck_snap);
+      } else {
+        launch_linear_bf16(cublas_, k_ptr, lw.k_sconv_proj, dyn_w_buf_, m,
+                           kHidden, kKVHeads * kConvK, stream_);
+        launch_dynamic_sconv4(k_buf_, dyn_w_buf_, lw.k_sconv, ck, k_conv_, m,
+                              kKVHeads, kHeadDim, stream_, ck_snap);
+      }
+      launch_l2_clip(k_conv_, k_conv_, m, kKVHeads, kHeadDim, kQkL2Clip,
+                     stream_);
+
+      // V
+      launch_linear_bf16(cublas_, v_ptr, lw.wv, v_buf_, m, kHidden, kKVWidth,
+                         stream_);
+      if (!lw.is_full) {
+        launch_static_sconv4(v_buf_, lw.v_sconv, cv, v_conv_, m, kKVWidth,
+                             stream_, cv_snap);
+      } else {
+        launch_linear_bf16(cublas_, v_ptr, lw.v_sconv_proj, dyn_w_buf_, m,
+                           kHidden, kKVHeads * kConvK, stream_);
+        launch_dynamic_sconv4(v_buf_, dyn_w_buf_, lw.v_sconv, cv, v_conv_, m,
+                              kKVHeads, kHeadDim, stream_, cv_snap);
+      }
+      launch_head_rmsnorm(v_conv_, v_conv_, m * kKVHeads, kHeadDim, stream_);
+
+      // KV Cache write.
+      if (d_pos_scalar != nullptr) {
+        launch_kv_write_devpos(k_conv_, v_conv_, kc, vc, d_pos_scalar, kKVHeads,
+                               kHeadDim, stream_, m);
+      } else {
+        launch_kv_write(k_conv_, v_conv_, kc, vc, start_pos, m, kKVHeads,
+                        kHeadDim, stream_);
+      }
+
+      // Relative position bias states & sinks.
+      launch_linear_bf16(cublas_, q_ptr, lw.wrel, rel_s_buf_, m, kHidden,
+                         kQHeads * kRelDim, stream_);
+      launch_scaled_l2_clip(rel_s_buf_, lw.rel_clip_scale, rel_s_buf_, m,
+                            kQHeads, kRelDim, kRelL2Clip, stream_);
+      if (lw.is_full) {
+        if (d_pos_scalar != nullptr) {
+          launch_log_scale_devpos(rel_s_buf_, rel_s_buf_, d_pos_scalar, kQHeads,
+                                  kRelDim, kLogScaleAlpha, kLogScaleFloor,
+                                  stream_, m);
+        } else {
+          launch_log_scale(rel_s_buf_, rel_s_buf_, d_pos_, m, kQHeads, kRelDim,
+                           kLogScaleAlpha, kLogScaleFloor, stream_);
+        }
+      }
+      launch_linear_bf16(cublas_, q_ptr, lw.wsink, sink_buf_, m, kHidden,
+                         kQHeads, stream_);
+
+      // Output gate projection -> fused sigmoid gate epilogue inside attention_kernel!
+      launch_linear_bf16(cublas_, q_ptr, lw.wgate, gate_raw_, m, kHidden,
+                         kQWidth, stream_);
+      launch_attention(q_buf_, kc, vc, rel_s_buf_, lw.rel_proj_t, sink_buf_,
+                       attn_out_, m, start_pos, d_pos_scalar, !lw.is_full,
+                       kSwaWindow, kRelExtent, stream_, gate_raw_);
+      launch_linear_bf16(cublas_, attn_out_, lw.wo, o_buf_, m, kQWidth, kHidden,
+                         stream_);
+
+      // 3. Post-attention short conv.
+      launch_static_sconv4(o_buf_, lw.attn_sconv, ca, sconv_out_, m, kHidden,
+                           stream_, ca_snap);
+
+      // 4. Residual & block boundary update.
+      if (is_boundary) {
+        launch_bf16_to_f32(sconv_out_, residual_f32_, m * kHidden, stream_);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            bs_buf_ + static_cast<size_t>(K_bs) * bs_stride, h_cur_,
+            static_cast<size_t>(m) * kHidden * sizeof(dev_bf16),
+            cudaMemcpyDeviceToDevice, stream_));
+        K_mlp = K_bs + 1;
+      } else {
+        launch_add_bf16_to_f32(h_cur_, sconv_out_, residual_f32_, m * kHidden,
+                               stream_);
+      }
     }
 
     // 5. MLP input (AR_1 + optional MessageGate + RMSNorm).
-    launch_attn_res(bs_buf_, bs_stride, K_mlp, residual_f32_,
-                    /*partial_is_bf16=*/false, gw_.mlp_queries[layer_idx],
-                    ar_out_, /*R=*/1, m, kHidden, stream_);
-    const float* mlp_pre = ar_out_;
-    if (msg4 != nullptr) {
-      apply_message_gate(ar_out_, msg4 + static_cast<size_t>(3) * m * kHidden,
-                         lw.ctrl[3], gate_out_, m);
-      mlp_pre = gate_out_;
-    }
-    launch_rmsnorm_f32_to_bf16(mlp_pre, lw.mlp_norm, mlp_in_, m, kHidden,
-                               stream_);
-
-    // 6. Sparse MoE (128 experts, top-8, NVFP4 layers 0..19 / MXFP8 20..23).
-    launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_, m,
-                              kHidden, kExperts, stream_);
-    launch_router_topk_from_logits(router_logits_, lw.router_bias, topk_idx_,
-                                   topk_w_, m, kExperts, kTopK, kRouteScale,
-                                   stream_);
-    if (lw.experts.nvfp4) {
-      launch_moe_w13_swiglu_nvfp4(mlp_in_, topk_idx_, lw.experts.w13,
-                                  lw.experts.w13_scale, lw.experts.w13_amax,
-                                  lw.experts.w13_denom, moe_inter_, m, stream_);
-      launch_moe_w2_nvfp4(moe_inter_, topk_idx_, topk_w_, lw.experts.w2,
-                          lw.experts.w2_scale, lw.experts.w2_amax,
-                          lw.experts.w2_denom, moe_partial_, moe_out_, m,
-                          stream_);
+    if (msg4 == nullptr && m <= kMtpBlockSize) {
+      launch_attn_res_rmsnorm_m1(bs_buf_, bs_stride, K_mlp, residual_f32_,
+                                 /*partial_is_bf16=*/false,
+                                 gw_.mlp_queries[layer_idx], lw.mlp_norm,
+                                 nullptr, nullptr, mlp_in_, nullptr, nullptr,
+                                 /*R=*/1, stream_, m);
     } else {
-      launch_moe_w13_swiglu_mxfp8(mlp_in_, topk_idx_, lw.experts.w13,
-                                  lw.experts.w13_scale, moe_inter_, m, stream_);
-      launch_moe_w2_mxfp8(moe_inter_, topk_idx_, topk_w_, lw.experts.w2,
-                          lw.experts.w2_scale, moe_partial_, moe_out_, m,
-                          stream_);
+      launch_attn_res(bs_buf_, bs_stride, K_mlp, residual_f32_,
+                      /*partial_is_bf16=*/false, gw_.mlp_queries[layer_idx],
+                      ar_out_, /*R=*/1, m, kHidden, stream_);
+      const float* mlp_pre = ar_out_;
+      if (msg4 != nullptr) {
+        apply_message_gate(ar_out_, msg4 + static_cast<size_t>(3) * m * kHidden,
+                           lw.ctrl[3], gate_out_, m);
+        mlp_pre = gate_out_;
+      }
+      launch_rmsnorm_f32_to_bf16(mlp_pre, lw.mlp_norm, mlp_in_, m, kHidden,
+                                 stream_);
     }
 
-    // 7. Post-MLP conv + residual -> h_cur_.
-    launch_static_sconv4(moe_out_, lw.mlp_sconv, cm, sconv_out_, m, kHidden,
-                         stream_, cm_snap);
-    launch_add_f32_bf16_to_bf16(residual_f32_, sconv_out_, h_cur_, m * kHidden,
-                                stream_);
+    // 6. Sparse MoE (128 experts, top-8, NVFP4 layers 0..19 / MXFP8 20..23)
+    //    + 7. Post-MLP conv + residual -> h_cur_.
+    if (m == 1 && !save_snaps) {
+      if (lw.experts.nvfp4) {
+        launch_moe_turbo_nvfp4_m1(
+            mlp_in_, lw.router_w, lw.router_bias, lw.experts.w13,
+            lw.experts.w13_scale, lw.experts.w13_amax, lw.experts.w13_denom,
+            lw.experts.w2, lw.experts.w2_scale, lw.experts.w2_amax,
+            lw.experts.w2_denom, lw.mlp_sconv, cm, residual_f32_,
+            router_logits_, topk_idx_, topk_w_, moe_inter_, h_cur_, kRouteScale,
+            stream_);
+      } else {
+        launch_moe_turbo_mxfp8_m1(
+            mlp_in_, lw.router_w, lw.router_bias, lw.experts.w13,
+            lw.experts.w13_scale, lw.experts.w2, lw.experts.w2_scale,
+            lw.mlp_sconv, cm, residual_f32_, router_logits_, topk_idx_, topk_w_,
+            moe_inter_, h_cur_, kRouteScale, stream_);
+      }
+    } else if (m >= 2 && m <= kMtpBlockSize) {
+      launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
+                                m, kHidden, kExperts, stream_);
+      launch_router_topk_from_logits(router_logits_, lw.router_bias, topk_idx_,
+                                     topk_w_, m, kExperts, kTopK, kRouteScale,
+                                     stream_);
+      if (lw.experts.nvfp4) {
+        launch_moe_grouped_nvfp4_sconv_res(
+            mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
+            lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2,
+            lw.experts.w2_scale, lw.experts.w2_amax, lw.experts.w2_denom,
+            lw.mlp_sconv, cm, cm_snap, residual_f32_, moe_g_expert_id_,
+            moe_g_cnt_, moe_g_pairs_, moe_g_num_uniq_, moe_inter_, moe_partial_,
+            h_cur_, m, stream_);
+      } else {
+        launch_moe_grouped_mxfp8_sconv_res(
+            mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
+            lw.experts.w2, lw.experts.w2_scale, lw.mlp_sconv, cm, cm_snap,
+            residual_f32_, moe_g_expert_id_, moe_g_cnt_, moe_g_pairs_,
+            moe_g_num_uniq_, moe_inter_, moe_partial_, h_cur_, m, stream_);
+      }
+    } else {
+      launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
+                                m, kHidden, kExperts, stream_);
+      launch_router_topk_from_logits(router_logits_, lw.router_bias, topk_idx_,
+                                     topk_w_, m, kExperts, kTopK, kRouteScale,
+                                     stream_);
+      if (lw.experts.nvfp4) {
+        launch_moe_w13_swiglu_nvfp4(mlp_in_, topk_idx_, lw.experts.w13,
+                                    lw.experts.w13_scale, lw.experts.w13_amax,
+                                    lw.experts.w13_denom, moe_inter_, m,
+                                    stream_);
+        launch_moe_w2_nvfp4(moe_inter_, topk_idx_, topk_w_, lw.experts.w2,
+                            lw.experts.w2_scale, lw.experts.w2_amax,
+                            lw.experts.w2_denom, moe_partial_, moe_out_, m,
+                            stream_);
+      } else {
+        launch_moe_w13_swiglu_mxfp8(mlp_in_, topk_idx_, lw.experts.w13,
+                                    lw.experts.w13_scale, moe_inter_, m,
+                                    stream_);
+        launch_moe_w2_mxfp8(moe_inter_, topk_idx_, topk_w_, lw.experts.w2,
+                            lw.experts.w2_scale, moe_partial_, moe_out_, m,
+                            stream_);
+      }
+      launch_static_sconv4(moe_out_, lw.mlp_sconv, cm, sconv_out_, m, kHidden,
+                           stream_, cm_snap);
+      launch_add_f32_bf16_to_bf16(residual_f32_, sconv_out_, h_cur_,
+                                  m * kHidden, stream_);
+    }
   }
 
   void capture_tap(int tap_slot, int m) {
@@ -1000,12 +1171,23 @@ struct Engine::Impl {
         const int visit = kLoopStart + p * num_loop + l;
         if (capture_taps && visit == 23) capture_tap(1, m);  // p=1, i=11
         if (capture_taps && visit == 41) capture_tap(2, m);  // p=2, i=17
-        launch_attn_res(prev_bs_buf_, bs_stride, /*K=*/1, h_prev_,
-                        /*partial_is_bf16=*/true,
-                        gw_.message_queries + static_cast<size_t>(l) * 4 * kHidden,
-                        msg4_buf_, /*R=*/4, m, kHidden, stream_);
-        run_layer(i, i + cache_offset, m, start_pos, d_pos_scalar, K_bs,
-                  msg4_buf_, save_snaps);
+        if (m == 1) {
+          const int r_attn = lw_[i].is_full ? 3 : 1;
+          launch_fused_msg4_and_attn_res_m1(
+              prev_bs_buf_, h_prev_,
+              gw_.message_queries + static_cast<size_t>(l) * 4 * kHidden,
+              msg4_buf_, bs_buf_, bs_stride, K_bs, h_cur_,
+              gw_.attn_queries[i - 1], ar_out_, r_attn, stream_);
+          run_layer(i, i + cache_offset, m, start_pos, d_pos_scalar, K_bs,
+                    msg4_buf_, save_snaps, /*ar_precomputed=*/true);
+        } else {
+          launch_attn_res(prev_bs_buf_, bs_stride, /*K=*/1, h_prev_,
+                          /*partial_is_bf16=*/true,
+                          gw_.message_queries + static_cast<size_t>(l) * 4 * kHidden,
+                          msg4_buf_, /*R=*/4, m, kHidden, stream_);
+          run_layer(i, i + cache_offset, m, start_pos, d_pos_scalar, K_bs,
+                    msg4_buf_, save_snaps, /*ar_precomputed=*/false);
+        }
         if (i % kBlockBoundary == 0) ++K_bs;  // i=6 -> 2, i=12 -> 3
       }
     }
@@ -1017,11 +1199,18 @@ struct Engine::Impl {
     }
 
     // 5. Final AR (K=4 + partial = 5 sources) + final_norm.
-    launch_attn_res(bs_buf_, bs_stride, /*K=*/4, h_cur_,
-                    /*partial_is_bf16=*/true, gw_.output_query, ar_out_,
-                    /*R=*/1, m, kHidden, stream_);
-    launch_rmsnorm_f32_to_bf16(ar_out_, gw_.final_norm, h_cur_, m, kHidden,
-                               stream_);
+    if (m <= kMtpBlockSize) {
+      launch_attn_res_rmsnorm_m1(bs_buf_, bs_stride, /*K=*/4, h_cur_,
+                                 /*partial_is_bf16=*/true, gw_.output_query,
+                                 gw_.final_norm, nullptr, nullptr, h_cur_,
+                                 nullptr, nullptr, /*R=*/1, stream_, m);
+    } else {
+      launch_attn_res(bs_buf_, bs_stride, /*K=*/4, h_cur_,
+                      /*partial_is_bf16=*/true, gw_.output_query, ar_out_,
+                      /*R=*/1, m, kHidden, stream_);
+      launch_rmsnorm_f32_to_bf16(ar_out_, gw_.final_norm, h_cur_, m, kHidden,
+                                 stream_);
+    }
     if (capture_taps) capture_tap(3, m);  // sentinel 48
 
     // 6. Unembed + softcap(30.0) + argmax.
@@ -1029,12 +1218,18 @@ struct Engine::Impl {
     const dev_bf16* h_unembed =
         keep_all_logits ? h_cur_
                         : (h_cur_ + static_cast<size_t>(m - 1) * kHidden);
-    launch_linear_bf16_f32out(cublas_, h_unembed, gw_.unembed, logits_f32_,
-                              keep_m, kHidden, kVocabOut, stream_);
-    launch_softcap_f32(logits_f32_, keep_m * kVocabOut, kLogitSoftcap, stream_);
-    for (int k = 0; k < keep_m; ++k) {
-      launch_argmax_f32(logits_f32_ + static_cast<size_t>(k) * kVocabOut,
-                        d_argmax_ + k, kVocabOut, stream_);
+    if (keep_m == 1) {
+      launch_unembed_softcap_argmax_m1(h_unembed, gw_.unembed, logits_f32_,
+                                       argmax_part_val_, argmax_part_idx_,
+                                       d_argmax_, kHidden, kVocabOut,
+                                       kLogitSoftcap, num_sms_, stream_);
+    } else {
+      launch_linear_bf16_f32out(cublas_, h_unembed, gw_.unembed, logits_f32_,
+                                keep_m, kHidden, kVocabOut, stream_);
+      launch_softcap_f32(logits_f32_, keep_m * kVocabOut, kLogitSoftcap,
+                         stream_);
+      launch_argmax_f32_batched(logits_f32_, argmax_part_val_, argmax_part_idx_,
+                                d_argmax_, keep_m, kVocabOut, stream_);
     }
   }
 
@@ -1171,58 +1366,40 @@ struct Engine::Impl {
     launch_linear_bf16(cublas_, hstep_base, gw_.unembed, mtp_z_base_,
                        kMtpDraftTokens, kHidden, kVocabOut, stream_);
 
-    // 4. 7-step Markov RNN walk (greedy, double-buffered state).
+    // 4. Zero-sync 7-step Markov RNN walk on device: writes draft IDs into d_ids_[1..7]!
     INK_CUDA_CHECK(cudaMemsetAsync(mtp_state_, 0,
                                    2 * kMtpMarkovRank * sizeof(dev_bf16),
                                    stream_));
-    int prev_id = anchor_id;
     for (int j = 0; j < kMtpDraftTokens; ++j) {
       const dev_bf16* s_in = mtp_state_ + (j & 1) * kMtpMarkovRank;
       dev_bf16* s_out = mtp_state_ + ((j + 1) & 1) * kMtpMarkovRank;
-      launch_markov_rnn_step(
-          s_in, s_out, prev_id, mw_.markov_w1,
+      launch_markov_rnn_step_devid(
+          s_in, s_out, d_ids_ + j, mw_.markov_w1,
           hstep_base + static_cast<size_t>(j) * kHidden, mtp_f_rnn_, mw_.rnn_w,
           mw_.rnn_b, mtp_latent_, kMtpMarkovRank, kHidden, stream_);
-      launch_linear_bf16(cublas_, mtp_latent_, mw_.w_fold, mtp_bias_, 1,
-                         kMtpMarkovRank, kVocabOut, stream_);
-      launch_markov_combine_softcap(
-          mtp_z_base_ + static_cast<size_t>(j) * kVocabOut, mtp_bias_,
-          mw_.b_fold, logits_f32_, kVocabOut, kLogitSoftcap, stream_);
-      launch_argmax_f32(logits_f32_, d_argmax_, kVocabOut, stream_);
-      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+      launch_markov_wfold_combine_softcap_argmax(
+          mtp_latent_, mw_.w_fold,
+          mtp_z_base_ + static_cast<size_t>(j) * kVocabOut, mw_.b_fold,
+          logits_f32_, argmax_part_val_, argmax_part_idx_, d_ids_ + (j + 1),
+          kMtpMarkovRank, kVocabOut, kLogitSoftcap, stream_);
+    }
+    if (out_drafts != nullptr) {
+      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_id_, d_ids_,
+                                     kMtpBlockSize * sizeof(int),
                                      cudaMemcpyDeviceToHost, stream_));
       INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-      prev_id = *h_pinned_argmax_;
-      out_drafts[j] = prev_id;
+      for (int j = 0; j < kMtpDraftTokens; ++j) {
+        out_drafts[j] = h_pinned_id_[j + 1];
+      }
     }
   }
 
   void restore_conv_snaps(int snap_idx) {
-    // Restore each slot's conv_state from snapshot index snap_idx (0..7).
-    for (int s = 0; s < kTotalCacheSlots; ++s) {
-      const size_t kv_sz = static_cast<size_t>(kKVWidth) * kConvK;
-      const size_t h_sz = static_cast<size_t>(kHidden) * kConvK;
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          conv_k_ + s * kv_sz,
-          conv_k_snap_ + (static_cast<size_t>(s) * kMtpBlockSize + snap_idx) *
-                             kv_sz,
-          kv_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          conv_v_ + s * kv_sz,
-          conv_v_snap_ + (static_cast<size_t>(s) * kMtpBlockSize + snap_idx) *
-                             kv_sz,
-          kv_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          conv_attn_ + s * h_sz,
-          conv_attn_snap_ +
-              (static_cast<size_t>(s) * kMtpBlockSize + snap_idx) * h_sz,
-          h_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          conv_mlp_ + s * h_sz,
-          conv_mlp_snap_ +
-              (static_cast<size_t>(s) * kMtpBlockSize + snap_idx) * h_sz,
-          h_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-    }
+    // Single-launch GPU restore of all 48 slots' conv states from snapshot snap_idx.
+    launch_restore_conv_snaps(conv_k_, conv_k_snap_, conv_v_, conv_v_snap_,
+                              conv_attn_, conv_attn_snap_, conv_mlp_,
+                              conv_mlp_snap_, kTotalCacheSlots, kMtpBlockSize,
+                              snap_idx, kKVWidth, kHidden, stream_);
   }
 
   // ---- Public API Implementations -----------------------------------------
@@ -1315,24 +1492,38 @@ struct Engine::Impl {
       }
     } else {
       // 3-layer Markov MTP speculative decode (block_size=8, 7 drafts + anchor).
-      int cand[kMtpBlockSize];
-      int pos8[kMtpBlockSize];
+      // Zero-sync Markov walk + CUDA-Graph-captured m=8 verify -> 1 sync per round!
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
         const int anchor = cur_tok;
         const int anchor_pos = cur_pos_;
-        cand[0] = anchor;
-        mtp_propose_7(anchor, anchor_pos, cand + 1);
+        // Populate d_ids_[0..7] on device (zero host syncs!).
+        mtp_propose_7(anchor, anchor_pos, nullptr);
+        INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_id_, d_ids_,
+                                       kMtpBlockSize * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream_));
 
-        for (int k = 0; k < kMtpBlockSize; ++k) pos8[k] = anchor_pos + k;
-        INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, cand,
-                                       kMtpBlockSize * sizeof(int),
+        *h_pinned_pos_ = anchor_pos;
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pinned_pos_, sizeof(int),
                                        cudaMemcpyHostToDevice, stream_));
-        INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos8,
-                                       kMtpBlockSize * sizeof(int),
-                                       cudaMemcpyHostToDevice, stream_));
-        forward_body(kMtpBlockSize, anchor_pos, /*d_pos_scalar=*/nullptr,
-                     /*keep_all_logits=*/true, /*capture_taps=*/true,
-                     /*save_snaps=*/true);
+        if (use_cuda_graph_) {
+          if (!mtp_graph_captured_) {
+            INK_CUDA_CHECK(
+                cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            forward_body(kMtpBlockSize, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
+                         /*keep_all_logits=*/true, /*capture_taps=*/true,
+                         /*save_snaps=*/true);
+            INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_verify_graph_));
+            INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_verify_graph_exec_,
+                                                mtp_verify_graph_, nullptr,
+                                                nullptr, 0));
+            mtp_graph_captured_ = true;
+          }
+          INK_CUDA_CHECK(cudaGraphLaunch(mtp_verify_graph_exec_, stream_));
+        } else {
+          forward_body(kMtpBlockSize, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
+                       /*keep_all_logits=*/true, /*capture_taps=*/true,
+                       /*save_snaps=*/true);
+        }
         INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_,
                                        kMtpBlockSize * sizeof(int),
                                        cudaMemcpyDeviceToHost, stream_));
@@ -1341,7 +1532,7 @@ struct Engine::Impl {
         // Greedy acceptance.
         int n_acc = 0;
         while (n_acc < kMtpDraftTokens &&
-               cand[n_acc + 1] == h_pinned_argmax_[n_acc]) {
+               h_pinned_id_[n_acc + 1] == h_pinned_argmax_[n_acc]) {
           ++n_acc;
         }
         const int bonus = h_pinned_argmax_[n_acc];
@@ -1361,9 +1552,10 @@ struct Engine::Impl {
         bool hit_eos = false;
         for (int k = 0; k < n_acc; ++k) {
           if (static_cast<int>(res.ids.size()) < max_new_tokens) {
-            res.ids.push_back(cand[k + 1]);
+            const int tok = h_pinned_id_[k + 1];
+            res.ids.push_back(tok);
             ++res.decode_steps;
-            if (cand[k + 1] == kEosId) {
+            if (tok == kEosId) {
               hit_eos = true;
               break;
             }

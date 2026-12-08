@@ -40,7 +40,8 @@ struct LayerWeights {
   const dev_bf16* wgate;  // sigmoid output gate [3072,2304]
   const dev_bf16* wsink;  // [24,2304]
   const dev_bf16* wrel;   // relative bias linear [384,2304]
-  const dev_bf16* rel_proj;  // [16,1024]
+  const dev_bf16* rel_proj;    // [16,1024]
+  const dev_bf16* rel_proj_t;  // pre-transposed [1024,16] for coalesced rel_bias loads
   const dev_bf16* q_clip_scale;   // [24,128]
   const dev_bf16* rel_clip_scale; // [24,16]
   // Entry norms.
