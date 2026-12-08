@@ -1376,6 +1376,226 @@ inline void launch_streamk_gemm_bf16(Bf16* c, const Bf16* a, const Bf16* b,
       num_ctas);
 }
 
+// Fused zero-centered RMSNorm (+ optional in-place residual add) directly to
+// quantized INT8 + per-32-element bias `8 * sum(x_i8)` + per-vector FP32 scale!
+// Eliminates BOTH standalone quantize_vec_bf16_to_i8 launches AND BF16 global
+// memory round-trips for single-stream (m = 1) W4A8-DP4A decode.
+// Requires (dim % 32) == 0 and dim <= 256 * 32 (= 8192).
+template <bool kHasResidual>
+__global__ void __launch_bounds__(256)
+fused_rms_norm_zero_centered_to_i8_k(Bf16* __restrict__ hidden,
+                                     const Bf16* __restrict__ residual,
+                                     const Bf16* __restrict__ weight,
+                                     int8_t* __restrict__ x_i8,
+                                     int32_t* __restrict__ x_bias32,
+                                     float* __restrict__ x_scale, int dim,
+                                     float eps) {
+  __shared__ float smem[8];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int n_chunks = dim >> 5;  // each active thread owns one 32-elem chunk
+
+  float hreg[32];
+  float sum_sq = 0.0f;
+  if (tid < n_chunks) {
+    const int base = tid << 5;
+    uint4* hv = reinterpret_cast<uint4*>(hidden + base);
+    const uint4* rv = kHasResidual ? reinterpret_cast<const uint4*>(residual + base) : nullptr;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint4 hraw = hv[q];
+      if constexpr (kHasResidual) {
+        const uint4 rraw = __ldg(rv + q);
+        const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&hraw);
+        const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&rraw);
+        uint4 updated;
+        __nv_bfloat162* ub = reinterpret_cast<__nv_bfloat162*>(&updated);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float2 hf = __bfloat1622float2(hb[e]);
+          const float2 rf = __bfloat1622float2(rb[e]);
+          const __nv_bfloat162 h2 = __floats2bfloat162_rn(hf.x + rf.x, hf.y + rf.y);
+          ub[e] = h2;
+          const float2 nf = __bfloat1622float2(h2);
+          hreg[q * 8 + e * 2 + 0] = nf.x;
+          hreg[q * 8 + e * 2 + 1] = nf.y;
+          sum_sq = fmaf(nf.x, nf.x, fmaf(nf.y, nf.y, sum_sq));
+        }
+        hv[q] = updated;
+      } else {
+        const uint32_t* hu = reinterpret_cast<const uint32_t*>(&hraw);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float2 nf = bf16x2_to_f32x2_fast(hu[e]);
+          hreg[q * 8 + e * 2 + 0] = nf.x;
+          hreg[q * 8 + e * 2 + 1] = nf.y;
+          sum_sq = fmaf(nf.x, nf.x, fmaf(nf.y, nf.y, sum_sq));
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, off);
+  if (lane == 0) smem[wid] = sum_sq;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? smem[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) smem[0] = rsqrtf(v / static_cast<float>(dim) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = smem[0];
+
+  float amax = 0.0f;
+  if (tid < n_chunks) {
+    const int base = tid << 5;
+    const uint4* wv = reinterpret_cast<const uint4*>(weight + base);
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint4 wraw = __ldg(wv + q);
+      const uint32_t* wu = reinterpret_cast<const uint32_t*>(&wraw);
+      #pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 wf = bf16x2_to_f32x2_fast(wu[e]);
+        const float y0 = hreg[q * 8 + e * 2 + 0] * inv_rms * (1.0f + wf.x);
+        const float y1 = hreg[q * 8 + e * 2 + 1] * inv_rms * (1.0f + wf.y);
+        hreg[q * 8 + e * 2 + 0] = y0;
+        hreg[q * 8 + e * 2 + 1] = y1;
+        amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+  if (lane == 0) smem[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? smem[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+      v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    if (lane == 0) smem[0] = v;
+  }
+  __syncthreads();
+  const float maxv = smem[0];
+  const float scale = maxv > 0.0f ? (maxv / 127.0f) : 1.0f;
+  const float inv_scale = maxv > 0.0f ? (127.0f / maxv) : 0.0f;
+  if (tid == 0) *x_scale = scale;
+
+  if (tid < n_chunks) {
+    uint32_t* x_i8_u32 = reinterpret_cast<uint32_t*>(x_i8);
+    const int base = tid << 5;
+    int32_t sum = 0;
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      int q0 = max(-127, min(127, __float2int_rn(hreg[g * 4 + 0] * inv_scale)));
+      int q1 = max(-127, min(127, __float2int_rn(hreg[g * 4 + 1] * inv_scale)));
+      int q2 = max(-127, min(127, __float2int_rn(hreg[g * 4 + 2] * inv_scale)));
+      int q3 = max(-127, min(127, __float2int_rn(hreg[g * 4 + 3] * inv_scale)));
+      sum += q0 + q1 + q2 + q3;
+      x_i8_u32[(base >> 2) + g] =
+          (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    }
+    x_bias32[tid] = sum << 3;
+  }
+}
+
+inline void launch_rms_norm_zero_centered_to_i8(
+    const Bf16* hidden, const Bf16* weight, int8_t* x_i8, int32_t* x_bias32,
+    float* x_scale, int dim, float eps, cudaStream_t stream) {
+  fused_rms_norm_zero_centered_to_i8_k<false><<<1, 256, 0, stream>>>(
+      const_cast<Bf16*>(hidden), nullptr, weight, x_i8, x_bias32, x_scale, dim,
+      eps);
+}
+
+inline void launch_add_residual_rms_norm_zero_centered_to_i8(
+    Bf16* hidden, const Bf16* residual, const Bf16* weight, int8_t* x_i8,
+    int32_t* x_bias32, float* x_scale, int dim, float eps, cudaStream_t stream) {
+  fused_rms_norm_zero_centered_to_i8_k<true><<<1, 256, 0, stream>>>(
+      hidden, residual, weight, x_i8, x_bias32, x_scale, dim, eps);
+}
+
+// ============================================================================
+// 5b. Batched NVFP4 MoE Top-K Grouped GEMV (m = 1, up to top_k active experts)
+//     Reusable across Inkling-2-Mini 128-expert Top-8 MoE (1 launch for all K
+//     selected experts instead of K serial kernel launches!).
+// ============================================================================
+template <typename OutT>
+__global__ void __launch_bounds__(128, 8)
+moe_nvfp4_grouped_gemv_k(const uint8_t* __restrict__ qweight_all,
+                         const Fp8E4M3* __restrict__ block_scales_all,
+                         const float* __restrict__ tensor_scales,
+                         const int32_t* __restrict__ expert_ids,
+                         const Bf16* __restrict__ x, OutT* __restrict__ out,
+                         int top_k, int n_out, int k) {
+  __shared__ __half2 s_lut[256];
+  for (int idx = threadIdx.x; idx < 256; idx += 128) {
+    s_lut[idx] = __floats2half2_rn(fp4_e2m1_to_f32(idx & 0xFu),
+                                   fp4_e2m1_to_f32((idx >> 4) & 0xFu));
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int slot = blockIdx.y;
+  if (row >= n_out || slot >= top_k) return;
+  const int eid = expert_ids[slot];
+  const int lane = threadIdx.x & 31;
+  const int n_blocks = k / kNvFp4BlockSize;
+  const size_t expert_qw_stride = (static_cast<size_t>(n_out) * k) / 2;
+  const size_t expert_bs_stride = static_cast<size_t>(n_out) * n_blocks;
+  const uint8_t* wr = qweight_all + static_cast<size_t>(eid) * expert_qw_stride +
+                      (static_cast<size_t>(row) * k) / 2;
+  const Fp8E4M3* sr = block_scales_all + static_cast<size_t>(eid) * expert_bs_stride +
+                      static_cast<size_t>(row) * n_blocks;
+  const float tscale = tensor_scales[eid];
+
+  float acc = 0.0f;
+  for (int base = lane * 16; base + 16 <= k; base += 512) {
+    const uint2 w2 = __ldcs(reinterpret_cast<const uint2*>(wr + (base >> 1)));
+    const uint4 x0 = ld_ro_u4(x + base);
+    const uint4 x1 = ld_ro_u4(x + base + 8);
+    Fp8E4M3 bs_raw;
+    bs_raw.__x = __ldg(reinterpret_cast<const uint8_t*>(sr) + (base >> 4));
+    const float bs = static_cast<float>(bs_raw);
+    __half2 h = __floats2half2_rn(0.0f, 0.0f);
+    h = dot8_nvfp4_lut_h2(w2.x, x0, s_lut, h);
+    h = dot8_nvfp4_lut_h2(w2.y, x1, s_lut, h);
+    const float2 f = __half22float2(h);
+    acc = fmaf(f.x + f.y, bs, acc);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_down_sync(0xffffffffu, acc, off);
+  if (lane == 0) {
+    const float val = acc * tscale;
+    const size_t oidx = static_cast<size_t>(slot) * n_out + row;
+    if constexpr (sizeof(OutT) == 4) out[oidx] = val;
+    else out[oidx] = static_cast<OutT>(__float2bfloat16(val));
+  }
+}
+
+template <typename OutT>
+inline void launch_moe_nvfp4_grouped_gemv(
+    const uint8_t* qweight_all, const Fp8E4M3* block_scales_all,
+    const float* tensor_scales, const int32_t* expert_ids, const Bf16* x,
+    OutT* out, int top_k, int n_out, int k, cudaStream_t stream) {
+  if (top_k <= 0 || n_out <= 0 || k <= 0) return;
+  dim3 grid((n_out + 3) / 4, top_k);
+  moe_nvfp4_grouped_gemv_k<OutT><<<grid, 128, 0, stream>>>(
+      qweight_all, block_scales_all, tensor_scales, expert_ids, x, out, top_k,
+      n_out, k);
+}
+
 #endif  // __CUDACC__
 
 }  // namespace umminfer::hopper

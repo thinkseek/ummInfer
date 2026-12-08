@@ -434,6 +434,126 @@ void test_streamk_and_fp8_suite(int sm_count, cudaStream_t stream) {
   CK(cudaFree(d_c8)); CK(cudaFree(d_a8)); CK(cudaFree(d_b8));
 }
 
+void test_fused_norm_and_moe_nvfp4(cudaStream_t stream) {
+  std::printf("\n=== 5. Fused RMSNorm->INT8 & NVFP4 Top-8 MoE Grouped GEMV ===\n");
+  // 5a. Fused add_residual_rms_norm_zero_centered_to_i8 (dim=5120)
+  const int dim = 5120;
+  std::mt19937 rng(2026);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  std::vector<Bf16> h_hid(dim), h_res(dim), h_w(dim);
+  for (int i = 0; i < dim; ++i) {
+    h_hid[i] = __float2bfloat16(dist(rng));
+    h_res[i] = __float2bfloat16(dist(rng) * 0.25f);
+    h_w[i] = __float2bfloat16(dist(rng) * 0.1f);
+  }
+  double sum_sq = 0.0;
+  std::vector<float> ref_y(dim);
+  for (int i = 0; i < dim; ++i) {
+    float v = __bfloat162float(__float2bfloat16(__bfloat162float(h_hid[i]) + __bfloat162float(h_res[i])));
+    ref_y[i] = v;
+    sum_sq += static_cast<double>(v) * v;
+  }
+  const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / dim) + 1e-6f);
+  for (int i = 0; i < dim; ++i) {
+    ref_y[i] = ref_y[i] * inv_rms * (1.0f + __bfloat162float(h_w[i]));
+  }
+  Bf16 *d_hid, *d_res, *d_w;
+  int8_t* d_xi8; int32_t* d_xbias; float* d_xscale;
+  CK(cudaMalloc(&d_hid, dim * sizeof(Bf16)));
+  CK(cudaMalloc(&d_res, dim * sizeof(Bf16)));
+  CK(cudaMalloc(&d_w, dim * sizeof(Bf16)));
+  CK(cudaMalloc(&d_xi8, dim));
+  CK(cudaMalloc(&d_xbias, (dim / 32) * sizeof(int32_t)));
+  CK(cudaMalloc(&d_xscale, sizeof(float)));
+  CK(cudaMemcpy(d_hid, h_hid.data(), dim * sizeof(Bf16), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_res, h_res.data(), dim * sizeof(Bf16), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_w, h_w.data(), dim * sizeof(Bf16), cudaMemcpyHostToDevice));
+  launch_add_residual_rms_norm_zero_centered_to_i8(
+      d_hid, d_res, d_w, d_xi8, d_xbias, d_xscale, dim, 1e-6f, stream);
+  CK(cudaStreamSynchronize(stream));
+  std::vector<int8_t> h_xi8(dim);
+  std::vector<int32_t> h_xbias(dim / 32);
+  float h_xscale = 0.0f;
+  CK(cudaMemcpy(h_xi8.data(), d_xi8, dim, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(h_xbias.data(), d_xbias, (dim / 32) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&h_xscale, d_xscale, sizeof(float), cudaMemcpyDeviceToHost));
+  std::vector<float> got_y(dim);
+  for (int i = 0; i < dim; ++i) got_y[i] = static_cast<float>(h_xi8[i]) * h_xscale;
+  const auto pn = compare_f32(ref_y, got_y);
+  for (int c = 0; c < dim / 32; ++c) {
+    int32_t s = 0;
+    for (int j = 0; j < 32; ++j) s += h_xi8[c * 32 + j];
+    if (h_xbias[c] != (s << 3)) {
+      std::fprintf(stderr, "FAIL fused norm x_bias32 mismatch at chunk %d\n", c);
+      std::exit(2);
+    }
+  }
+  std::printf("Fused add_residual_rms_norm->INT8 [dim=%d]: cos=%.6f, max_abs=%.5f, bias32=EXACT\n",
+              dim, pn.cosine, pn.max_abs);
+  if (pn.cosine < 0.9999) {
+    std::fprintf(stderr, "FAIL fused norm parity!\n");
+    std::exit(2);
+  }
+  CK(cudaFree(d_hid)); CK(cudaFree(d_res)); CK(cudaFree(d_w));
+  CK(cudaFree(d_xi8)); CK(cudaFree(d_xbias)); CK(cudaFree(d_xscale));
+
+  // 5b. NVFP4 Top-8 MoE Grouped GEMV (Inkling-2-Mini shape: 128 experts, top_k=8, [1152x2304])
+  const int n_exp = 16, top_k = 8, n_out = 1152, k = 2304;
+  const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  std::vector<uint8_t> h_qw(static_cast<size_t>(n_exp) * n_out * (k / 2));
+  std::vector<Fp8E4M3> h_bs(static_cast<size_t>(n_exp) * n_out * (k / 16));
+  std::vector<float> h_ts(n_exp);
+  std::vector<int32_t> h_ids = {1, 3, 5, 7, 9, 11, 13, 15};
+  std::vector<Bf16> h_x(k);
+  for (auto& b : h_qw) b = static_cast<uint8_t>(rng() & 0xFF);
+  for (auto& s : h_bs) s = Fp8E4M3(0.5f + 0.05f * static_cast<float>(rng() % 16));
+  for (int e = 0; e < n_exp; ++e) h_ts[e] = 0.2f + 0.02f * e;
+  for (int i = 0; i < k; ++i) h_x[i] = __float2bfloat16(dist(rng) * 0.2f);
+
+  uint8_t* d_qw; Fp8E4M3* d_bs; float *d_ts, *d_out; int32_t* d_ids; Bf16* d_x;
+  CK(cudaMalloc(&d_qw, h_qw.size()));
+  CK(cudaMalloc(&d_bs, h_bs.size()));
+  CK(cudaMalloc(&d_ts, n_exp * sizeof(float)));
+  CK(cudaMalloc(&d_ids, top_k * sizeof(int32_t)));
+  CK(cudaMalloc(&d_x, k * sizeof(Bf16)));
+  CK(cudaMalloc(&d_out, top_k * n_out * sizeof(float)));
+  CK(cudaMemcpy(d_qw, h_qw.data(), h_qw.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_bs, h_bs.data(), h_bs.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_ts, h_ts.data(), n_exp * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_ids, h_ids.data(), top_k * sizeof(int32_t), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_x, h_x.data(), k * sizeof(Bf16), cudaMemcpyHostToDevice));
+  const float ms = bench_ms(stream, 10, 100, [&] {
+    launch_moe_nvfp4_grouped_gemv(d_qw, d_bs, d_ts, d_ids, d_x, d_out, top_k, n_out, k, stream);
+  });
+  std::vector<float> h_got(top_k * n_out), h_ref(top_k * 16), h_g16(top_k * 16);
+  CK(cudaMemcpy(h_got.data(), d_out, top_k * n_out * sizeof(float), cudaMemcpyDeviceToHost));
+  for (int s = 0; s < top_k; ++s) {
+    const int eid = h_ids[s];
+    for (int r = 0; r < 16; ++r) {
+      double acc = 0.0;
+      for (int j = 0; j < k; ++j) {
+        const size_t wi = (static_cast<size_t>(eid) * n_out + r) * (k / 2) + (j / 2);
+        const uint8_t nib = (j & 1) ? (h_qw[wi] >> 4) : (h_qw[wi] & 0xFu);
+        float v = lut[nib & 7u];
+        if (nib & 8u) v = -v;
+        const float bs = static_cast<float>(h_bs[(static_cast<size_t>(eid) * n_out + r) * (k / 16) + j / 16]);
+        acc += static_cast<double>(v * bs * h_ts[eid]) * __bfloat162float(h_x[j]);
+      }
+      h_ref[s * 16 + r] = static_cast<float>(acc);
+      h_g16[s * 16 + r] = h_got[s * n_out + r];
+    }
+  }
+  const auto pm = compare_f32(h_ref, h_g16);
+  std::printf("NVFP4 Top-8 MoE Grouped GEMV [8 x %dx%d]: %.3f ms, cos=%.7f, max_abs=%.5f\n",
+              n_out, k, ms, pm.cosine, pm.max_abs);
+  if (pm.cosine < 0.99999) {
+    std::fprintf(stderr, "FAIL MoE NVFP4 parity!\n");
+    std::exit(2);
+  }
+  CK(cudaFree(d_qw)); CK(cudaFree(d_bs)); CK(cudaFree(d_ts));
+  CK(cudaFree(d_ids)); CK(cudaFree(d_x)); CK(cudaFree(d_out));
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +566,7 @@ int main() {
   test_gemv_suite(prop.multiProcessorCount, stream);
   test_nvfp4_suite(prop.multiProcessorCount, stream);
   test_streamk_and_fp8_suite(prop.multiProcessorCount, stream);
+  test_fused_norm_and_moe_nvfp4(stream);
   CK(cudaStreamDestroy(stream));
   std::printf("\nHOPPER_GEMM_ALL_PASS\n");
   return 0;
