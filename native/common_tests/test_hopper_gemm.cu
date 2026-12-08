@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: Apache-2.0
+// SM90 Hopper microbenchmark & numerical verification suite for
+// native/common/hopper_gemm.cuh:
+//   - Split-K BF16 GEMV
+//   - W4A8 (Group-128 INT4 + FP8 E4M3) Split-K GEMV
+//   - NVFP4 (E2M1 + [1,16] FP8 E4M3) Split-K GEMV
+//   - Stream-K Persistent Load-Balanced BF16 MMA GEMM
+//   - Hopper FP8 E4M3 Tensor-Core cuBLASLt GEMM vs BF16
+#include "../common/hopper_gemm.cuh"
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+namespace {
+
+#define CK(x)                                                               \
+  do {                                                                      \
+    cudaError_t _e = (x);                                                   \
+    if (_e != cudaSuccess) {                                                \
+      std::fprintf(stderr, "CUDA err %s at %s:%d\n", cudaGetErrorString(_e),\
+                   __FILE__, __LINE__);                                     \
+      std::exit(1);                                                         \
+    }                                                                       \
+  } while (0)
+
+using namespace umminfer::hopper;
+
+struct ParityStats {
+  double cosine = 0.0;
+  double max_abs = 0.0;
+  double sqnr_db = 0.0;
+};
+
+ParityStats compare_f32(const std::vector<float>& ref,
+                        const std::vector<float>& got) {
+  double dot = 0.0, nr = 0.0, ng = 0.0, err2 = 0.0, max_a = 0.0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double r = ref[i], g = got[i];
+    dot += r * g;
+    nr += r * r;
+    ng += g * g;
+    const double d = std::abs(r - g);
+    err2 += d * d;
+    if (d > max_a) max_a = d;
+  }
+  ParityStats s;
+  s.cosine = (nr > 0 && ng > 0) ? (dot / std::sqrt(nr * ng)) : 1.0;
+  s.max_abs = max_a;
+  s.sqnr_db = (err2 > 0) ? (10.0 * std::log10(nr / err2)) : 999.0;
+  return s;
+}
+
+template <typename Fn>
+float bench_ms(cudaStream_t stream, int warmup, int iters, Fn&& fn) {
+  for (int i = 0; i < warmup; ++i) fn();
+  CK(cudaStreamSynchronize(stream));
+  cudaEvent_t ev0, ev1;
+  CK(cudaEventCreate(&ev0));
+  CK(cudaEventCreate(&ev1));
+  CK(cudaEventRecord(ev0, stream));
+  for (int i = 0; i < iters; ++i) fn();
+  CK(cudaEventRecord(ev1, stream));
+  CK(cudaEventSynchronize(ev1));
+  float ms = 0.0f;
+  CK(cudaEventElapsedTime(&ms, ev0, ev1));
+  CK(cudaEventDestroy(ev0));
+  CK(cudaEventDestroy(ev1));
+  return ms / static_cast<float>(iters);
+}
+
+// Reference data-parallel BF16 MMA GEMM (no Stream-K) for direct comparison.
+__global__ void __launch_bounds__(kSkThreads, 2)
+dp_gemm_bf16_k(Bf16* __restrict__ c, const Bf16* __restrict__ a,
+               const Bf16* __restrict__ b, int m, int n, int k) {
+  extern __shared__ char smem[];
+  Bf16* as = reinterpret_cast<Bf16*>(smem);
+  Bf16* bs = as + kSkStages * kSkBM * kSkBKP;
+  const int m0 = blockIdx.y * kSkBM, n0 = blockIdx.x * kSkBN;
+  const int warp = threadIdx.x >> 5;
+  const int wm = warp >> 2, wn = warp & 3;
+  const int lane = threadIdx.x & 31;
+  const int a_row = (lane & 7) + ((lane & 8) ? 8 : 0);
+  const int a_col = (lane & 16) ? 8 : 0;
+  const int b_row = lane & 7;
+  const int b_col = (lane & 8) ? 8 : 0;
+  float acc[4][4][4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+      #pragma unroll
+      for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+  const int nblk = (k + kSkBK - 1) / kSkBK;
+  auto stage = [&](int kb, int s) {
+    sk_stage_tile<kSkBM>(as + s * kSkBM * kSkBKP, a, kb * kSkBK, k, m - m0, m0);
+    sk_stage_tile<kSkBN>(bs + s * kSkBN * kSkBKP, b, kb * kSkBK, k, n - n0, n0);
+  };
+  stage(0, 0);
+  sk_cp_commit();
+  for (int kb = 0; kb < nblk; ++kb) {
+    const bool ahead = (kb + 1 < nblk);
+    if (ahead) stage(kb + 1, (kb + 1) & 1);
+    sk_cp_commit();
+    if (ahead) sk_cp_wait<1>();
+    else sk_cp_wait<0>();
+    __syncthreads();
+    const Bf16* asb = as + (kb & 1) * kSkBM * kSkBKP;
+    const Bf16* bsb = bs + (kb & 1) * kSkBN * kSkBKP;
+    #pragma unroll
+    for (int kk = 0; kk < kSkBK; kk += 16) {
+      uint32_t af[4][4], bfr[4][2];
+      #pragma unroll
+      for (int mt = 0; mt < 4; ++mt)
+        sk_ldmatrix_x4(af[mt], asb + (wm * 64 + mt * 16 + a_row) * kSkBKP + kk + a_col);
+      #pragma unroll
+      for (int nt = 0; nt < 4; ++nt)
+        sk_ldmatrix_x2(bfr[nt], bsb + (wn * 32 + nt * 8 + b_row) * kSkBKP + kk + b_col);
+      #pragma unroll
+      for (int mt = 0; mt < 4; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) sk_mma_m16n8k16(acc[mt][nt], af[mt], bfr[nt]);
+    }
+    __syncthreads();
+  }
+  const int r0 = m0 + wm * 64 + (lane >> 2);
+  const int c0 = n0 + wn * 32 + (lane & 3) * 2;
+  #pragma unroll
+  for (int mt = 0; mt < 4; ++mt)
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      const int col = c0 + nt * 8;
+      if (col >= n) continue;
+      const int r = r0 + mt * 16;
+      if (r < m)
+        *reinterpret_cast<__nv_bfloat162*>(c + static_cast<size_t>(r) * n + col) =
+            __floats2bfloat162_rn(acc[mt][nt][0], acc[mt][nt][1]);
+      if (r + 8 < m)
+        *reinterpret_cast<__nv_bfloat162*>(c + static_cast<size_t>(r + 8) * n + col) =
+            __floats2bfloat162_rn(acc[mt][nt][2], acc[mt][nt][3]);
+    }
+}
+
+void test_gemv_suite(int sm_count, cudaStream_t stream) {
+  std::printf("\n=== 1. Split-K BF16 vs W4A8 (INT4+FP8) Single-Stream GEMV (SM=%d) ===\n",
+              sm_count);
+  struct Shape { const char* name; int n; int k; };
+  const Shape shapes[] = {
+      {"Qwen3.8 kv_proj (narrow-N)", 1024, 5120},
+      {"Inkling2 MoE gate (narrow-N)", 1152, 2304},
+      {"Qwen3.8 down_proj (wide-K)", 5120, 17408},
+      {"Qwen3.8 gate_proj (large)", 17408, 5120},
+      {"H3DiT ffn_up", 14336, 5376},
+      {"H3DiT ffn_down (wide-K)", 5376, 14336},
+  };
+
+  std::mt19937 rng(42);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+
+  for (const auto& s : shapes) {
+    const size_t w_elems = static_cast<size_t>(s.n) * s.k;
+    std::vector<Bf16> h_w(w_elems), h_x(s.k);
+    for (size_t i = 0; i < w_elems; ++i) h_w[i] = __float2bfloat16(dist(rng));
+    for (int i = 0; i < s.k; ++i) h_x[i] = __float2bfloat16(dist(rng));
+
+    Bf16 *d_w, *d_x;
+    float *d_out_ref, *d_out_sk, *d_out_w4, *d_out_dp4a, *d_partials, *d_xscale;
+    uint8_t* d_qw;
+    uint32_t* d_qw_dp4a;
+    Bf16 *d_ws, *d_ws_dp4a;
+    Fp8E4M3* d_xfp8;
+    int8_t* d_xi8;
+    int32_t* d_xbias32;
+    CK(cudaMalloc(&d_w, w_elems * sizeof(Bf16)));
+    CK(cudaMalloc(&d_x, s.k * sizeof(Bf16)));
+    CK(cudaMalloc(&d_out_ref, s.n * sizeof(float)));
+    CK(cudaMalloc(&d_out_sk, s.n * sizeof(float)));
+    CK(cudaMalloc(&d_out_w4, s.n * sizeof(float)));
+    CK(cudaMalloc(&d_out_dp4a, s.n * sizeof(float)));
+    CK(cudaMalloc(&d_partials, static_cast<size_t>(8) * s.n * sizeof(float)));
+    CK(cudaMalloc(&d_qw, w_elems / 2));
+    CK(cudaMalloc(&d_qw_dp4a, w_elems / 2));
+    CK(cudaMalloc(&d_ws, (w_elems / kW4A8GroupSize) * sizeof(Bf16)));
+    CK(cudaMalloc(&d_ws_dp4a, (w_elems / kW4A8GroupSize) * sizeof(Bf16)));
+    CK(cudaMalloc(&d_xfp8, s.k * sizeof(Fp8E4M3)));
+    CK(cudaMalloc(&d_xi8, s.k * sizeof(int8_t)));
+    CK(cudaMalloc(&d_xbias32, (s.k / 32) * sizeof(int32_t)));
+    CK(cudaMalloc(&d_xscale, sizeof(float)));
+
+    CK(cudaMemcpy(d_w, h_w.data(), w_elems * sizeof(Bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x, h_x.data(), s.k * sizeof(Bf16), cudaMemcpyHostToDevice));
+
+    quantize_bf16_to_w4a8(d_w, d_qw, d_ws, s.n, s.k, stream);
+    quantize_bf16_to_w4a8_dp4a(d_w, d_qw_dp4a, d_ws_dp4a, s.n, s.k, stream);
+
+    const int auto_sk = select_split_k(s.n, s.k, sm_count);
+    const int w4_sk = std::max(1, std::min(auto_sk, s.k / 1024));
+
+    const float t_bf16_s1 = bench_ms(stream, 10, 100, [&] {
+      launch_splitk_gemv_bf16(d_w, d_x, d_out_ref, d_partials, s.n, s.k, 1, stream);
+    });
+    const float t_bf16_sk = bench_ms(stream, 10, 100, [&] {
+      launch_splitk_gemv_bf16(d_w, d_x, d_out_sk, d_partials, s.n, s.k, auto_sk, stream);
+    });
+    quantize_vec_bf16_to_fp8(d_x, d_xfp8, d_xscale, s.k, stream);
+    const float t_w4a8 = bench_ms(stream, 10, 100, [&] {
+      launch_splitk_gemv_w4a8(d_qw, d_ws, d_xfp8, d_xscale, d_out_w4, d_partials,
+                              s.n, s.k, w4_sk, stream);
+    });
+    quantize_vec_bf16_to_i8(d_x, d_xi8, d_xbias32, d_xscale, s.k, stream);
+    const float t_dp4a = bench_ms(stream, 10, 100, [&] {
+      launch_splitk_gemv_w4a8_dp4a(d_qw_dp4a, d_ws_dp4a, d_xi8, d_xbias32,
+                                   d_xscale, d_out_dp4a, d_partials, s.n, s.k,
+                                   w4_sk, stream);
+    });
+
+    std::vector<float> h_ref(s.n), h_sk(s.n), h_w4(s.n), h_dp4a(s.n);
+    CK(cudaMemcpy(h_ref.data(), d_out_ref, s.n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_sk.data(), d_out_sk, s.n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_w4.data(), d_out_w4, s.n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_dp4a.data(), d_out_dp4a, s.n * sizeof(float), cudaMemcpyDeviceToHost));
+
+    const auto p_sk = compare_f32(h_ref, h_sk);
+    const auto p_w4 = compare_f32(h_ref, h_w4);
+    const auto p_dp = compare_f32(h_ref, h_dp4a);
+    const double dp_eff_gb_s = (w_elems * 2.0) / (t_dp4a * 1e6);
+    std::printf(
+        "%-30s [%5dx%5d] | BF16=%.3fms | W4-FP8=%.3fms (%.2fx) | W4-DP4A=%.3fms (%.2fx, eff=%.0fGB/s, cos=%.5f, SQNR=%.1fdB)\n",
+        s.name, s.n, s.k, t_bf16_s1, t_w4a8, t_bf16_s1 / t_w4a8, t_dp4a,
+        t_bf16_s1 / t_dp4a, dp_eff_gb_s, p_dp.cosine, p_dp.sqnr_db);
+    if (p_sk.cosine < 0.99999 || p_w4.cosine < 0.990 || p_dp.cosine < 0.990) {
+      std::fprintf(stderr, "FAIL parity on %s\n", s.name);
+      std::exit(2);
+    }
+
+    CK(cudaFree(d_w)); CK(cudaFree(d_x)); CK(cudaFree(d_out_ref));
+    CK(cudaFree(d_out_sk)); CK(cudaFree(d_out_w4)); CK(cudaFree(d_out_dp4a));
+    CK(cudaFree(d_partials)); CK(cudaFree(d_qw)); CK(cudaFree(d_qw_dp4a));
+    CK(cudaFree(d_ws)); CK(cudaFree(d_ws_dp4a)); CK(cudaFree(d_xfp8));
+    CK(cudaFree(d_xi8)); CK(cudaFree(d_xbias32)); CK(cudaFree(d_xscale));
+  }
+}
+
+void test_nvfp4_suite(int sm_count, cudaStream_t stream) {
+  std::printf("\n=== 2. NVFP4 (E2M1 + [1,16] FP8 E4M3) Split-K GEMV ===\n");
+  const int n = 4096, k = 4096;
+  const size_t w_elems = static_cast<size_t>(n) * k;
+  const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  std::mt19937 rng(7);
+  std::vector<uint8_t> h_qw(w_elems / 2);
+  std::vector<Fp8E4M3> h_bs(w_elems / kNvFp4BlockSize);
+  std::vector<Bf16> h_x(k);
+  std::vector<float> h_ref(n, 0.0f);
+  const float tscale = 0.25f;
+
+  for (size_t i = 0; i < h_qw.size(); ++i) h_qw[i] = static_cast<uint8_t>(rng() & 0xFF);
+  for (size_t i = 0; i < h_bs.size(); ++i)
+    h_bs[i] = Fp8E4M3(0.5f + 0.05f * static_cast<float>(rng() % 20));
+  for (int i = 0; i < k; ++i)
+    h_x[i] = __float2bfloat16((static_cast<int>(rng() % 100) - 50) * 0.02f);
+
+  // CPU exact reference on first 64 rows.
+  for (int r = 0; r < 64; ++r) {
+    double acc = 0.0;
+    for (int j = 0; j < k; ++j) {
+      const uint8_t b = h_qw[(static_cast<size_t>(r) * k + j) / 2];
+      const uint8_t nib = (j & 1) ? (b >> 4) : (b & 0xFu);
+      float v = lut[nib & 7u];
+      if (nib & 8u) v = -v;
+      const float bs = static_cast<float>(h_bs[static_cast<size_t>(r) * (k / 16) + j / 16]);
+      acc += static_cast<double>(v * bs * tscale) * __bfloat162float(h_x[j]);
+    }
+    h_ref[r] = static_cast<float>(acc);
+  }
+
+  uint8_t* d_qw; Fp8E4M3* d_bs; Bf16* d_x; float *d_out, *d_partials;
+  CK(cudaMalloc(&d_qw, h_qw.size()));
+  CK(cudaMalloc(&d_bs, h_bs.size()));
+  CK(cudaMalloc(&d_x, k * sizeof(Bf16)));
+  CK(cudaMalloc(&d_out, n * sizeof(float)));
+  CK(cudaMalloc(&d_partials, 8 * n * sizeof(float)));
+  CK(cudaMemcpy(d_qw, h_qw.data(), h_qw.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_bs, h_bs.data(), h_bs.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_x, h_x.data(), k * sizeof(Bf16), cudaMemcpyHostToDevice));
+
+  const int sk = select_split_k(n, k, sm_count);
+  const float ms = bench_ms(stream, 10, 100, [&] {
+    launch_splitk_gemv_nvfp4(d_qw, d_bs, tscale, d_x, d_out, d_partials, n, k, sk, stream);
+  });
+  std::vector<float> h_got(n);
+  CK(cudaMemcpy(h_got.data(), d_out, n * sizeof(float), cudaMemcpyDeviceToHost));
+  std::vector<float> r64(h_ref.begin(), h_ref.begin() + 64);
+  std::vector<float> g64(h_got.begin(), h_got.begin() + 64);
+  const auto p = compare_f32(r64, g64);
+  std::printf("NVFP4 [%dx%d] sk=%d: %.3f ms (eff BF16-equiv=%.0f GB/s), cos=%.7f, max_abs=%.5f\n",
+              n, k, sk, ms, (w_elems * 2.0) / (ms * 1e6), p.cosine, p.max_abs);
+  if (p.cosine < 0.99999) {
+    std::fprintf(stderr, "FAIL NVFP4 parity!\n");
+    std::exit(2);
+  }
+  CK(cudaFree(d_qw)); CK(cudaFree(d_bs)); CK(cudaFree(d_x));
+  CK(cudaFree(d_out)); CK(cudaFree(d_partials));
+}
+
+void test_streamk_and_fp8_suite(int sm_count, cudaStream_t stream) {
+  std::printf("\n=== 3. Stream-K Persistent BF16 MMA GEMM vs Data-Parallel (SM=%d) ===\n",
+              sm_count);
+  CK(cudaFuncSetAttribute(reinterpret_cast<const void*>(&dp_gemm_bf16_k),
+                          cudaFuncAttributeMaxDynamicSharedMemorySize,
+                          static_cast<int>(kSkSmemBytes)));
+  struct Shape { const char* name; int m, n, k; };
+  const Shape shapes[] = {
+      {"Wave-tail M=128 (40 tiles < 78 SM)", 128, 5120, 17408},
+      {"Wave-tail M=256 (84 tiles = 1.08 waves)", 256, 5376, 14336},
+      {"Wave-tail M=384 (126 tiles = 1.61 waves)", 384, 5376, 5376},
+  };
+  std::mt19937 rng(99);
+  std::normal_distribution<float> dist(0.0f, 0.2f);
+  for (const auto& s : shapes) {
+    std::vector<Bf16> h_a(static_cast<size_t>(s.m) * s.k);
+    std::vector<Bf16> h_b(static_cast<size_t>(s.n) * s.k);
+    for (auto& v : h_a) v = __float2bfloat16(dist(rng));
+    for (auto& v : h_b) v = __float2bfloat16(dist(rng));
+    Bf16 *d_a, *d_b, *d_cdp, *d_csk;
+    float* d_acc; int* d_cnt;
+    const int total_tiles = ((s.m + 127) / 128) * ((s.n + 127) / 128);
+    CK(cudaMalloc(&d_a, h_a.size() * sizeof(Bf16)));
+    CK(cudaMalloc(&d_b, h_b.size() * sizeof(Bf16)));
+    CK(cudaMalloc(&d_cdp, static_cast<size_t>(s.m) * s.n * sizeof(Bf16)));
+    CK(cudaMalloc(&d_csk, static_cast<size_t>(s.m) * s.n * sizeof(Bf16)));
+    CK(cudaMalloc(&d_acc, static_cast<size_t>(s.m) * s.n * sizeof(float)));
+    CK(cudaMalloc(&d_cnt, total_tiles * sizeof(int)));
+    CK(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(Bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_b, h_b.data(), h_b.size() * sizeof(Bf16), cudaMemcpyHostToDevice));
+
+    dim3 dp_grid((s.n + kSkBN - 1) / kSkBN, (s.m + kSkBM - 1) / kSkBM);
+    const float t_dp = bench_ms(stream, 5, 40, [&] {
+      dp_gemm_bf16_k<<<dp_grid, kSkThreads, kSkSmemBytes, stream>>>(
+          d_cdp, d_a, d_b, s.m, s.n, s.k);
+    });
+    const float t_sk = bench_ms(stream, 5, 40, [&] {
+      launch_streamk_gemm_bf16(d_csk, d_a, d_b, d_acc, d_cnt, s.m, s.n, s.k,
+                               sm_count, stream);
+    });
+
+    std::vector<Bf16> h_dp(static_cast<size_t>(s.m) * s.n), h_sk(h_dp.size());
+    CK(cudaMemcpy(h_dp.data(), d_cdp, h_dp.size() * sizeof(Bf16), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_sk.data(), d_csk, h_sk.size() * sizeof(Bf16), cudaMemcpyDeviceToHost));
+    std::vector<float> f_dp(h_dp.size()), f_sk(h_sk.size());
+    for (size_t i = 0; i < h_dp.size(); ++i) {
+      f_dp[i] = __bfloat162float(h_dp[i]);
+      f_sk[i] = __bfloat162float(h_sk[i]);
+    }
+    const auto p = compare_f32(f_dp, f_sk);
+    const double flops = 2.0 * s.m * s.n * s.k;
+    std::printf("%-42s | DP=%.3fms (%.1f TF) | Stream-K=%.3fms (%.1f TF, %.2fx) | cos=%.6f\n",
+                s.name, t_dp, flops / (t_dp * 1e9), t_sk, flops / (t_sk * 1e9),
+                t_dp / t_sk, p.cosine);
+    if (p.cosine < 0.9999) {
+      std::fprintf(stderr, "FAIL Stream-K parity on %s!\n", s.name);
+      std::exit(2);
+    }
+    CK(cudaFree(d_a)); CK(cudaFree(d_b)); CK(cudaFree(d_cdp)); CK(cudaFree(d_csk));
+    CK(cudaFree(d_acc)); CK(cudaFree(d_cnt));
+  }
+
+  // 4. Hopper FP8 E4M3 Tensor Core cuBLASLt vs BF16 on H3DiT shape [4096, 14336, 5376]
+  std::printf("\n=== 4. Hopper FP8 E4M3 Tensor-Core cuBLASLt vs BF16 (H3DiT 4096x14336x5376) ===\n");
+  const int M = 4096, N = 14336, K = 5376;
+  cublasLtHandle_t lt;
+  cublasLtCreate(&lt);
+  void* ws;
+  const size_t ws_bytes = 32ULL << 20;
+  CK(cudaMalloc(&ws, ws_bytes));
+  Bf16 *d_a16, *d_b16, *d_c16, *d_c8;
+  Fp8E4M3 *d_a8, *d_b8;
+  CK(cudaMalloc(&d_a16, static_cast<size_t>(M) * K * sizeof(Bf16)));
+  CK(cudaMalloc(&d_b16, static_cast<size_t>(N) * K * sizeof(Bf16)));
+  CK(cudaMalloc(&d_c16, static_cast<size_t>(M) * N * sizeof(Bf16)));
+  CK(cudaMalloc(&d_c8, static_cast<size_t>(M) * N * sizeof(Bf16)));
+  CK(cudaMalloc(&d_a8, static_cast<size_t>(M) * K));
+  CK(cudaMalloc(&d_b8, static_cast<size_t>(N) * K));
+  CK(cudaMemset(d_a16, 0x3c, static_cast<size_t>(M) * K * sizeof(Bf16)));
+  CK(cudaMemset(d_b16, 0x3c, static_cast<size_t>(N) * K * sizeof(Bf16)));
+  CK(cudaMemset(d_a8, 0x38, static_cast<size_t>(M) * K));
+  CK(cudaMemset(d_b8, 0x38, static_cast<size_t>(N) * K));
+
+  cublasLtMatmulPreference_t pref;
+  cublasLtMatmulPreferenceCreate(&pref);
+  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                       &ws_bytes, sizeof(ws_bytes));
+  const float alpha = 1.0f, beta = 0.0f;
+  cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+
+  auto run_lt = [&](cudaDataType_t ab_type, const void* A, const void* B, void* C) -> float {
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t aL, bL, cL;
+    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatrixLayoutCreate(&aL, ab_type, K, N, K);
+    cublasLtMatrixLayoutCreate(&bL, ab_type, K, M, K);
+    cublasLtMatrixLayoutCreate(&cL, CUDA_R_16BF, N, M, N);
+    cublasLtMatmulHeuristicResult_t heur{};
+    int ret = 0;
+    cublasLtMatmulAlgoGetHeuristic(lt, desc, aL, bL, cL, cL, pref, 1, &heur, &ret);
+    float ms = bench_ms(stream, 5, 30, [&] {
+      cublasLtMatmul(lt, desc, &alpha, A, aL, B, bL, &beta, C, cL, C, cL,
+                     ret > 0 ? &heur.algo : nullptr, ws, ws_bytes, stream);
+    });
+    cublasLtMatmulDescDestroy(desc);
+    cublasLtMatrixLayoutDestroy(aL);
+    cublasLtMatrixLayoutDestroy(bL);
+    cublasLtMatrixLayoutDestroy(cL);
+    return ms;
+  };
+  const float t_lt_bf16 = run_lt(CUDA_R_16BF, d_b16, d_a16, d_c16);
+  const float t_lt_fp8 = run_lt(CUDA_R_8F_E4M3, d_b8, d_a8, d_c8);
+  const double flops = 2.0 * M * N * K;
+  std::printf("cuBLASLt BF16: %.3f ms (%.1f TFLOPS) | FP8 E4M3: %.3f ms (%.1f TFLOPS, %.2fx speedup!)\n",
+              t_lt_bf16, flops / (t_lt_bf16 * 1e9), t_lt_fp8, flops / (t_lt_fp8 * 1e9),
+              t_lt_bf16 / t_lt_fp8);
+
+  cublasLtMatmulPreferenceDestroy(pref);
+  cublasLtDestroy(lt);
+  CK(cudaFree(ws)); CK(cudaFree(d_a16)); CK(cudaFree(d_b16)); CK(cudaFree(d_c16));
+  CK(cudaFree(d_c8)); CK(cudaFree(d_a8)); CK(cudaFree(d_b8));
+}
+
+}  // namespace
+
+int main() {
+  cudaDeviceProp prop{};
+  CK(cudaGetDeviceProperties(&prop, 0));
+  std::printf("Device: %s (SM %d.%d, %d SMs)\n", prop.name, prop.major,
+              prop.minor, prop.multiProcessorCount);
+  cudaStream_t stream;
+  CK(cudaStreamCreate(&stream));
+  test_gemv_suite(prop.multiProcessorCount, stream);
+  test_nvfp4_suite(prop.multiProcessorCount, stream);
+  test_streamk_and_fp8_suite(prop.multiProcessorCount, stream);
+  CK(cudaStreamDestroy(stream));
+  std::printf("\nHOPPER_GEMM_ALL_PASS\n");
+  return 0;
+}

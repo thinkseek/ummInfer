@@ -10,6 +10,7 @@
 // keeps this target buildable with only native/ on the include path.
 #include "../../include/umminfer/native/hot_reload_abi.hpp"
 #include "common/cuda_kernel_hotload.hpp"
+#include "common/hopper_gemm.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1505,6 +1506,20 @@ void test_cuda_kernel_hotload_host() {
   check(!mod.loaded(), "rejected load leaves module unloaded");
 }
 
+void test_hopper_select_split_k() {
+  using umminfer::hopper::select_split_k;
+  // Wide outputs saturate Hopper SMs -> split_k == 1 (avoid reduce launch overhead).
+  check(select_split_k(5120, 17408, 78) == 1, "wide N=5120 stays split_k=1");
+  check(select_split_k(1024, 5120, 78) == 1, "L2-resident N=1024 K=5120 stays split_k=1");
+  // Narrow outputs with large K split across Hopper SMs cleanly in powers of two.
+  check(select_split_k(256, 17408, 78) == 4, "narrow N=256 K=17408 splits 4x on 78 SMs");
+  check(select_split_k(48, 5120, 78) == 4, "tiny N=48 K=5120 splits 4x while keeping K/s>=1024");
+  check(select_split_k(512, 16384, 78) == 2, "mid N=512 K=16384 splits 2x");
+  // Short K or degenerate inputs stay 1.
+  check(select_split_k(64, 2048, 78) == 1, "short K<4096 stays split_k=1");
+  check(select_split_k(0, 8192, 78) == 1, "zero N returns 1");
+}
+
 }  // namespace
 
 int main() {
@@ -1533,6 +1548,7 @@ int main() {
   test_hot_reload_rung_invariants();
   test_two_phase_commit_machine();
   test_cuda_kernel_hotload_host();
+  test_hopper_select_split_k();
   if (g_failures != 0) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;
