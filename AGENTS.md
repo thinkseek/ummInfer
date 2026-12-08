@@ -101,3 +101,32 @@ Initialization, complete-index generation, Header generation, Entries generation
 
 Do not preload, guess, or reconstruct these specialized workflows. The relevant Guide, tool descriptions, model Prompt, and CLI help provide platform invocation, request format, batch limits, approval rules, index-format details, and recovery steps as needed.
 <!-- aoci:end -->
+
+---
+
+## Project Ironclad Engineering Laws (天条共识 — Mandatory for Every Agent & Commit)
+
+The following four architectural laws are **non-negotiable** across all future work in `ummInfer`:
+
+1. **100% Pure C++/CUDA Model Integration — Zero Python Inference Stages (天条一)**
+   - Every inference model integrated into the main/default runtime **MUST** be implemented 100% in native C++/CUDA (`native/*` + `native/stage_cli/*`).
+   - **Never** integrate or promote a Python inference stage (PyTorch, Diffusers, Transformers, vLLM, SGLang, etc.) into the default/production serving path. If a model cannot be integrated in pure C++/CUDA, **do not integrate it**.
+   - Existing legacy Python stage scripts under `python/` remain contract-only/deprecated and are never promoted as default inference backends. Python may be used *only* for offline tooling, test harnesses, supervisor scripts, or development-time numerical parity reference checks.
+
+2. **Single-Stream Extreme Speed Above All Else on Hopper SM90 (天条二)**
+   - Optimize relentlessly for **single-stream latency** (TTFT, TTFA, single-stream decode tok/s, single-image/single-video wall time). Throughput/multi-tenant compromises that regress single-stream latency are rejected.
+   - Kernel engineering MUST systematically exploit Hopper SM90 hardware capabilities:
+     - **Split-K** for small-M / single-stream GEMV & GEMM to saturate all SMs;
+     - **Stream-K** load-balanced GEMM scheduling to eliminate wave quantization;
+     - **Fastest viable low precision** — **W4A8** (INT4 / NVFP4 weights + FP8 E4M3 activations), **MXFP8 / FP8 E4M3 WGMMA**, and fused CUDA Graphs, keeping FP32 only for numerically sensitive reductions/norms/softmax/RoPE;
+     - **P3b `.cubin` live hot-reload** (`tools/umminfer_kernel_iterate.py`) for second-scale kernel iteration without weight reloads.
+
+3. **Flagship Pure C++/CUDA Default Model Stack (天条三)**
+   - **Default VLM (Primary Brain)**: Pure C++/CUDA **`Inkling-2-Mini`** (`native/inkling2` — 3-pass Loop Transformer, 128-expert Top-8 MoE, native NVFP4/MXFP8 weights, 3-layer Markov MTP `block_size=8` speculative decode, native Vision Encoder).
+   - **Default Visual Generation (Image & Video)**: Pure C++/CUDA **`MiniMax-H3`** (`native/h3` — shared `Qwen3VL` text encoder + 50-layer `H3DiT` with Hopper W4A8/FP8 + Split-K/Stream-K + Transformer VAE for `MiniMax-H3-Image` and `MiniMax-H3` Video+Audio).
+   - **Default Speech**: Pure C++/CUDA `Qwen3-ASR-1.7B` (`native/umm_asr_native`) + `Qwen3-TTS-12Hz-1.7B` (`native/tts`).
+
+4. **Strict Semantic Continuity & Single Strongly-Typed Wiring (天条四)**
+   - Maintain **one single, explicit, strongly-typed wiring path** across every boundary: HTTP/WS Wire Schema -> `UnifiedEngine` -> ZMQ/MessagePack Stage Protocol -> Native ABI / `CudaGraphGuard` -> CUDA Kernel ABI. Zero dual-track shadow logic, zero silent fallback, zero semantic drift.
+   - Keep code, `docs/feature-map.md`, `aoci.txt` / `aoci.code.txt`, and `.aoci/baseline.json` continuously aligned at every closing boundary so the repository's semantic map stays unbroken.
+

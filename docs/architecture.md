@@ -5,6 +5,18 @@
 
 ---
 
+## 0. 工程天条与演进共识（Non-Negotiable Architecture Laws）
+
+1. **100% 纯 C++/CUDA 模型接入（零 Python 推理）**：所有进入默认主线的推理模型必须 100% 纯 C++/CUDA 原生实现（`native/*` + `native/stage_cli/*`），严禁用 Python（PyTorch / Diffusers / Transformers / vLLM / SGLang）接入推理模型，否则不接。既有 `python/` 推理 Stage 仅作历史契约留存与逐步退场，不再作为默认推理路径。
+2. **单流极致速度是一切（Hopper SM90 极限算子）**：以单流时延（TTFT / TTFA / tok/s / 首图 / 首视频）为唯一最高目标；算子层系统化落位 **Split-K**、**Stream-K**、**W4A8（INT4 / NVFP4 权重 + FP8 E4M3 激活）**、**FP8 WGMMA** 与 **P3b `.cubin` 实时热迭代**，选择最快且保真的 Hopper 原生低精度。
+3. **默认纯原生旗舰模型目标栈**：
+   - **默认 VLM 主脑**：纯 C++/CUDA **`Inkling-2-Mini`**（`native/inkling2`：3-pass Loop Transformer + 128-expert Top-8 MoE + 原生 NVFP4/MXFP8 + 3-layer Markov MTP `block_size=8` 投机解码 + Vision Encoder）。
+   - **默认图像与视频生成**：纯 C++/CUDA **`MiniMax-H3`**（`native/h3`：共享 `Qwen3VL` 文本编码器 + 50 层 `H3DiT` + Transformer VAE，统一支撑 `MiniMax-H3-Image` 与 `MiniMax-H3` Video+Audio）。
+   - **默认语音**：纯 C++/CUDA `Qwen3-ASR-1.7B`（`native/umm_asr_native`）+ `Qwen3-TTS-12Hz-1.7B`（`native/tts`）。
+4. **语义完全连续与单一强类型接线**：从对外 Wire Schema → `UnifiedEngine` → Stage 协议 → Native ABI / `CudaGraphGuard` → CUDA Kernel ABI 严守**唯一强类型接线**（零双轨、零静默降级、零语义断层），每次收口同步闭合 [docs/feature-map.md](feature-map.md) 与 AOCI（`aoci.txt` / `aoci.code.txt` / `.aoci/baseline.json`）。
+
+---
+
 ## 1. 整体架构图
 
 ```mermaid
