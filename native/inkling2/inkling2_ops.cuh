@@ -153,9 +153,51 @@ void launch_sigmoid_gate_mul_bf16(const dev_bf16* attn_out,
 // tanh(x/c)*c softcap in place, fp32.
 void launch_softcap_f32(float* x, int n, float cap, cudaStream_t st);
 
-// Argmax over [n] FP32 -> single int32 on device (small-id tie break).
+// Fast two-stage argmax over [n] FP32 -> single int32 on device (small-id tie break).
 void launch_argmax_f32(const float* logits, int* out_idx, int n,
                        cudaStream_t st);
+
+// Fast two-stage batched argmax over [batch_m, n] FP32 -> [batch_m] int32 on device.
+// Requires part_val/part_idx capacity >= batch_m * 256.
+void launch_argmax_f32_batched(const float* logits, float* part_val,
+                               int* part_idx, int* out_idx, int batch_m, int n,
+                               cudaStream_t st);
+
+// Fused Unembed [V, H] + softcap(cap) + fast argmax (m == 1).
+// Writes softcapped logits_out[V] AND d_argmax_idx[0] using scratch[num_blocks].
+void launch_unembed_softcap_argmax_m1(
+    const dev_bf16* h, const dev_bf16* unembed_w, float* logits_out,
+    float* partial_val, int* partial_idx, int* out_idx, int H, int V,
+    float cap, int num_sms, cudaStream_t st);
+
+// Fused Q + K + V + Gate + Rel + Sink (+ optional K/V dyn_sconv_proj) GEMV (m == 1).
+void launch_fused_qkv_gate_rel_sink_m1(
+    const dev_bf16* q_in, const dev_bf16* k_in, const dev_bf16* v_in,
+    const dev_bf16* wq, const dev_bf16* wk, const dev_bf16* wv,
+    const dev_bf16* wgate, const dev_bf16* wrel, const dev_bf16* wsink,
+    const dev_bf16* k_sconv_proj, const dev_bf16* v_sconv_proj,
+    dev_bf16* q_out, dev_bf16* k_out, dev_bf16* v_out, dev_bf16* gate_out,
+    dev_bf16* rel_out, dev_bf16* sink_out, dev_bf16* dyn_wk_out,
+    dev_bf16* dyn_wv_out, bool is_full, cudaStream_t st);
+
+// Fused Q(scaled_l2_clip+log_scale) + K(sconv+l2_clip+kv_write) +
+// V(sconv+head_rmsnorm+kv_write) + Rel(scaled_l2_clip+log_scale) in 1 launch (m == 1).
+void launch_fused_qkv_rel_post_kvwrite_m1(
+    dev_bf16* q_buf, const dev_bf16* q_clip_scale,
+    const dev_bf16* k_buf, const dev_bf16* k_sconv, const dev_bf16* dyn_wk,
+    float* conv_k, dev_bf16* k_cache,
+    const dev_bf16* v_buf, const dev_bf16* v_sconv, const dev_bf16* dyn_wv,
+    float* conv_v, dev_bf16* v_cache,
+    dev_bf16* rel_buf, const dev_bf16* rel_clip_scale,
+    const int* d_pos, bool is_full, float qk_thr, float rel_thr,
+    float log_alpha, int log_floor, cudaStream_t st);
+
+// Fused wo [2304, 3072] GEMV + attn_sconv + residual (+ optional bs_buf copy) (m == 1).
+// Expects attn_out already sigmoid-gated by attention_kernel epilogue!
+void launch_fused_wo_sconv_res_m1(
+    const dev_bf16* gated_attn_out, const dev_bf16* wo,
+    const dev_bf16* attn_sconv, float* conv_attn, const dev_bf16* h_cur,
+    float* residual_f32, dev_bf16* bs_dst_or_null, cudaStream_t st);
 
 // ---- Attention Residual & Loop Message Gate -------------------------------
 
@@ -166,6 +208,33 @@ void launch_attn_res(const dev_bf16* bs_base, int bs_stride_elems, int K,
                      const void* partial, bool partial_is_bf16,
                      const float* queries, float* out, int R, int m, int H,
                      cudaStream_t st);
+
+// Fused AR_R + RMSNorm (F32 -> BF16) for m >= 1, H == 2304 (eliminates separate
+// rmsnorm_f32_to_bf16 launches and ar_out global memory round-trip!).
+// For R==1: writes dst0 with gamma0. For R==3: writes dst0/1/2 with gamma0/1/2.
+void launch_attn_res_rmsnorm_m1(
+    const dev_bf16* bs_base, int bs_stride_elems, int K, const void* partial,
+    bool partial_is_bf16, const float* queries, const dev_bf16* gamma0,
+    const dev_bf16* gamma1, const dev_bf16* gamma2, dev_bf16* dst0,
+    dev_bf16* dst1, dev_bf16* dst2, int R, cudaStream_t st, int m = 1);
+
+// Fused parallel msg4 (R=4, K=1) + attention AR (R_attn=1 or 3, K=K_bs) in 1 launch (m == 1).
+void launch_fused_msg4_and_attn_res_m1(
+    const dev_bf16* prev_bs, const dev_bf16* h_prev, const float* msg_queries,
+    float* msg4_out, const dev_bf16* bs_base, int bs_stride_elems, int K_bs,
+    const dev_bf16* h_cur, const float* attn_queries, float* ar_out, int R_attn,
+    cudaStream_t st);
+
+// Batched barrier-free MessageGate + RMSNorm for 3 controllers (attn entry, m == 1).
+void launch_batched_msg_gate_rmsnorm3_m1(
+    const float* x0, const float* x1, const float* x2, const float* msg0,
+    const float* msg1, const float* msg2, const dev_bf16* down0,
+    const dev_bf16* forget0, const dev_bf16* gain0, const dev_bf16* down1,
+    const dev_bf16* forget1, const dev_bf16* gain1, const dev_bf16* down2,
+    const dev_bf16* forget2, const dev_bf16* gain2, const dev_bf16* norm0,
+    const dev_bf16* norm1, const dev_bf16* norm2, dev_bf16* dst0,
+    dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
+    dev_bf16* g_rank_scratch, float* gate_out_scratch, cudaStream_t st);
 
 // Step 1 of MessageGate: concat(unweighted_rmsnorm(x), unweighted_rmsnorm(msg))
 // -> BF16 [m, 2*H].
@@ -190,10 +259,10 @@ void launch_l2_clip(const dev_bf16* x, dev_bf16* out, int m, int heads, int d,
 void launch_log_scale(const dev_bf16* x, dev_bf16* out, const int* positions,
                       int m, int heads, int d, float alpha, int floor,
                       cudaStream_t st);
-// Single-token variant reading position from device scalar *d_pos (CUDA Graph).
+// Device-scalar position variant reading base position from *d_pos (CUDA Graph, m >= 1).
 void launch_log_scale_devpos(const dev_bf16* x, dev_bf16* out,
                              const int* d_pos, int heads, int d, float alpha,
-                             int floor, cudaStream_t st);
+                             int floor, cudaStream_t st, int m = 1);
 
 // ---- Short Convolutions (k=4, Static & Dynamic) ---------------------------
 
@@ -223,11 +292,11 @@ void launch_kv_write(const dev_bf16* k, const dev_bf16* v, dev_bf16* k_cache,
                      dev_bf16* v_cache, int start_pos, int m, int kv_heads,
                      int head_dim, cudaStream_t st);
 
-// Single-token KV write reading position from device scalar *d_pos (CUDA Graph).
+// Device-scalar KV write reading base position from *d_pos (CUDA Graph, m >= 1).
 void launch_kv_write_devpos(const dev_bf16* k, const dev_bf16* v,
                             dev_bf16* k_cache, dev_bf16* v_cache,
                             const int* d_pos, int kv_heads, int head_dim,
-                            cudaStream_t st);
+                            cudaStream_t st, int m = 1);
 
 // Full / Sliding attention with on-the-fly relative position bias and sink.
 // q: [m, 24, 128] BF16, k_cache/v_cache: [max_seq, 8, 128] BF16,
@@ -237,10 +306,10 @@ void launch_kv_write_devpos(const dev_bf16* k, const dev_bf16* v,
 // kv_len = *d_pos + 1; otherwise query mi has position start_pos + mi.
 void launch_attention(const dev_bf16* q, const dev_bf16* k_cache,
                       const dev_bf16* v_cache, const dev_bf16* rel_s,
-                      const dev_bf16* rel_proj, const dev_bf16* sinks,
+                      const dev_bf16* rel_proj_t, const dev_bf16* sinks,
                       dev_bf16* out, int m, int start_pos, const int* d_pos,
                       bool is_sliding, int swa_window, int rel_extent,
-                      cudaStream_t st);
+                      cudaStream_t st, const dev_bf16* gate_raw_or_null = nullptr);
 
 // ---- MoE Router + Quantized NVFP4/MXFP8 Split-K Experts -------------------
 
@@ -275,6 +344,46 @@ void launch_moe_w2_mxfp8(const dev_bf16* inter, const int* topk_idx,
                          const uint8_t* w2_scale, float* scratch_partial,
                          dev_bf16* out, int m, cudaStream_t st);
 
+// Full-occupancy Turbo MoE (m == 1): bank-conflict-free LDG.128 + lop3 NVFP4 / SM90 MXFP8
+// with fused post-MLP static_sconv4 + residual add -> h_cur_out.
+void launch_moe_turbo_nvfp4_m1(
+    const dev_bf16* mlp_in, const dev_bf16* router_w, const float* router_bias,
+    const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
+    const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
+    const float* w2_amax, const float* w2_denom, const dev_bf16* mlp_sconv,
+    float* conv_mlp, const float* residual_f32, float* router_logits_scratch,
+    int* topk_idx_scratch, float* topk_w_scratch, dev_bf16* moe_inter_scratch,
+    dev_bf16* h_cur_out, float route_scale, cudaStream_t st);
+
+void launch_moe_turbo_mxfp8_m1(
+    const dev_bf16* mlp_in, const dev_bf16* router_w, const float* router_bias,
+    const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
+    const uint8_t* w2_scale, const dev_bf16* mlp_sconv, float* conv_mlp,
+    const float* residual_f32, float* router_logits_scratch,
+    int* topk_idx_scratch, float* topk_w_scratch, dev_bf16* moe_inter_scratch,
+    dev_bf16* h_cur_out, float route_scale, cudaStream_t st);
+
+// Expert-Grouped Batched MoE (2 <= m <= 8, 100% CUDA-Graph-safe!):
+// Groups active experts on device so each unique expert loads w13/w2 from HBM3 ONCE,
+// and fuses moe_reduce_topk + static_sconv4 (with optional state_snaps) + residual -> h_cur_out.
+void launch_moe_grouped_nvfp4_sconv_res(
+    const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
+    const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
+    const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
+    const float* w2_amax, const float* w2_denom, const dev_bf16* mlp_sconv,
+    float* conv_mlp, float* conv_mlp_snap, const float* residual_f32,
+    int* g_expert_id, int* g_cnt, int* g_pairs, int* g_num_uniq,
+    dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
+    dev_bf16* h_cur_out, int m, cudaStream_t st);
+
+void launch_moe_grouped_mxfp8_sconv_res(
+    const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
+    const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
+    const uint8_t* w2_scale, const dev_bf16* mlp_sconv, float* conv_mlp,
+    float* conv_mlp_snap, const float* residual_f32, int* g_expert_id,
+    int* g_cnt, int* g_pairs, int* g_num_uniq, dev_bf16* moe_inter_scratch,
+    float* moe_partial_scratch, dev_bf16* h_cur_out, int m, cudaStream_t st);
+
 // ---- MTP (3-Layer Markov DSpark) Primitives -------------------------------
 
 // MixRMSNorm over 4 target taps:
@@ -306,6 +415,27 @@ void launch_markov_rnn_step(const dev_bf16* state_in, dev_bf16* state_out,
                             const dev_bf16* rnn_w, const dev_bf16* rnn_b,
                             dev_bf16* latent_out, int R, int H,
                             cudaStream_t st);
+
+// Zero-sync vectorized Markov RNN single step reading prev_id from device pointer.
+void launch_markov_rnn_step_devid(
+    const dev_bf16* state_in, dev_bf16* state_out, const int* d_prev_id,
+    const dev_bf16* markov_w1, const dev_bf16* hstep, const dev_bf16* f_rnn,
+    const dev_bf16* rnn_w, const dev_bf16* rnn_b, dev_bf16* latent_out, int R,
+    int H, cudaStream_t st);
+
+// Fused w_fold GEMV + combine(bfold, z_base) + softcap + 2-stage argmax -> *d_out_id.
+void launch_markov_wfold_combine_softcap_argmax(
+    const dev_bf16* latent, const dev_bf16* w_fold, const dev_bf16* z_base,
+    const dev_bf16* bfold, float* logits_out, float* part_val, int* part_idx,
+    int* d_out_id, int R, int V, float cap, cudaStream_t st);
+
+// Single-launch restore of all 48 slots' conv states from MTP rollback snapshot snap_idx.
+void launch_restore_conv_snaps(float* conv_k, const float* conv_k_snap,
+                               float* conv_v, const float* conv_v_snap,
+                               float* conv_attn, const float* conv_attn_snap,
+                               float* conv_mlp, const float* conv_mlp_snap,
+                               int total_slots, int block_size, int snap_idx,
+                               int kv_width, int hidden, cudaStream_t st);
 
 // Final Markov draft logits + greedy argmax:
 // l = softcap30(bf16(z_base + bf16(bfold + latent @ Wfold^T))) over V=200058.
