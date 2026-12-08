@@ -1144,55 +1144,37 @@ __global__ void gqa_fallback_kernel(const T* q, const T* k, const T* v, T* out,
 
 // ---- 1-D Convolutions & Codec Helpers (F32, Stateful & Register-Tiled) ------
 
-// 8-output-channels-per-thread dense causal Conv1d (groups == 1, co >= 8).
-// Shares each input load across 8 output channels (8x less HBM/L2 traffic)
-// while keeping exact (kk, ic) FP32 accumulation order.
-__global__ void conv1d_dense_8ch_kernel(const float* __restrict__ in,
-                                        const float* __restrict__ hist,
-                                        const float* __restrict__ w,
-                                        const float* __restrict__ bias,
-                                        float* __restrict__ out, int ci, int co,
-                                        int L, int K, int dilation) {
-  const int t = blockIdx.x * 128 + threadIdx.x;
-  const int c0 = blockIdx.y * 8;
-  if (t >= L || c0 >= co) return;
+// Dense causal Conv1d (groups == 1): one thread per (output-channel, t).
+// Parallelizing over all co outputs keeps the whole GPU occupied on the
+// streaming codec's tiny chunks (L = 2..16), where a time-parallel kernel has
+// only L active threads per block. The per-output (kk, ic) serial FP32
+// accumulation defines the reference rounding and is preserved exactly.
+__global__ void conv1d_dense_kernel(
+    const float* __restrict__ in, const float* __restrict__ hist,
+    const float* __restrict__ w, const float* __restrict__ bias,
+    float* __restrict__ out, int ci, int co, int L, int K, int dilation) {
+  const int flat = blockIdx.x * blockDim.x + threadIdx.x;
+  if (flat >= co * L) return;
+  const int c = flat / L;
+  const int t = flat - c * L;
   const int pad = (K - 1) * dilation;
-  int ch[8];
-  float acc[8];
-  #pragma unroll
-  for (int r = 0; r < 8; ++r) {
-    ch[r] = (c0 + r < co) ? (c0 + r) : (co - 1);
-    acc[r] = bias ? __ldg(bias + ch[r]) : 0.0f;
-  }
+  float acc = bias ? __ldg(bias + c) : 0.0f;
   for (int kk = 0; kk < K; ++kk) {
     const CausalSrcLoc loc = causal_conv_src_lookup(t, kk, dilation, pad);
     if (loc.from_hist) {
       if (!hist) continue;
       for (int ic = 0; ic < ci; ++ic) {
-        const float x = __ldg(hist + static_cast<size_t>(ic) * pad + loc.idx);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          const float wr =
-              __ldg(w + ((static_cast<size_t>(ch[r]) * ci + ic) * K) + kk);
-          acc[r] += x * wr;
-        }
+        acc += __ldg(hist + static_cast<size_t>(ic) * pad + loc.idx) *
+               __ldg(w + ((static_cast<size_t>(c) * ci + ic) * K) + kk);
       }
     } else if (loc.idx < L) {
       for (int ic = 0; ic < ci; ++ic) {
-        const float x = __ldg(in + static_cast<size_t>(ic) * L + loc.idx);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          const float wr =
-              __ldg(w + ((static_cast<size_t>(ch[r]) * ci + ic) * K) + kk);
-          acc[r] += x * wr;
-        }
+        acc += __ldg(in + static_cast<size_t>(ic) * L + loc.idx) *
+               __ldg(w + ((static_cast<size_t>(c) * ci + ic) * K) + kk);
       }
     }
   }
-  #pragma unroll
-  for (int r = 0; r < 8; ++r) {
-    if (c0 + r < co) out[static_cast<size_t>(c0 + r) * L + t] = acc[r];
-  }
+  out[static_cast<size_t>(c) * L + t] = acc;
 }
 
 // Generic / depthwise causal Conv1d (coalesced along t, 1 channel per blockIdx.y).
@@ -1259,55 +1241,36 @@ __global__ void update_conv_history_kernel(float* __restrict__ hist,
   if (j < pad) hist[static_cast<size_t>(c) * pad + j] = val;
 }
 
-// 8-output-channels-per-thread ConvTranspose1d with direct stride stepping.
-__global__ void transconv_8ch_kernel(const float* __restrict__ in,
-                                     const float* __restrict__ hist,
-                                     const float* __restrict__ w,
-                                     const float* __restrict__ bias,
-                                     float* __restrict__ out, int ci, int co,
-                                     int L, int K, int stride) {
+// ConvTranspose1d: one thread per (output-channel, o). Same output-parallel
+// rationale and the reference serial (step, ic) FP32 accumulation.
+__global__ void transconv_kernel(
+    const float* __restrict__ in, const float* __restrict__ hist,
+    const float* __restrict__ w, const float* __restrict__ bias,
+    float* __restrict__ out, int ci, int co, int L, int K, int stride) {
   const int out_len = L * stride;
-  const int o = blockIdx.x * 128 + threadIdx.x;
-  const int c0 = blockIdx.y * 8;
-  if (o >= out_len || c0 >= co) return;
+  const int flat = blockIdx.x * blockDim.x + threadIdx.x;
+  if (flat >= co * out_len) return;
+  const int c = flat / out_len;
+  const int o = flat - c * out_len;
   const int t_local = o / stride;
   const int p = o - t_local * stride;
-  int ch[8];
-  float acc[8];
-  #pragma unroll
-  for (int r = 0; r < 8; ++r) {
-    ch[r] = (c0 + r < co) ? (c0 + r) : (co - 1);
-    acc[r] = bias ? __ldg(bias + ch[r]) : 0.0f;
-  }
+  float acc = bias ? __ldg(bias + c) : 0.0f;
   for (int step = 0, kk = p; kk < K; ++step, kk += stride) {
     const CausalSrcLoc loc = transconv_step_src(t_local, step);
     if (loc.from_hist) {
       if (!hist || (t_local - step) != -1) continue;
       for (int ic = 0; ic < ci; ++ic) {
-        const float x = __ldg(hist + ic);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          const float wr =
-              __ldg(w + ((static_cast<size_t>(ic) * co + ch[r]) * K) + kk);
-          acc[r] += x * wr;
-        }
+        acc += __ldg(hist + ic) *
+               __ldg(w + ((static_cast<size_t>(ic) * co + c) * K) + kk);
       }
     } else if (loc.idx < L) {
       for (int ic = 0; ic < ci; ++ic) {
-        const float x = __ldg(in + static_cast<size_t>(ic) * L + loc.idx);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          const float wr =
-              __ldg(w + ((static_cast<size_t>(ic) * co + ch[r]) * K) + kk);
-          acc[r] += x * wr;
-        }
+        acc += __ldg(in + static_cast<size_t>(ic) * L + loc.idx) *
+               __ldg(w + ((static_cast<size_t>(ic) * co + c) * K) + kk);
       }
     }
   }
-  #pragma unroll
-  for (int r = 0; r < 8; ++r) {
-    if (c0 + r < co) out[static_cast<size_t>(c0 + r) * out_len + o] = acc[r];
-  }
+  out[static_cast<size_t>(c) * out_len + o] = acc;
 }
 
 __global__ void transconv_generic_kernel(const float* __restrict__ in,
@@ -1926,9 +1889,9 @@ void conv1d_causal_stateful_f32(const float* in, const float* hist,
                                 int groups, cudaStream_t st) {
   if (co <= 0 || L <= 0) return;
   if (groups == 1 && co >= 8) {
-    dim3 grid((L + 127) / 128, (co + 7) / 8);
-    conv1d_dense_8ch_kernel<<<grid, 128, 0, st>>>(in, hist, w, bias, out, ci,
-                                                  co, L, kernel, dilation);
+    const int total = co * L;
+    conv1d_dense_kernel<<<(total + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+        in, hist, w, bias, out, ci, co, L, kernel, dilation);
     return;
   }
   dim3 grid((L + kBlock - 1) / kBlock, co);
@@ -1960,9 +1923,9 @@ void conv_transpose1d_stateful_f32(const float* in, const float* hist,
   if (co <= 0 || L <= 0) return;
   const int out_len = L * stride;
   if (co >= 8) {
-    dim3 grid((out_len + 127) / 128, (co + 7) / 8);
-    transconv_8ch_kernel<<<grid, 128, 0, st>>>(in, hist, w, bias, out, ci, co,
-                                               L, kernel, stride);
+    const int total = co * out_len;
+    transconv_kernel<<<(total + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+        in, hist, w, bias, out, ci, co, L, kernel, stride);
     return;
   }
   dim3 grid((out_len + kBlock - 1) / kBlock, co);
