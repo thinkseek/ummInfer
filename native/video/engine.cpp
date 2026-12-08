@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -250,6 +251,22 @@ const char* video_backend_mode_name(VideoBackendMode mode) {
 
 struct VideoEngine::WanCudaState {
 #if defined(UMM_VIDEO_CUDA) && defined(UMM_VIDEO_WAN_FULL)
+  // Repeated identical prompts (retries, same-prompt re-seed, benchmark
+  // repeats) skip UMT5-XXL encoding entirely. Keyed by raw prompt text, not a
+  // device pointer, so it cannot alias across requests. Single-threaded:
+  // VideoEngine::generate holds mu_ for its whole duration.
+  struct TextEmbedEntry {
+    std::string pos_prompt;
+    std::string neg_prompt;
+    std::vector<float> pos_hidden;
+    std::vector<float> neg_hidden;
+    int pos_len = 0;
+    int neg_len = 0;
+    bool valid = false;
+  };
+  static constexpr size_t kTextEmbedLruSlots = 4;
+  std::array<TextEmbedEntry, kTextEmbedLruSlots> text_embed_lru;
+
   Umt5Tokenizer tokenizer;
   Umt5Encoder text_encoder;
   WanDit dit;
@@ -262,6 +279,43 @@ struct VideoEngine::WanCudaState {
     if (wan_vae_use_persistent(std::getenv("UMM_VAE_NO_PERSIST"))) {
       vae = std::make_unique<WanVae>(root / "vae", gpu);
     }
+  }
+
+  // Returns the LRU slot matching this prompt pair, or nullptr. A hit is
+  // promoted to slot 0 (most-recently-used).
+  TextEmbedEntry* find_text_embed(const std::string& pos_prompt,
+                                  const std::string& neg_prompt) {
+    for (size_t i = 0; i < kTextEmbedLruSlots; ++i) {
+      TextEmbedEntry& e = text_embed_lru[i];
+      if (e.valid && e.pos_prompt == pos_prompt &&
+          e.neg_prompt == neg_prompt) {
+        if (i != 0) {
+          TextEmbedEntry hit = std::move(e);
+          for (size_t j = i; j > 0; --j) text_embed_lru[j] = std::move(text_embed_lru[j - 1]);
+          text_embed_lru[0] = std::move(hit);
+        }
+        return &text_embed_lru[0];
+      }
+    }
+    return nullptr;
+  }
+
+  // Evicts the least-recently-used slot (last valid, else the first empty
+  // slot) and returns the fresh slot at position 0 after shifting the others
+  // down.
+  TextEmbedEntry* store_text_embed() {
+    size_t victim = kTextEmbedLruSlots - 1;  // default: evict LRU (slot 0 is MRU)
+    for (size_t i = 0; i < kTextEmbedLruSlots; ++i) {
+      if (!text_embed_lru[i].valid) {
+        victim = i;
+        break;
+      }
+    }
+    TextEmbedEntry fresh;
+    for (size_t j = victim; j > 0; --j) text_embed_lru[j] = std::move(text_embed_lru[j - 1]);
+    text_embed_lru[0] = std::move(fresh);
+    text_embed_lru[0].valid = true;
+    return &text_embed_lru[0];
   }
 #endif
 };
@@ -405,24 +459,48 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
 
     const auto umt5_started = std::chrono::steady_clock::now();
     check_abort(abort, "aborted before text encoding");
-    const Umt5TokenBatch pos_tokens =
-        wan_cuda_->tokenizer.encode(params.prompt, 512, true);
-    const Umt5EncoderOutput pos_ctx = wan_cuda_->text_encoder.encode(pos_tokens);
-    update_peak_vram(pos_ctx.peak_native_device_bytes);
-
     const bool use_cfg = params.guidance_scale > 1.0f;
+    // Distinct key for the no-CFG case so a cached negative cannot leak into a
+    // later CFG request (or vice versa).
+    const std::string neg_key =
+        use_cfg ? params.negative_prompt : std::string("<cfg-disabled>");
+    std::vector<float> pos_hidden;
     std::vector<float> neg_hidden;
+    int pos_len = 512;
     int neg_len = 512;
-    if (use_cfg) {
-      check_abort(abort, "aborted before negative text encoding");
-      const Umt5TokenBatch neg_tokens =
-          wan_cuda_->tokenizer.encode(params.negative_prompt, 512, true);
-      const Umt5EncoderOutput neg_ctx = wan_cuda_->text_encoder.encode(neg_tokens);
-      update_peak_vram(neg_ctx.peak_native_device_bytes);
-      neg_hidden = neg_ctx.hidden_states;
-      neg_len = static_cast<int>(neg_tokens.ids.size());
+    if (WanCudaState::TextEmbedEntry* cached =
+            wan_cuda_->find_text_embed(params.prompt, neg_key);
+        cached != nullptr) {
+      pos_hidden = cached->pos_hidden;
+      neg_hidden = cached->neg_hidden;
+      pos_len = cached->pos_len;
+      neg_len = cached->neg_len;
+    } else {
+      const Umt5TokenBatch pos_tokens =
+          wan_cuda_->tokenizer.encode(params.prompt, 512, true);
+      const Umt5EncoderOutput pos_ctx =
+          wan_cuda_->text_encoder.encode(pos_tokens);
+      update_peak_vram(pos_ctx.peak_native_device_bytes);
+      pos_hidden = pos_ctx.hidden_states;
+      pos_len = static_cast<int>(pos_tokens.ids.size());
+      if (use_cfg) {
+        check_abort(abort, "aborted before negative text encoding");
+        const Umt5TokenBatch neg_tokens =
+            wan_cuda_->tokenizer.encode(params.negative_prompt, 512, true);
+        const Umt5EncoderOutput neg_ctx =
+            wan_cuda_->text_encoder.encode(neg_tokens);
+        update_peak_vram(neg_ctx.peak_native_device_bytes);
+        neg_hidden = neg_ctx.hidden_states;
+        neg_len = static_cast<int>(neg_tokens.ids.size());
+      }
+      WanCudaState::TextEmbedEntry* slot = wan_cuda_->store_text_embed();
+      slot->pos_prompt = params.prompt;
+      slot->neg_prompt = neg_key;
+      slot->pos_hidden = pos_hidden;
+      slot->neg_hidden = neg_hidden;
+      slot->pos_len = pos_len;
+      slot->neg_len = neg_len;
     }
-    const int pos_len = static_cast<int>(pos_tokens.ids.size());
     umt5_ms = std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - umt5_started)
                   .count();
@@ -532,14 +610,14 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
         const WanDitTeaCacheHint uncond_hint{step, params.steps, 1};
         WanDitCfgOutput cfg_out = wan_cuda_->dit.forward_cfg(
             latents.data(), latent_t, latent_h, latent_w, t_val,
-            pos_ctx.hidden_states.data(), pos_len, neg_hidden.data(), neg_len,
+            pos_hidden.data(), pos_len, neg_hidden.data(), neg_len,
             params.guidance_scale, has_init_image, cond_hint, uncond_hint);
         update_peak_vram(cfg_out.stats.peak_vram_bytes);
         velocity = std::move(cfg_out.velocity);
       } else {
         WanDitOutput cond = wan_cuda_->dit.forward(
             latents.data(), latent_t, latent_h, latent_w, t_val,
-            pos_ctx.hidden_states.data(), pos_len, has_init_image, cond_hint);
+            pos_hidden.data(), pos_len, has_init_image, cond_hint);
         update_peak_vram(cond.stats.peak_vram_bytes);
 
         velocity = std::move(cond.velocity);
@@ -809,6 +887,7 @@ GenerateResult VideoEngine::generate(const GenerateParams& params,
   result.teacache_hits = teacache_hits;
   result.teacache_total_calls = teacache_total_calls;
   result.teacache_schedule = effective_schedule_name;
+  if (params.capture_frames) result.raw_frames = rgb_frames;
   return result;
 }
 

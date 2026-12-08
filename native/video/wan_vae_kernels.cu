@@ -1017,6 +1017,55 @@ __global__ void update_causal_cache_kernel(const float* old_cache,
   }
 }
 
+// float4 variant for the common case spatial % 4 == 0: four contiguous spatial
+// elements per thread, same source selection per (channel, cache-frame) row.
+// Bit-identical results; 4x fewer threads and vectorized loads/stores.
+__global__ void update_causal_cache_vec4_kernel(
+    const float* __restrict__ old_cache, const float* __restrict__ input,
+    float* __restrict__ next_cache, int64_t channels, int64_t cache_time,
+    int64_t in_time, int64_t spatial4) {
+  const size_t rows = static_cast<size_t>(channels) * cache_time;
+  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= rows * static_cast<size_t>(spatial4)) return;
+  const int64_t s4 = static_cast<int64_t>(index % static_cast<size_t>(spatial4));
+  const int64_t row = static_cast<int64_t>(index / static_cast<size_t>(spatial4));
+  const int64_t ct = row % cache_time;
+  const int64_t c = row / cache_time;
+  const int64_t src = in_time + ct;
+  const size_t out_off = static_cast<size_t>(row) * spatial4 * 4 + s4 * 4;
+  if (src < cache_time) {
+    const size_t in_off =
+        static_cast<size_t>((c * cache_time + src) * spatial4 * 4) + s4 * 4;
+    *reinterpret_cast<float4*>(next_cache + out_off) =
+        *reinterpret_cast<const float4*>(old_cache + in_off);
+  } else {
+    const size_t in_off =
+        static_cast<size_t>((c * in_time + (src - cache_time)) * spatial4 * 4) +
+        s4 * 4;
+    *reinterpret_cast<float4*>(next_cache + out_off) =
+        *reinterpret_cast<const float4*>(input + in_off);
+  }
+}
+
+void launch_update_causal_cache(const float* old_cache, const float* input,
+                                float* next_cache, int64_t channels,
+                                int64_t cache_time, int64_t in_time,
+                                int64_t spatial) {
+  if ((spatial & 3) == 0) {
+    const int64_t spatial4 = spatial / 4;
+    const size_t total4 =
+        static_cast<size_t>(channels) * cache_time * spatial4;
+    update_causal_cache_vec4_kernel<<<grid_for(total4), 256>>>(
+        old_cache, input, next_cache, channels, cache_time, in_time, spatial4);
+  } else {
+    const size_t total =
+        static_cast<size_t>(channels) * cache_time * spatial;
+    update_causal_cache_kernel<<<grid_for(total), 256>>>(
+        old_cache, input, next_cache, channels, cache_time, in_time, spatial);
+  }
+  UMM_CUDA(cudaGetLastError());
+}
+
 struct CausalCache {
   Tensor frames;
 };
@@ -1237,7 +1286,13 @@ Tensor conv3d(CudaContext& context, const Tensor& input, const Conv& conv,
   }
   const float* cache_ptr = use_cache ? cache->frames.data() : nullptr;
 
-  constexpr int64_t kMaxColumnBytes = 1LL << 30;  // 1 GiB cap
+  // 8 GiB cap lets each 3D conv materialize its im2col columns in one (or few)
+  // GEMMs instead of splitting up to ~9 ways at the old 1 GiB limit, which
+  // launched more, smaller GEMMs. Output positions are computed exactly once
+  // regardless of chunking, so this is bit-identical. H20 peak VAE residency
+  // stays ~18 GiB (measured), well within VRAM; the column block is pooled and
+  // reused across convs.
+  constexpr int64_t kMaxColumnBytes = 8LL << 30;
   const int64_t col_elem_bytes =
       context.is_lowp_gemm() ? static_cast<int64_t>(sizeof(uint16_t))
                              : static_cast<int64_t>(sizeof(float));
@@ -1282,17 +1337,15 @@ Tensor conv3d(CudaContext& context, const Tensor& input, const Conv& conv,
     if (input.time >= cache_time) {
       // Every output slot reads exclusively from `input`, so cache->frames can
       // be updated in-place without allocating a temporary cache tensor.
-      update_causal_cache_kernel<<<grid_for(cache->frames.numel()), 256>>>(
+      launch_update_causal_cache(
           nullptr, input.data(), cache->frames.data(), input.channels,
           cache_time, input.time, input.height * input.width);
-      UMM_CUDA(cudaGetLastError());
     } else {
       Tensor next_cache(context, input.channels, cache_time, input.height,
                         input.width);
-      update_causal_cache_kernel<<<grid_for(next_cache.numel()), 256>>>(
-          cache->frames.data(), input.data(), next_cache.data(), input.channels,
-          cache_time, input.time, input.height * input.width);
-      UMM_CUDA(cudaGetLastError());
+      launch_update_causal_cache(
+          cache->frames.data(), input.data(), next_cache.data(),
+          input.channels, cache_time, input.time, input.height * input.width);
       cache->frames = std::move(next_cache);
     }
   }
@@ -1619,12 +1672,23 @@ __global__ void dup_up_add_kernel(const float* __restrict__ input,
   const int64_t ot = rem2 % out_time;
   const int64_t oc = rem2 / out_time;
   const int64_t shifted = ot + drop_first;
-  const int64_t ft = shifted % factor_t;
-  const int64_t st = shifted / factor_t;
-  const int64_t fs1 = oh % factor_s;
-  const int64_t h = oh / factor_s;
-  const int64_t fs2 = ow % factor_s;
-  const int64_t w = ow / factor_s;
+  // Wan2.2 up-sampling factors are 1 or 2 (power of two). Strength-reduce the
+  // per-factor 64-bit divisions to shifts/masks on that path; keep the generic
+  // integer path for any other factor. Bit-identical either way.
+  const bool s_pow2 = (factor_s & (factor_s - 1)) == 0;
+  const bool t_pow2 = (factor_t & (factor_t - 1)) == 0;
+  // __ffsll returns the 1-based position of the lowest set bit, i.e. log2 for
+  // a power of two; it is a device-safe intrinsic unlike __builtin_ctzll.
+  const int s_shift =
+      s_pow2 ? (__ffsll(static_cast<long long>(factor_s)) - 1) : 0;
+  const int t_shift =
+      t_pow2 ? (__ffsll(static_cast<long long>(factor_t)) - 1) : 0;
+  const int64_t ft = t_pow2 ? shifted & (factor_t - 1) : shifted % factor_t;
+  const int64_t st = t_pow2 ? shifted >> t_shift : shifted / factor_t;
+  const int64_t fs1 = s_pow2 ? oh & (factor_s - 1) : oh % factor_s;
+  const int64_t h = s_pow2 ? oh >> s_shift : oh / factor_s;
+  const int64_t fs2 = s_pow2 ? ow & (factor_s - 1) : ow % factor_s;
+  const int64_t w = s_pow2 ? ow >> s_shift : ow / factor_s;
   const int64_t p =
       ((oc * factor_t + ft) * factor_s + fs1) * factor_s + fs2;
   const int64_t source_channel = p / repeats;

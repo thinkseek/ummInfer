@@ -74,6 +74,9 @@ struct GenerateParams {
   // the image is VAE-encoded and latent frame 0 is pinned to it for every
   // DiT evaluation.
   std::string init_image_bytes;
+  // Benchmark gate: keep decoded RGB24 frames in GenerateResult::raw_frames
+  // instead of discarding them after MP4 encode. Default off (zero copy cost).
+  bool capture_frames = false;
 };
 
 struct GenerateResult {
@@ -107,6 +110,8 @@ struct GenerateResult {
   int teacache_hits = 0;
   int teacache_total_calls = 0;
   std::string teacache_schedule = "legacy";
+  // Populated only when GenerateParams::capture_frames is set.
+  std::vector<std::vector<uint8_t>> raw_frames;
 };
 
 class VideoEngine {
