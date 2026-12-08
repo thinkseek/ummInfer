@@ -23,6 +23,7 @@ add_library(inkling2_host STATIC
 )
 target_include_directories(inkling2_host PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/..
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../include
   ${NLOHMANN_JSON_INCLUDE}
 )
 
@@ -40,6 +41,10 @@ add_executable(inkling2_model_asset_tests ${INKLING2_TEST_DIR}/test_model_assets
 target_link_libraries(inkling2_model_asset_tests PRIVATE inkling2_host)
 add_test(NAME inkling2_model_asset_tests COMMAND inkling2_model_asset_tests)
 
+add_executable(inkling2_opt1_host_tests test_opt1_host.cpp)
+target_link_libraries(inkling2_opt1_host_tests PRIVATE inkling2_host)
+add_test(NAME inkling2_opt1_host_tests COMMAND inkling2_opt1_host_tests)
+
 if(UMM_INKLING2_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -53,12 +58,14 @@ if(UMM_INKLING2_CUDA)
     CUDA_STANDARD 20)
   target_include_directories(inkling2_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
     ${NLOHMANN_JSON_INCLUDE}
   )
   target_link_libraries(inkling2_cuda PUBLIC
     inkling2_host
     CUDA::cudart
     CUDA::cublas
+    ${CMAKE_DL_LIBS}
   )
 
   add_executable(umm-inkling2-native

@@ -11,7 +11,9 @@
 #include <string>
 #include <vector>
 
+#include "inkling2_kv_layout.hpp"
 #include "inkling2_tokenizer.hpp"
+#include "umminfer/native/hot_reload_abi.hpp"
 
 namespace umminfer::inkling2 {
 
@@ -58,6 +60,7 @@ struct GenResult {
   int mtp_rounds = 0;
   int mtp_accepted = 0;
   size_t peak_bytes = 0;
+  int prefix_cache_hit_tokens = 0;
 };
 
 class Engine {
@@ -79,8 +82,77 @@ class Engine {
                                     bool first_call);
 
   void reset_cache();
+  void clear_prefix_cache();
   double load_ms() const;
   size_t peak_bytes() const;
+
+  // PagedAttention L1 KV pool geometry & L2/L3 tiering bridge hooks.
+  struct KvPageGeometry {
+    int block_size = kKvBlockSize;       // 16 tokens per page
+    int total_slots = kTotalCacheSlots;  // 48 logical slots
+    int full_slots = 8;                  // 8 full-attention slots
+    int swa_slots = 40;                  // 40 SWA(1024) circular ring slots
+    int kv_heads = kKVHeads;             // 8 KV heads
+    int head_dim = kHeadDim;             // 128 head dim
+    bool fp8_kv = false;                 // true when UMM_INKLING2_FP8_KV=1
+    size_t page_k_bytes = 0;             // 32768 (BF16) or 16384 (FP8)
+    size_t page_v_bytes = 0;             // 32768 (BF16) or 16384 (FP8)
+    size_t page_scale_bytes = 0;         // 0 (BF16) or 512 (FP8 per K or V)
+    size_t page_total_bytes = 0;         // page_k + page_v + 2*page_scale
+    int total_l1_pages = 0;              // total physical pages in GPU pool
+    int block_table_stride = 0;          // logical block stride per slot
+  };
+
+  KvPageGeometry kv_page_geometry() const;
+
+  // Export/import one 16-token KV page (K + V + optional FP8 K/V scales)
+  // between GPU L1 paged pool and caller-owned host buffer (e.g. L2 Pinned RAM
+  // or L3 NVMe staging in native/kv_cache).
+  void export_kv_page(int slot, int logical_block, void* host_dst,
+                      size_t dst_bytes) const;
+  void import_kv_page(int slot, int logical_block, const void* host_src,
+                      size_t src_bytes);
+
+  // Remap a logical block table entry in d_block_table_ to an arbitrary
+  // physical page ID in [0, total_l1_pages). CUDA-Graph safe (no recapture).
+  void set_block_table_entry(int slot, int logical_block, int32_t phys_page_id);
+  int32_t get_block_table_entry(int slot, int logical_block) const;
+
+  // Proactively prefill and snapshot a prefix token sequence into the engine's
+  // PrefixCache so subsequent generate() calls hit L1/L2 with near-zero TTFT.
+  // Returns the number of cached prefix tokens.
+  int preload_prefix(const std::vector<int>& prefix_ids, bool use_mtp = false);
+
+  // P3b L3 native CUDA kernel hot-reload result (matches qwen38 ABI).
+  struct KernelReloadResult {
+    bool committed = false;
+    uint64_t logic_generation = 1;
+    uint64_t incarnation = 1;
+    double drain_ms = 0.0;
+    double load_ms = 0.0;
+    double total_ms = 0.0;
+    std::string sha256;
+    std::string error;
+    umminfer::native_hot_reload::CudaGraphGuardStats guard_stats;
+  };
+
+  // Drain active GPU stream, load a compiled .cubin (inkling2_decode_hot.cu)
+  // via CUDA Driver API (cuModuleLoadData), invalidate captured m=1 / m=8 CUDA
+  // Graphs (O(1) CudaGraphGuard recapture on next token), swap CUfunction
+  // pointers, and unload retired CUmodule — ZERO weight reload.
+  KernelReloadResult reload_kernels_cubin(
+      const std::string& cubin_path, const std::string& expected_sha256 = "");
+
+  // Revert decode dispatch back to statically linked built-in CUDA kernels.
+  KernelReloadResult rollback_kernels_cubin();
+
+  // Structured JSON status of P3b hot-reload state, CudaGraphGuard stats, and
+  // weight residency.
+  std::string hot_reload_status_json() const;
+
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
+  uint64_t bump_logic_generation();
+  uint64_t bump_layout_epoch();
 
  private:
   struct Impl;
