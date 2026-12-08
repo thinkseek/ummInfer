@@ -18,8 +18,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl xz-utils python3 \
-            ffmpeg python3-msgpack python3-zmq \
+            build-essential ca-certificates cmake curl xz-utils python3 \
+            ffmpeg python3-msgpack python3-zmq zlib1g-dev \
             libssl-dev libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
             libwebsockets-dev nlohmann-json3-dev
 
@@ -68,6 +68,20 @@ jobs:
 
       - name: Offline Python contract tests
         run: python3 -I tools/run_offline_python_tests.py
+
+      - name: Native flagship C++ host CTests
+        run: |
+          for mod in h3 h3_video inkling2 inkling2_vision kv_cache; do
+            echo "=== CTest native/${mod} ==="
+            cmake -S "native/${mod}" -B "/tmp/ci-build-${mod}" \
+              -DUMM_H3_CUDA=OFF \
+              -DUMM_H3_VIDEO_CUDA=OFF \
+              -DUMM_INKLING2_CUDA=OFF \
+              -DUMM_INKLING2_VISION_CUDA=OFF
+            cmake --build "/tmp/ci-build-${mod}" -j"$(nproc)"
+            ctest --test-dir "/tmp/ci-build-${mod}" --output-on-failure
+            rm -rf "/tmp/ci-build-${mod}"
+          done
 
   ummmlx-swift:
     # The macOS client (clients/ummmlx) is Swift-only and cannot build on
