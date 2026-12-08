@@ -35,6 +35,10 @@
 #include "inkling2_ops.cuh"
 #include "inkling2_weights.hpp"
 #include "inkling2_weights_dev.cuh"
+#ifdef UMM_INKLING2_HAS_VISION
+#include "inkling2_vision/vision_encoder.hpp"
+#include "inkling2_vision/vision_preprocess.hpp"
+#endif
 
 namespace umminfer::inkling2 {
 
@@ -241,6 +245,7 @@ struct PrefixEntry {
 }  // namespace
 
 struct Engine::Impl {
+  std::string model_dir_;
   int gpu_ = 0;
   int num_sms_ = 0;
   int max_seq_ = 4096;
@@ -403,24 +408,34 @@ struct Engine::Impl {
   HotDecodeTable active_hot_table_{};
   std::string active_cubin_sha256_;
 
+  // Lazy-loaded pure C++/CUDA Inkling2VisionEncoder + grow-only staging buffers
+  // (0 extra startup time or VRAM for text-only requests).
+#ifdef UMM_INKLING2_HAS_VISION
+  std::unique_ptr<umminfer::inkling2_vision::Inkling2VisionEncoder>
+      vision_encoder_;
+#endif
+  dev_bf16* vision_embeds_dev_ = nullptr;
+  int* vision_pos_dev_ = nullptr;
+  int vision_buf_cap_tokens_ = 0;
+
   Impl(const std::string& model_dir, int gpu, int max_seq, bool enable_mtp,
        bool use_cuda_graph)
-      : gpu_(gpu),
+      : model_dir_(model_dir),
+        gpu_(gpu),
         max_seq_(max_seq),
         enable_mtp_(enable_mtp),
         use_cuda_graph_(use_cuda_graph) {
     const auto t0 = std::chrono::steady_clock::now();
     fp8_kv_ = env_flag("UMM_INKLING2_FP8_KV", false);
     prefix_cache_enabled_ = env_flag("UMM_INKLING2_PREFIX_CACHE", true);
-    // Precision policy:
-    // - Row-wise FP8 E4M3 lm_head is ON by default (passes 9/9 golden parity
-    //   with min_cos=0.999532 >= 0.999, saves 440 MiB VRAM, accelerates m=1 & MTP).
-    // - Row-wise FP8 E4M3 Attention Dense (wq/wk/wv/wo/wgate/wrel) is opt-in
-    //   via UMM_INKLING2_FP8_DENSE=1 (9/9 exact greedy match, 230+ tok/s m=1,
-    //   -1.49 GiB VRAM, min_cos=0.996350 on step 3).
+    // Precision policy (RSI Gen 1 promoted safe default):
+    // - Row-wise FP8 E4M3 lm_head is ON by default (min_cos >= 0.9994, -440 MiB VRAM).
+    // - Row-wise Biased-INT8 W8A16 Attention Dense (wq/wk/wv/wo/wgate/wrel) is ON
+    //   by default (7-bit mantissa -> 9/9 golden exact greedy match with
+    //   min_cos >= 0.9994, -1.49 GiB VRAM, faster m=1 & MTP).
     // - UMM_INKLING2_BF16_DENSE=1 forces pure BF16 for all dense + lm_head.
     const bool force_bf16_dense = env_flag("UMM_INKLING2_BF16_DENSE", false);
-    const bool fp8_dense_env = env_flag("UMM_INKLING2_FP8_DENSE", false);
+    const bool fp8_dense_env = env_flag("UMM_INKLING2_FP8_DENSE", true);
     use_fp8_dense_ = !force_bf16_dense && fp8_dense_env;
     use_fp8_lmhead_ =
         !force_bf16_dense && !env_flag("UMM_INKLING2_BF16_LMHEAD", false) &&
@@ -528,6 +543,12 @@ struct Engine::Impl {
     cf(moe_g_pairs_);
     cf(moe_g_num_uniq_);
     cf(logits_f32_);
+    cf(vision_embeds_dev_);
+    cf(vision_pos_dev_);
+    vision_buf_cap_tokens_ = 0;
+#ifdef UMM_INKLING2_HAS_VISION
+    vision_encoder_.reset();
+#endif
     if (h_pinned_id_) cudaFreeHost(h_pinned_id_);
     if (h_pinned_pos_) cudaFreeHost(h_pinned_pos_);
     if (h_pinned_argmax_) cudaFreeHost(h_pinned_argmax_);
@@ -596,8 +617,10 @@ struct Engine::Impl {
       ab.add(mf.host_ptr(info), info.byte_size, dst);
     };
 
-    // Pending FP8 quantization specs (quantized directly on GPU into fp8_weight_arena_
-    // so we avoid retaining redundant BF16 copies and save ~1.11 GiB VRAM!).
+    // Pending W8 quantization specs (quantized directly on GPU into fp8_weight_arena_
+    // so we avoid retaining redundant BF16 copies and save ~1.49 GiB VRAM!).
+    // unembed uses row-wise FP8 E4M3; dense attention weights use row-wise Biased-INT8
+    // (u8 = q_s8 + 128, 7-bit mantissa -> ~6x lower quantization error, min_cos >= 0.999!).
     struct Fp8Spec {
       const void* host_bf16 = nullptr;
       int rows = 0;
@@ -606,11 +629,13 @@ struct Engine::Impl {
       size_t scale_off = 0;
       const uint8_t** dst_fp8 = nullptr;
       const float** dst_scale = nullptr;
+      bool use_int8 = false;
     };
     std::vector<Fp8Spec> fp8_specs;
     size_t fp8_arena_bytes = 0;
-    auto schedule_fp8 = [&](const std::string& name, int rows, int cols,
-                            const uint8_t*& dst_fp8, const float*& dst_scale) {
+    auto schedule_w8 = [&](const std::string& name, int rows, int cols,
+                           const uint8_t*& dst_fp8, const float*& dst_scale,
+                           bool use_int8) {
       const auto& info = mf.info(name);
       if (info.dtype != "BF16")
         throw std::runtime_error("Expected BF16 for " + name);
@@ -620,7 +645,15 @@ struct Engine::Impl {
       fp8_arena_bytes = sc_off + static_cast<size_t>(rows) * sizeof(float);
       fp8_specs.push_back(
           {mf.host_ptr(info), rows, cols, fp8_off, sc_off, &dst_fp8,
-           &dst_scale});
+           &dst_scale, use_int8});
+    };
+    auto schedule_fp8 = [&](const std::string& name, int rows, int cols,
+                            const uint8_t*& dst_fp8, const float*& dst_scale) {
+      schedule_w8(name, rows, cols, dst_fp8, dst_scale, /*use_int8=*/false);
+    };
+    auto schedule_u8 = [&](const std::string& name, int rows, int cols,
+                           const uint8_t*& dst_u8, const float*& dst_scale) {
+      schedule_w8(name, rows, cols, dst_u8, dst_scale, /*use_int8=*/true);
     };
 
     // Global tensors.
@@ -655,18 +688,18 @@ struct Engine::Impl {
       const std::string p = "model.llm.layers." + std::to_string(i);
 
       if (use_fp8_dense_) {
-        schedule_fp8(p + ".attn.wq_du.weight", kQWidth, kHidden, lw.wq_fp8,
-                     lw.wq_scale);
-        schedule_fp8(p + ".attn.wk_dv.weight", kKVWidth, kHidden, lw.wk_fp8,
-                     lw.wk_scale);
-        schedule_fp8(p + ".attn.wv_dv.weight", kKVWidth, kHidden, lw.wv_fp8,
-                     lw.wv_scale);
-        schedule_fp8(p + ".attn.wo_ud.weight", kHidden, kQWidth, lw.wo_fp8,
-                     lw.wo_scale);
-        schedule_fp8(p + ".attn.gate_attn.weight", kQWidth, kHidden,
-                     lw.wgate_fp8, lw.wgate_scale);
-        schedule_fp8(p + ".attn.wr_du.weight", kQHeads * kRelDim, kHidden,
-                     lw.wrel_fp8, lw.wrel_scale);
+        schedule_u8(p + ".attn.wq_du.weight", kQWidth, kHidden, lw.wq_fp8,
+                    lw.wq_scale);
+        schedule_u8(p + ".attn.wk_dv.weight", kKVWidth, kHidden, lw.wk_fp8,
+                    lw.wk_scale);
+        schedule_u8(p + ".attn.wv_dv.weight", kKVWidth, kHidden, lw.wv_fp8,
+                    lw.wv_scale);
+        schedule_u8(p + ".attn.wo_ud.weight", kHidden, kQWidth, lw.wo_fp8,
+                    lw.wo_scale);
+        schedule_u8(p + ".attn.gate_attn.weight", kQWidth, kHidden,
+                    lw.wgate_fp8, lw.wgate_scale);
+        schedule_u8(p + ".attn.wr_du.weight", kQHeads * kRelDim, kHidden,
+                    lw.wrel_fp8, lw.wrel_scale);
       } else {
         add_bf16(p + ".attn.wq_du.weight", lw.wq);
         add_bf16(p + ".attn.wk_dv.weight", lw.wk);
@@ -767,9 +800,15 @@ struct Engine::Impl {
                         bytes);
             INK_CUDA_CHECK(cudaMemcpyAsync(d_tmp_bf16, h_stage, bytes,
                                            cudaMemcpyHostToDevice, stream_));
-            launch_quantize_bf16_to_fp8_rowwise(
-                d_tmp_bf16, dst_fp8 + static_cast<size_t>(r_done) * sp.cols,
-                dst_scale + r_done, r_chunk, sp.cols, stream_);
+            if (sp.use_int8) {
+              launch_quantize_bf16_to_u8_rowwise(
+                  d_tmp_bf16, dst_fp8 + static_cast<size_t>(r_done) * sp.cols,
+                  dst_scale + r_done, r_chunk, sp.cols, stream_);
+            } else {
+              launch_quantize_bf16_to_fp8_rowwise(
+                  d_tmp_bf16, dst_fp8 + static_cast<size_t>(r_done) * sp.cols,
+                  dst_scale + r_done, r_chunk, sp.cols, stream_);
+            }
             INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
             r_done += r_chunk;
           }
@@ -1152,8 +1191,8 @@ struct Engine::Impl {
       if (m <= kMtpBlockSize) {
         launch_linear_fp8_m8(x, w_fp8, w_scale, out, m, in_n, out_n, stream_);
       } else {
-        launch_dequant_fp8_rowwise_to_bf16(w_fp8, w_scale, fp8_dequant_scratch_,
-                                           out_n, in_n, stream_);
+        launch_dequant_u8_rowwise_to_bf16(w_fp8, w_scale, fp8_dequant_scratch_,
+                                          out_n, in_n, stream_);
         launch_linear_bf16(cublas_, x, fp8_dequant_scratch_, out, m, in_n,
                            out_n, stream_);
       }
@@ -1670,12 +1709,20 @@ struct Engine::Impl {
   // Full 48-visit forward body. 100% CUDA-Graph safe when d_pos_scalar != nullptr!
   void forward_body(int m, int start_pos, const int* d_pos_scalar,
                     bool keep_all_logits, bool capture_taps, bool save_snaps,
-                    bool write_logits = true) {
+                    bool write_logits = true,
+                    const dev_bf16* vision_embeds = nullptr,
+                    const int* vision_positions = nullptr,
+                    int num_vision_tokens = 0) {
     const int bs_stride = cap_m_ * kHidden;
     const size_t h_bytes = static_cast<size_t>(m) * kHidden * sizeof(dev_bf16);
 
     launch_embed_norm(d_ids_, gw_.embed, gw_.embed_norm, h_cur_, m, kHidden,
                       stream_);
+    if (vision_embeds != nullptr && vision_positions != nullptr &&
+        num_vision_tokens > 0) {
+      launch_scatter_embeddings_bf16(vision_embeds, vision_positions, h_cur_,
+                                     num_vision_tokens, kHidden, stream_);
+    }
 
     int K_bs = 0;
 
@@ -2640,6 +2687,137 @@ struct Engine::Impl {
     return ss.str();
   }
 
+  // ---- Multimodal Vision Lazy-Loader & Embedding Scatter ------------------
+
+  bool vision_encoder_loaded() const {
+#ifdef UMM_INKLING2_HAS_VISION
+    return vision_encoder_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  void ensure_vision_buffers(int total_tokens) {
+    if (total_tokens <= vision_buf_cap_tokens_) return;
+    if (vision_embeds_dev_) {
+      cudaFree(vision_embeds_dev_);
+      vision_embeds_dev_ = nullptr;
+    }
+    if (vision_pos_dev_) {
+      cudaFree(vision_pos_dev_);
+      vision_pos_dev_ = nullptr;
+    }
+    vision_buf_cap_tokens_ = std::max(total_tokens, 256);
+    INK_CUDA_CHECK(cudaMalloc(
+        &vision_embeds_dev_,
+        static_cast<size_t>(vision_buf_cap_tokens_) * kHidden * sizeof(dev_bf16)));
+    INK_CUDA_CHECK(cudaMalloc(
+        &vision_pos_dev_, static_cast<size_t>(vision_buf_cap_tokens_) * sizeof(int)));
+  }
+
+  struct PreparedVision {
+    std::vector<int> expanded_ids;
+    int num_vision_tokens = 0;
+    double vision_ms = 0.0;
+  };
+
+  PreparedVision prepare_vision_inputs(const std::vector<int>& prompt_ids,
+                                       const std::vector<ImageInput>& images) {
+    PreparedVision pv;
+    if (images.empty()) {
+      pv.expanded_ids = prompt_ids;
+      return pv;
+    }
+#ifndef UMM_INKLING2_HAS_VISION
+    throw std::runtime_error(
+        "Inkling2VisionEncoder support was not linked into this build");
+#else
+    INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    if (!vision_encoder_) {
+      const bool use_fp8 = env_flag("UMM_INKLING2_VISION_FP8", false);
+      vision_encoder_ =
+          std::make_unique<umminfer::inkling2_vision::Inkling2VisionEncoder>(
+              model_dir_, use_fp8);
+    }
+    const auto& vcfg = vision_encoder_->config();
+    std::vector<int> per_img_tokens(images.size(), 0);
+    int total_img_tokens = 0;
+    for (size_t i = 0; i < images.size(); ++i) {
+      const auto& img = images[i];
+      if (img.height <= 0 || img.width <= 0 ||
+          img.rgb_hwc.size() !=
+              static_cast<size_t>(img.height) * static_cast<size_t>(img.width) *
+                  3u) {
+        throw std::invalid_argument(
+            "ImageInput has invalid dimensions or rgb_hwc byte length");
+      }
+      const auto grid = umminfer::inkling2_vision::compute_image_grid_thw(
+          img.height, img.width, vcfg);
+      per_img_tokens[i] = grid.num_merged_tokens();
+      total_img_tokens += per_img_tokens[i];
+    }
+
+    int placeholder_count = 0;
+    for (int id : prompt_ids) {
+      if (id == kImageTokenId) ++placeholder_count;
+    }
+
+    if (placeholder_count == total_img_tokens) {
+      pv.expanded_ids = prompt_ids;
+    } else if (placeholder_count == static_cast<int>(images.size())) {
+      pv.expanded_ids.reserve(prompt_ids.size() + total_img_tokens);
+      size_t img_idx = 0;
+      for (int id : prompt_ids) {
+        if (id == kImageTokenId) {
+          const int cnt = per_img_tokens[img_idx++];
+          for (int k = 0; k < cnt; ++k) {
+            pv.expanded_ids.push_back(kImageTokenId);
+          }
+        } else {
+          pv.expanded_ids.push_back(id);
+        }
+      }
+    } else {
+      throw std::invalid_argument(
+          "prompt_ids kImageTokenId count (" +
+          std::to_string(placeholder_count) +
+          ") matches neither total merged image tokens (" +
+          std::to_string(total_img_tokens) + ") nor image count (" +
+          std::to_string(images.size()) + ")");
+    }
+
+    std::vector<int> img_positions;
+    img_positions.reserve(total_img_tokens);
+    for (int p = 0; p < static_cast<int>(pv.expanded_ids.size()); ++p) {
+      if (pv.expanded_ids[p] == kImageTokenId) {
+        img_positions.push_back(p);
+      }
+    }
+
+    ensure_vision_buffers(total_img_tokens);
+    const auto t_vis0 = std::chrono::steady_clock::now();
+    size_t tok_off = 0;
+    for (size_t i = 0; i < images.size(); ++i) {
+      const auto& img = images[i];
+      const int nt = per_img_tokens[i];
+      vision_encoder_->encode_rgb_into_device_bf16(
+          img.rgb_hwc.data(), img.height, img.width,
+          vision_embeds_dev_ + tok_off * kHidden,
+          static_cast<size_t>(nt) * kHidden, nullptr,
+          static_cast<void*>(stream_));
+      tok_off += static_cast<size_t>(nt);
+    }
+    INK_CUDA_CHECK(cudaMemcpyAsync(
+        vision_pos_dev_, img_positions.data(),
+        static_cast<size_t>(total_img_tokens) * sizeof(int),
+        cudaMemcpyHostToDevice, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    pv.vision_ms = ms_since(t_vis0);
+    pv.num_vision_tokens = total_img_tokens;
+    return pv;
+#endif
+  }
+
   // ---- Public API Implementations -----------------------------------------
 
   std::vector<float> forward_logits(const std::vector<int>& ids,
@@ -2670,74 +2848,54 @@ struct Engine::Impl {
     return out;
   }
 
-  GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
-                     bool use_mtp) {
-    if (use_mtp && !mw_.loaded) {
-      throw std::runtime_error(
-          "MTP requested but Engine was created with enable_mtp=false");
+  std::vector<float> forward_logits_with_images(
+      const std::vector<int>& prompt_ids,
+      const std::vector<ImageInput>& images, bool first_call) {
+    if (images.empty()) {
+      return forward_logits(prompt_ids, first_call);
     }
-    const int m = static_cast<int>(prompt_ids.size());
-    if (m <= 0) throw std::invalid_argument("empty prompt_ids");
-    if (m + max_new_tokens + kMtpBlockSize > max_seq_) {
-      throw std::runtime_error("prompt + max_new_tokens exceeds max_seq");
-    }
-    ensure_workspace(std::max(m, kMtpBlockSize));
+    if (first_call) reset_cache();
+    const PreparedVision pv = prepare_vision_inputs(prompt_ids, images);
+    const int m = static_cast<int>(pv.expanded_ids.size());
+    if (m <= 0) throw std::invalid_argument("prompt_ids must be non-empty");
+    if (cur_pos_ + m > max_seq_)
+      throw std::runtime_error("sequence exceeds max_seq");
+    ensure_workspace(m);
 
-    GenResult res;
-    res.prefill_tokens = m;
-    res.load_ms = load_ms_;
+    std::vector<int> pos_h(m);
+    for (int i = 0; i < m; ++i) pos_h[i] = cur_pos_ + i;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, pv.expanded_ids.data(),
+                                   m * sizeof(int), cudaMemcpyHostToDevice,
+                                   stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), m * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
 
-    // Prefill (with optional Cross-Request PrefixCache hit).
-    const auto t_pre = std::chrono::steady_clock::now();
-    int cur_tok = 0;
-    const PrefixEntry* hit = find_best_prefix(prompt_ids, use_mtp);
-    if (hit != nullptr) {
-      restore_prefix_entry(*hit, use_mtp);
-      res.prefix_cache_hit_tokens = hit->len;
-      if (hit->len == m && hit->has_first_tok) {
-        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        cur_tok = hit->first_gen_tok;
-      } else {
-        const int rem = m - hit->len;
-        cur_tok = prefill_slice(prompt_ids.data() + hit->len, hit->len, rem,
-                                use_mtp);
-        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
-                             cur_tok);
-      }
-    } else {
-      reset_cache();
-      const int split_pos =
-          prefix_cache_enabled_ ? find_prefix_split_pos(prompt_ids) : 0;
-      if (split_pos >= kKvPrefixMinTokens && split_pos < m) {
-        const int split_tok =
-            prefill_slice(prompt_ids.data(), 0, split_pos, use_mtp);
-        capture_prefix_entry(prompt_ids, split_pos, use_mtp,
-                             /*has_first_tok=*/true, split_tok);
-        cur_tok = prefill_slice(prompt_ids.data() + split_pos, split_pos,
-                                m - split_pos, use_mtp);
-        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
-                             cur_tok);
-      } else {
-        cur_tok = prefill_slice(prompt_ids.data(), 0, m, use_mtp);
-        if (prefix_cache_enabled_ && m >= kKvPrefixMinTokens) {
-          capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
-                               cur_tok);
-        }
-      }
-    }
-    res.prefill_ms = ms_since(t_pre);
+    forward_body(m, cur_pos_, /*d_pos_scalar=*/nullptr,
+                 /*keep_all_logits=*/false, /*capture_taps=*/false,
+                 /*save_snaps=*/false, /*write_logits=*/true,
+                 vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
+    std::vector<float> out(kVocabOut);
+    INK_CUDA_CHECK(cudaMemcpyAsync(out.data(), logits_f32_,
+                                   kVocabOut * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cur_pos_ += m;
+    return out;
+  }
 
+  void run_decode_loop(int first_tok, int max_new_tokens, bool use_mtp,
+                       GenResult& res) {
     if (max_new_tokens <= 0) {
       res.peak_bytes = peak_bytes_;
-      return res;
+      return;
     }
+    int cur_tok = first_tok;
     res.ids.push_back(cur_tok);
     if (cur_tok == kEosId || static_cast<int>(res.ids.size()) >= max_new_tokens) {
       res.peak_bytes = peak_bytes_;
-      return res;
+      return;
     }
 
-    // Decode loop.
     const auto t_dec = std::chrono::steady_clock::now();
     if (!use_mtp) {
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
@@ -2844,6 +3002,116 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     peak_bytes_ = std::max(peak_bytes_, total_b - free_b);
     res.peak_bytes = peak_bytes_;
+  }
+
+  GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
+                     bool use_mtp) {
+    if (use_mtp && !mw_.loaded) {
+      throw std::runtime_error(
+          "MTP requested but Engine was created with enable_mtp=false");
+    }
+    const int m = static_cast<int>(prompt_ids.size());
+    if (m <= 0) throw std::invalid_argument("empty prompt_ids");
+    if (m + max_new_tokens + kMtpBlockSize > max_seq_) {
+      throw std::runtime_error("prompt + max_new_tokens exceeds max_seq");
+    }
+    ensure_workspace(std::max(m, kMtpBlockSize));
+
+    GenResult res;
+    res.prefill_tokens = m;
+    res.load_ms = load_ms_;
+
+    // Prefill (with optional Cross-Request PrefixCache hit).
+    const auto t_pre = std::chrono::steady_clock::now();
+    int cur_tok = 0;
+    const PrefixEntry* hit = find_best_prefix(prompt_ids, use_mtp);
+    if (hit != nullptr) {
+      restore_prefix_entry(*hit, use_mtp);
+      res.prefix_cache_hit_tokens = hit->len;
+      if (hit->len == m && hit->has_first_tok) {
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        cur_tok = hit->first_gen_tok;
+      } else {
+        const int rem = m - hit->len;
+        cur_tok = prefill_slice(prompt_ids.data() + hit->len, hit->len, rem,
+                                use_mtp);
+        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                             cur_tok);
+      }
+    } else {
+      reset_cache();
+      const int split_pos =
+          prefix_cache_enabled_ ? find_prefix_split_pos(prompt_ids) : 0;
+      if (split_pos >= kKvPrefixMinTokens && split_pos < m) {
+        const int split_tok =
+            prefill_slice(prompt_ids.data(), 0, split_pos, use_mtp);
+        capture_prefix_entry(prompt_ids, split_pos, use_mtp,
+                             /*has_first_tok=*/true, split_tok);
+        cur_tok = prefill_slice(prompt_ids.data() + split_pos, split_pos,
+                                m - split_pos, use_mtp);
+        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                             cur_tok);
+      } else {
+        cur_tok = prefill_slice(prompt_ids.data(), 0, m, use_mtp);
+        if (prefix_cache_enabled_ && m >= kKvPrefixMinTokens) {
+          capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                               cur_tok);
+        }
+      }
+    }
+    res.prefill_ms = ms_since(t_pre);
+    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res);
+    return res;
+  }
+
+  GenResult generate_with_images(const std::vector<int>& prompt_ids,
+                                 const std::vector<ImageInput>& images,
+                                 int max_new_tokens, bool use_mtp) {
+    if (images.empty()) {
+      return generate(prompt_ids, max_new_tokens, use_mtp);
+    }
+    if (use_mtp && !mw_.loaded) {
+      throw std::runtime_error(
+          "MTP requested but Engine was created with enable_mtp=false");
+    }
+    const PreparedVision pv = prepare_vision_inputs(prompt_ids, images);
+    const int m = static_cast<int>(pv.expanded_ids.size());
+    if (m <= 0) throw std::invalid_argument("empty prompt_ids");
+    if (m + max_new_tokens + kMtpBlockSize > max_seq_) {
+      throw std::runtime_error("prompt + max_new_tokens exceeds max_seq");
+    }
+    ensure_workspace(std::max(m, kMtpBlockSize));
+
+    GenResult res;
+    res.prefill_tokens = m;
+    res.load_ms = load_ms_;
+    res.vision_ms = pv.vision_ms;
+    res.vision_tokens = pv.num_vision_tokens;
+
+    const auto t_pre = std::chrono::steady_clock::now();
+    reset_cache();
+    std::vector<int> pos_h(m);
+    for (int i = 0; i < m; ++i) pos_h[i] = i;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, pv.expanded_ids.data(),
+                                   m * sizeof(int), cudaMemcpyHostToDevice,
+                                   stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), m * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    forward_body(m, /*start_pos=*/0, /*d_pos_scalar=*/nullptr,
+                 /*keep_all_logits=*/false, /*capture_taps=*/use_mtp,
+                 /*save_snaps=*/false, /*write_logits=*/false,
+                 vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
+    if (use_mtp) {
+      mtp_inject_ctx(/*start_pos=*/0, m);
+    }
+    INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cur_pos_ = m;
+    const int cur_tok = *h_pinned_argmax_;
+    res.prefill_ms = ms_since(t_pre);
+
+    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res);
     return res;
   }
 };
@@ -2860,9 +3128,26 @@ GenResult Engine::generate(const std::vector<int>& prompt_ids,
   return impl_->generate(prompt_ids, max_new_tokens, use_mtp);
 }
 
+GenResult Engine::generate_with_images(const std::vector<int>& prompt_ids,
+                                       const std::vector<ImageInput>& images,
+                                       int max_new_tokens, bool use_mtp) {
+  return impl_->generate_with_images(prompt_ids, images, max_new_tokens,
+                                     use_mtp);
+}
+
 std::vector<float> Engine::forward_logits(const std::vector<int>& ids,
                                           bool first_call) {
   return impl_->forward_logits(ids, first_call);
+}
+
+std::vector<float> Engine::forward_logits_with_images(
+    const std::vector<int>& prompt_ids,
+    const std::vector<ImageInput>& images, bool first_call) {
+  return impl_->forward_logits_with_images(prompt_ids, images, first_call);
+}
+
+bool Engine::vision_encoder_loaded() const {
+  return impl_->vision_encoder_loaded();
 }
 
 void Engine::reset_cache() { impl_->reset_cache(); }

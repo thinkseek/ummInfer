@@ -6,6 +6,7 @@ cmake_minimum_required(VERSION 3.24)
 project(umm_inkling2 LANGUAGES CXX)
 
 option(UMM_INKLING2_CUDA "Build the CUDA inference engine" OFF)
+option(UMM_INKLING2_VISION "Link pure C++/CUDA Inkling2VisionEncoder when CUDA is enabled" ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,8 +69,41 @@ if(UMM_INKLING2_CUDA)
     ${CMAKE_DL_LIBS}
   )
 
+  set(INKLING2_VISION_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../inkling2_vision)
+  if(UMM_INKLING2_VISION AND EXISTS "${INKLING2_VISION_DIR}/vision_encoder.cu")
+    add_library(inkling2_vision_bundled STATIC
+      ${INKLING2_VISION_DIR}/vision_preprocess.cpp
+      ${INKLING2_VISION_DIR}/vision_kernels.cu
+      ${INKLING2_VISION_DIR}/vision_encoder.cu
+    )
+    set_target_properties(inkling2_vision_bundled PROPERTIES
+      CUDA_ARCHITECTURES 90
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED ON
+    )
+    target_include_directories(inkling2_vision_bundled PUBLIC
+      ${INKLING2_VISION_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/..
+    )
+    target_compile_options(inkling2_vision_bundled PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+    )
+    target_link_libraries(inkling2_vision_bundled PUBLIC
+      CUDA::cudart
+      CUDA::cublas
+      CUDA::cublasLt
+    )
+    target_compile_definitions(inkling2_cuda PUBLIC UMM_INKLING2_HAS_VISION=1)
+    target_link_libraries(inkling2_cuda PUBLIC inkling2_vision_bundled)
+  endif()
+
   add_executable(umm-inkling2-native
     ${CMAKE_CURRENT_SOURCE_DIR}/../inkling2_cli/main.cpp
   )
   target_link_libraries(umm-inkling2-native PRIVATE inkling2_cuda)
+
+  add_executable(inkling2_rsi_verify
+    inkling2_rsi_verify.cpp
+  )
+  target_link_libraries(inkling2_rsi_verify PRIVATE inkling2_cuda)
 endif()

@@ -50,6 +50,13 @@ inline constexpr int kMtpBlockSize = 8;
 inline constexpr int kMtpDraftTokens = 7;
 inline constexpr int kMtpMarkovRank = 256;
 
+struct ImageInput {
+  // Raw RGB uint8 HWC image bytes (rgb_hwc.size() == height * width * 3).
+  std::vector<uint8_t> rgb_hwc;
+  int height = 0;
+  int width = 0;
+};
+
 struct GenResult {
   std::vector<int> ids;
   int prefill_tokens = 0;
@@ -61,6 +68,8 @@ struct GenResult {
   int mtp_accepted = 0;
   size_t peak_bytes = 0;
   int prefix_cache_hit_tokens = 0;
+  double vision_ms = 0.0;
+  int vision_tokens = 0;
 };
 
 class Engine {
@@ -76,10 +85,28 @@ class Engine {
   GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
                      bool use_mtp = false);
 
+  // Greedy multimodal generation with raw RGB images. Lazy-loads the pure
+  // C++/CUDA Inkling2VisionEncoder on the first image request (0 extra startup
+  // time or VRAM for text-only traffic). prompt_ids may contain either exact
+  // expanded kImageTokenId slots (sum of merged image tokens) or one
+  // kImageTokenId placeholder per image (auto-expanded to each image's grid).
+  GenResult generate_with_images(const std::vector<int>& prompt_ids,
+                                 const std::vector<ImageInput>& images,
+                                 int max_new_tokens, bool use_mtp = false);
+
   // One forward used by parity tests; returns the last-position softcapped
   // logits (kVocabOut floats) and appends to the running cache.
   std::vector<float> forward_logits(const std::vector<int>& ids,
                                     bool first_call);
+
+  // Multimodal forward returning last-position softcapped logits (kVocabOut
+  // floats) after encoding images via Inkling2VisionEncoder and scattering
+  // BF16 embeddings into kImageTokenId slots.
+  std::vector<float> forward_logits_with_images(
+      const std::vector<int>& prompt_ids,
+      const std::vector<ImageInput>& images, bool first_call);
+
+  bool vision_encoder_loaded() const;
 
   void reset_cache();
   void clear_prefix_cache();
