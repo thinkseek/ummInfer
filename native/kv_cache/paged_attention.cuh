@@ -27,9 +27,10 @@ using dev_bf16 = __nv_bfloat16;
 // Pre-allocated workspace for Split-KV Stage 1 -> Stage 2 reduction.
 // Allocate once per engine to keep attention 100% CUDA-Graph safe.
 struct PagedAttentionWorkspace {
-  float* split_m = nullptr;    // [max_m, max_q_heads, max_splits]
-  float* split_l = nullptr;    // [max_m, max_q_heads, max_splits]
-  float* split_acc = nullptr;  // [max_m, max_q_heads, max_splits, head_dim]
+  float* split_m = nullptr;       // [max_m, max_q_heads, max_splits]
+  float* split_l = nullptr;       // [max_m, max_q_heads, max_splits]
+  float* split_acc = nullptr;     // [max_m, max_q_heads, max_splits, head_dim]
+  int* split_counters = nullptr;  // [max_m, max_q_heads] zero-init atomic barriers (optional)
   int max_m = 0;
   int max_q_heads = 0;
   int max_splits = 0;

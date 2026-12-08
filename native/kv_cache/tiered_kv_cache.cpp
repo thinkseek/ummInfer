@@ -34,7 +34,7 @@ namespace {
 
 constexpr uint32_t kDiskMagic = 0x554D4B56u;  // "UMKV"
 constexpr uint32_t kDiskVersion = 1u;
-constexpr size_t kMaxPendingSpills = 8;
+constexpr size_t kMaxPendingSpills = 64;
 
 inline uint64_t splitmix64(uint64_t x) {
   x += 0x9E3779B97F4A7C15ull;
@@ -333,15 +333,39 @@ struct TieredPagedKvCache::Impl {
   uint8_t* l2_data = nullptr;
   float* l2_scales = nullptr;
 
-  // Double-buffered pinned staging buffers for L3 -> L2 -> L1 preload pipeline
-  uint8_t* preload_stage_data[2] = {nullptr, nullptr};
-  float* preload_stage_scales[2] = {nullptr, nullptr};
+  // Double-buffered parallel-wave pinned staging buffers for L3 -> L2 -> L1 preload pipeline.
+  // Wave `w` in {0, 1} holds `preload_wave_slots` contiguous disk-page staging buffers so up to
+  // `preload_wave_slots` L3 blocks are read & checksum-verified in parallel across CPU threads
+  // while the previous wave's H2D PCIe Gen5 DMA is in flight on `h2d_stream`.
+  size_t preload_wave_slots = 1;
+  std::vector<uint8_t*> preload_stage_raw;  // size = 2 * preload_wave_slots
 #ifdef UMM_KV_CACHE_HAS_CUDA
   cudaStream_t h2d_stream = nullptr;
   cudaStream_t d2h_stream = nullptr;
-  cudaEvent_t preload_stage_ev[2] = {nullptr, nullptr};
-  bool preload_stage_busy[2] = {false, false};
+  cudaEvent_t preload_wave_ev[2] = {nullptr, nullptr};
+  bool preload_wave_busy[2] = {false, false};
 #endif
+
+  // Parallel L3 I/O reader worker pool (only spawned when num_l3 > 0).
+  struct L3ReadItem {
+    BlockHash hash = kInvalidBlockHash;
+    std::shared_ptr<SpillJob> spill_hit;
+    std::string l3_path;
+    uint8_t* dst_raw = nullptr;
+    bool from_disk = false;
+    bool read_ok = false;
+  };
+  struct L3ReadBatch {
+    std::vector<L3ReadItem> items;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<size_t> done_count{0};
+  };
+  std::mutex l3_io_mu;
+  std::condition_variable l3_io_cv;
+  std::condition_variable l3_io_done_cv;
+  L3ReadBatch* active_l3_batch = nullptr;
+  uint64_t l3_batch_epoch = 0;
+  std::vector<std::thread> l3_read_threads;
 
   // Protected by mu_
   mutable std::mutex mu;
@@ -364,14 +388,17 @@ struct TieredPagedKvCache::Impl {
   TieredKvStats stats;
   double total_preload_ms = 0.0;
 
-  // Spill background worker
+  // Parallel spill background workers + recycled staging buffers (avoids per-eviction mmap/TLB shootdowns).
   std::mutex spill_mu;
   std::condition_variable spill_cv;
   std::deque<std::shared_ptr<SpillJob>> spill_queue;
+  std::vector<std::vector<uint8_t>> spill_data_pool;
+  std::vector<std::vector<uint8_t>> spill_scale_pool;
   size_t spill_active = 0;
   bool stop_workers = false;
   std::atomic<uint64_t> tmp_file_seq{0};
-  std::thread spill_thread;
+  std::mutex l3_rename_mu;
+  std::vector<std::thread> spill_threads;
 
   // Preload background worker
   std::mutex preload_mu;
@@ -422,17 +449,35 @@ struct TieredPagedKvCache::Impl {
     cuda_backed = false;
 #endif
 
+    // Size double-buffered wave staging: 8 parallel slots/wave for pages <= 8 MiB,
+    // 2 slots/wave for larger pages.
+    preload_wave_slots =
+        (disk_page_bytes <= 8ull * 1024 * 1024) ? 8u : 2u;
+
     allocate_slabs();
     init_tables();
     if (num_l3 > 0) {
       init_l3_directory();
+      const unsigned hw = std::thread::hardware_concurrency();
+      const size_t n_io = std::min<size_t>(
+          preload_wave_slots,
+          std::max<size_t>(4u, hw >= 16 ? 8u : (hw > 1 ? hw / 2u : 2u)));
+      l3_read_threads.reserve(n_io);
+      for (size_t i = 0; i < n_io; ++i) {
+        l3_read_threads.emplace_back([this]() { l3_io_worker_loop(); });
+      }
+      const size_t n_spill =
+          std::max<size_t>(4u, hw >= 16 ? 8u : (hw > 1 ? hw / 2u : 2u));
+      spill_threads.reserve(n_spill);
+      for (size_t i = 0; i < n_spill; ++i) {
+        spill_threads.emplace_back([this]() { spill_worker_loop(); });
+      }
     }
 
     stats.l1_blocks_total = num_l1;
     stats.l2_blocks_total = num_l2;
     stats.l3_blocks_total = num_l3;
 
-    spill_thread = std::thread([this]() { spill_worker_loop(); });
     preload_thread = std::thread([this]() { preload_worker_loop(); });
   }
 
@@ -444,16 +489,25 @@ struct TieredPagedKvCache::Impl {
     {
       std::lock_guard<std::mutex> lk1(spill_mu);
       std::lock_guard<std::mutex> lk2(preload_mu);
+      std::lock_guard<std::mutex> lk3(l3_io_mu);
       stop_workers = true;
     }
     spill_cv.notify_all();
     preload_cv.notify_all();
-    if (spill_thread.joinable()) spill_thread.join();
+    l3_io_cv.notify_all();
+    for (auto& t : spill_threads) {
+      if (t.joinable()) t.join();
+    }
     if (preload_thread.joinable()) preload_thread.join();
+    for (auto& t : l3_read_threads) {
+      if (t.joinable()) t.join();
+    }
     free_slabs();
   }
 
   void allocate_slabs() {
+    const size_t total_stage = 2u * preload_wave_slots;
+    preload_stage_raw.assign(total_stage, nullptr);
 #ifdef UMM_KV_CACHE_HAS_CUDA
     if (cuda_backed) {
       KV_CUDA_CHECK(cudaSetDevice(cfg.cuda_device));
@@ -476,15 +530,13 @@ struct TieredPagedKvCache::Impl {
           std::memset(l2_scales, 0, num_l2 * scale_bytes);
         }
       }
-      for (int i = 0; i < 2; ++i) {
+      for (size_t i = 0; i < total_stage; ++i) {
+        KV_CUDA_CHECK(cudaHostAlloc(&preload_stage_raw[i], disk_page_bytes,
+                                    cudaHostAllocPortable));
+      }
+      for (int w = 0; w < 2; ++w) {
         KV_CUDA_CHECK(
-            cudaHostAlloc(&preload_stage_data[i], data_bytes, cudaHostAllocPortable));
-        if (scale_bytes > 0) {
-          KV_CUDA_CHECK(cudaHostAlloc(&preload_stage_scales[i], scale_bytes,
-                                      cudaHostAllocPortable));
-        }
-        KV_CUDA_CHECK(
-            cudaEventCreateWithFlags(&preload_stage_ev[i], cudaEventDisableTiming));
+            cudaEventCreateWithFlags(&preload_wave_ev[w], cudaEventDisableTiming));
       }
       return;
     }
@@ -500,13 +552,9 @@ struct TieredPagedKvCache::Impl {
             static_cast<float*>(alloc_aligned_host(num_l2 * scale_bytes));
       }
     }
-    for (int i = 0; i < 2; ++i) {
-      preload_stage_data[i] =
-          static_cast<uint8_t*>(alloc_aligned_host(data_bytes));
-      if (scale_bytes > 0) {
-        preload_stage_scales[i] =
-            static_cast<float*>(alloc_aligned_host(scale_bytes));
-      }
+    for (size_t i = 0; i < total_stage; ++i) {
+      preload_stage_raw[i] =
+          static_cast<uint8_t*>(alloc_aligned_host(disk_page_bytes));
     }
   }
 
@@ -523,11 +571,13 @@ struct TieredPagedKvCache::Impl {
       for (auto& s : l2_slots) {
         if (s.d2h_done_event) cudaEventDestroy(s.d2h_done_event);
       }
-      for (int i = 0; i < 2; ++i) {
-        if (preload_stage_ev[i]) cudaEventDestroy(preload_stage_ev[i]);
-        if (preload_stage_data[i]) cudaFreeHost(preload_stage_data[i]);
-        if (preload_stage_scales[i]) cudaFreeHost(preload_stage_scales[i]);
+      for (int w = 0; w < 2; ++w) {
+        if (preload_wave_ev[w]) cudaEventDestroy(preload_wave_ev[w]);
       }
+      for (uint8_t* ptr : preload_stage_raw) {
+        if (ptr) cudaFreeHost(ptr);
+      }
+      preload_stage_raw.clear();
       if (l1_data) cudaFree(l1_data);
       if (l1_scales) cudaFree(l1_scales);
       if (l2_data) cudaFreeHost(l2_data);
@@ -537,10 +587,10 @@ struct TieredPagedKvCache::Impl {
       return;
     }
 #endif
-    for (int i = 0; i < 2; ++i) {
-      std::free(preload_stage_data[i]);
-      std::free(preload_stage_scales[i]);
+    for (uint8_t* ptr : preload_stage_raw) {
+      std::free(ptr);
     }
+    preload_stage_raw.clear();
     std::free(l1_data);
     std::free(l1_scales);
     std::free(l2_data);
@@ -707,6 +757,42 @@ struct TieredPagedKvCache::Impl {
     }
   }
 
+  std::shared_ptr<SpillJob> alloc_spill_job(BlockHash hash) {
+    auto job = std::make_shared<SpillJob>();
+    job->hash = hash;
+    {
+      std::lock_guard<std::mutex> slk(spill_mu);
+      if (!spill_data_pool.empty()) {
+        job->data = std::move(spill_data_pool.back());
+        spill_data_pool.pop_back();
+      }
+      if (scale_bytes > 0 && !spill_scale_pool.empty()) {
+        job->scales = std::move(spill_scale_pool.back());
+        spill_scale_pool.pop_back();
+      }
+    }
+    if (job->data.size() != data_bytes) job->data.resize(data_bytes);
+    if (scale_bytes > 0 && job->scales.size() != scale_bytes) {
+      job->scales.resize(scale_bytes);
+    }
+    return job;
+  }
+
+  void recycle_spill_job(std::shared_ptr<SpillJob>& job) {
+    if (!job) return;
+    // Only recycle once no inflight_spills reader holds a shared_ptr copy.
+    if (job.use_count() == 1) {
+      std::lock_guard<std::mutex> slk(spill_mu);
+      if (spill_data_pool.size() < kMaxPendingSpills) {
+        spill_data_pool.push_back(std::move(job->data));
+      }
+      if (scale_bytes > 0 && spill_scale_pool.size() < kMaxPendingSpills) {
+        spill_scale_pool.push_back(std::move(job->scales));
+      }
+    }
+    job.reset();
+  }
+
   void enqueue_spill_job(std::shared_ptr<SpillJob> job) {
     {
       std::unique_lock<std::mutex> slk(spill_mu);
@@ -768,14 +854,11 @@ struct TieredPagedKvCache::Impl {
           KV_CUDA_CHECK(cudaEventSynchronize(wait_ev));
         }
 #endif
-        job = std::make_shared<SpillJob>();
-        job->hash = victim_hash;
-        job->data.resize(data_bytes);
+        job = alloc_spill_job(victim_hash);
         std::memcpy(job->data.data(),
                     l2_data + static_cast<size_t>(victim_id) * data_bytes,
                     data_bytes);
         if (scale_bytes > 0) {
-          job->scales.resize(scale_bytes);
           std::memcpy(job->scales.data(),
                       reinterpret_cast<const uint8_t*>(l2_scales) +
                           static_cast<size_t>(victim_id) * scale_bytes,
@@ -1040,8 +1123,9 @@ struct TieredPagedKvCache::Impl {
       }
 
       if (write_ok) {
-        // Enforce L3 budget BEFORE atomic rename so total files on disk NEVER
-        // exceed num_l3!
+        // Serialize budget eviction + atomic rename across parallel spill
+        // workers so total files on disk NEVER exceed num_l3!
+        std::lock_guard<std::mutex> rlk(l3_rename_mu);
         std::vector<std::string> to_unlink;
         {
           std::lock_guard<std::mutex> lk(mu);
@@ -1090,12 +1174,110 @@ struct TieredPagedKvCache::Impl {
         inflight_spills.erase(job->hash);
       }
 
+      recycle_spill_job(job);
       {
         std::lock_guard<std::mutex> slk(spill_mu);
         --spill_active;
       }
       spill_cv.notify_all();
     }
+  }
+
+  // ---- Parallel L3 Disk Reader Pool ----------------------------------------
+  void read_one_l3_item(L3ReadItem& item) const {
+    uint8_t* raw = item.dst_raw;
+    uint8_t* dst_data = raw + sizeof(DiskBlockHeader);
+    float* dst_scales = reinterpret_cast<float*>(dst_data + data_bytes);
+    if (item.spill_hit) {
+      std::memcpy(dst_data, item.spill_hit->data.data(), data_bytes);
+      if (scale_bytes > 0) {
+        std::memcpy(dst_scales, item.spill_hit->scales.data(), scale_bytes);
+      }
+      item.from_disk = false;
+      item.read_ok = true;
+      return;
+    }
+    item.from_disk = true;
+    int fd = ::open(item.l3_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      item.read_ok = false;
+      return;
+    }
+    // Single contiguous pread() of header + data + scales into 64B-aligned pinned buffer!
+    const bool ok = pread_all(fd, raw, disk_page_bytes, 0);
+    ::close(fd);
+    if (!ok) {
+      item.read_ok = false;
+      return;
+    }
+    DiskBlockHeader hdr{};
+    std::memcpy(&hdr, raw, sizeof(hdr));
+    if (!header_matches_config(hdr, item.hash)) {
+      item.read_ok = false;
+      return;
+    }
+    const uint64_t cksum = compute_payload_checksum(
+        dst_data, data_bytes, scale_bytes > 0 ? dst_scales : nullptr,
+        scale_bytes);
+    item.read_ok = (cksum == hdr.payload_checksum);
+  }
+
+  void l3_io_worker_loop() {
+    uint64_t my_epoch = 0;
+    while (true) {
+      L3ReadBatch* batch = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(l3_io_mu);
+        l3_io_cv.wait(lk, [this, my_epoch]() {
+          return stop_workers ||
+                 (active_l3_batch != nullptr && l3_batch_epoch != my_epoch);
+        });
+        if (stop_workers) return;
+        batch = active_l3_batch;
+        my_epoch = l3_batch_epoch;
+      }
+      const size_t n = batch->items.size();
+      while (true) {
+        const size_t k = batch->next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (k >= n) break;
+        read_one_l3_item(batch->items[k]);
+        if (batch->done_count.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+          std::lock_guard<std::mutex> dlk(l3_io_mu);
+          l3_io_done_cv.notify_one();
+        }
+      }
+    }
+  }
+
+  void run_l3_read_batch(L3ReadBatch& batch) {
+    const size_t n = batch.items.size();
+    if (n == 0) return;
+    if (n == 1 || l3_read_threads.empty()) {
+      for (size_t i = 0; i < n; ++i) {
+        read_one_l3_item(batch.items[i]);
+      }
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(l3_io_mu);
+      active_l3_batch = &batch;
+      ++l3_batch_epoch;
+    }
+    l3_io_cv.notify_all();
+
+    // Preload thread participates directly alongside worker threads.
+    while (true) {
+      const size_t k = batch.next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (k >= n) break;
+      read_one_l3_item(batch.items[k]);
+      batch.done_count.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::unique_lock<std::mutex> lk(l3_io_mu);
+    l3_io_done_cv.wait(lk, [&batch, n]() {
+      return batch.done_count.load(std::memory_order_acquire) >= n;
+    });
+    active_l3_batch = nullptr;
   }
 
   // ---- Background L3 -> L2 -> L1 Preload Pipeline Worker -------------------
@@ -1140,10 +1322,12 @@ struct TieredPagedKvCache::Impl {
     PreloadResult res;
     res.block_table.reserve(hashes.size());
 
-    int stage_idx = 0;
+    int wave_idx = 0;
     bool issued_h2d = false;
+    const size_t n_hashes = hashes.size();
 
-    for (BlockHash h : hashes) {
+    for (size_t idx = 0; idx < n_hashes;) {
+      const BlockHash h = hashes[idx];
       std::unique_lock<std::mutex> lk(mu);
 
       // 1. Check L1 hit
@@ -1158,11 +1342,11 @@ struct TieredPagedKvCache::Impl {
         ++stats.l1_hits;
         ++res.l1_hits;
         res.block_table.push_back(l1_id);
+        ++idx;
         continue;
       }
 
-      // 2. Check L2 hit (Exclusive L1/L2 promotion: moves block from L2 -> L1
-      //    so L1+L2 maximize unique capacity and swap without spilling L2!).
+      // 2. Check L2 hit (Exclusive L1/L2 promotion: moves block from L2 -> L1)
       if (auto it2 = l2_index.find(h); it2 != l2_index.end()) {
         int32_t l2_id = it2->second;
         auto& l2s = l2_slots[l2_id];
@@ -1171,10 +1355,13 @@ struct TieredPagedKvCache::Impl {
         }
         ++l2s.pin_count;
 
-        // If both L1 and L2 are completely full, stage `l2_id` into double-buffered
-        // pinned staging so `l2_id` is freed BEFORE L1 eviction needs an L2 slot!
         const bool need_swap_stage = (l1_free.empty() && l2_free.empty());
         bool used_stage = false;
+        uint8_t* stage_data =
+            preload_stage_raw[static_cast<size_t>(wave_idx) * preload_wave_slots] +
+            sizeof(DiskBlockHeader);
+        uint8_t* stage_scales = stage_data + data_bytes;
+
         if (need_swap_stage) {
           l2_index.erase(h);
           l2s.hash = kInvalidBlockHash;
@@ -1188,16 +1375,16 @@ struct TieredPagedKvCache::Impl {
           if (wait_d2h) {
             KV_CUDA_CHECK(cudaEventSynchronize(wait_d2h));
           }
-          if (cuda_backed && preload_stage_busy[stage_idx]) {
-            KV_CUDA_CHECK(cudaEventSynchronize(preload_stage_ev[stage_idx]));
-            preload_stage_busy[stage_idx] = false;
+          if (cuda_backed && preload_wave_busy[wave_idx]) {
+            KV_CUDA_CHECK(cudaEventSynchronize(preload_wave_ev[wave_idx]));
+            preload_wave_busy[wave_idx] = false;
           }
 #endif
-          std::memcpy(preload_stage_data[stage_idx],
+          std::memcpy(stage_data,
                       l2_data + static_cast<size_t>(l2_id) * data_bytes,
                       data_bytes);
           if (scale_bytes > 0) {
-            std::memcpy(preload_stage_scales[stage_idx],
+            std::memcpy(stage_scales,
                         reinterpret_cast<const uint8_t*>(l2_scales) +
                             static_cast<size_t>(l2_id) * scale_bytes,
                         scale_bytes);
@@ -1224,7 +1411,6 @@ struct TieredPagedKvCache::Impl {
           break;
         }
 
-        // Another thread might have promoted `h` while we unlocked.
         if (auto dup = l1_index.find(h); dup != l1_index.end()) {
           int32_t canon = dup->second;
           release_l1_slot_locked(l1_id, /*discard_without_spill=*/true);
@@ -1241,10 +1427,10 @@ struct TieredPagedKvCache::Impl {
           ++stats.l1_hits;
           ++res.l1_hits;
           res.block_table.push_back(canon);
+          ++idx;
           continue;
         }
 
-        // Launch L2 -> L1 promotion (async PCIe DMA when CUDA-backed)
         auto& l1s = l1_slots[l1_id];
         l1s.hash = h;
         l1_index[h] = l1_id;
@@ -1253,10 +1439,10 @@ struct TieredPagedKvCache::Impl {
         stats.bytes_h2d += page_bytes;
 
         const uint8_t* src_data =
-            used_stage ? preload_stage_data[stage_idx]
+            used_stage ? stage_data
                        : (l2_data + static_cast<size_t>(l2_id) * data_bytes);
         const uint8_t* src_scales =
-            used_stage ? reinterpret_cast<const uint8_t*>(preload_stage_scales[stage_idx])
+            used_stage ? stage_scales
                        : (reinterpret_cast<const uint8_t*>(l2_scales) +
                           static_cast<size_t>(l2_id) * scale_bytes);
 
@@ -1279,9 +1465,8 @@ struct TieredPagedKvCache::Impl {
                 src_scales, scale_bytes, cudaMemcpyHostToDevice, h2d_stream));
           }
           if (used_stage) {
-            KV_CUDA_CHECK(
-                cudaEventRecord(preload_stage_ev[stage_idx], h2d_stream));
-            preload_stage_busy[stage_idx] = true;
+            KV_CUDA_CHECK(cudaEventRecord(preload_wave_ev[wave_idx], h2d_stream));
+            preload_wave_busy[wave_idx] = true;
           } else {
             KV_CUDA_CHECK(cudaEventRecord(l2s.d2h_done_event, h2d_stream));
             l2s.has_d2h_event = true;
@@ -1300,184 +1485,192 @@ struct TieredPagedKvCache::Impl {
         }
 
         if (used_stage) {
-          stage_idx ^= 1;
+          wave_idx ^= 1;
         } else {
           --l2s.pin_count;
           if (l2s.pin_count == 0) l2_lru_push_mru_locked(l2_id);
         }
         res.block_table.push_back(l1_id);
+        ++idx;
         continue;
       }
 
-      // 3. Check in-flight L2 -> L3 spill buffer (zero-wait promotion!)
-      std::shared_ptr<SpillJob> spill_hit;
-      if (auto sit = inflight_spills.find(h); sit != inflight_spills.end()) {
-        spill_hit = sit->second;
-      }
+      // 3 & 4. Parallel Multi-Thread Wave for consecutive L3 / in-flight spill blocks!
+      const size_t max_wave = std::min<size_t>(
+          preload_wave_slots,
+          std::min<size_t>(n_hashes - idx, static_cast<size_t>(num_l1)));
+      L3ReadBatch batch;
+      batch.items.reserve(max_wave);
+      const size_t wave_base_slot =
+          static_cast<size_t>(wave_idx) * preload_wave_slots;
 
-      // 4. Check L3 disk store
-      std::string l3_path;
-      if (!spill_hit) {
-        auto it3 = l3_index.find(h);
-        if (it3 == l3_index.end()) {
-          ++stats.misses;
-          ++res.misses;
+      for (size_t j = 0; j < max_wave; ++j) {
+        const BlockHash hj = hashes[idx + j];
+        if (l1_index.find(hj) != l1_index.end() ||
+            l2_index.find(hj) != l2_index.end()) {
           break;
         }
-        l3_lru.splice(l3_lru.begin(), l3_lru, it3->second.lru_it);
-        l3_path = it3->second.path;
+        L3ReadItem item;
+        item.hash = hj;
+        item.dst_raw = preload_stage_raw[wave_base_slot + j];
+        if (auto sit = inflight_spills.find(hj); sit != inflight_spills.end()) {
+          item.spill_hit = sit->second;
+          batch.items.push_back(std::move(item));
+        } else if (auto it3 = l3_index.find(hj); it3 != l3_index.end()) {
+          item.l3_path = it3->second.path;
+          batch.items.push_back(std::move(item));
+        } else {
+          break;
+        }
       }
 
-      // Release `mu` while loading payload from NVMe disk (or spill buffer) into
-      // double-buffered pinned staging buffer `stage_idx`.
+      if (batch.items.empty()) {
+        ++stats.misses;
+        ++res.misses;
+        break;
+      }
+
+      // Release `mu` while reading & verifying the entire wave in parallel across
+      // `l3_read_threads`, overlapped with the previous wave's H2D PCIe Gen5 DMA!
       lk.unlock();
 
 #ifdef UMM_KV_CACHE_HAS_CUDA
-      if (cuda_backed && preload_stage_busy[stage_idx]) {
-        KV_CUDA_CHECK(cudaEventSynchronize(preload_stage_ev[stage_idx]));
-        preload_stage_busy[stage_idx] = false;
+      if (cuda_backed && preload_wave_busy[wave_idx]) {
+        KV_CUDA_CHECK(cudaEventSynchronize(preload_wave_ev[wave_idx]));
+        preload_wave_busy[wave_idx] = false;
       }
 #endif
-      uint8_t* dst_data = preload_stage_data[stage_idx];
-      float* dst_scales = preload_stage_scales[stage_idx];
-      bool read_ok = false;
-      bool from_disk = false;
 
-      if (spill_hit) {
-        std::memcpy(dst_data, spill_hit->data.data(), data_bytes);
-        if (scale_bytes > 0) {
-          std::memcpy(dst_scales, spill_hit->scales.data(), scale_bytes);
-        }
-        read_ok = true;
-      } else {
-        from_disk = true;
-        int fd = ::open(l3_path.c_str(), O_RDONLY);
-        if (fd >= 0) {
-          DiskBlockHeader hdr{};
-          bool ok = pread_all(fd, &hdr, sizeof(hdr), 0) &&
-                    header_matches_config(hdr, h) &&
-                    pread_all(fd, dst_data, data_bytes,
-                              static_cast<off_t>(sizeof(hdr)));
-          if (ok && scale_bytes > 0) {
-            ok = pread_all(fd, dst_scales, scale_bytes,
-                           static_cast<off_t>(sizeof(hdr) + data_bytes));
-          }
-          ::close(fd);
-          if (ok) {
-            const uint64_t cksum = compute_payload_checksum(
-                dst_data, data_bytes, scale_bytes > 0 ? dst_scales : nullptr,
-                scale_bytes);
-            if (cksum == hdr.payload_checksum) {
-              read_ok = true;
-            }
-          }
-        }
-      }
+      run_l3_read_batch(batch);
 
+      // Commit the wave strictly in prefix order so corruption/OOM stops cleanly!
       lk.lock();
-      if (!read_ok) {
-        // Corrupt or vanished disk file: remove from L3 index and treat as miss.
-        if (auto it3 = l3_index.find(h); it3 != l3_index.end()) {
-          l3_lru.erase(it3->second.lru_it);
-          l3_index.erase(it3);
-          stats.l3_blocks_used = l3_index.size();
-          stats.l3_bytes_used = stats.l3_blocks_used * disk_page_bytes;
-        }
-        std::error_code ec;
-        std::filesystem::remove(l3_path, ec);
-        ++stats.misses;
-        ++res.misses;
-        break;
-      }
+      bool stop_prefix = false;
+      bool wave_issued_h2d = false;
 
-      if (from_disk) {
-        stats.bytes_disk_read += disk_page_bytes;
-      }
-
-      // Re-check if another thread promoted `h` into L1 while we read disk.
-      if (auto dup = l1_index.find(h); dup != l1_index.end()) {
-        int32_t canon = dup->second;
-        auto& cs = l1_slots[canon];
-        if (cs.pin_count == 0) {
-          l1_lru_remove_locked(canon);
-          ++stats.l1_blocks_pinned;
-        }
-        ++cs.pin_count;
-        ++stats.l1_hits;
-        ++res.l1_hits;
-        res.block_table.push_back(canon);
-        continue;
-      }
-
-      int32_t l1_id = acquire_l1_slot_locked(lk, /*allow_throw=*/false);
-      if (l1_id < 0) {
-        ++stats.misses;
-        ++res.misses;
-        break;
-      }
-
-      // Opportunistically warm L2 only if a free L2 slot is available (avoid
-      // evicting other hot L2 prefix blocks while streaming L3 -> L1!).
-      if (num_l2 > 0 && !l2_free.empty() &&
-          l2_index.find(h) == l2_index.end()) {
-        int32_t warm_l2_id = acquire_l2_slot_locked(lk);
-        if (warm_l2_id >= 0) {
-          auto& l2s = l2_slots[warm_l2_id];
-          l2s.hash = h;
-          l2_index[h] = warm_l2_id;
-          std::memcpy(l2_data + static_cast<size_t>(warm_l2_id) * data_bytes,
-                      dst_data, data_bytes);
-          if (scale_bytes > 0) {
-            std::memcpy(reinterpret_cast<uint8_t*>(l2_scales) +
-                            static_cast<size_t>(warm_l2_id) * scale_bytes,
-                        dst_scales, scale_bytes);
+      for (size_t j = 0; j < batch.items.size(); ++j) {
+        const auto& item = batch.items[j];
+        const BlockHash hj = item.hash;
+        if (!item.read_ok) {
+          if (auto it3 = l3_index.find(hj); it3 != l3_index.end()) {
+            l3_lru.erase(it3->second.lru_it);
+            l3_index.erase(it3);
+            stats.l3_blocks_used = l3_index.size();
+            stats.l3_bytes_used = stats.l3_blocks_used * disk_page_bytes;
           }
-          l2s.pin_count = 0;
-          l2_lru_push_mru_locked(warm_l2_id);
+          if (!item.l3_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(item.l3_path, ec);
+          }
+          ++stats.misses;
+          ++res.misses;
+          stop_prefix = true;
+          break;
         }
-      }
 
-      // Register in L1 and launch async H2D from double-buffered pinned staging
-      // (overlaps PCIe DMA of block i with NVMe read of block i+1!).
-      auto& l1s = l1_slots[l1_id];
-      l1s.hash = h;
-      l1_index[h] = l1_id;
-      ++stats.l3_hits;
-      ++res.l3_hits;
-      stats.bytes_h2d += page_bytes;
+        if (item.from_disk) {
+          stats.bytes_disk_read += disk_page_bytes;
+          if (auto it3 = l3_index.find(hj); it3 != l3_index.end()) {
+            l3_lru.splice(l3_lru.begin(), l3_lru, it3->second.lru_it);
+          }
+        }
+
+        if (auto dup = l1_index.find(hj); dup != l1_index.end()) {
+          int32_t canon = dup->second;
+          auto& cs = l1_slots[canon];
+          if (cs.pin_count == 0) {
+            l1_lru_remove_locked(canon);
+            ++stats.l1_blocks_pinned;
+          }
+          ++cs.pin_count;
+          ++stats.l1_hits;
+          ++res.l1_hits;
+          res.block_table.push_back(canon);
+          ++idx;
+          continue;
+        }
+
+        int32_t l1_id = acquire_l1_slot_locked(lk, /*allow_throw=*/false);
+        if (l1_id < 0) {
+          ++stats.misses;
+          ++res.misses;
+          stop_prefix = true;
+          break;
+        }
+
+        const uint8_t* dst_data = item.dst_raw + sizeof(DiskBlockHeader);
+        const uint8_t* dst_scales = dst_data + data_bytes;
+
+        if (num_l2 > 0 && !l2_free.empty() &&
+            l2_index.find(hj) == l2_index.end()) {
+          int32_t warm_l2_id = acquire_l2_slot_locked(lk);
+          if (warm_l2_id >= 0) {
+            auto& l2s = l2_slots[warm_l2_id];
+            l2s.hash = hj;
+            l2_index[hj] = warm_l2_id;
+            std::memcpy(l2_data + static_cast<size_t>(warm_l2_id) * data_bytes,
+                        dst_data, data_bytes);
+            if (scale_bytes > 0) {
+              std::memcpy(reinterpret_cast<uint8_t*>(l2_scales) +
+                              static_cast<size_t>(warm_l2_id) * scale_bytes,
+                          dst_scales, scale_bytes);
+            }
+            l2s.pin_count = 0;
+            l2_lru_push_mru_locked(warm_l2_id);
+          }
+        }
+
+        auto& l1s = l1_slots[l1_id];
+        l1s.hash = hj;
+        l1_index[hj] = l1_id;
+        ++stats.l3_hits;
+        ++res.l3_hits;
+        stats.bytes_h2d += page_bytes;
 
 #ifdef UMM_KV_CACHE_HAS_CUDA
-      if (cuda_backed) {
-        if (l1s.has_evict_event) {
-          KV_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, l1s.evict_done_event, 0));
-          l1s.has_evict_event = false;
-        }
-        KV_CUDA_CHECK(cudaMemcpyAsync(
-            l1_data + static_cast<size_t>(l1_id) * data_bytes, dst_data,
-            data_bytes, cudaMemcpyHostToDevice, h2d_stream));
-        if (scale_bytes > 0) {
+        if (cuda_backed) {
+          if (l1s.has_evict_event) {
+            KV_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, l1s.evict_done_event, 0));
+            l1s.has_evict_event = false;
+          }
           KV_CUDA_CHECK(cudaMemcpyAsync(
-              reinterpret_cast<uint8_t*>(l1_scales) +
-                  static_cast<size_t>(l1_id) * scale_bytes,
-              dst_scales, scale_bytes, cudaMemcpyHostToDevice, h2d_stream));
-        }
-        KV_CUDA_CHECK(cudaEventRecord(preload_stage_ev[stage_idx], h2d_stream));
-        preload_stage_busy[stage_idx] = true;
-        issued_h2d = true;
-      } else
+              l1_data + static_cast<size_t>(l1_id) * data_bytes, dst_data,
+              data_bytes, cudaMemcpyHostToDevice, h2d_stream));
+          if (scale_bytes > 0) {
+            KV_CUDA_CHECK(cudaMemcpyAsync(
+                reinterpret_cast<uint8_t*>(l1_scales) +
+                    static_cast<size_t>(l1_id) * scale_bytes,
+                dst_scales, scale_bytes, cudaMemcpyHostToDevice, h2d_stream));
+          }
+          wave_issued_h2d = true;
+          issued_h2d = true;
+        } else
 #endif
-      {
-        std::memcpy(l1_data + static_cast<size_t>(l1_id) * data_bytes, dst_data,
-                    data_bytes);
-        if (scale_bytes > 0) {
-          std::memcpy(reinterpret_cast<uint8_t*>(l1_scales) +
-                          static_cast<size_t>(l1_id) * scale_bytes,
-                      dst_scales, scale_bytes);
+        {
+          std::memcpy(l1_data + static_cast<size_t>(l1_id) * data_bytes,
+                      dst_data, data_bytes);
+          if (scale_bytes > 0) {
+            std::memcpy(reinterpret_cast<uint8_t*>(l1_scales) +
+                            static_cast<size_t>(l1_id) * scale_bytes,
+                        dst_scales, scale_bytes);
+          }
         }
+
+        res.block_table.push_back(l1_id);
+        ++idx;
       }
 
-      stage_idx ^= 1;
-      res.block_table.push_back(l1_id);
+#ifdef UMM_KV_CACHE_HAS_CUDA
+      if (cuda_backed && wave_issued_h2d) {
+        KV_CUDA_CHECK(cudaEventRecord(preload_wave_ev[wave_idx], h2d_stream));
+        preload_wave_busy[wave_idx] = true;
+        wave_idx ^= 1;
+      }
+#else
+      (void)wave_issued_h2d;
+      wave_idx ^= 1;
+#endif
+      if (stop_prefix) break;
     }
 
 #ifdef UMM_KV_CACHE_HAS_CUDA
