@@ -41,6 +41,7 @@ class DiT {
  private:
   CudaRuntime& rt_;
   std::unique_ptr<ShardedSafeTensors> st_;
+  bool fp8_enabled_ = false;
   // Top-level modules.
   DeviceTensor img_in_w, img_in_b, txt_in_w, txt_in_b, txt_norm_w;
   DeviceTensor time_l1_w, time_l1_b, time_l2_w, time_l2_b;
@@ -52,6 +53,11 @@ class DiT {
     DeviceTensor nq, nk, anq, ank;
     DeviceTensor imlp0_w, imlp0_b, imlp2_w, imlp2_b;
     DeviceTensor tmlp0_w, tmlp0_b, tmlp2_w, tmlp2_b;
+    // Populated (and corresponding BF16 weights omitted) when UMM_IMAGE_FP8=1.
+    DeviceTensorFp8 q_w_fp8, k_w_fp8, v_w_fp8, out_w_fp8;
+    DeviceTensorFp8 aq_w_fp8, ak_w_fp8, av_w_fp8, aout_w_fp8;
+    DeviceTensorFp8 imlp0_w_fp8, imlp2_w_fp8;
+    DeviceTensorFp8 tmlp0_w_fp8, tmlp2_w_fp8;
   };
   std::vector<BlockW> blocks_;
 
@@ -71,6 +77,9 @@ class DiT {
     DeviceTensor sin_bf, temb1, temb, temb_silu, img_mod, txt_mod, norm2;
     DeviceTensor img, txt, txt_normed, work_i, work_t;
     DeviceTensor qj, kj, vj, attn_out, mlp0, mlp2;
+    // Dynamic FP8 activation scratch (only allocated when UMM_IMAGE_FP8=1).
+    DeviceScalarU32 fp8_amax;
+    DeviceTensorFp8 fp8_act;
 
     struct GraphSlot {
       const Bf16* img_ptr = nullptr;
