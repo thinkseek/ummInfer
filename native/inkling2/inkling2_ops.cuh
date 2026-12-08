@@ -14,7 +14,12 @@
 #include <stdexcept>
 #include <string>
 
+#include "inkling2_hotload.hpp"
+
 namespace umminfer::inkling2 {
+
+// Register/clear the active P3b hot-reloaded decode kernel dispatch table.
+void set_hot_decode_table(const HotDecodeTable* table) noexcept;
 
 using dev_bf16 = __nv_bfloat16;
 
@@ -164,11 +169,51 @@ void launch_argmax_f32_batched(const float* logits, float* part_val,
                                cudaStream_t st);
 
 // Fused Unembed [V, H] + softcap(cap) + fast argmax (m == 1).
-// Writes softcapped logits_out[V] AND d_argmax_idx[0] using scratch[num_blocks].
+// If logits_out != nullptr, writes softcapped logits_out[V]; if nullptr,
+// skips global logit writes & tanhf for maximum greedy decode speed.
 void launch_unembed_softcap_argmax_m1(
     const dev_bf16* h, const dev_bf16* unembed_w, float* logits_out,
     float* partial_val, int* partial_idx, int* out_idx, int H, int V,
     float cap, int num_sms, cudaStream_t st);
+
+// Row-wise FP8 E4M3 quantization / dequantization for dense weight matrices.
+void launch_quantize_bf16_to_fp8_rowwise(const dev_bf16* src, uint8_t* dst_fp8,
+                                         float* dst_scale, int rows, int cols,
+                                         cudaStream_t st);
+void launch_dequant_fp8_rowwise_to_bf16(const uint8_t* src_fp8,
+                                        const float* src_scale, dev_bf16* dst,
+                                        int rows, int cols, cudaStream_t st);
+
+// Row-wise FP8 E4M3 W8A16 fused unembed + softcap + argmax (m == 1).
+void launch_unembed_softcap_argmax_fp8_m1(
+    const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
+    float* logits_out, float* partial_val, int* partial_idx, int* out_idx,
+    int H, int V, float cap, int num_sms, cudaStream_t st);
+
+// Row-wise FP8 E4M3 W8A16 batched unembed (2 <= m <= 8) + softcap + argmax.
+void launch_unembed_softcap_argmax_fp8_batched(
+    const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
+    float* logits_out, float* partial_val, int* partial_idx, int* out_idx,
+    int m, int H, int V, float cap, cudaStream_t st);
+
+// Row-wise FP8 E4M3 W8A16 batched unembed -> BF16 [m, V] (for MTP draft z_base, m <= 8).
+void launch_unembed_fp8_bf16out_batched(
+    const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
+    dev_bf16* out_bf16, int m, int H, int V, cudaStream_t st);
+
+// Row-wise FP8 E4M3 W8A16 batched linear (2 <= m <= 8) -> BF16 [m, out_n].
+void launch_linear_fp8_m8(const dev_bf16* x, const uint8_t* w_fp8,
+                          const float* w_scale, dev_bf16* out, int m, int in_n,
+                          int out_n, cudaStream_t st);
+
+// Fused Q+K+V+Gate+Rel (8576 rows) SM90 Tensor Core FP8 W8A16 for MTP m=2..8.
+void launch_fused_qkv_gate_rel_fp8_m8(
+    const dev_bf16* q_in, const dev_bf16* k_in, const dev_bf16* v_in,
+    const uint8_t* wq, const float* sq, const uint8_t* wk, const float* sk,
+    const uint8_t* wv, const float* sv, const uint8_t* wgate,
+    const float* sgate, const uint8_t* wrel, const float* srel,
+    dev_bf16* q_out, dev_bf16* k_out, dev_bf16* v_out, dev_bf16* gate_out,
+    dev_bf16* rel_out, int m, cudaStream_t st);
 
 // Fused Q + K + V + Gate + Rel + Sink (+ optional K/V dyn_sconv_proj) GEMV (m == 1).
 void launch_fused_qkv_gate_rel_sink_m1(
@@ -180,17 +225,42 @@ void launch_fused_qkv_gate_rel_sink_m1(
     dev_bf16* rel_out, dev_bf16* sink_out, dev_bf16* dyn_wk_out,
     dev_bf16* dyn_wv_out, bool is_full, cudaStream_t st);
 
-// Fused Q(scaled_l2_clip+log_scale) + K(sconv+l2_clip+kv_write) +
-// V(sconv+head_rmsnorm+kv_write) + Rel(scaled_l2_clip+log_scale) in 1 launch (m == 1).
+// Row-wise FP8 E4M3 W8A16 fused QKV+Gate+Rel+Sink (+BF16 sink/dyn_sconv) (m == 1).
+void launch_fused_qkv_gate_rel_sink_fp8_m1(
+    const dev_bf16* q_in, const dev_bf16* k_in, const dev_bf16* v_in,
+    const uint8_t* wq, const float* sq, const uint8_t* wk, const float* sk,
+    const uint8_t* wv, const float* sv, const uint8_t* wgate,
+    const float* sgate, const uint8_t* wrel, const float* srel,
+    const dev_bf16* wsink, const dev_bf16* k_sconv_proj,
+    const dev_bf16* v_sconv_proj, dev_bf16* q_out, dev_bf16* k_out,
+    dev_bf16* v_out, dev_bf16* gate_out, dev_bf16* rel_out, dev_bf16* sink_out,
+    dev_bf16* dyn_wk_out, dev_bf16* dyn_wv_out, bool is_full, cudaStream_t st);
+
+// Fused Q(scaled_l2_clip+log_scale) + K(sconv+l2_clip+paged_kv_write) +
+// V(sconv+head_rmsnorm+paged_kv_write) + Rel(scaled_l2_clip+log_scale) in 1 launch (m == 1).
+// Indexed via block_table[(pos & kv_ring_mask) >> 4] (16 tokens/page).
 void launch_fused_qkv_rel_post_kvwrite_m1(
     dev_bf16* q_buf, const dev_bf16* q_clip_scale,
     const dev_bf16* k_buf, const dev_bf16* k_sconv, const dev_bf16* dyn_wk,
-    float* conv_k, dev_bf16* k_cache,
+    float* conv_k, dev_bf16* k_pool,
     const dev_bf16* v_buf, const dev_bf16* v_sconv, const dev_bf16* dyn_wv,
-    float* conv_v, dev_bf16* v_cache,
+    float* conv_v, dev_bf16* v_pool,
     dev_bf16* rel_buf, const dev_bf16* rel_clip_scale,
-    const int* d_pos, bool is_full, float qk_thr, float rel_thr,
-    float log_alpha, int log_floor, cudaStream_t st);
+    const int* d_pos, const int32_t* block_table, bool is_full, float qk_thr,
+    float rel_thr, float log_alpha, int log_floor, cudaStream_t st,
+    int kv_ring_mask = 0);
+
+// FP8 E4M3 Paged KV cache variant of fused_qkv_rel_post_kvwrite_m1.
+void launch_fused_qkv_rel_post_kvwrite_fp8_m1(
+    dev_bf16* q_buf, const dev_bf16* q_clip_scale,
+    const dev_bf16* k_buf, const dev_bf16* k_sconv, const dev_bf16* dyn_wk,
+    float* conv_k, uint8_t* k_pool_fp8, float* k_scale_pool,
+    const dev_bf16* v_buf, const dev_bf16* v_sconv, const dev_bf16* dyn_wv,
+    float* conv_v, uint8_t* v_pool_fp8, float* v_scale_pool,
+    dev_bf16* rel_buf, const dev_bf16* rel_clip_scale,
+    const int* d_pos, const int32_t* block_table, bool is_full, float qk_thr,
+    float rel_thr, float log_alpha, int log_floor, cudaStream_t st,
+    int kv_ring_mask = 0);
 
 // Fused wo [2304, 3072] GEMV + attn_sconv + residual (+ optional bs_buf copy) (m == 1).
 // Expects attn_out already sigmoid-gated by attention_kernel epilogue!
@@ -198,6 +268,13 @@ void launch_fused_wo_sconv_res_m1(
     const dev_bf16* gated_attn_out, const dev_bf16* wo,
     const dev_bf16* attn_sconv, float* conv_attn, const dev_bf16* h_cur,
     float* residual_f32, dev_bf16* bs_dst_or_null, cudaStream_t st);
+
+// Row-wise FP8 E4M3 W8A16 variant of fused_wo_sconv_res_m1.
+void launch_fused_wo_sconv_res_fp8_m1(
+    const dev_bf16* gated_attn_out, const uint8_t* wo_fp8,
+    const float* wo_scale, const dev_bf16* attn_sconv, float* conv_attn,
+    const dev_bf16* h_cur, float* residual_f32, dev_bf16* bs_dst_or_null,
+    cudaStream_t st);
 
 // ---- Attention Residual & Loop Message Gate -------------------------------
 
@@ -235,6 +312,14 @@ void launch_batched_msg_gate_rmsnorm3_m1(
     const dev_bf16* norm1, const dev_bf16* norm2, dev_bf16* dst0,
     dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
     dev_bf16* g_rank_scratch, float* gate_out_scratch, cudaStream_t st);
+
+// Fused AR_1 (F32 partial) + msg_gate_norm_cat for MLP MessageGate (m == 1).
+// Computes ar_out = AR_1(bs_buf, residual_f32, query) AND writes
+// cat_out = concat(unweighted_rmsnorm(ar_out), unweighted_rmsnorm(msg)) in 1 launch.
+void launch_attn_res_msg_norm_cat_m1(
+    const dev_bf16* bs_base, int bs_stride_elems, int K,
+    const float* partial_f32, const float* query, const float* msg,
+    float* ar_out, dev_bf16* cat_out, cudaStream_t st);
 
 // Step 1 of MessageGate: concat(unweighted_rmsnorm(x), unweighted_rmsnorm(msg))
 // -> BF16 [m, 2*H].
@@ -287,29 +372,106 @@ void launch_dynamic_sconv4(const dev_bf16* x, const dev_bf16* dyn_w,
 
 // ---- KV Cache & Self-Attention (Sliding + Full, RelBias + Sink) -----------
 
-// Write k,v [m, 8, 128] BF16 into cache[start_pos .. start_pos+m-1].
-void launch_kv_write(const dev_bf16* k, const dev_bf16* v, dev_bf16* k_cache,
-                     dev_bf16* v_cache, int start_pos, int m, int kv_heads,
-                     int head_dim, cudaStream_t st);
+// Write k,v [m, 8, 128] BF16 into paged pool via block_table (16 tokens/page).
+void launch_kv_write(const dev_bf16* k, const dev_bf16* v, dev_bf16* k_pool,
+                     dev_bf16* v_pool, const int32_t* block_table,
+                     int start_pos, int m, int kv_heads, int head_dim,
+                     cudaStream_t st, int kv_ring_mask = 0);
 
-// Device-scalar KV write reading base position from *d_pos (CUDA Graph, m >= 1).
+// Device-scalar paged KV write reading base position from *d_pos (CUDA Graph).
+// If k_backup/v_backup != nullptr (SWA ring MTP m=8 verify), saves prior m
+// ring slots before overwriting so rollback restores them exactly.
 void launch_kv_write_devpos(const dev_bf16* k, const dev_bf16* v,
-                            dev_bf16* k_cache, dev_bf16* v_cache,
-                            const int* d_pos, int kv_heads, int head_dim,
-                            cudaStream_t st, int m = 1);
+                            dev_bf16* k_pool, dev_bf16* v_pool,
+                            const int* d_pos, const int32_t* block_table,
+                            int kv_heads, int head_dim, cudaStream_t st,
+                            int m = 1, int kv_ring_mask = 0,
+                            dev_bf16* k_backup = nullptr,
+                            dev_bf16* v_backup = nullptr);
 
-// Full / Sliding attention with on-the-fly relative position bias and sink.
-// q: [m, 24, 128] BF16, k_cache/v_cache: [max_seq, 8, 128] BF16,
-// rel_s: [m, 24, 16] BF16, rel_proj: [16, 1024] BF16, sinks: [m, 24] BF16,
-// out: [m, 24, 128] BF16.
-// If d_pos != nullptr (CUDA Graph m==1 path), query position is *d_pos and
-// kv_len = *d_pos + 1; otherwise query mi has position start_pos + mi.
-void launch_attention(const dev_bf16* q, const dev_bf16* k_cache,
-                      const dev_bf16* v_cache, const dev_bf16* rel_s,
-                      const dev_bf16* rel_proj_t, const dev_bf16* sinks,
-                      dev_bf16* out, int m, int start_pos, const int* d_pos,
-                      bool is_sliding, int swa_window, int rel_extent,
-                      cudaStream_t st, const dev_bf16* gate_raw_or_null = nullptr);
+// Single-tensor modular ring write for MTP ctx K or V [m, 1024] BF16.
+void launch_kv_write_ring_single(const dev_bf16* src, dev_bf16* cache,
+                                 int start_pos, int m, int width,
+                                 int kv_ring_mask, cudaStream_t st);
+
+// FP8 E4M3 Paged KV cache writes (per-head FP32 scale, block_table, ring mask).
+void launch_kv_write_fp8(const dev_bf16* k, const dev_bf16* v,
+                         uint8_t* k_pool_fp8, float* k_scale_pool,
+                         uint8_t* v_pool_fp8, float* v_scale_pool,
+                         const int32_t* block_table, int start_pos, int m,
+                         int kv_heads, int head_dim, cudaStream_t st,
+                         int kv_ring_mask = 0);
+
+void launch_kv_write_devpos_fp8(
+    const dev_bf16* k, const dev_bf16* v, uint8_t* k_pool_fp8,
+    float* k_scale_pool, uint8_t* v_pool_fp8, float* v_scale_pool,
+    const int* d_pos, const int32_t* block_table, int kv_heads, int head_dim,
+    cudaStream_t st, int m = 1, int kv_ring_mask = 0,
+    uint8_t* k_backup_fp8 = nullptr, float* k_scale_backup = nullptr,
+    uint8_t* v_backup_fp8 = nullptr, float* v_scale_backup = nullptr);
+
+// Single-launch paged restore of SWA ring slots [anchor_pos+commit_len..anchor_pos+block_size-1]
+// from MTP verify rollback backup (BF16 and FP8 variants).
+void launch_restore_swa_kv_backup(
+    dev_bf16* k_pool, dev_bf16* v_pool, const dev_bf16* k_backup,
+    const dev_bf16* v_backup, const int32_t* d_block_table,
+    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
+    int anchor_pos, int commit_len, int block_size, int kv_width,
+    int kv_ring_mask, cudaStream_t st);
+
+void launch_restore_swa_kv_backup_fp8(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const uint8_t* k_backup_fp8,
+    const float* k_scale_backup, const uint8_t* v_backup_fp8,
+    const float* v_scale_backup, const int32_t* d_block_table,
+    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
+    int anchor_pos, int commit_len, int block_size, int kv_heads, int head_dim,
+    int kv_ring_mask, cudaStream_t st);
+
+// PagedAttention (16 tokens/page via block_table) with SWA circular ring,
+// on-the-fly relative position bias, attention sinks, fused sigmoid gate, and
+// optional k_new/v_new for wrapping prefill / MTP verify before overwrite.
+void launch_attention(const dev_bf16* q, const dev_bf16* k_pool,
+                      const dev_bf16* v_pool, const int32_t* block_table,
+                      const dev_bf16* rel_s, const dev_bf16* rel_proj_t,
+                      const dev_bf16* sinks, dev_bf16* out, int m,
+                      int start_pos, const int* d_pos, bool is_sliding,
+                      int swa_window, int rel_extent, cudaStream_t st,
+                      const dev_bf16* gate_raw_or_null = nullptr,
+                      int kv_ring_mask = 0, const dev_bf16* k_new = nullptr,
+                      const dev_bf16* v_new = nullptr);
+
+// FP8 E4M3 PagedAttention (on-the-fly SM90 e4m3x2_to_half2 dequant).
+void launch_attention_fp8(const dev_bf16* q, const uint8_t* k_pool_fp8,
+                          const float* k_scale_pool, const uint8_t* v_pool_fp8,
+                          const float* v_scale_pool, const int32_t* block_table,
+                          const dev_bf16* rel_s, const dev_bf16* rel_proj_t,
+                          const dev_bf16* sinks, dev_bf16* out, int m,
+                          int start_pos, const int* d_pos, bool is_sliding,
+                          int swa_window, int rel_extent, cudaStream_t st,
+                          const dev_bf16* gate_raw_or_null = nullptr,
+                          int kv_ring_mask = 0,
+                          const dev_bf16* k_new_bf16 = nullptr,
+                          const dev_bf16* v_new_bf16 = nullptr);
+
+// Flash-Decoding Split-KV (8 splits x 24 heads = 192 blocks, 768 warps) for m == 1
+// PagedAttention (BF16 & FP8 E4M3). CUDA-Graph safe via device *d_pos.
+void launch_attention_splitkv_m1(
+    const dev_bf16* q, const dev_bf16* k_pool, const dev_bf16* v_pool,
+    const int32_t* block_table, const dev_bf16* rel_s,
+    const dev_bf16* rel_proj_t, const dev_bf16* sinks,
+    const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
+    bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
+    float* split_acc, float* split_ml, cudaStream_t st);
+
+void launch_attention_fp8_splitkv_m1(
+    const dev_bf16* q, const uint8_t* k_pool_fp8, const float* k_scale_pool,
+    const uint8_t* v_pool_fp8, const float* v_scale_pool,
+    const int32_t* block_table, const dev_bf16* rel_s,
+    const dev_bf16* rel_proj_t, const dev_bf16* sinks,
+    const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
+    bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
+    float* split_acc, float* split_ml, cudaStream_t st);
 
 // ---- MoE Router + Quantized NVFP4/MXFP8 Split-K Experts -------------------
 
@@ -399,12 +561,13 @@ void launch_rope_neox(dev_bf16* x, int m, int heads, int head_dim,
                       int start_pos, float theta, cudaStream_t st);
 
 // Bidirectional block attention over [ctx_k[0..ctx_len-1], self_k[0..m-1]]
-// (m=8) with GQA 24/8, scale=1/sqrt(128), optional SWA window 1024.
+// (m=8) with GQA 24/8, scale=1/sqrt(128), optional SWA window 1024 + ring mask.
 void launch_mtp_block_attention(const dev_bf16* q, const dev_bf16* ctx_k,
                                 const dev_bf16* ctx_v, const dev_bf16* self_k,
                                 const dev_bf16* self_v, dev_bf16* out,
                                 int ctx_len, int m, bool is_sliding,
-                                int swa_window, cudaStream_t st);
+                                int swa_window, cudaStream_t st,
+                                int kv_ring_mask = 0);
 
 // Markov RNN single step (b=1):
 // x = cat([state_in(256), markov_w1[prev_id](256), hstep(2304), f_rnn(2304)])

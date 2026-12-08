@@ -40,6 +40,19 @@ struct LayerWeights {
   const dev_bf16* wgate;  // sigmoid output gate [3072,2304]
   const dev_bf16* wsink;  // [24,2304]
   const dev_bf16* wrel;   // relative bias linear [384,2304]
+  // Optional row-wise FP8 E4M3 quantized dense attention projections.
+  const uint8_t* wq_fp8 = nullptr;
+  const float* wq_scale = nullptr;
+  const uint8_t* wk_fp8 = nullptr;
+  const float* wk_scale = nullptr;
+  const uint8_t* wv_fp8 = nullptr;
+  const float* wv_scale = nullptr;
+  const uint8_t* wo_fp8 = nullptr;
+  const float* wo_scale = nullptr;
+  const uint8_t* wgate_fp8 = nullptr;
+  const float* wgate_scale = nullptr;
+  const uint8_t* wrel_fp8 = nullptr;
+  const float* wrel_scale = nullptr;
   const dev_bf16* rel_proj;    // [16,1024]
   const dev_bf16* rel_proj_t;  // pre-transposed [1024,16] for coalesced rel_bias loads
   const dev_bf16* q_clip_scale;   // [24,128]
@@ -77,6 +90,8 @@ struct GlobalWeights {
   const dev_bf16* embed_norm;  // [2304]
   const dev_bf16* final_norm;  // [2304]
   const dev_bf16* unembed;     // [201024,2304], use first 200058 rows
+  const uint8_t* unembed_fp8 = nullptr;  // [200058,2304] row-wise FP8 E4M3
+  const float* unembed_scale = nullptr;  // [200058] FP32 row scales
   // Attention-residual learned queries (F32).
   const float* attn_queries[23];   // index j=layer-1; null for layer 0
   const float* mlp_queries[24];    // index = layer

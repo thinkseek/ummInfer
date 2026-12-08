@@ -2,9 +2,13 @@
 // Pure C++/CUDA Inkling-2-Mini Loop Transformer inference engine with:
 // - Direct NVFP4 (layers 0..19) & MXFP8 (layers 20..23) quantized expert GEMV
 // - 24-layer 3-pass Loop Transformer (0..5, 6..17 x3 with controllers, 18..23)
-// - Block Attention Residuals + Cross-Pass Message Attention Residuals
-// - Static & Dynamic k=4 Short Convolutions + SWA(1024) + Full RelBias + Sinks
-// - Single-stream CUDA Graph capture for decode (m=1)
+// - Block-Paged PagedAttention (16 tokens/page via d_block_table) with
+//   SWA(1024) circular ring block eviction (40/48 slots O(1) memory) and
+//   opt-in FP8 E4M3 Paged KV cache (UMM_INKLING2_FP8_KV=1)
+// - Cross-Request Prefix KV + Short-Conv Cache (PrefixCache) + L2/L3 page hooks
+// - Row-wise FP8 E4M3 W8A16 dense projections & single-pass greedy lm_head
+// - Single-stream CUDA Graph capture (m=1 & m=8 MTP) with P3b .cubin live
+//   hot-reload + O(1) CudaGraphGuard auto-recapture (zero weight reload)
 // - Optional 3-layer Markov MTP speculative decoding (block_size=8)
 #include "engine.hpp"
 
@@ -12,15 +16,22 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "bf16.hpp"
+#include "inkling2_hotload.hpp"
+#include "inkling2_kv_layout.hpp"
 #include "inkling2_ops.cuh"
 #include "inkling2_weights.hpp"
 #include "inkling2_weights_dev.cuh"
@@ -36,6 +47,7 @@ constexpr int kLogScaleFloor = 8192;
 constexpr float kLogitSoftcap = 30.0f;
 constexpr float kRouteScale = 8.0f;
 constexpr float kMtpRopeTheta = 1000000.0f;
+constexpr size_t kMaxPrefixEntries = 4;
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -43,6 +55,46 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(
              std::chrono::steady_clock::now() - t0)
       .count();
+}
+
+bool env_flag(const char* name, bool default_val) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return default_val;
+  if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+      std::strcmp(v, "on") == 0 || std::strcmp(v, "TRUE") == 0) {
+    return true;
+  }
+  if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+      std::strcmp(v, "off") == 0 || std::strcmp(v, "FALSE") == 0) {
+    return false;
+  }
+  return default_val;
+}
+
+std::vector<std::string> required_hot_decode_symbols() {
+  return {
+      "inkling2_fused_qkv_gate_rel_sink_m1",
+      "inkling2_fused_qkv_gate_rel_sink_fp8_m1",
+      "inkling2_fused_wo_sconv_res_m1",
+      "inkling2_fused_wo_sconv_res_fp8_m1",
+      "inkling2_unembed_softcap_m1",
+      "inkling2_unembed_softcap_fp8_m1",
+  };
+}
+
+HotDecodeTable bind_hot_decode_table(const HotCubinModule& mod) {
+  HotDecodeTable tbl{};
+  tbl.fused_qkv_gate_rel_sink_m1 =
+      mod.find_symbol("inkling2_fused_qkv_gate_rel_sink_m1");
+  tbl.fused_qkv_gate_rel_sink_fp8_m1 =
+      mod.find_symbol("inkling2_fused_qkv_gate_rel_sink_fp8_m1");
+  tbl.fused_wo_sconv_res_m1 = mod.find_symbol("inkling2_fused_wo_sconv_res_m1");
+  tbl.fused_wo_sconv_res_fp8_m1 =
+      mod.find_symbol("inkling2_fused_wo_sconv_res_fp8_m1");
+  tbl.unembed_softcap_m1 = mod.find_symbol("inkling2_unembed_softcap_m1");
+  tbl.unembed_softcap_fp8_m1 =
+      mod.find_symbol("inkling2_unembed_softcap_fp8_m1");
+  return tbl;
 }
 
 // Helper for batched staged upload into a single contiguous GPU arena.
@@ -67,7 +119,6 @@ struct ArenaBuilder {
   void* upload(cudaStream_t st) {
     void* base = nullptr;
     INK_CUDA_CHECK(cudaMalloc(&base, std::max<size_t>(total, 256)));
-    // Use a 64 MiB pinned staging buffer for fast PCIe DMA.
     constexpr size_t kStageBytes = 64u << 20;
     void* stage = nullptr;
     INK_CUDA_CHECK(cudaMallocHost(&stage, kStageBytes));
@@ -96,6 +147,97 @@ struct ArenaBuilder {
   }
 };
 
+// Device-resident prefix snapshot (Paged KV pages + k=4 conv states + optional MTP).
+struct PrefixEntry {
+  std::vector<int> token_ids;
+  int len = 0;
+  bool fp8_kv = false;
+  bool has_mtp = false;
+  bool has_first_tok = false;
+  int first_gen_tok = 0;
+  std::array<int, kTotalCacheSlots> slot_saved_blocks{};
+  std::array<size_t, kTotalCacheSlots> slot_saved_page_off{};
+  size_t total_saved_pages = 0;
+
+  // BF16 paged KV snapshot (when !fp8_kv).
+  dev_bf16* k_pages = nullptr;
+  dev_bf16* v_pages = nullptr;
+  // FP8 E4M3 paged KV snapshot (when fp8_kv).
+  uint8_t* k_pages_fp8 = nullptr;
+  uint8_t* v_pages_fp8 = nullptr;
+  float* k_scales = nullptr;
+  float* v_scales = nullptr;
+
+  // 4 short-conv states across all 48 slots (~5.11 MiB).
+  float* conv_k = nullptr;
+  float* conv_v = nullptr;
+  float* conv_attn = nullptr;
+  float* conv_mlp = nullptr;
+
+  // Optional MTP ctx KV + f_rnn snapshot.
+  std::array<int, kMtpLayers> mtp_saved_pos{};
+  dev_bf16* mtp_ctx_k = nullptr;
+  dev_bf16* mtp_ctx_v = nullptr;
+  dev_bf16* mtp_f_rnn = nullptr;
+
+  PrefixEntry() = default;
+  ~PrefixEntry() { release(); }
+  PrefixEntry(const PrefixEntry&) = delete;
+  PrefixEntry& operator=(const PrefixEntry&) = delete;
+  PrefixEntry(PrefixEntry&& o) noexcept { *this = std::move(o); }
+  PrefixEntry& operator=(PrefixEntry&& o) noexcept {
+    if (this != &o) {
+      release();
+      token_ids = std::move(o.token_ids);
+      len = o.len;
+      fp8_kv = o.fp8_kv;
+      has_mtp = o.has_mtp;
+      has_first_tok = o.has_first_tok;
+      first_gen_tok = o.first_gen_tok;
+      slot_saved_blocks = o.slot_saved_blocks;
+      slot_saved_page_off = o.slot_saved_page_off;
+      total_saved_pages = o.total_saved_pages;
+      k_pages = o.k_pages; o.k_pages = nullptr;
+      v_pages = o.v_pages; o.v_pages = nullptr;
+      k_pages_fp8 = o.k_pages_fp8; o.k_pages_fp8 = nullptr;
+      v_pages_fp8 = o.v_pages_fp8; o.v_pages_fp8 = nullptr;
+      k_scales = o.k_scales; o.k_scales = nullptr;
+      v_scales = o.v_scales; o.v_scales = nullptr;
+      conv_k = o.conv_k; o.conv_k = nullptr;
+      conv_v = o.conv_v; o.conv_v = nullptr;
+      conv_attn = o.conv_attn; o.conv_attn = nullptr;
+      conv_mlp = o.conv_mlp; o.conv_mlp = nullptr;
+      mtp_saved_pos = o.mtp_saved_pos;
+      mtp_ctx_k = o.mtp_ctx_k; o.mtp_ctx_k = nullptr;
+      mtp_ctx_v = o.mtp_ctx_v; o.mtp_ctx_v = nullptr;
+      mtp_f_rnn = o.mtp_f_rnn; o.mtp_f_rnn = nullptr;
+    }
+    return *this;
+  }
+
+  void release() noexcept {
+    auto cf = [](auto*& p) {
+      if (p) {
+        cudaFree(p);
+        p = nullptr;
+      }
+    };
+    cf(k_pages);
+    cf(v_pages);
+    cf(k_pages_fp8);
+    cf(v_pages_fp8);
+    cf(k_scales);
+    cf(v_scales);
+    cf(conv_k);
+    cf(conv_v);
+    cf(conv_attn);
+    cf(conv_mlp);
+    cf(mtp_ctx_k);
+    cf(mtp_ctx_v);
+    cf(mtp_f_rnn);
+  }
+};
+
 }  // namespace
 
 struct Engine::Impl {
@@ -104,6 +246,10 @@ struct Engine::Impl {
   int max_seq_ = 4096;
   bool enable_mtp_ = false;
   bool use_cuda_graph_ = true;
+  bool fp8_kv_ = false;
+  bool use_fp8_dense_ = true;
+  bool use_fp8_lmhead_ = true;
+  bool prefix_cache_enabled_ = true;
   double load_ms_ = 0.0;
   size_t peak_bytes_ = 0;
 
@@ -112,47 +258,73 @@ struct Engine::Impl {
 
   // Device weight arenas.
   void* weight_arena_ = nullptr;
+  void* fp8_weight_arena_ = nullptr;
   void* mtp_arena_ = nullptr;
   dev_bf16* w_fold_buf_ = nullptr;
   dev_bf16* b_fold_buf_ = nullptr;
+  dev_bf16* fp8_dequant_scratch_ = nullptr;  // [3072 * 2304] BF16 for m>8 prefill
   GlobalWeights gw_{};
   LayerWeights lw_[kLayers]{};
   MtpWeights mw_{};
 
-  // Persistent KV & conv caches (48 logical slots).
-  dev_bf16* k_cache_ = nullptr;   // [48, max_seq, 1024]
-  dev_bf16* v_cache_ = nullptr;   // [48, max_seq, 1024]
-  float* conv_k_ = nullptr;       // [48, 1024, 4]
-  float* conv_v_ = nullptr;       // [48, 1024, 4]
-  float* conv_attn_ = nullptr;    // [48, 2304, 4]
-  float* conv_mlp_ = nullptr;     // [48, 2304, 4]
+  // Block-Paged PagedAttention L1 KV Pool (kKvBlockSize = 16 tokens/page) +
+  // SWA(1024) circular ring block eviction (40/48 slots cap at 64 pages!).
+  KvRingLayout kv_layout_{};
+  std::vector<int32_t> h_block_table_;
+  int32_t* d_block_table_ = nullptr;  // [48, block_table_stride]
+  int* d_swa_slots_ = nullptr;        // [40] logical slot indices of SWA slots
 
-  // Optional MTP rollback snapshots for m=8 verify.
+  // BF16 Paged KV Pool (when !fp8_kv_).
+  dev_bf16* k_pool_ = nullptr;  // [total_pages, 16, 1024]
+  dev_bf16* v_pool_ = nullptr;  // [total_pages, 16, 1024]
+  // FP8 E4M3 Paged KV Pool (when fp8_kv_).
+  uint8_t* k_pool_fp8_ = nullptr;   // [total_pages, 16, 1024]
+  uint8_t* v_pool_fp8_ = nullptr;   // [total_pages, 16, 1024]
+  float* k_scale_pool_ = nullptr;   // [total_pages, 16, 8]
+  float* v_scale_pool_ = nullptr;   // [total_pages, 16, 8]
+
+  // Short-conv states (48 logical slots).
+  float* conv_k_ = nullptr;     // [48, 1024, 4]
+  float* conv_v_ = nullptr;     // [48, 1024, 4]
+  float* conv_attn_ = nullptr;  // [48, 2304, 4]
+  float* conv_mlp_ = nullptr;   // [48, 2304, 4]
+
+  // Optional MTP rollback snapshots for m=8 verify (conv + SWA ring KV backup).
   float* conv_k_snap_ = nullptr;     // [48, 8, 1024, 4]
   float* conv_v_snap_ = nullptr;     // [48, 8, 1024, 4]
   float* conv_attn_snap_ = nullptr;  // [48, 8, 2304, 4]
   float* conv_mlp_snap_ = nullptr;   // [48, 8, 2304, 4]
+  dev_bf16* swa_k_backup_ = nullptr;        // [40, 8, 1024] BF16
+  dev_bf16* swa_v_backup_ = nullptr;        // [40, 8, 1024] BF16
+  uint8_t* swa_k_backup_fp8_ = nullptr;     // [40, 8, 1024] FP8
+  uint8_t* swa_v_backup_fp8_ = nullptr;     // [40, 8, 1024] FP8
+  float* swa_k_scale_backup_ = nullptr;     // [40, 8, 8] F32
+  float* swa_v_scale_backup_ = nullptr;     // [40, 8, 8] F32
 
-  // Optional MTP persistent prefix KV + f_rnn + working buffers.
-  dev_bf16* mtp_ctx_k_ = nullptr;   // [3, max_seq, 1024]
-  dev_bf16* mtp_ctx_v_ = nullptr;   // [3, max_seq, 1024]
-  dev_bf16* mtp_f_rnn_ = nullptr;   // [2304]
-  dev_bf16* mtp_x_ = nullptr;       // [8, 2304]
-  dev_bf16* mtp_h_ = nullptr;       // [8, 2304]
-  dev_bf16* mtp_q_ = nullptr;       // [8, 3072]
-  dev_bf16* mtp_k_ = nullptr;       // [8, 1024]
-  dev_bf16* mtp_v_ = nullptr;       // [8, 1024]
-  dev_bf16* mtp_a_ = nullptr;       // [8, 3072]
-  dev_bf16* mtp_o_ = nullptr;       // [8, 2304]
-  dev_bf16* mtp_gate_ = nullptr;    // [8, 9216]
-  dev_bf16* mtp_up_ = nullptr;      // [8, 9216]
-  dev_bf16* mtp_z_base_ = nullptr;  // [7, 200058]
-  dev_bf16* mtp_state_ = nullptr;   // [2, 256] double-buffered RNN state
-  dev_bf16* mtp_latent_ = nullptr;  // [256]
-  dev_bf16* mtp_bias_ = nullptr;    // [200058]
-  dev_bf16* mtp_taps_ = nullptr;    // [cap_m_, 4, 2304]
-  dev_bf16* mtp_mix_tmp_ = nullptr; // [cap_m_, 2304]
-  dev_bf16* mtp_kv_tmp_ = nullptr;  // [cap_m_, 1024]
+  // Optional MTP persistent prefix KV (sliding layers 0 & 2 ring-buffered!) + working buffers.
+  std::array<size_t, kMtpLayers> mtp_kv_pos_off_{};
+  std::array<int, kMtpLayers> mtp_kv_cap_{};
+  std::array<int, kMtpLayers> mtp_kv_mask_{};
+  size_t mtp_kv_total_pos_ = 0;
+  dev_bf16* mtp_ctx_k_ = nullptr;
+  dev_bf16* mtp_ctx_v_ = nullptr;
+  dev_bf16* mtp_f_rnn_ = nullptr;
+  dev_bf16* mtp_x_ = nullptr;
+  dev_bf16* mtp_h_ = nullptr;
+  dev_bf16* mtp_q_ = nullptr;
+  dev_bf16* mtp_k_ = nullptr;
+  dev_bf16* mtp_v_ = nullptr;
+  dev_bf16* mtp_a_ = nullptr;
+  dev_bf16* mtp_o_ = nullptr;
+  dev_bf16* mtp_gate_ = nullptr;
+  dev_bf16* mtp_up_ = nullptr;
+  dev_bf16* mtp_z_base_ = nullptr;
+  dev_bf16* mtp_state_ = nullptr;
+  dev_bf16* mtp_latent_ = nullptr;
+  dev_bf16* mtp_bias_ = nullptr;
+  dev_bf16* mtp_taps_ = nullptr;
+  dev_bf16* mtp_mix_tmp_ = nullptr;
+  dev_bf16* mtp_kv_tmp_ = nullptr;
 
   // Dynamic workspace (sized for cap_m_ tokens; never shrunk so CUDA Graph stays valid).
   int cap_m_ = 0;
@@ -166,13 +338,13 @@ struct Engine::Impl {
   dev_bf16* h_cur_ = nullptr;
   dev_bf16* h_pre_ = nullptr;
   dev_bf16* h_prev_ = nullptr;
-  dev_bf16* bs_buf_ = nullptr;       // [5, cap_m_, 2304]
-  dev_bf16* prev_bs_buf_ = nullptr;  // [1, cap_m_, 2304]
-  float* msg4_buf_ = nullptr;        // [4, cap_m_, 2304]
-  float* ar_out_ = nullptr;          // [3, cap_m_, 2304]
-  float* gate_out_ = nullptr;        // [3, cap_m_, 2304]
-  dev_bf16* cat_buf_ = nullptr;      // [cap_m_, 4608]
-  dev_bf16* g_rank_buf_ = nullptr;   // [cap_m_, 64]
+  dev_bf16* bs_buf_ = nullptr;
+  dev_bf16* prev_bs_buf_ = nullptr;
+  float* msg4_buf_ = nullptr;
+  float* ar_out_ = nullptr;
+  float* gate_out_ = nullptr;
+  dev_bf16* cat_buf_ = nullptr;
+  dev_bf16* g_rank_buf_ = nullptr;
   dev_bf16* q_in_ = nullptr;
   dev_bf16* k_in_ = nullptr;
   dev_bf16* v_in_ = nullptr;
@@ -196,24 +368,40 @@ struct Engine::Impl {
   dev_bf16* moe_inter_ = nullptr;
   float* moe_partial_ = nullptr;
   dev_bf16* moe_out_ = nullptr;
-  float* argmax_part_val_ = nullptr;   // [max(num_sms * 4, kMtpBlockSize * 256)]
-  int* argmax_part_idx_ = nullptr;     // [max(num_sms * 4, kMtpBlockSize * 256)]
-  int* moe_g_expert_id_ = nullptr;     // [64] grouped MoE unique expert IDs
-  int* moe_g_cnt_ = nullptr;           // [64] grouped MoE per-expert token counts
-  int* moe_g_pairs_ = nullptr;         // [64 * 8] grouped MoE packed (mi<<3)|kslot
-  int* moe_g_num_uniq_ = nullptr;      // [1] grouped MoE unique expert count
-  float* logits_f32_ = nullptr;  // [8, kVocabOut]
+  float* argmax_part_val_ = nullptr;
+  int* argmax_part_idx_ = nullptr;
+  float* attn_split_acc_ = nullptr;  // [24, 8, 128] FP32 for Split-KV Flash-Decoding
+  float* attn_split_ml_ = nullptr;   // [24, 8, 2] FP32 (m, l)
+  int* moe_g_expert_id_ = nullptr;
+  int* moe_g_cnt_ = nullptr;
+  int* moe_g_pairs_ = nullptr;
+  int* moe_g_num_uniq_ = nullptr;
+  float* logits_f32_ = nullptr;
 
   int cur_pos_ = 0;
   int mtp_ctx_len_ = 0;
 
-  // CUDA Graphs for single-stream m=1 decode and m=8 MTP verify.
-  bool graph_captured_ = false;
+  // Cross-request LRU PrefixCache.
+  std::deque<PrefixEntry> prefix_cache_;
+
+  // CUDA Graphs (m=1 decode & m=8 MTP verify) guarded by O(1) CudaGraphGuard
+  // and P3b .cubin live hot-reload state.
   cudaGraph_t decode_graph_ = nullptr;
   cudaGraphExec_t decode_graph_exec_ = nullptr;
-  bool mtp_graph_captured_ = false;
+  umminfer::native_hot_reload::CudaGraphGuard decode_graph_guard_{};
   cudaGraph_t mtp_verify_graph_ = nullptr;
   cudaGraphExec_t mtp_verify_graph_exec_ = nullptr;
+  umminfer::native_hot_reload::CudaGraphGuard mtp_graph_guard_{};
+
+  mutable std::mutex reload_mu_;
+  std::atomic<uint64_t> active_logic_gen_{1};
+  std::atomic<uint64_t> active_layout_epoch_{1};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats_{};
+  umminfer::native_hot_reload::TwoPhaseCommitMachine tpc_machine_{};
+  uint64_t next_reload_tx_id_ = 1;
+  HotCubinModule active_hot_mod_{};
+  HotDecodeTable active_hot_table_{};
+  std::string active_cubin_sha256_;
 
   Impl(const std::string& model_dir, int gpu, int max_seq, bool enable_mtp,
        bool use_cuda_graph)
@@ -222,20 +410,40 @@ struct Engine::Impl {
         enable_mtp_(enable_mtp),
         use_cuda_graph_(use_cuda_graph) {
     const auto t0 = std::chrono::steady_clock::now();
+    fp8_kv_ = env_flag("UMM_INKLING2_FP8_KV", false);
+    prefix_cache_enabled_ = env_flag("UMM_INKLING2_PREFIX_CACHE", true);
+    // Precision policy:
+    // - Row-wise FP8 E4M3 lm_head is ON by default (passes 9/9 golden parity
+    //   with min_cos=0.999532 >= 0.999, saves 440 MiB VRAM, accelerates m=1 & MTP).
+    // - Row-wise FP8 E4M3 Attention Dense (wq/wk/wv/wo/wgate/wrel) is opt-in
+    //   via UMM_INKLING2_FP8_DENSE=1 (9/9 exact greedy match, 230+ tok/s m=1,
+    //   -1.49 GiB VRAM, min_cos=0.996350 on step 3).
+    // - UMM_INKLING2_BF16_DENSE=1 forces pure BF16 for all dense + lm_head.
+    const bool force_bf16_dense = env_flag("UMM_INKLING2_BF16_DENSE", false);
+    const bool fp8_dense_env = env_flag("UMM_INKLING2_FP8_DENSE", false);
+    use_fp8_dense_ = !force_bf16_dense && fp8_dense_env;
+    use_fp8_lmhead_ =
+        !force_bf16_dense && !env_flag("UMM_INKLING2_BF16_LMHEAD", false) &&
+        env_flag("UMM_INKLING2_FP8_LMHEAD", true);
+
     INK_CUDA_CHECK(cudaSetDevice(gpu_));
     INK_CUDA_CHECK(
         cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, gpu_));
     INK_CUDA_CHECK(cudaStreamCreate(&stream_));
     INK_CUBLAS_CHECK(cublasCreate(&cublas_));
     INK_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
+    INK_CUBLAS_CHECK(cublasSetAtomicsMode(cublas_, CUBLAS_ATOMICS_NOT_ALLOWED));
 
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_id_, sizeof(int) * 8));
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_pos_, sizeof(int)));
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_argmax_, sizeof(int) * 8));
     INK_CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int) * 8));
-    const int arg_cap = std::max(num_sms_ * 4, kMtpBlockSize * 256);
+    const int arg_cap = std::max(num_sms_ * 16, kMtpBlockSize * 256);
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_val_, sizeof(float) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_idx_, sizeof(int) * arg_cap));
+    INK_CUDA_CHECK(cudaMalloc(&attn_split_acc_,
+                              sizeof(float) * kQHeads * 8 * kHeadDim));
+    INK_CUDA_CHECK(cudaMalloc(&attn_split_ml_, sizeof(float) * kQHeads * 8 * 2));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_expert_id_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_cnt_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_pairs_, sizeof(int) * 128 * 64));
@@ -255,7 +463,10 @@ struct Engine::Impl {
   }
 
   ~Impl() {
-    destroy_graph();
+    set_hot_decode_table(nullptr);
+    destroy_graph(/*count_invalidation=*/false);
+    active_hot_mod_.unload();
+    prefix_cache_.clear();
     free_workspace();
     auto cf = [](auto*& p) {
       if (p) {
@@ -263,8 +474,14 @@ struct Engine::Impl {
         p = nullptr;
       }
     };
-    cf(k_cache_);
-    cf(v_cache_);
+    cf(d_block_table_);
+    cf(d_swa_slots_);
+    cf(k_pool_);
+    cf(v_pool_);
+    cf(k_pool_fp8_);
+    cf(v_pool_fp8_);
+    cf(k_scale_pool_);
+    cf(v_scale_pool_);
     cf(conv_k_);
     cf(conv_v_);
     cf(conv_attn_);
@@ -273,6 +490,12 @@ struct Engine::Impl {
     cf(conv_v_snap_);
     cf(conv_attn_snap_);
     cf(conv_mlp_snap_);
+    cf(swa_k_backup_);
+    cf(swa_v_backup_);
+    cf(swa_k_backup_fp8_);
+    cf(swa_v_backup_fp8_);
+    cf(swa_k_scale_backup_);
+    cf(swa_v_scale_backup_);
     cf(mtp_ctx_k_);
     cf(mtp_ctx_v_);
     cf(mtp_f_rnn_);
@@ -291,11 +514,15 @@ struct Engine::Impl {
     cf(mtp_bias_);
     cf(w_fold_buf_);
     cf(b_fold_buf_);
+    cf(fp8_dequant_scratch_);
     cf(mtp_arena_);
+    cf(fp8_weight_arena_);
     cf(weight_arena_);
     cf(d_argmax_);
     cf(argmax_part_val_);
     cf(argmax_part_idx_);
+    cf(attn_split_acc_);
+    cf(attn_split_ml_);
     cf(moe_g_expert_id_);
     cf(moe_g_cnt_);
     cf(moe_g_pairs_);
@@ -308,25 +535,27 @@ struct Engine::Impl {
     if (stream_) cudaStreamDestroy(stream_);
   }
 
-  void destroy_graph() {
+  void destroy_graph(bool count_invalidation = false) {
     if (decode_graph_exec_) {
       cudaGraphExecDestroy(decode_graph_exec_);
       decode_graph_exec_ = nullptr;
+      if (count_invalidation) ++graph_guard_stats_.guard_invalidations;
     }
     if (decode_graph_) {
       cudaGraphDestroy(decode_graph_);
       decode_graph_ = nullptr;
     }
-    graph_captured_ = false;
+    decode_graph_guard_.reset();
     if (mtp_verify_graph_exec_) {
       cudaGraphExecDestroy(mtp_verify_graph_exec_);
       mtp_verify_graph_exec_ = nullptr;
+      if (count_invalidation) ++graph_guard_stats_.guard_invalidations;
     }
     if (mtp_verify_graph_) {
       cudaGraphDestroy(mtp_verify_graph_);
       mtp_verify_graph_ = nullptr;
     }
-    mtp_graph_captured_ = false;
+    mtp_graph_guard_.reset();
   }
 
   void load_weights(const std::string& model_dir) {
@@ -367,11 +596,43 @@ struct Engine::Impl {
       ab.add(mf.host_ptr(info), info.byte_size, dst);
     };
 
+    // Pending FP8 quantization specs (quantized directly on GPU into fp8_weight_arena_
+    // so we avoid retaining redundant BF16 copies and save ~1.11 GiB VRAM!).
+    struct Fp8Spec {
+      const void* host_bf16 = nullptr;
+      int rows = 0;
+      int cols = 0;
+      size_t fp8_off = 0;
+      size_t scale_off = 0;
+      const uint8_t** dst_fp8 = nullptr;
+      const float** dst_scale = nullptr;
+    };
+    std::vector<Fp8Spec> fp8_specs;
+    size_t fp8_arena_bytes = 0;
+    auto schedule_fp8 = [&](const std::string& name, int rows, int cols,
+                            const uint8_t*& dst_fp8, const float*& dst_scale) {
+      const auto& info = mf.info(name);
+      if (info.dtype != "BF16")
+        throw std::runtime_error("Expected BF16 for " + name);
+      const size_t fp8_off = align256(fp8_arena_bytes);
+      fp8_arena_bytes = fp8_off + static_cast<size_t>(rows) * cols;
+      const size_t sc_off = align256(fp8_arena_bytes);
+      fp8_arena_bytes = sc_off + static_cast<size_t>(rows) * sizeof(float);
+      fp8_specs.push_back(
+          {mf.host_ptr(info), rows, cols, fp8_off, sc_off, &dst_fp8,
+           &dst_scale});
+    };
+
     // Global tensors.
     add_bf16("model.llm.embed.weight", gw_.embed);
     add_bf16("model.llm.embed_norm.weight", gw_.embed_norm);
     add_bf16("model.llm.norm.weight", gw_.final_norm);
-    add_bf16("model.llm.unembed.weight", gw_.unembed);
+    if (!use_fp8_lmhead_) {
+      add_bf16("model.llm.unembed.weight", gw_.unembed);
+    } else {
+      schedule_fp8("model.llm.unembed.weight", kVocabOut, kHidden,
+                   gw_.unembed_fp8, gw_.unembed_scale);
+    }
     for (int j = 0; j < 23; ++j) {
       add_f32("model.llm.attn_res.attn_queries." + std::to_string(j),
               gw_.attn_queries[j]);
@@ -393,15 +654,29 @@ struct Engine::Impl {
       lw.is_loop = (i >= kLoopStart && i < kLoopEnd);
       const std::string p = "model.llm.layers." + std::to_string(i);
 
-      add_bf16(p + ".attn.wq_du.weight", lw.wq);
-      add_bf16(p + ".attn.wk_dv.weight", lw.wk);
-      add_bf16(p + ".attn.wv_dv.weight", lw.wv);
-      add_bf16(p + ".attn.wo_ud.weight", lw.wo);
-      add_bf16(p + ".attn.gate_attn.weight", lw.wgate);
+      if (use_fp8_dense_) {
+        schedule_fp8(p + ".attn.wq_du.weight", kQWidth, kHidden, lw.wq_fp8,
+                     lw.wq_scale);
+        schedule_fp8(p + ".attn.wk_dv.weight", kKVWidth, kHidden, lw.wk_fp8,
+                     lw.wk_scale);
+        schedule_fp8(p + ".attn.wv_dv.weight", kKVWidth, kHidden, lw.wv_fp8,
+                     lw.wv_scale);
+        schedule_fp8(p + ".attn.wo_ud.weight", kHidden, kQWidth, lw.wo_fp8,
+                     lw.wo_scale);
+        schedule_fp8(p + ".attn.gate_attn.weight", kQWidth, kHidden,
+                     lw.wgate_fp8, lw.wgate_scale);
+        schedule_fp8(p + ".attn.wr_du.weight", kQHeads * kRelDim, kHidden,
+                     lw.wrel_fp8, lw.wrel_scale);
+      } else {
+        add_bf16(p + ".attn.wq_du.weight", lw.wq);
+        add_bf16(p + ".attn.wk_dv.weight", lw.wk);
+        add_bf16(p + ".attn.wv_dv.weight", lw.wv);
+        add_bf16(p + ".attn.wo_ud.weight", lw.wo);
+        add_bf16(p + ".attn.gate_attn.weight", lw.wgate);
+        add_bf16(p + ".attn.wr_du.weight", lw.wrel);
+      }
       add_bf16(p + ".attn.attn_sink_proj.weight", lw.wsink);
-      add_bf16(p + ".attn.wr_du.weight", lw.wrel);
       add_bf16(p + ".attn.rel_logits_proj.proj", lw.rel_proj);
-      // Pre-transpose rel_proj [16, 1024] -> rel_proj_t [1024, 16] BF16 for coalesced attention loads.
       {
         const auto& rp_info = mf.info(p + ".attn.rel_logits_proj.proj");
         const uint16_t* src = static_cast<const uint16_t*>(mf.host_ptr(rp_info));
@@ -462,10 +737,61 @@ struct Engine::Impl {
 
     weight_arena_ = ab.upload(stream_);
 
+    // Upload & quantize scheduled dense matrices into fp8_weight_arena_ on GPU.
+    if (!fp8_specs.empty()) {
+      INK_CUDA_CHECK(
+          cudaMalloc(&fp8_weight_arena_, std::max<size_t>(fp8_arena_bytes, 256)));
+      constexpr int kChunkRows = 16384;
+      const size_t max_stage_elems =
+          static_cast<size_t>(kChunkRows) * static_cast<size_t>(kQWidth);
+      dev_bf16* d_tmp_bf16 = nullptr;
+      void* h_stage = nullptr;
+      INK_CUDA_CHECK(cudaMalloc(&d_tmp_bf16, max_stage_elems * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(
+          cudaMallocHost(&h_stage, max_stage_elems * sizeof(dev_bf16)));
+      try {
+        for (const auto& sp : fp8_specs) {
+          uint8_t* dst_fp8 =
+              static_cast<uint8_t*>(fp8_weight_arena_) + sp.fp8_off;
+          float* dst_scale = reinterpret_cast<float*>(
+              static_cast<uint8_t*>(fp8_weight_arena_) + sp.scale_off);
+          *sp.dst_fp8 = dst_fp8;
+          *sp.dst_scale = dst_scale;
+          const uint8_t* src_bytes = static_cast<const uint8_t*>(sp.host_bf16);
+          const size_t row_bytes = static_cast<size_t>(sp.cols) * sizeof(dev_bf16);
+          int r_done = 0;
+          while (r_done < sp.rows) {
+            const int r_chunk = std::min(kChunkRows, sp.rows - r_done);
+            const size_t bytes = static_cast<size_t>(r_chunk) * row_bytes;
+            std::memcpy(h_stage, src_bytes + static_cast<size_t>(r_done) * row_bytes,
+                        bytes);
+            INK_CUDA_CHECK(cudaMemcpyAsync(d_tmp_bf16, h_stage, bytes,
+                                           cudaMemcpyHostToDevice, stream_));
+            launch_quantize_bf16_to_fp8_rowwise(
+                d_tmp_bf16, dst_fp8 + static_cast<size_t>(r_done) * sp.cols,
+                dst_scale + r_done, r_chunk, sp.cols, stream_);
+            INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            r_done += r_chunk;
+          }
+        }
+      } catch (...) {
+        cudaFreeHost(h_stage);
+        cudaFree(d_tmp_bf16);
+        throw;
+      }
+      INK_CUDA_CHECK(cudaFreeHost(h_stage));
+      INK_CUDA_CHECK(cudaFree(d_tmp_bf16));
+
+      if (use_fp8_dense_) {
+        INK_CUDA_CHECK(cudaMalloc(
+            &fp8_dequant_scratch_,
+            static_cast<size_t>(kQWidth) * kHidden * sizeof(dev_bf16)));
+      }
+    }
+
     // Optional MTP weights + folded Markov output head.
     if (enable_mtp_) {
       const auto& mtpf = store.mtp();
-      // Compute row-softmaxed fuse_alpha [4, 4] BF16 on host.
       const Bf16* fuse_raw = store.bf16_mtp("fuse_weight");
       std::vector<Bf16> fuse_alpha_host(16);
       for (int r = 0; r < 4; ++r) {
@@ -529,21 +855,33 @@ struct Engine::Impl {
 
       mtp_arena_ = mab.upload(stream_);
 
-      // Fold hidden_out into shared unembed[:kVocabOut]:
-      // Wfold [kVocabOut, 256] = unembed[:kVocabOut, 2304] @ ho_w [2304, 256]
-      // bfold [kVocabOut]      = unembed[:kVocabOut, 2304] @ ho_b [2304]
+      // Fold hidden_out into unembed[:kVocabOut]. If unembed was quantized to
+      // FP8, temporarily upload BF16 unembed for the one-time fold, then free.
+      dev_bf16* temp_unembed = nullptr;
+      const dev_bf16* unembed_for_fold = gw_.unembed;
+      if (unembed_for_fold == nullptr) {
+        const auto& uinfo = mf.info("model.llm.unembed.weight");
+        const size_t ubytes =
+            static_cast<size_t>(kVocabOut) * kHidden * sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMalloc(&temp_unembed, ubytes));
+        INK_CUDA_CHECK(cudaMemcpyAsync(temp_unembed, mf.host_ptr(uinfo), ubytes,
+                                       cudaMemcpyHostToDevice, stream_));
+        unembed_for_fold = temp_unembed;
+      }
+
       INK_CUDA_CHECK(cudaMalloc(
           &w_fold_buf_, sizeof(dev_bf16) * kVocabOut * kMtpMarkovRank));
       INK_CUDA_CHECK(cudaMalloc(&b_fold_buf_, sizeof(dev_bf16) * kVocabOut));
       const float alpha = 1.0f, beta = 0.0f;
       INK_CUBLAS_CHECK(cublasGemmEx(
           cublas_, CUBLAS_OP_N, CUBLAS_OP_N, kMtpMarkovRank, kVocabOut, kHidden,
-          &alpha, ho_w, CUDA_R_16BF, kMtpMarkovRank, gw_.unembed, CUDA_R_16BF,
-          kHidden, &beta, w_fold_buf_, CUDA_R_16BF, kMtpMarkovRank,
+          &alpha, ho_w, CUDA_R_16BF, kMtpMarkovRank, unembed_for_fold,
+          CUDA_R_16BF, kHidden, &beta, w_fold_buf_, CUDA_R_16BF, kMtpMarkovRank,
           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      launch_linear_bf16(cublas_, ho_b, gw_.unembed, b_fold_buf_, 1, kHidden,
-                         kVocabOut, stream_);
+      launch_linear_bf16(cublas_, ho_b, unembed_for_fold, b_fold_buf_, 1,
+                         kHidden, kVocabOut, stream_);
       INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      if (temp_unembed) cudaFree(temp_unembed);
       mw_.w_fold = w_fold_buf_;
       mw_.b_fold = b_fold_buf_;
       mw_.loaded = true;
@@ -551,10 +889,37 @@ struct Engine::Impl {
   }
 
   void alloc_caches() {
-    const size_t kv_elems =
-        static_cast<size_t>(kTotalCacheSlots) * max_seq_ * kKVWidth;
-    INK_CUDA_CHECK(cudaMalloc(&k_cache_, kv_elems * sizeof(dev_bf16)));
-    INK_CUDA_CHECK(cudaMalloc(&v_cache_, kv_elems * sizeof(dev_bf16)));
+    kv_layout_ = KvRingLayout::build(max_seq_);
+    h_block_table_ = kv_layout_.build_default_block_table();
+    INK_CUDA_CHECK(
+        cudaMalloc(&d_block_table_, h_block_table_.size() * sizeof(int32_t)));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_block_table_, h_block_table_.data(),
+                                   h_block_table_.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_));
+
+    std::vector<int> swa_slots_h;
+    swa_slots_h.reserve(kv_layout_.swa_slot_count);
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      if (kv_layout_.swa_ordinal[s] >= 0) swa_slots_h.push_back(s);
+    }
+    INK_CUDA_CHECK(
+        cudaMalloc(&d_swa_slots_, swa_slots_h.size() * sizeof(int)));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_swa_slots_, swa_slots_h.data(),
+                                   swa_slots_h.size() * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+
+    const size_t kv_elems = kv_layout_.total_positions * kKVWidth;
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMalloc(&k_pool_, kv_elems * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&v_pool_, kv_elems * sizeof(dev_bf16)));
+    } else {
+      INK_CUDA_CHECK(cudaMalloc(&k_pool_fp8_, kv_elems * sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(&v_pool_fp8_, kv_elems * sizeof(uint8_t)));
+      const size_t sc_elems = kv_layout_.total_positions * kKVHeads;
+      INK_CUDA_CHECK(cudaMalloc(&k_scale_pool_, sc_elems * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(&v_scale_pool_, sc_elems * sizeof(float)));
+    }
+
     INK_CUDA_CHECK(cudaMalloc(
         &conv_k_, static_cast<size_t>(kTotalCacheSlots) * kKVWidth * kConvK *
                       sizeof(float)));
@@ -583,11 +948,40 @@ struct Engine::Impl {
           &conv_mlp_snap_, static_cast<size_t>(kTotalCacheSlots) *
                                kMtpBlockSize * kHidden * kConvK *
                                sizeof(float)));
+      if (max_seq_ > kSwaWindow) {
+        const size_t bk_elems = static_cast<size_t>(kv_layout_.swa_slot_count) *
+                                kMtpBlockSize * kKVWidth;
+        if (!fp8_kv_) {
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_k_backup_, bk_elems * sizeof(dev_bf16)));
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_v_backup_, bk_elems * sizeof(dev_bf16)));
+        } else {
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_k_backup_fp8_, bk_elems * sizeof(uint8_t)));
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_v_backup_fp8_, bk_elems * sizeof(uint8_t)));
+          const size_t bk_sc = static_cast<size_t>(kv_layout_.swa_slot_count) *
+                               kMtpBlockSize * kKVHeads;
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_k_scale_backup_, bk_sc * sizeof(float)));
+          INK_CUDA_CHECK(
+              cudaMalloc(&swa_v_scale_backup_, bk_sc * sizeof(float)));
+        }
+      }
 
-      const size_t mtp_kv =
-          static_cast<size_t>(kMtpLayers) * max_seq_ * kKVWidth;
-      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_k_, mtp_kv * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_v_, mtp_kv * sizeof(dev_bf16)));
+      size_t mcur = 0;
+      for (int i = 0; i < kMtpLayers; ++i) {
+        mtp_kv_pos_off_[i] = mcur;
+        mtp_kv_cap_[i] = mtp_slot_capacity(i, max_seq_);
+        mtp_kv_mask_[i] = mtp_slot_ring_mask(i, max_seq_);
+        mcur += static_cast<size_t>(mtp_kv_cap_[i]);
+      }
+      mtp_kv_total_pos_ = mcur;
+      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_k_,
+                                mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_v_,
+                                mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
       INK_CUDA_CHECK(cudaMalloc(&mtp_f_rnn_, kHidden * sizeof(dev_bf16)));
       INK_CUDA_CHECK(
           cudaMalloc(&mtp_x_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
@@ -618,7 +1012,7 @@ struct Engine::Impl {
   }
 
   void free_workspace() {
-    destroy_graph();
+    destroy_graph(/*count_invalidation=*/false);
     auto cf = [](auto*& p) {
       if (p) {
         cudaFree(p);
@@ -747,6 +1141,27 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
   }
 
+  void clear_prefix_cache() { prefix_cache_.clear(); }
+
+  // ---- Dense Linear Dispatch (BF16 or Row-Wise FP8 W8A16) -----------------
+
+  void linear_dense(const dev_bf16* x, const dev_bf16* w_bf16,
+                    const uint8_t* w_fp8, const float* w_scale, dev_bf16* out,
+                    int m, int in_n, int out_n) {
+    if (w_fp8 != nullptr) {
+      if (m <= kMtpBlockSize) {
+        launch_linear_fp8_m8(x, w_fp8, w_scale, out, m, in_n, out_n, stream_);
+      } else {
+        launch_dequant_fp8_rowwise_to_bf16(w_fp8, w_scale, fp8_dequant_scratch_,
+                                           out_n, in_n, stream_);
+        launch_linear_bf16(cublas_, x, fp8_dequant_scratch_, out, m, in_n,
+                           out_n, stream_);
+      }
+      return;
+    }
+    launch_linear_bf16(cublas_, x, w_bf16, out, m, in_n, out_n, stream_);
+  }
+
   // ---- Core Building Blocks -----------------------------------------------
 
   void apply_message_gate(const float* x, const float* msg,
@@ -765,6 +1180,11 @@ struct Engine::Impl {
     const auto& lw = lw_[layer_idx];
     const bool is_boundary = (layer_idx % kBlockBoundary == 0);
     const int bs_stride = cap_m_ * kHidden;
+    const int kv_ring_mask = kv_layout_.slot_mask[slot];
+    const int swa_ord = kv_layout_.swa_ordinal[slot];
+    const int32_t* slot_bt =
+        d_block_table_ +
+        static_cast<size_t>(slot) * kv_layout_.block_table_stride;
 
     // 1. Attention input (AR + optional MessageGate + RMSNorm).
     dev_bf16* q_ptr = q_in_;
@@ -886,8 +1306,6 @@ struct Engine::Impl {
                                            kMtpBlockSize * kHidden * kConvK)
                    : nullptr;
 
-    dev_bf16* kc = k_cache_ + static_cast<size_t>(slot) * max_seq_ * kKVWidth;
-    dev_bf16* vc = v_cache_ + static_cast<size_t>(slot) * max_seq_ * kKVWidth;
     int K_mlp = K_bs;
 
     if (m == 1 && !save_snaps) {
@@ -896,34 +1314,76 @@ struct Engine::Impl {
       dev_bf16* dyn_wv = dyn_w_buf_ + kKVHeads * kConvK;
 
       // 2a. Fused Q + K + V + Gate + Rel + Sink (+ K/V dyn_sconv_proj) GEMV.
-      launch_fused_qkv_gate_rel_sink_m1(
-          q_ptr, k_ptr, v_ptr, lw.wq, lw.wk, lw.wv, lw.wgate, lw.wrel, lw.wsink,
-          lw.k_sconv_proj, lw.v_sconv_proj, q_buf_, k_buf_, v_buf_, gate_raw_,
-          rel_s_buf_, sink_buf_, dyn_wk, dyn_wv, lw.is_full, stream_);
+      if (lw.wq_fp8 != nullptr) {
+        launch_fused_qkv_gate_rel_sink_fp8_m1(
+            q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8, lw.wk_scale,
+            lw.wv_fp8, lw.wv_scale, lw.wgate_fp8, lw.wgate_scale, lw.wrel_fp8,
+            lw.wrel_scale, lw.wsink, lw.k_sconv_proj, lw.v_sconv_proj, q_buf_,
+            k_buf_, v_buf_, gate_raw_, rel_s_buf_, sink_buf_, dyn_wk, dyn_wv,
+            lw.is_full, stream_);
+      } else {
+        launch_fused_qkv_gate_rel_sink_m1(
+            q_ptr, k_ptr, v_ptr, lw.wq, lw.wk, lw.wv, lw.wgate, lw.wrel,
+            lw.wsink, lw.k_sconv_proj, lw.v_sconv_proj, q_buf_, k_buf_, v_buf_,
+            gate_raw_, rel_s_buf_, sink_buf_, dyn_wk, dyn_wv, lw.is_full,
+            stream_);
+      }
 
-      // 2b. Fused Q/K/V/Rel post-ops (sconv + l2_clip + head_rmsnorm + log_scale) + KV cache write.
-      launch_fused_qkv_rel_post_kvwrite_m1(
-          q_buf_, lw.q_clip_scale, k_buf_, lw.k_sconv, dyn_wk, ck, kc, v_buf_,
-          lw.v_sconv, dyn_wv, cv, vc, rel_s_buf_, lw.rel_clip_scale, pos_dev,
-          lw.is_full, kQkL2Clip, kRelL2Clip, kLogScaleAlpha, kLogScaleFloor,
-          stream_);
-
-      // 2c. Vectorized GQA attention with coalesced rel_proj_t + fused sigmoid gate epilogue!
-      launch_attention(q_buf_, kc, vc, rel_s_buf_, lw.rel_proj_t, sink_buf_,
-                       attn_out_, /*m=*/1, start_pos, pos_dev, !lw.is_full,
-                       kSwaWindow, kRelExtent, stream_, gate_raw_);
+      // 2b. Fused Q/K/V/Rel post-ops + PagedAttention KV write (+ optional FP8 KV).
+      if (!fp8_kv_) {
+        launch_fused_qkv_rel_post_kvwrite_m1(
+            q_buf_, lw.q_clip_scale, k_buf_, lw.k_sconv, dyn_wk, ck, k_pool_,
+            v_buf_, lw.v_sconv, dyn_wv, cv, v_pool_, rel_s_buf_,
+            lw.rel_clip_scale, pos_dev, slot_bt, lw.is_full, kQkL2Clip,
+            kRelL2Clip, kLogScaleAlpha, kLogScaleFloor, stream_, kv_ring_mask);
+        // 2c. Flash-Decoding Split-KV PagedAttention GQA + fused sigmoid gate.
+        launch_attention_splitkv_m1(
+            q_buf_, k_pool_, v_pool_, slot_bt, rel_s_buf_, lw.rel_proj_t,
+            sink_buf_, gate_raw_, attn_out_, pos_dev, !lw.is_full, kSwaWindow,
+            kRelExtent, kv_ring_mask, attn_split_acc_, attn_split_ml_, stream_);
+      } else {
+        launch_fused_qkv_rel_post_kvwrite_fp8_m1(
+            q_buf_, lw.q_clip_scale, k_buf_, lw.k_sconv, dyn_wk, ck,
+            k_pool_fp8_, k_scale_pool_, v_buf_, lw.v_sconv, dyn_wv, cv,
+            v_pool_fp8_, v_scale_pool_, rel_s_buf_, lw.rel_clip_scale, pos_dev,
+            slot_bt, lw.is_full, kQkL2Clip, kRelL2Clip, kLogScaleAlpha,
+            kLogScaleFloor, stream_, kv_ring_mask);
+        launch_attention_fp8_splitkv_m1(
+            q_buf_, k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_,
+            slot_bt, rel_s_buf_, lw.rel_proj_t, sink_buf_, gate_raw_, attn_out_,
+            pos_dev, !lw.is_full, kSwaWindow, kRelExtent, kv_ring_mask,
+            attn_split_acc_, attn_split_ml_, stream_);
+      }
 
       // 2d+3+4. Zero-SMEM fused Wo + attn_sconv + residual (+ bs_buf copy).
       dev_bf16* bs_dst =
           is_boundary ? (bs_buf_ + static_cast<size_t>(K_bs) * bs_stride)
                       : nullptr;
-      launch_fused_wo_sconv_res_m1(attn_out_, lw.wo, lw.attn_sconv, ca, h_cur_,
-                                   residual_f32_, bs_dst, stream_);
+      if (lw.wo_fp8 != nullptr) {
+        launch_fused_wo_sconv_res_fp8_m1(attn_out_, lw.wo_fp8, lw.wo_scale,
+                                         lw.attn_sconv, ca, h_cur_,
+                                         residual_f32_, bs_dst, stream_);
+      } else {
+        launch_fused_wo_sconv_res_m1(attn_out_, lw.wo, lw.attn_sconv, ca,
+                                     h_cur_, residual_f32_, bs_dst, stream_);
+      }
       if (is_boundary) K_mlp = K_bs + 1;
     } else {
+      const bool fused_fp8_m8 =
+          (lw.wq_fp8 != nullptr) && (m >= 2) && (m <= kMtpBlockSize);
+      if (fused_fp8_m8) {
+        launch_fused_qkv_gate_rel_fp8_m8(
+            q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8, lw.wk_scale,
+            lw.wv_fp8, lw.wv_scale, lw.wgate_fp8, lw.wgate_scale, lw.wrel_fp8,
+            lw.wrel_scale, q_buf_, k_buf_, v_buf_, gate_raw_, rel_s_buf_, m,
+            stream_);
+      }
+
       // Q
-      launch_linear_bf16(cublas_, q_ptr, lw.wq, q_buf_, m, kHidden, kQWidth,
-                         stream_);
+      if (!fused_fp8_m8) {
+        linear_dense(q_ptr, lw.wq, lw.wq_fp8, lw.wq_scale, q_buf_, m, kHidden,
+                     kQWidth);
+      }
       launch_scaled_l2_clip(q_buf_, lw.q_clip_scale, q_buf_, m, kQHeads,
                             kHeadDim, kQkL2Clip, stream_);
       if (lw.is_full) {
@@ -938,8 +1398,10 @@ struct Engine::Impl {
       }
 
       // K
-      launch_linear_bf16(cublas_, k_ptr, lw.wk, k_buf_, m, kHidden, kKVWidth,
-                         stream_);
+      if (!fused_fp8_m8) {
+        linear_dense(k_ptr, lw.wk, lw.wk_fp8, lw.wk_scale, k_buf_, m, kHidden,
+                     kKVWidth);
+      }
       if (!lw.is_full) {
         launch_static_sconv4(k_buf_, lw.k_sconv, ck, k_conv_, m, kKVWidth,
                              stream_, ck_snap);
@@ -953,8 +1415,10 @@ struct Engine::Impl {
                      stream_);
 
       // V
-      launch_linear_bf16(cublas_, v_ptr, lw.wv, v_buf_, m, kHidden, kKVWidth,
-                         stream_);
+      if (!fused_fp8_m8) {
+        linear_dense(v_ptr, lw.wv, lw.wv_fp8, lw.wv_scale, v_buf_, m, kHidden,
+                     kKVWidth);
+      }
       if (!lw.is_full) {
         launch_static_sconv4(v_buf_, lw.v_sconv, cv, v_conv_, m, kKVWidth,
                              stream_, cv_snap);
@@ -966,18 +1430,77 @@ struct Engine::Impl {
       }
       launch_head_rmsnorm(v_conv_, v_conv_, m * kKVHeads, kHeadDim, stream_);
 
-      // KV Cache write.
-      if (d_pos_scalar != nullptr) {
-        launch_kv_write_devpos(k_conv_, v_conv_, kc, vc, d_pos_scalar, kKVHeads,
-                               kHeadDim, stream_, m);
-      } else {
-        launch_kv_write(k_conv_, v_conv_, kc, vc, start_pos, m, kKVHeads,
-                        kHeadDim, stream_);
-      }
+      // Determine whether writing KV before attention could clobber live SWA
+      // ring entries needed by earlier queries in this batch (or MTP rollback).
+      const bool defer_kv_write =
+          (kv_ring_mask > 0) &&
+          (save_snaps || d_pos_scalar != nullptr ||
+           (start_pos + m > kSwaWindow));
+
+      auto do_kv_write = [&] {
+        if (d_pos_scalar != nullptr) {
+          const bool need_backup =
+              save_snaps && (kv_ring_mask > 0) && (swa_ord >= 0);
+          if (!fp8_kv_) {
+            dev_bf16* kb =
+                need_backup
+                    ? (swa_k_backup_ + static_cast<size_t>(swa_ord) *
+                                           kMtpBlockSize * kKVWidth)
+                    : nullptr;
+            dev_bf16* vb =
+                need_backup
+                    ? (swa_v_backup_ + static_cast<size_t>(swa_ord) *
+                                           kMtpBlockSize * kKVWidth)
+                    : nullptr;
+            launch_kv_write_devpos(k_conv_, v_conv_, k_pool_, v_pool_,
+                                   d_pos_scalar, slot_bt, kKVHeads, kHeadDim,
+                                   stream_, m, kv_ring_mask, kb, vb);
+          } else {
+            uint8_t* kb =
+                need_backup
+                    ? (swa_k_backup_fp8_ + static_cast<size_t>(swa_ord) *
+                                               kMtpBlockSize * kKVWidth)
+                    : nullptr;
+            uint8_t* vb =
+                need_backup
+                    ? (swa_v_backup_fp8_ + static_cast<size_t>(swa_ord) *
+                                               kMtpBlockSize * kKVWidth)
+                    : nullptr;
+            float* ksb =
+                need_backup
+                    ? (swa_k_scale_backup_ + static_cast<size_t>(swa_ord) *
+                                                 kMtpBlockSize * kKVHeads)
+                    : nullptr;
+            float* vsb =
+                need_backup
+                    ? (swa_v_scale_backup_ + static_cast<size_t>(swa_ord) *
+                                                 kMtpBlockSize * kKVHeads)
+                    : nullptr;
+            launch_kv_write_devpos_fp8(
+                k_conv_, v_conv_, k_pool_fp8_, k_scale_pool_, v_pool_fp8_,
+                v_scale_pool_, d_pos_scalar, slot_bt, kKVHeads, kHeadDim,
+                stream_, m, kv_ring_mask, kb, ksb, vb, vsb);
+          }
+        } else {
+          if (!fp8_kv_) {
+            launch_kv_write(k_conv_, v_conv_, k_pool_, v_pool_, slot_bt,
+                            start_pos, m, kKVHeads, kHeadDim, stream_,
+                            kv_ring_mask);
+          } else {
+            launch_kv_write_fp8(k_conv_, v_conv_, k_pool_fp8_, k_scale_pool_,
+                                v_pool_fp8_, v_scale_pool_, slot_bt, start_pos,
+                                m, kKVHeads, kHeadDim, stream_, kv_ring_mask);
+          }
+        }
+      };
+
+      if (!defer_kv_write) do_kv_write();
 
       // Relative position bias states & sinks.
-      launch_linear_bf16(cublas_, q_ptr, lw.wrel, rel_s_buf_, m, kHidden,
-                         kQHeads * kRelDim, stream_);
+      if (!fused_fp8_m8) {
+        linear_dense(q_ptr, lw.wrel, lw.wrel_fp8, lw.wrel_scale, rel_s_buf_, m,
+                     kHidden, kQHeads * kRelDim);
+      }
       launch_scaled_l2_clip(rel_s_buf_, lw.rel_clip_scale, rel_s_buf_, m,
                             kQHeads, kRelDim, kRelL2Clip, stream_);
       if (lw.is_full) {
@@ -993,14 +1516,29 @@ struct Engine::Impl {
       launch_linear_bf16(cublas_, q_ptr, lw.wsink, sink_buf_, m, kHidden,
                          kQHeads, stream_);
 
-      // Output gate projection -> fused sigmoid gate epilogue inside attention_kernel!
-      launch_linear_bf16(cublas_, q_ptr, lw.wgate, gate_raw_, m, kHidden,
-                         kQWidth, stream_);
-      launch_attention(q_buf_, kc, vc, rel_s_buf_, lw.rel_proj_t, sink_buf_,
-                       attn_out_, m, start_pos, d_pos_scalar, !lw.is_full,
-                       kSwaWindow, kRelExtent, stream_, gate_raw_);
-      launch_linear_bf16(cublas_, attn_out_, lw.wo, o_buf_, m, kQWidth, kHidden,
-                         stream_);
+      // Output gate projection -> fused sigmoid gate epilogue inside PagedAttention!
+      if (!fused_fp8_m8) {
+        linear_dense(q_ptr, lw.wgate, lw.wgate_fp8, lw.wgate_scale, gate_raw_,
+                     m, kHidden, kQWidth);
+      }
+      const dev_bf16* kn = defer_kv_write ? k_conv_ : nullptr;
+      const dev_bf16* vn = defer_kv_write ? v_conv_ : nullptr;
+      if (!fp8_kv_) {
+        launch_attention(q_buf_, k_pool_, v_pool_, slot_bt, rel_s_buf_,
+                         lw.rel_proj_t, sink_buf_, attn_out_, m, start_pos,
+                         d_pos_scalar, !lw.is_full, kSwaWindow, kRelExtent,
+                         stream_, gate_raw_, kv_ring_mask, kn, vn);
+      } else {
+        launch_attention_fp8(q_buf_, k_pool_fp8_, k_scale_pool_, v_pool_fp8_,
+                             v_scale_pool_, slot_bt, rel_s_buf_, lw.rel_proj_t,
+                             sink_buf_, attn_out_, m, start_pos, d_pos_scalar,
+                             !lw.is_full, kSwaWindow, kRelExtent, stream_,
+                             gate_raw_, kv_ring_mask, kn, vn);
+      }
+      if (defer_kv_write) do_kv_write();
+
+      linear_dense(attn_out_, lw.wo, lw.wo_fp8, lw.wo_scale, o_buf_, m, kQWidth,
+                   kHidden);
 
       // 3. Post-attention short conv.
       launch_static_sconv4(o_buf_, lw.attn_sconv, ca, sconv_out_, m, kHidden,
@@ -1027,6 +1565,19 @@ struct Engine::Impl {
                                  gw_.mlp_queries[layer_idx], lw.mlp_norm,
                                  nullptr, nullptr, mlp_in_, nullptr, nullptr,
                                  /*R=*/1, stream_, m);
+    } else if (msg4 != nullptr && m == 1) {
+      // Fused AR_1 + msg_gate_norm_cat (saves 24 launches + global round-trips!).
+      const float* m3 = msg4 + static_cast<size_t>(3) * kHidden;
+      launch_attn_res_msg_norm_cat_m1(bs_buf_, bs_stride, K_mlp, residual_f32_,
+                                      gw_.mlp_queries[layer_idx], m3, ar_out_,
+                                      cat_buf_, stream_);
+      launch_linear_bf16(cublas_, cat_buf_, lw.ctrl[3].down, g_rank_buf_, 1,
+                         2 * kHidden, kGateRank, stream_);
+      launch_msg_gate_apply(ar_out_, m3, g_rank_buf_, lw.ctrl[3].forget,
+                            lw.ctrl[3].gain, gate_out_, 1, kHidden, kGateRank,
+                            stream_);
+      launch_rmsnorm_f32_to_bf16(gate_out_, lw.mlp_norm, mlp_in_, 1, kHidden,
+                                 stream_);
     } else {
       launch_attn_res(bs_buf_, bs_stride, K_mlp, residual_f32_,
                       /*partial_is_bf16=*/false, gw_.mlp_queries[layer_idx],
@@ -1041,8 +1592,7 @@ struct Engine::Impl {
                                  stream_);
     }
 
-    // 6. Sparse MoE (128 experts, top-8, NVFP4 layers 0..19 / MXFP8 20..23)
-    //    + 7. Post-MLP conv + residual -> h_cur_.
+    // 6. Sparse MoE + 7. Post-MLP conv + residual -> h_cur_.
     if (m == 1 && !save_snaps) {
       if (lw.experts.nvfp4) {
         launch_moe_turbo_nvfp4_m1(
@@ -1111,56 +1661,48 @@ struct Engine::Impl {
   }
 
   void capture_tap(int tap_slot, int m) {
-    // Copy h_cur_ [m, H] into mtp_taps_ [m, 4, H] at slot tap_slot.
-    // Use 2D memcpy: width = H * 2B, dst_pitch = 4 * H * 2B, src_pitch = H * 2B.
     INK_CUDA_CHECK(cudaMemcpy2DAsync(
         mtp_taps_ + static_cast<size_t>(tap_slot) * kHidden,
         4 * kHidden * sizeof(dev_bf16), h_cur_, kHidden * sizeof(dev_bf16),
         kHidden * sizeof(dev_bf16), m, cudaMemcpyDeviceToDevice, stream_));
   }
 
-  // Full 48-visit forward body.
-  // If d_pos_scalar != nullptr, m MUST be 1 and this function is 100% CUDA-Graph safe!
-  // keep_all_logits: if true (m <= 8), computes logits for all m tokens;
-  // otherwise computes logits for the last token only.
+  // Full 48-visit forward body. 100% CUDA-Graph safe when d_pos_scalar != nullptr!
   void forward_body(int m, int start_pos, const int* d_pos_scalar,
-                    bool keep_all_logits, bool capture_taps, bool save_snaps) {
+                    bool keep_all_logits, bool capture_taps, bool save_snaps,
+                    bool write_logits = true) {
     const int bs_stride = cap_m_ * kHidden;
     const size_t h_bytes = static_cast<size_t>(m) * kHidden * sizeof(dev_bf16);
 
-    // Embed + embed_norm.
     launch_embed_norm(d_ids_, gw_.embed, gw_.embed_norm, h_cur_, m, kHidden,
                       stream_);
 
     int K_bs = 0;
 
-    // 1. Prelude: layers 0..5 (visits 0..5).
+    // 1. Prelude: layers 0..5.
     for (int i = 0; i < kLoopStart; ++i) {
-      if (capture_taps && i == 5) capture_tap(0, m);  // visit 5
+      if (capture_taps && i == 5) capture_tap(0, m);
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
-      if (i % kBlockBoundary == 0) ++K_bs;  // i=0 -> K_bs=1
+      if (i % kBlockBoundary == 0) ++K_bs;
     }
 
-    // Save pre-loop hidden state (bs[0] stays untouched!).
     INK_CUDA_CHECK(
         cudaMemcpyAsync(h_pre_, h_cur_, h_bytes, cudaMemcpyDeviceToDevice, stream_));
 
-    // 2. Core Pass 0: layers 6..17 (visits 6..17, slots 6..17).
+    // 2. Core Pass 0: layers 6..17.
     for (int i = kLoopStart; i < kLoopEnd; ++i) {
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
-      if (i % kBlockBoundary == 0) ++K_bs;  // i=6 -> 2, i=12 -> 3
+      if (i % kBlockBoundary == 0) ++K_bs;
     }
 
-    // 3. Core Passes 1 & 2 (visits 18..29 and 30..41).
-    const int num_loop = kLoopEnd - kLoopStart;  // 12
+    // 3. Core Passes 1 & 2.
+    const int num_loop = kLoopEnd - kLoopStart;
     for (int p = 1; p < kPasses; ++p) {
-      // Freeze previous pass bank: bs[2] (L12_in) + h_cur_ (L17_out).
       INK_CUDA_CHECK(cudaMemcpyAsync(prev_bs_buf_,
                                      bs_buf_ + static_cast<size_t>(2) * bs_stride,
                                      h_bytes, cudaMemcpyDeviceToDevice, stream_));
       INK_CUDA_CHECK(cudaMemcpyAsync(h_prev_, h_cur_, h_bytes,
                                      cudaMemcpyDeviceToDevice, stream_));
-      // Restore pre-loop h and K_bs=1.
       INK_CUDA_CHECK(cudaMemcpyAsync(h_cur_, h_pre_, h_bytes,
                                      cudaMemcpyDeviceToDevice, stream_));
       K_bs = 1;
@@ -1169,8 +1711,8 @@ struct Engine::Impl {
       for (int l = 0; l < num_loop; ++l) {
         const int i = kLoopStart + l;
         const int visit = kLoopStart + p * num_loop + l;
-        if (capture_taps && visit == 23) capture_tap(1, m);  // p=1, i=11
-        if (capture_taps && visit == 41) capture_tap(2, m);  // p=2, i=17
+        if (capture_taps && visit == 23) capture_tap(1, m);
+        if (capture_taps && visit == 41) capture_tap(2, m);
         if (m == 1) {
           const int r_attn = lw_[i].is_full ? 3 : 1;
           launch_fused_msg4_and_attn_res_m1(
@@ -1188,17 +1730,17 @@ struct Engine::Impl {
           run_layer(i, i + cache_offset, m, start_pos, d_pos_scalar, K_bs,
                     msg4_buf_, save_snaps, /*ar_precomputed=*/false);
         }
-        if (i % kBlockBoundary == 0) ++K_bs;  // i=6 -> 2, i=12 -> 3
+        if (i % kBlockBoundary == 0) ++K_bs;
       }
     }
 
-    // 4. Coda: layers 18..23 (visits 42..47, slots 18..23).
+    // 4. Coda: layers 18..23.
     for (int i = kLoopEnd; i < kLayers; ++i) {
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
-      if (i % kBlockBoundary == 0) ++K_bs;  // i=18 -> K_bs=4
+      if (i % kBlockBoundary == 0) ++K_bs;
     }
 
-    // 5. Final AR (K=4 + partial = 5 sources) + final_norm.
+    // 5. Final AR + final_norm.
     if (m <= kMtpBlockSize) {
       launch_attn_res_rmsnorm_m1(bs_buf_, bs_stride, /*K=*/4, h_cur_,
                                  /*partial_is_bf16=*/true, gw_.output_query,
@@ -1211,29 +1753,45 @@ struct Engine::Impl {
       launch_rmsnorm_f32_to_bf16(ar_out_, gw_.final_norm, h_cur_, m, kHidden,
                                  stream_);
     }
-    if (capture_taps) capture_tap(3, m);  // sentinel 48
+    if (capture_taps) capture_tap(3, m);
 
     // 6. Unembed + softcap(30.0) + argmax.
     const int keep_m = keep_all_logits ? m : 1;
     const dev_bf16* h_unembed =
         keep_all_logits ? h_cur_
                         : (h_cur_ + static_cast<size_t>(m - 1) * kHidden);
+    float* out_logits = write_logits ? logits_f32_ : nullptr;
     if (keep_m == 1) {
-      launch_unembed_softcap_argmax_m1(h_unembed, gw_.unembed, logits_f32_,
-                                       argmax_part_val_, argmax_part_idx_,
-                                       d_argmax_, kHidden, kVocabOut,
-                                       kLogitSoftcap, num_sms_, stream_);
+      if (gw_.unembed_fp8 != nullptr) {
+        launch_unembed_softcap_argmax_fp8_m1(
+            h_unembed, gw_.unembed_fp8, gw_.unembed_scale, out_logits,
+            argmax_part_val_, argmax_part_idx_, d_argmax_, kHidden, kVocabOut,
+            kLogitSoftcap, num_sms_, stream_);
+      } else {
+        launch_unembed_softcap_argmax_m1(
+            h_unembed, gw_.unembed, out_logits, argmax_part_val_,
+            argmax_part_idx_, d_argmax_, kHidden, kVocabOut, kLogitSoftcap,
+            num_sms_, stream_);
+      }
     } else {
-      launch_linear_bf16_f32out(cublas_, h_unembed, gw_.unembed, logits_f32_,
-                                keep_m, kHidden, kVocabOut, stream_);
-      launch_softcap_f32(logits_f32_, keep_m * kVocabOut, kLogitSoftcap,
-                         stream_);
-      launch_argmax_f32_batched(logits_f32_, argmax_part_val_, argmax_part_idx_,
-                                d_argmax_, keep_m, kVocabOut, stream_);
+      if (gw_.unembed_fp8 != nullptr) {
+        launch_unembed_softcap_argmax_fp8_batched(
+            h_unembed, gw_.unembed_fp8, gw_.unembed_scale, out_logits,
+            argmax_part_val_, argmax_part_idx_, d_argmax_, keep_m, kHidden,
+            kVocabOut, kLogitSoftcap, stream_);
+      } else {
+        launch_linear_bf16_f32out(cublas_, h_unembed, gw_.unembed, logits_f32_,
+                                  keep_m, kHidden, kVocabOut, stream_);
+        launch_softcap_f32(logits_f32_, keep_m * kVocabOut, kLogitSoftcap,
+                           stream_);
+        launch_argmax_f32_batched(logits_f32_, argmax_part_val_,
+                                  argmax_part_idx_, d_argmax_, keep_m,
+                                  kVocabOut, stream_);
+      }
     }
   }
 
-  // ---- Single-Stream Decode (with optional CUDA Graph) --------------------
+  // ---- Single-Stream Decode (O(1) CudaGraphGuard) -------------------------
 
   int step_decode_m1(int tok_id) {
     if (cur_pos_ >= max_seq_) {
@@ -1247,22 +1805,36 @@ struct Engine::Impl {
                                    cudaMemcpyHostToDevice, stream_));
 
     if (use_cuda_graph_) {
-      if (!graph_captured_) {
+      const uint64_t gen = active_logic_gen_.load(std::memory_order_acquire);
+      const uint64_t ep = active_layout_epoch_.load(std::memory_order_acquire);
+      if (!decode_graph_guard_.is_valid(gen, ep)) {
+        if (decode_graph_exec_) {
+          INK_CUDA_CHECK(cudaGraphExecDestroy(decode_graph_exec_));
+          decode_graph_exec_ = nullptr;
+          ++graph_guard_stats_.guard_invalidations;
+        }
+        if (decode_graph_) {
+          INK_CUDA_CHECK(cudaGraphDestroy(decode_graph_));
+          decode_graph_ = nullptr;
+        }
         INK_CUDA_CHECK(
             cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
         forward_body(/*m=*/1, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
                      /*keep_all_logits=*/true, /*capture_taps=*/false,
-                     /*save_snaps=*/false);
+                     /*save_snaps=*/false, /*write_logits=*/false);
         INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &decode_graph_));
         INK_CUDA_CHECK(cudaGraphInstantiate(&decode_graph_exec_, decode_graph_,
                                             nullptr, nullptr, 0));
-        graph_captured_ = true;
+        decode_graph_guard_.mark_captured(gen, ep);
+        ++graph_guard_stats_.captures;
+      } else {
+        ++graph_guard_stats_.replays;
       }
       INK_CUDA_CHECK(cudaGraphLaunch(decode_graph_exec_, stream_));
     } else {
       forward_body(/*m=*/1, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
                    /*keep_all_logits=*/true, /*capture_taps=*/false,
-                   /*save_snaps=*/false);
+                   /*save_snaps=*/false, /*write_logits=*/false);
     }
 
     INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
@@ -1272,30 +1844,42 @@ struct Engine::Impl {
     return *h_pinned_argmax_;
   }
 
-  // ---- MTP Helpers (Inject Ctx KV + Propose 7 Drafts + Verify & Rollback) -
+  // ---- MTP Helpers --------------------------------------------------------
 
   void mtp_inject_ctx(int start_pos, int n_commit) {
-    // Inject n_commit target taps (mtp_taps_[0..n_commit-1]) into MTP layers 0..2
-    // ctx KV at positions start_pos .. start_pos + n_commit - 1, and update f_rnn
-    // from row n_commit - 1.
     for (int i = 0; i < kMtpLayers; ++i) {
       const auto& ml = mw_.layers[i];
       launch_mtp_mix_rmsnorm(mtp_taps_, mw_.fuse_alpha + i * 4, ml.dflare_norm,
                              mtp_mix_tmp_, n_commit, kHidden, stream_);
-      dev_bf16* ck = mtp_ctx_k_ +
-                     (static_cast<size_t>(i) * max_seq_ + start_pos) * kKVWidth;
-      dev_bf16* cv = mtp_ctx_v_ +
-                     (static_cast<size_t>(i) * max_seq_ + start_pos) * kKVWidth;
-      launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wk_ctx, ck, n_commit,
-                         kHidden, kKVWidth, stream_);
-      launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wv_ctx, cv, n_commit,
-                         kHidden, kKVWidth, stream_);
-      launch_head_rmsnorm_weighted(ck, ml.k_norm_ctx, ck, n_commit * kKVHeads,
-                                   kHeadDim, stream_);
-      launch_rope_neox(ck, n_commit, kKVHeads, kHeadDim, start_pos,
-                       kMtpRopeTheta, stream_);
+      dev_bf16* ck_base = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
+      dev_bf16* cv_base = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
+      const int mask = mtp_kv_mask_[i];
+      if (mask > 0) {
+        launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wk_ctx, mtp_kv_tmp_,
+                           n_commit, kHidden, kKVWidth, stream_);
+        launch_head_rmsnorm_weighted(mtp_kv_tmp_, ml.k_norm_ctx, mtp_kv_tmp_,
+                                     n_commit * kKVHeads, kHeadDim, stream_);
+        launch_rope_neox(mtp_kv_tmp_, n_commit, kKVHeads, kHeadDim, start_pos,
+                         kMtpRopeTheta, stream_);
+        launch_kv_write_ring_single(mtp_kv_tmp_, ck_base, start_pos, n_commit,
+                                    kKVWidth, mask, stream_);
+        launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wv_ctx, mtp_kv_tmp_,
+                           n_commit, kHidden, kKVWidth, stream_);
+        launch_kv_write_ring_single(mtp_kv_tmp_, cv_base, start_pos, n_commit,
+                                    kKVWidth, mask, stream_);
+      } else {
+        dev_bf16* ck = ck_base + static_cast<size_t>(start_pos) * kKVWidth;
+        dev_bf16* cv = cv_base + static_cast<size_t>(start_pos) * kKVWidth;
+        launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wk_ctx, ck, n_commit,
+                           kHidden, kKVWidth, stream_);
+        launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wv_ctx, cv, n_commit,
+                           kHidden, kKVWidth, stream_);
+        launch_head_rmsnorm_weighted(ck, ml.k_norm_ctx, ck, n_commit * kKVHeads,
+                                     kHeadDim, stream_);
+        launch_rope_neox(ck, n_commit, kKVHeads, kHeadDim, start_pos,
+                         kMtpRopeTheta, stream_);
+      }
     }
-    // Update f_rnn from last committed tap row (index n_commit - 1).
     launch_mtp_mix_rmsnorm(
         mtp_taps_ + static_cast<size_t>(n_commit - 1) * 4 * kHidden,
         mw_.fuse_alpha + 3 * 4, mw_.markov_dflare_norm, mtp_f_rnn_, 1, kHidden,
@@ -1304,8 +1888,6 @@ struct Engine::Impl {
   }
 
   void mtp_propose_7(int anchor_id, int anchor_pos, int out_drafts[7]) {
-    // 1. Build 8-row block embeddings: row 0 = embed_norm(embed[anchor_id]),
-    //    rows 1..7 = mask_embed.
     *h_pinned_id_ = anchor_id;
     INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, h_pinned_id_, sizeof(int),
                                    cudaMemcpyHostToDevice, stream_));
@@ -1317,7 +1899,6 @@ struct Engine::Impl {
           kHidden * sizeof(dev_bf16), cudaMemcpyDeviceToDevice, stream_));
     }
 
-    // 2. Run 3 dense MTP layers (m = 8, bidirectional within block + ctx KV).
     constexpr int B = kMtpBlockSize;
     for (int i = 0; i < kMtpLayers; ++i) {
       const auto& ml = mw_.layers[i];
@@ -1337,13 +1918,11 @@ struct Engine::Impl {
       launch_rope_neox(mtp_k_, B, kKVHeads, kHeadDim, anchor_pos, kMtpRopeTheta,
                        stream_);
 
-      const dev_bf16* ck =
-          mtp_ctx_k_ + static_cast<size_t>(i) * max_seq_ * kKVWidth;
-      const dev_bf16* cv =
-          mtp_ctx_v_ + static_cast<size_t>(i) * max_seq_ * kKVWidth;
+      const dev_bf16* ck = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
+      const dev_bf16* cv = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
       launch_mtp_block_attention(mtp_q_, ck, cv, mtp_k_, mtp_v_, mtp_a_,
                                  mtp_ctx_len_, B, ml.is_sliding, kSwaWindow,
-                                 stream_);
+                                 stream_, mtp_kv_mask_[i]);
       launch_linear_bf16(cublas_, mtp_a_, ml.wo, mtp_o_, B, kQWidth, kHidden,
                          stream_);
       launch_add_bf16(mtp_x_, mtp_o_, mtp_x_, B * kHidden, stream_);
@@ -1360,13 +1939,18 @@ struct Engine::Impl {
       launch_add_bf16(mtp_x_, mtp_o_, mtp_x_, B * kHidden, stream_);
     }
 
-    // 3. Final MTP norm -> discard column 0 -> draft base logits z[0..6].
     launch_rmsnorm(mtp_x_, mw_.final_norm, mtp_h_, B, kHidden, stream_);
     const dev_bf16* hstep_base = mtp_h_ + kHidden;  // rows 1..7
-    launch_linear_bf16(cublas_, hstep_base, gw_.unembed, mtp_z_base_,
-                       kMtpDraftTokens, kHidden, kVocabOut, stream_);
+    if (gw_.unembed_fp8 != nullptr) {
+      launch_unembed_fp8_bf16out_batched(hstep_base, gw_.unembed_fp8,
+                                         gw_.unembed_scale, mtp_z_base_,
+                                         kMtpDraftTokens, kHidden, kVocabOut,
+                                         stream_);
+    } else {
+      launch_linear_bf16(cublas_, hstep_base, gw_.unembed, mtp_z_base_,
+                         kMtpDraftTokens, kHidden, kVocabOut, stream_);
+    }
 
-    // 4. Zero-sync 7-step Markov RNN walk on device: writes draft IDs into d_ids_[1..7]!
     INK_CUDA_CHECK(cudaMemsetAsync(mtp_state_, 0,
                                    2 * kMtpMarkovRank * sizeof(dev_bf16),
                                    stream_));
@@ -1394,12 +1978,666 @@ struct Engine::Impl {
     }
   }
 
-  void restore_conv_snaps(int snap_idx) {
-    // Single-launch GPU restore of all 48 slots' conv states from snapshot snap_idx.
+  void restore_conv_and_swa_snaps(int anchor_pos, int commit_len) {
     launch_restore_conv_snaps(conv_k_, conv_k_snap_, conv_v_, conv_v_snap_,
                               conv_attn_, conv_attn_snap_, conv_mlp_,
                               conv_mlp_snap_, kTotalCacheSlots, kMtpBlockSize,
-                              snap_idx, kKVWidth, kHidden, stream_);
+                              commit_len - 1, kKVWidth, kHidden, stream_);
+    if (max_seq_ > kSwaWindow && commit_len < kMtpBlockSize) {
+      if (!fp8_kv_) {
+        launch_restore_swa_kv_backup(
+            k_pool_, v_pool_, swa_k_backup_, swa_v_backup_, d_block_table_,
+            kv_layout_.block_table_stride, d_swa_slots_,
+            kv_layout_.swa_slot_count, anchor_pos, commit_len, kMtpBlockSize,
+            kKVWidth, kSwaWindow - 1, stream_);
+      } else {
+        launch_restore_swa_kv_backup_fp8(
+            k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_,
+            swa_k_backup_fp8_, swa_k_scale_backup_, swa_v_backup_fp8_,
+            swa_v_scale_backup_, d_block_table_, kv_layout_.block_table_stride,
+            d_swa_slots_, kv_layout_.swa_slot_count, anchor_pos, commit_len,
+            kMtpBlockSize, kKVHeads, kHeadDim, kSwaWindow - 1, stream_);
+      }
+    }
+  }
+
+  // ---- Cross-Request PrefixCache (Paged KV + Conv4 + Optional MTP) --------
+
+  void capture_prefix_entry(const std::vector<int>& tokens, int len,
+                            bool has_mtp, bool has_first_tok,
+                            int first_gen_tok) {
+    if (!prefix_cache_enabled_ || len < kKvPrefixMinTokens) return;
+    // Avoid duplicating an identical (len, tokens, has_mtp) entry.
+    for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
+      if (it->len == len && it->has_mtp == has_mtp &&
+          std::equal(tokens.begin(), tokens.begin() + len,
+                     it->token_ids.begin())) {
+        if (has_first_tok) {
+          it->has_first_tok = true;
+          it->first_gen_tok = first_gen_tok;
+        }
+        return;
+      }
+    }
+
+    PrefixEntry e;
+    e.token_ids.assign(tokens.begin(), tokens.begin() + len);
+    e.len = len;
+    e.fp8_kv = fp8_kv_;
+    e.has_mtp = has_mtp;
+    e.has_first_tok = has_first_tok;
+    e.first_gen_tok = first_gen_tok;
+
+    const int n_blocks_seq = (len + kKvBlockSize - 1) / kKvBlockSize;
+    size_t page_off = 0;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      e.slot_saved_page_off[s] = page_off;
+      const int nb = std::min(kv_layout_.slot_blocks[s], n_blocks_seq);
+      e.slot_saved_blocks[s] = nb;
+      page_off += static_cast<size_t>(nb);
+    }
+    e.total_saved_pages = page_off;
+
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kKVHeads;
+
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMalloc(&e.k_pages, e.total_saved_pages * page_elems *
+                                                sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_pages, e.total_saved_pages * page_elems *
+                                                sizeof(dev_bf16)));
+    } else {
+      INK_CUDA_CHECK(cudaMalloc(&e.k_pages_fp8, e.total_saved_pages *
+                                                    page_elems *
+                                                    sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_pages_fp8, e.total_saved_pages *
+                                                    page_elems *
+                                                    sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(&e.k_scales, e.total_saved_pages *
+                                                 page_sc_elems * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_scales, e.total_saved_pages *
+                                                 page_sc_elems * sizeof(float)));
+    }
+
+    // Copy active physical pages (coalescing contiguous page runs per slot!).
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = e.slot_saved_blocks[s];
+      const int32_t* bt =
+          h_block_table_.data() +
+          static_cast<size_t>(s) * kv_layout_.block_table_stride;
+      int b = 0;
+      while (b < nb) {
+        const int32_t p0 = bt[b];
+        int run = 1;
+        while (b + run < nb && bt[b + run] == p0 + run) ++run;
+        const size_t dst_p = e.slot_saved_page_off[s] + b;
+        if (!fp8_kv_) {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_pages + dst_p * page_elems,
+              k_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_pages + dst_p * page_elems,
+              v_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+        } else {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(uint8_t);
+          const size_t sc_bytes =
+              static_cast<size_t>(run) * page_sc_elems * sizeof(float);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_pages_fp8 + dst_p * page_elems,
+              k_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_pages_fp8 + dst_p * page_elems,
+              v_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_scales + dst_p * page_sc_elems,
+              k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_scales + dst_p * page_sc_elems,
+              v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+        }
+        b += run;
+      }
+    }
+
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kKVWidth * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_k, ck_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_v, ck_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_attn, ca_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_mlp, ca_bytes));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_k, conv_k_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_v, conv_v_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_attn, conv_attn_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+
+    if (has_mtp) {
+      size_t m_tot = 0;
+      for (int i = 0; i < kMtpLayers; ++i) {
+        e.mtp_saved_pos[i] = std::min(len, mtp_kv_cap_[i]);
+        m_tot += static_cast<size_t>(e.mtp_saved_pos[i]);
+      }
+      INK_CUDA_CHECK(
+          cudaMalloc(&e.mtp_ctx_k, m_tot * kKVWidth * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(
+          cudaMalloc(&e.mtp_ctx_v, m_tot * kKVWidth * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&e.mtp_f_rnn, kHidden * sizeof(dev_bf16)));
+      size_t dst_off = 0;
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(e.mtp_saved_pos[i]) * kKVWidth * sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            e.mtp_ctx_k + dst_off * kKVWidth,
+            mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            e.mtp_ctx_v + dst_off * kKVWidth,
+            mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        dst_off += static_cast<size_t>(e.mtp_saved_pos[i]);
+      }
+      INK_CUDA_CHECK(cudaMemcpyAsync(e.mtp_f_rnn, mtp_f_rnn_,
+                                     kHidden * sizeof(dev_bf16),
+                                     cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    while (prefix_cache_.size() >= kMaxPrefixEntries) {
+      prefix_cache_.pop_front();
+    }
+    prefix_cache_.push_back(std::move(e));
+  }
+
+  const PrefixEntry* find_best_prefix(const std::vector<int>& prompt_ids,
+                                      bool need_mtp) const {
+    if (!prefix_cache_enabled_ || prefix_cache_.empty()) return nullptr;
+    const int m = static_cast<int>(prompt_ids.size());
+    const PrefixEntry* best = nullptr;
+    for (const auto& e : prefix_cache_) {
+      if (e.len < kKvPrefixMinTokens || e.len > m) continue;
+      if (need_mtp && !e.has_mtp) continue;
+      if (e.fp8_kv != fp8_kv_) continue;
+      if (!std::equal(e.token_ids.begin(), e.token_ids.end(),
+                      prompt_ids.begin())) {
+        continue;
+      }
+      if (!best || e.len > best->len ||
+          (e.len == best->len && e.has_first_tok && !best->has_first_tok)) {
+        best = &e;
+      }
+    }
+    return best;
+  }
+
+  void restore_prefix_entry(const PrefixEntry& e, bool restore_mtp) {
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kKVHeads;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = e.slot_saved_blocks[s];
+      const int32_t* bt =
+          h_block_table_.data() +
+          static_cast<size_t>(s) * kv_layout_.block_table_stride;
+      int b = 0;
+      while (b < nb) {
+        const int32_t p0 = bt[b];
+        int run = 1;
+        while (b + run < nb && bt[b + run] == p0 + run) ++run;
+        const size_t src_p = e.slot_saved_page_off[s] + b;
+        if (!fp8_kv_) {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_pool_ + static_cast<size_t>(p0) * page_elems,
+              e.k_pages + src_p * page_elems, bytes, cudaMemcpyDeviceToDevice,
+              stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_pool_ + static_cast<size_t>(p0) * page_elems,
+              e.v_pages + src_p * page_elems, bytes, cudaMemcpyDeviceToDevice,
+              stream_));
+        } else {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(uint8_t);
+          const size_t sc_bytes =
+              static_cast<size_t>(run) * page_sc_elems * sizeof(float);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
+              e.k_pages_fp8 + src_p * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
+              e.v_pages_fp8 + src_p * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
+              e.k_scales + src_p * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
+              e.v_scales + src_p * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+        }
+        b += run;
+      }
+    }
+
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kKVWidth * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_k_, e.conv_k, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_v_, e.conv_v, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_attn_, e.conv_attn, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_mlp_, e.conv_mlp, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+
+    cur_pos_ = e.len;
+    if (restore_mtp && e.has_mtp) {
+      size_t src_off = 0;
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(e.mtp_saved_pos[i]) * kKVWidth * sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth,
+            e.mtp_ctx_k + src_off * kKVWidth, bytes, cudaMemcpyDeviceToDevice,
+            stream_));
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth,
+            e.mtp_ctx_v + src_off * kKVWidth, bytes, cudaMemcpyDeviceToDevice,
+            stream_));
+        src_off += static_cast<size_t>(e.mtp_saved_pos[i]);
+      }
+      INK_CUDA_CHECK(cudaMemcpyAsync(mtp_f_rnn_, e.mtp_f_rnn,
+                                     kHidden * sizeof(dev_bf16),
+                                     cudaMemcpyDeviceToDevice, stream_));
+      mtp_ctx_len_ = e.len;
+    } else {
+      mtp_ctx_len_ = 0;
+    }
+  }
+
+  // Prefill a slice [start_pos, start_pos + count) into live caches; returns argmax.
+  int prefill_slice(const int* ids_ptr, int start_pos, int count,
+                    bool use_mtp) {
+    std::vector<int> pos_h(count);
+    for (int i = 0; i < count; ++i) pos_h[i] = start_pos + i;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids_ptr, count * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), count * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    forward_body(count, start_pos, /*d_pos_scalar=*/nullptr,
+                 /*keep_all_logits=*/false, /*capture_taps=*/use_mtp,
+                 /*save_snaps=*/false, /*write_logits=*/false);
+    if (use_mtp) {
+      mtp_inject_ctx(start_pos, count);
+    }
+    INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cur_pos_ = start_pos + count;
+    return *h_pinned_argmax_;
+  }
+
+  // ---- PagedAttention Page Export / Import & Block Table Hooks ------------
+
+  Engine::KvPageGeometry kv_page_geometry() const {
+    Engine::KvPageGeometry g;
+    g.block_size = kKvBlockSize;
+    g.total_slots = kTotalCacheSlots;
+    g.full_slots = kv_layout_.full_slot_count;
+    g.swa_slots = kv_layout_.swa_slot_count;
+    g.kv_heads = kKVHeads;
+    g.head_dim = kHeadDim;
+    g.fp8_kv = fp8_kv_;
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    if (!fp8_kv_) {
+      g.page_k_bytes = page_elems * sizeof(dev_bf16);
+      g.page_v_bytes = page_elems * sizeof(dev_bf16);
+      g.page_scale_bytes = 0;
+    } else {
+      g.page_k_bytes = page_elems * sizeof(uint8_t);
+      g.page_v_bytes = page_elems * sizeof(uint8_t);
+      g.page_scale_bytes =
+          static_cast<size_t>(kKvBlockSize) * kKVHeads * sizeof(float);
+    }
+    g.page_total_bytes = g.page_k_bytes + g.page_v_bytes + 2 * g.page_scale_bytes;
+    g.total_l1_pages = kv_layout_.total_pages;
+    g.block_table_stride = kv_layout_.block_table_stride;
+    return g;
+  }
+
+  void validate_slot_block(int slot, int logical_block) const {
+    if (slot < 0 || slot >= kTotalCacheSlots) {
+      throw std::out_of_range("kv slot out of range");
+    }
+    if (logical_block < 0 || logical_block >= kv_layout_.slot_blocks[slot]) {
+      throw std::out_of_range("kv logical_block out of range");
+    }
+  }
+
+  void export_kv_page(int slot, int logical_block, void* host_dst,
+                      size_t dst_bytes) const {
+    validate_slot_block(slot, logical_block);
+    const auto g = kv_page_geometry();
+    if (!host_dst || dst_bytes < g.page_total_bytes) {
+      throw std::invalid_argument("export_kv_page buffer too small");
+    }
+    const int32_t phys =
+        h_block_table_[static_cast<size_t>(slot) * kv_layout_.block_table_stride +
+                       logical_block];
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    const size_t page_sc = static_cast<size_t>(kKvBlockSize) * kKVHeads;
+    uint8_t* dst = static_cast<uint8_t*>(host_dst);
+    INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst, k_pool_ + static_cast<size_t>(phys) * page_elems, g.page_k_bytes,
+          cudaMemcpyDeviceToHost, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst + g.page_k_bytes,
+          v_pool_ + static_cast<size_t>(phys) * page_elems, g.page_v_bytes,
+          cudaMemcpyDeviceToHost, stream_));
+    } else {
+      size_t off = 0;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst + off, k_pool_fp8_ + static_cast<size_t>(phys) * page_elems,
+          g.page_k_bytes, cudaMemcpyDeviceToHost, stream_));
+      off += g.page_k_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst + off, v_pool_fp8_ + static_cast<size_t>(phys) * page_elems,
+          g.page_v_bytes, cudaMemcpyDeviceToHost, stream_));
+      off += g.page_v_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst + off, k_scale_pool_ + static_cast<size_t>(phys) * page_sc,
+          g.page_scale_bytes, cudaMemcpyDeviceToHost, stream_));
+      off += g.page_scale_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          dst + off, v_scale_pool_ + static_cast<size_t>(phys) * page_sc,
+          g.page_scale_bytes, cudaMemcpyDeviceToHost, stream_));
+    }
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+  }
+
+  void import_kv_page(int slot, int logical_block, const void* host_src,
+                      size_t src_bytes) {
+    validate_slot_block(slot, logical_block);
+    const auto g = kv_page_geometry();
+    if (!host_src || src_bytes < g.page_total_bytes) {
+      throw std::invalid_argument("import_kv_page buffer too small");
+    }
+    const int32_t phys =
+        h_block_table_[static_cast<size_t>(slot) * kv_layout_.block_table_stride +
+                       logical_block];
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    const size_t page_sc = static_cast<size_t>(kKvBlockSize) * kKVHeads;
+    const uint8_t* src = static_cast<const uint8_t*>(host_src);
+    INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          k_pool_ + static_cast<size_t>(phys) * page_elems, src, g.page_k_bytes,
+          cudaMemcpyHostToDevice, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          v_pool_ + static_cast<size_t>(phys) * page_elems,
+          src + g.page_k_bytes, g.page_v_bytes, cudaMemcpyHostToDevice,
+          stream_));
+    } else {
+      size_t off = 0;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          k_pool_fp8_ + static_cast<size_t>(phys) * page_elems, src + off,
+          g.page_k_bytes, cudaMemcpyHostToDevice, stream_));
+      off += g.page_k_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          v_pool_fp8_ + static_cast<size_t>(phys) * page_elems, src + off,
+          g.page_v_bytes, cudaMemcpyHostToDevice, stream_));
+      off += g.page_v_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          k_scale_pool_ + static_cast<size_t>(phys) * page_sc, src + off,
+          g.page_scale_bytes, cudaMemcpyHostToDevice, stream_));
+      off += g.page_scale_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          v_scale_pool_ + static_cast<size_t>(phys) * page_sc, src + off,
+          g.page_scale_bytes, cudaMemcpyHostToDevice, stream_));
+    }
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+  }
+
+  void set_block_table_entry(int slot, int logical_block,
+                             int32_t phys_page_id) {
+    validate_slot_block(slot, logical_block);
+    if (phys_page_id < 0 || phys_page_id >= kv_layout_.total_pages) {
+      throw std::out_of_range("phys_page_id out of range");
+    }
+    const size_t idx =
+        static_cast<size_t>(slot) * kv_layout_.block_table_stride +
+        logical_block;
+    h_block_table_[idx] = phys_page_id;
+    INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_block_table_ + idx, &h_block_table_[idx],
+                                   sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+  }
+
+  int32_t get_block_table_entry(int slot, int logical_block) const {
+    validate_slot_block(slot, logical_block);
+    return h_block_table_[static_cast<size_t>(slot) *
+                              kv_layout_.block_table_stride +
+                          logical_block];
+  }
+
+  int preload_prefix(const std::vector<int>& prefix_ids, bool use_mtp) {
+    if (use_mtp && !mw_.loaded) {
+      throw std::runtime_error(
+          "preload_prefix(use_mtp=true) requires Engine enable_mtp=true");
+    }
+    const int m = static_cast<int>(prefix_ids.size());
+    if (m < kKvPrefixMinTokens) return 0;
+    if (m + kMtpBlockSize > max_seq_) {
+      throw std::runtime_error("preload_prefix exceeds max_seq");
+    }
+    if (const PrefixEntry* hit = find_best_prefix(prefix_ids, use_mtp)) {
+      if (hit->len == m) return m;
+    }
+    reset_cache();
+    ensure_workspace(std::max(m, kMtpBlockSize));
+    const int first_tok = prefill_slice(prefix_ids.data(), 0, m, use_mtp);
+    capture_prefix_entry(prefix_ids, m, use_mtp, /*has_first_tok=*/true,
+                         first_tok);
+    return m;
+  }
+
+  // ---- P3b .cubin Live Hot-Reload + CudaGraphGuard ------------------------
+
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const {
+    umminfer::native_hot_reload::CudaGraphGuardStats out = graph_guard_stats_;
+    out.active_logic_gen = active_logic_gen_.load(std::memory_order_acquire);
+    out.active_layout_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    return out;
+  }
+
+  uint64_t bump_logic_generation() {
+    return active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+
+  uint64_t bump_layout_epoch() {
+    return active_layout_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+
+  Engine::KernelReloadResult reload_kernels_cubin(
+      const std::string& cubin_path, const std::string& expected_sha256) {
+    const auto t_total0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    Engine::KernelReloadResult res;
+    res.logic_generation = active_logic_gen_.load(std::memory_order_acquire);
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256 = active_cubin_sha256_;
+
+    const cudaError_t dev_rc = cudaSetDevice(gpu_);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const auto t_drain0 = std::chrono::steady_clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(stream_);
+    res.drain_ms = ms_since(t_drain0);
+    if (sync_rc != cudaSuccess) {
+      res.error = std::string("cudaStreamSynchronize failed during drain: ") +
+                  cudaGetErrorString(sync_rc);
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const uint64_t tx_id = next_reload_tx_id_++;
+    const uint64_t cur_gen = active_logic_gen_.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (!tpc_machine_.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      res.error = tpc_err;
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    HotCubinModule candidate;
+    std::string load_err;
+    if (!candidate.load_from_file(cubin_path, required_hot_decode_symbols(),
+                                  expected_sha256, load_err)) {
+      tpc_machine_.abort(tx_id);
+      res.load_ms = ms_since(t_load0);
+      res.error = load_err;
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+    res.load_ms = ms_since(t_load0);
+
+    // Safe commit window: stream is drained. Destroy stale CUDA Graphs, swap
+    // CUfunction table, advance logic_generation, commit 2PC, unload retired.
+    destroy_graph(/*count_invalidation=*/true);
+    HotDecodeTable new_tbl = bind_hot_decode_table(candidate);
+    HotCubinModule retired = std::move(active_hot_mod_);
+    active_hot_mod_ = std::move(candidate);
+    active_hot_table_ = new_tbl;
+    active_cubin_sha256_ = active_hot_mod_.sha256();
+    set_hot_decode_table(&active_hot_table_);
+
+    const uint64_t new_gen = bump_logic_generation();
+    (void)tpc_machine_.commit(tx_id, tpc_err);
+    retired.unload();
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256 = active_cubin_sha256_;
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  Engine::KernelReloadResult rollback_kernels_cubin() {
+    const auto t_total0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    Engine::KernelReloadResult res;
+    const cudaError_t dev_rc = cudaSetDevice(gpu_);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+    const auto t_drain0 = std::chrono::steady_clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(stream_);
+    res.drain_ms = ms_since(t_drain0);
+    if (sync_rc != cudaSuccess) {
+      res.error = std::string("cudaStreamSynchronize failed during rollback: ") +
+                  cudaGetErrorString(sync_rc);
+      res.guard_stats = graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    destroy_graph(/*count_invalidation=*/true);
+    set_hot_decode_table(nullptr);
+    active_hot_mod_.unload();
+    active_hot_table_ = HotDecodeTable{};
+    active_cubin_sha256_.clear();
+
+    const uint64_t tx_id = next_reload_tx_id_++;
+    const uint64_t cur_gen = active_logic_gen_.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (tpc_machine_.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      (void)tpc_machine_.commit(tx_id, tpc_err);
+    }
+    const uint64_t new_gen = bump_logic_generation();
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256.clear();
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  std::string hot_reload_status_json() const {
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    const auto st = graph_guard_stats();
+    std::ostringstream ss;
+    ss << "{"
+       << "\"abi_version\":"
+       << umminfer::native_hot_reload::kHotReloadAbiVersion << ","
+       << "\"logic_generation\":" << st.active_logic_gen << ","
+       << "\"layout_epoch\":" << st.active_layout_epoch << ","
+       << "\"incarnation\":" << tpc_machine_.incarnation() << ","
+       << "\"hot_active\":" << (active_hot_mod_.loaded() ? "true" : "false")
+       << ","
+       << "\"sha256\":\"" << active_cubin_sha256_ << "\","
+       << "\"weights_preserved\":" << (weight_arena_ != nullptr ? "true" : "false")
+       << ","
+       << "\"fp8_dense\":" << (use_fp8_dense_ ? "true" : "false") << ","
+       << "\"fp8_lmhead\":" << (use_fp8_lmhead_ ? "true" : "false") << ","
+       << "\"fp8_kv\":" << (fp8_kv_ ? "true" : "false") << ","
+       << "\"paged_kv_block_size\":" << kKvBlockSize << ","
+       << "\"paged_kv_l1_pages\":" << kv_layout_.total_pages << ","
+       << "\"prefix_cache_entries\":" << prefix_cache_.size() << ","
+       << "\"guard_replays\":" << st.replays << ","
+       << "\"guard_captures\":" << st.captures << ","
+       << "\"guard_invalidations\":" << st.guard_invalidations
+       << "}";
+    return ss.str();
   }
 
   // ---- Public API Implementations -----------------------------------------
@@ -1422,7 +2660,7 @@ struct Engine::Impl {
 
     forward_body(m, cur_pos_, /*d_pos_scalar=*/nullptr,
                  /*keep_all_logits=*/false, /*capture_taps=*/false,
-                 /*save_snaps=*/false);
+                 /*save_snaps=*/false, /*write_logits=*/true);
     std::vector<float> out(kVocabOut);
     INK_CUDA_CHECK(cudaMemcpyAsync(out.data(), logits_f32_,
                                    kVocabOut * sizeof(float),
@@ -1438,7 +2676,6 @@ struct Engine::Impl {
       throw std::runtime_error(
           "MTP requested but Engine was created with enable_mtp=false");
     }
-    reset_cache();
     const int m = static_cast<int>(prompt_ids.size());
     if (m <= 0) throw std::invalid_argument("empty prompt_ids");
     if (m + max_new_tokens + kMtpBlockSize > max_seq_) {
@@ -1450,25 +2687,44 @@ struct Engine::Impl {
     res.prefill_tokens = m;
     res.load_ms = load_ms_;
 
-    // Prefill.
+    // Prefill (with optional Cross-Request PrefixCache hit).
     const auto t_pre = std::chrono::steady_clock::now();
-    std::vector<int> pos_h(m);
-    for (int i = 0; i < m; ++i) pos_h[i] = i;
-    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, prompt_ids.data(), m * sizeof(int),
-                                   cudaMemcpyHostToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), m * sizeof(int),
-                                   cudaMemcpyHostToDevice, stream_));
-    forward_body(m, /*start_pos=*/0, /*d_pos_scalar=*/nullptr,
-                 /*keep_all_logits=*/false, /*capture_taps=*/use_mtp,
-                 /*save_snaps=*/false);
-    if (use_mtp) {
-      mtp_inject_ctx(/*start_pos=*/0, m);
+    int cur_tok = 0;
+    const PrefixEntry* hit = find_best_prefix(prompt_ids, use_mtp);
+    if (hit != nullptr) {
+      restore_prefix_entry(*hit, use_mtp);
+      res.prefix_cache_hit_tokens = hit->len;
+      if (hit->len == m && hit->has_first_tok) {
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        cur_tok = hit->first_gen_tok;
+      } else {
+        const int rem = m - hit->len;
+        cur_tok = prefill_slice(prompt_ids.data() + hit->len, hit->len, rem,
+                                use_mtp);
+        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                             cur_tok);
+      }
+    } else {
+      reset_cache();
+      const int split_pos =
+          prefix_cache_enabled_ ? find_prefix_split_pos(prompt_ids) : 0;
+      if (split_pos >= kKvPrefixMinTokens && split_pos < m) {
+        const int split_tok =
+            prefill_slice(prompt_ids.data(), 0, split_pos, use_mtp);
+        capture_prefix_entry(prompt_ids, split_pos, use_mtp,
+                             /*has_first_tok=*/true, split_tok);
+        cur_tok = prefill_slice(prompt_ids.data() + split_pos, split_pos,
+                                m - split_pos, use_mtp);
+        capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                             cur_tok);
+      } else {
+        cur_tok = prefill_slice(prompt_ids.data(), 0, m, use_mtp);
+        if (prefix_cache_enabled_ && m >= kKvPrefixMinTokens) {
+          capture_prefix_entry(prompt_ids, m, use_mtp, /*has_first_tok=*/true,
+                               cur_tok);
+        }
+      }
     }
-    INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
-                                   cudaMemcpyDeviceToHost, stream_));
-    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    cur_pos_ = m;
-    int cur_tok = *h_pinned_argmax_;
     res.prefill_ms = ms_since(t_pre);
 
     if (max_new_tokens <= 0) {
@@ -1491,12 +2747,9 @@ struct Engine::Impl {
         if (cur_tok == kEosId) break;
       }
     } else {
-      // 3-layer Markov MTP speculative decode (block_size=8, 7 drafts + anchor).
-      // Zero-sync Markov walk + CUDA-Graph-captured m=8 verify -> 1 sync per round!
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
         const int anchor = cur_tok;
         const int anchor_pos = cur_pos_;
-        // Populate d_ids_[0..7] on device (zero host syncs!).
         mtp_propose_7(anchor, anchor_pos, nullptr);
         INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_id_, d_ids_,
                                        kMtpBlockSize * sizeof(int),
@@ -1506,30 +2759,46 @@ struct Engine::Impl {
         INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pinned_pos_, sizeof(int),
                                        cudaMemcpyHostToDevice, stream_));
         if (use_cuda_graph_) {
-          if (!mtp_graph_captured_) {
+          const uint64_t gen =
+              active_logic_gen_.load(std::memory_order_acquire);
+          const uint64_t ep =
+              active_layout_epoch_.load(std::memory_order_acquire);
+          if (!mtp_graph_guard_.is_valid(gen, ep)) {
+            if (mtp_verify_graph_exec_) {
+              INK_CUDA_CHECK(cudaGraphExecDestroy(mtp_verify_graph_exec_));
+              mtp_verify_graph_exec_ = nullptr;
+              ++graph_guard_stats_.guard_invalidations;
+            }
+            if (mtp_verify_graph_) {
+              INK_CUDA_CHECK(cudaGraphDestroy(mtp_verify_graph_));
+              mtp_verify_graph_ = nullptr;
+            }
             INK_CUDA_CHECK(
                 cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-            forward_body(kMtpBlockSize, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
-                         /*keep_all_logits=*/true, /*capture_taps=*/true,
-                         /*save_snaps=*/true);
+            forward_body(kMtpBlockSize, /*start_pos=*/0,
+                         /*d_pos_scalar=*/d_pos_, /*keep_all_logits=*/true,
+                         /*capture_taps=*/true, /*save_snaps=*/true,
+                         /*write_logits=*/false);
             INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_verify_graph_));
             INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_verify_graph_exec_,
                                                 mtp_verify_graph_, nullptr,
                                                 nullptr, 0));
-            mtp_graph_captured_ = true;
+            mtp_graph_guard_.mark_captured(gen, ep);
+            ++graph_guard_stats_.captures;
+          } else {
+            ++graph_guard_stats_.replays;
           }
           INK_CUDA_CHECK(cudaGraphLaunch(mtp_verify_graph_exec_, stream_));
         } else {
           forward_body(kMtpBlockSize, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
                        /*keep_all_logits=*/true, /*capture_taps=*/true,
-                       /*save_snaps=*/true);
+                       /*save_snaps=*/true, /*write_logits=*/false);
         }
         INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_,
                                        kMtpBlockSize * sizeof(int),
                                        cudaMemcpyDeviceToHost, stream_));
         INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        // Greedy acceptance.
         int n_acc = 0;
         while (n_acc < kMtpDraftTokens &&
                h_pinned_id_[n_acc + 1] == h_pinned_argmax_[n_acc]) {
@@ -1538,11 +2807,9 @@ struct Engine::Impl {
         const int bonus = h_pinned_argmax_[n_acc];
         const int commit_len = n_acc + 1;
 
-        // Rollback conv_states if commit_len < 8.
         if (commit_len < kMtpBlockSize) {
-          restore_conv_snaps(commit_len - 1);
+          restore_conv_and_swa_snaps(anchor_pos, commit_len);
         }
-        // Inject ctx KV for the commit_len committed verify rows.
         mtp_inject_ctx(anchor_pos, commit_len);
         cur_pos_ = anchor_pos + commit_len;
 
@@ -1599,7 +2866,49 @@ std::vector<float> Engine::forward_logits(const std::vector<int>& ids,
 }
 
 void Engine::reset_cache() { impl_->reset_cache(); }
+void Engine::clear_prefix_cache() { impl_->clear_prefix_cache(); }
 double Engine::load_ms() const { return impl_->load_ms_; }
 size_t Engine::peak_bytes() const { return impl_->peak_bytes_; }
+
+Engine::KvPageGeometry Engine::kv_page_geometry() const {
+  return impl_->kv_page_geometry();
+}
+void Engine::export_kv_page(int slot, int logical_block, void* host_dst,
+                            size_t dst_bytes) const {
+  impl_->export_kv_page(slot, logical_block, host_dst, dst_bytes);
+}
+void Engine::import_kv_page(int slot, int logical_block, const void* host_src,
+                            size_t src_bytes) {
+  impl_->import_kv_page(slot, logical_block, host_src, src_bytes);
+}
+void Engine::set_block_table_entry(int slot, int logical_block,
+                                   int32_t phys_page_id) {
+  impl_->set_block_table_entry(slot, logical_block, phys_page_id);
+}
+int32_t Engine::get_block_table_entry(int slot, int logical_block) const {
+  return impl_->get_block_table_entry(slot, logical_block);
+}
+int Engine::preload_prefix(const std::vector<int>& prefix_ids, bool use_mtp) {
+  return impl_->preload_prefix(prefix_ids, use_mtp);
+}
+
+Engine::KernelReloadResult Engine::reload_kernels_cubin(
+    const std::string& cubin_path, const std::string& expected_sha256) {
+  return impl_->reload_kernels_cubin(cubin_path, expected_sha256);
+}
+Engine::KernelReloadResult Engine::rollback_kernels_cubin() {
+  return impl_->rollback_kernels_cubin();
+}
+std::string Engine::hot_reload_status_json() const {
+  return impl_->hot_reload_status_json();
+}
+umminfer::native_hot_reload::CudaGraphGuardStats Engine::graph_guard_stats()
+    const {
+  return impl_->graph_guard_stats();
+}
+uint64_t Engine::bump_logic_generation() {
+  return impl_->bump_logic_generation();
+}
+uint64_t Engine::bump_layout_epoch() { return impl_->bump_layout_epoch(); }
 
 }  // namespace umminfer::inkling2
