@@ -37,6 +37,12 @@ void silu_mul_bf16(Bf16* out, const Bf16* gate, const Bf16* up, int n,
 //   first half = linear (up), second half = gate -> up * silu(gate).
 void swiglu_fused_bf16(Bf16* out, const Bf16* fused, int rows, int ffn_dim,
                        cudaStream_t s);
+// Fused Diffusers SwiGLU + 1x128 blockwise FP8 E4M3 quantization (zero BF16
+// intermediate round-trip!): writes fp8_out[rows_pad, ffn_dim] and
+// scales_km[ffn_dim/128, rows_pad] in exact cuBLASLt VEC128_32F layout.
+void swiglu_fused_to_fp8_blk128(const Bf16* fused, Fp8* fp8_out,
+                                float* scales_km, int rows, int rows_pad,
+                                int ffn_dim, cudaStream_t s);
 
 // ---- norms ----------------------------------------------------------------
 // Qwen3VL RMSNorm: casts normalized x to BF16 before multiplying by w.
@@ -56,12 +62,51 @@ void layer_norm_f32(const float* x, const float* w, const float* bias,
                     float* out, int rows, int dim, float eps, cudaStream_t s);
 
 // ---- Fused DiT Hopper kernels ---------------------------------------------
-// Fused RMSNorm (PyTorch FP32 gamma) + AdaLN modulation:
-//   out[r,j] = (rms_norm(x[r], w)[j] * (1 + scale[idx,j]) + shift[idx,j])
+// Per-row FP8 W8A16 & 128x128 blockwise FP8 weight quantizers + AdaLN GEMV.
+void quantize_bf16_to_fp8_rowwise_h3(const Bf16* w, Fp8* w_fp8,
+                                     float* row_scales, int n_out, int k,
+                                     cudaStream_t s);
+void quantize_bf16_to_fp8_blk128_h3(const Bf16* w, Fp8* w_fp8,
+                                    float* blk_scales_nk, int n_out, int k,
+                                    cudaStream_t s);
+void compute_max_tag_i32(const int* tags, int n, int* max_tag_out,
+                         cudaStream_t s);
+// Persistent Hopper per-row FP8 E4M3 W8A16 AdaLN GEMV (m=1) using hardware
+// cvt.f16x2.e4m3x2 + __hfma2 SIMD, fused BF16 bias, and active-modality count.
+void adaln_gemv_fp8_w8a16_bias(const Fp8* w_fp8, const float* row_scales,
+                               const Bf16* bias, const Bf16* x,
+                               const int* max_tag_dev, Bf16* out,
+                               int rows_per_modality, int k, int sm_count,
+                               cudaStream_t s);
+// Fused RMSNorm (PyTorch FP32 gamma) + AdaLN modulation (BF16 out):
 void rms_norm_adaln_chunk_bf16(const Bf16* x, const Bf16* w, const Bf16* table,
                                const int* indices, Bf16* out, int rows, int dim,
                                int shift_chunk, int scale_chunk, float eps,
                                cudaStream_t s);
+// Fused gated_residual (in-place on x) + RMSNorm + AdaLN modulation (BF16 out):
+void gated_residual_rms_norm_adaln_bf16(Bf16* x, const Bf16* branch,
+                                        const Bf16* w, const Bf16* table,
+                                        const int* indices, Bf16* out, int rows,
+                                        int dim, int gate_chunk,
+                                        int shift_chunk, int scale_chunk,
+                                        float eps, cudaStream_t s);
+// 1-pass zero-barrier warp-local 1x128 blockwise BF16 -> FP8 quantizer
+// (writes fp8_out[rows_pad, cols] and scales_km[cols/128, rows_pad]).
+void quantize_fp8_blk128_bf16(const Bf16* src, Fp8* fp8_out, float* scales_km,
+                              int rows, int rows_pad, int cols, cudaStream_t s);
+// 1-pass zero-barrier fused RMSNorm + AdaLN + 1x128 blockwise FP8 quantizer
+// (zero intermediate BF16 write/read, zero grid barrier!).
+void rms_norm_adaln_to_fp8_blk128(const Bf16* x, const Bf16* w,
+                                  const Bf16* table, const int* indices,
+                                  Fp8* fp8_out, float* scales_km, int rows,
+                                  int rows_pad, int dim, int shift_chunk,
+                                  int scale_chunk, float eps, cudaStream_t s);
+// 1-pass zero-barrier fused gated_residual + RMSNorm + AdaLN + 1x128 FP8 quant!
+void gated_residual_rms_norm_adaln_to_fp8_blk128(
+    Bf16* x, const Bf16* branch, const Bf16* w, const Bf16* table,
+    const int* indices, Fp8* fp8_out, float* scales_km, int rows, int rows_pad,
+    int dim, int gate_chunk, int shift_chunk, int scale_chunk, float eps,
+    cudaStream_t s);
 // Fused QK affine RMSNorm (head_dim=128) + pairwise RoPE in registers for both
 // q and k in one launch.
 void qk_norm_rope_bf16(Bf16* q, Bf16* k, const Bf16* norm_q, const Bf16* norm_k,
@@ -74,6 +119,19 @@ void split_qkv_norm_rope_bf16(const Bf16* qkv, Bf16* q, Bf16* k, Bf16* v,
                               const float* cos, const float* sin, int rows,
                               int heads, int rotary_dim, float eps,
                               cudaStream_t s);
+// ---- Fused Batched VAE Hopper kernels -------------------------------------
+// Fused split of batched VAE QKV [batch*seq, 3*D] -> q, k, v [batch*seq, D]
+// with inline no-affine RMSNorm (head_dim=64) + 2D RoPE (rotary_dim=32).
+void vae_split_qkv_norm_rope_bf16(const Bf16* qkv, Bf16* q, Bf16* k, Bf16* v,
+                                  const float* cos, const float* sin,
+                                  int batch, int seq, int heads, int rotary_dim,
+                                  float eps, cudaStream_t s);
+// Fused F32 scaled residual add (in-place on residual) + F32->BF16 RMSNorm.
+void vae_scale_res_rms_norm_f32_to_bf16(float* residual, const Bf16* branch,
+                                        const float* scale,
+                                        const float* norm_w, Bf16* out,
+                                        int rows, int dim, float eps,
+                                        cudaStream_t s);
 
 // ---- AdaLN modulation -----------------------------------------------------
 void adaln_modulate_gather(Bf16* out, const Bf16* normed, const Bf16* table,
@@ -109,6 +167,12 @@ void softmax_rows_f32_to_bf16(const float* scores, Bf16* probs, int total_rows,
 void flash_attn_bf16(const Bf16* q, const Bf16* k, const Bf16* v, Bf16* out,
                      int rows, int heads, int head_dim, bool causal,
                      cudaStream_t s);
+// Hopper SM90 Tensor Core MMA FlashAttention-2 (Br=64, Bc=64, D in {64, 128},
+// register-resident Q, double-buffered cp.async K/V, zero SMEM S->P handoff,
+// batched across `batch` independent sequences of length `rows`).
+void flash_attn_mma_bf16(const Bf16* q, const Bf16* k, const Bf16* v, Bf16* out,
+                         int batch, int rows, int heads, int head_dim,
+                         bool causal, cudaStream_t s);
 void flash_attn_bf16_gqa(const Bf16* q, const Bf16* k, const Bf16* v,
                          Bf16* out, int rows, int heads, int kv_heads,
                          int head_dim, bool causal, cudaStream_t s);

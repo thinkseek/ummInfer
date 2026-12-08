@@ -58,31 +58,38 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
   const int S = Nt + Ni;
   const int S_pad = (S + 15) & ~15;
 
+  compute_max_tag_i32(tags, S, w.max_tag.i32(), s);
+
   for (int li = 0; li < kDitBlocks; ++li) {
     const DitBlockW& b = m.blocks[li];
-    // AdaLN projection -> [3, 6H]; temb is [1, 2688].
-    gemm_bf16(rt, w.temb_bf16.bf16(), b.adaln_w.bf16(), b.adaln_b.bf16(),
-              w.adaln.bf16(), 1, 6 * H * kDitModality, kDitTimeDim);
+    // AdaLN projection -> [active_modalities, 6H]; temb is [1, 2688].
+    if (m.fp8) {
+      adaln_gemv_fp8_w8a16_bias(b.adaln_fp8_row.w.fp8(),
+                                b.adaln_fp8_row.scales.f32(), b.adaln_b.bf16(),
+                                w.temb_bf16.bf16(), w.max_tag.i32(),
+                                w.adaln.bf16(), 6 * H, kDitTimeDim, rt.sm_count,
+                                s);
+    } else {
+      gemm_bf16(rt, w.temb_bf16.bf16(), b.adaln_w.bf16(), b.adaln_b.bf16(),
+                w.adaln.bf16(), 1, w.active_modalities * 6 * H, kDitTimeDim);
+    }
     const Bf16* adaln_t = w.adaln.bf16();
 
-    // Attention branch: fused RMSNorm + AdaLN modulation
-    rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t, tags,
-                              w.normed.bf16(), S, H, 0, 1, kDitEps, s);
-
+    // Attention branch: fused RMSNorm + AdaLN (+ 1-pass zero-barrier blk128 FP8)
     if (m.fp8) {
-      quantize_fp8_per_tensor_bf16_async(w.normed.bf16(), w.act_fp8.fp8(),
-                                         w.act_partial.f32(), w.act_scale.f32(),
-                                         S, S_pad, H, s);
-      gemm_fp8(rt, w.act_fp8.fp8(), b.to_q_fp8.w.fp8(), w.act_scale.f32(),
-               b.to_q_fp8.scale.f32(), w.q.bf16(), S_pad, kDitInner, H);
-      gemm_fp8(rt, w.act_fp8.fp8(), b.to_k_fp8.w.fp8(), w.act_scale.f32(),
-               b.to_k_fp8.scale.f32(), w.kk.bf16(), S_pad, kDitInner, H);
-      gemm_fp8(rt, w.act_fp8.fp8(), b.to_v_fp8.w.fp8(), w.act_scale.f32(),
-               b.to_v_fp8.scale.f32(), w.vv.bf16(), S_pad, kDitInner, H);
-      qk_norm_rope_bf16(w.q.bf16(), w.kk.bf16(), b.norm_q.bf16(),
-                        b.norm_k.bf16(), cos, sin, S, kDitHeads, 96, kDitEps,
-                        s);
+      rms_norm_adaln_to_fp8_blk128(w.packed.bf16(), b.norm1.bf16(), adaln_t,
+                                   tags, w.act_fp8.fp8(),
+                                   w.act_scales_blk.f32(), S, S_pad, H, 0, 1,
+                                   kDitEps, s);
+      gemm_fp8_blk128(rt, w.act_fp8.fp8(), b.qkv_fp8_blk.w.fp8(),
+                      w.act_scales_blk.f32(), b.qkv_fp8_blk.scales.f32(),
+                      w.qkv_fused.bf16(), S_pad, 3 * kDitInner, H);
+      split_qkv_norm_rope_bf16(w.qkv_fused.bf16(), w.q.bf16(), w.kk.bf16(),
+                               w.vv.bf16(), b.norm_q.bf16(), b.norm_k.bf16(),
+                               cos, sin, S, kDitHeads, 96, kDitEps, s);
     } else {
+      rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t, tags,
+                                w.normed.bf16(), S, H, 0, 1, kDitEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr,
                 w.qkv_fused.bf16(), S, 3 * kDitInner, H);
       split_qkv_norm_rope_bf16(w.qkv_fused.bf16(), w.q.bf16(), w.kk.bf16(),
@@ -90,49 +97,49 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
                                cos, sin, S, kDitHeads, 96, kDitEps, s);
     }
 
-    if (w.use_mha_bmm) {
-      mha_attn_bf16(rt, w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
-                    w.attn_wide.bf16(), w.attn_scores_f32.f32(),
-                    w.attn_probs_bf16.bf16(), S, kDitHeads, kDitHeadDim, false);
-    } else {
-      flash_attn_bf16(w.q.bf16(), w.kk.bf16(), w.vv.bf16(), w.attn_wide.bf16(),
-                      S, kDitHeads, kDitHeadDim, false, s);
-    }
+    // Hopper SM90a WGMMA FlashAttention-3 (zero materialized SxS score buffers!)
+    flash_attn_mma_bf16(w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
+                        w.attn_wide.bf16(), 1, S, kDitHeads, kDitHeadDim, false,
+                        s);
 
     if (m.fp8) {
-      quantize_fp8_per_tensor_bf16_async(w.attn_wide.bf16(), w.act_fp8.fp8(),
-                                         w.act_partial.f32(), w.act_scale.f32(),
-                                         S, S_pad, kDitInner, s);
-      gemm_fp8(rt, w.act_fp8.fp8(), b.to_out_fp8.w.fp8(), w.act_scale.f32(),
-               b.to_out_fp8.scale.f32(), w.attn.bf16(), S_pad, H, kDitInner);
+      quantize_fp8_blk128_bf16(w.attn_wide.bf16(), w.act_fp8.fp8(),
+                               w.act_scales_blk.f32(), S, S_pad, kDitInner, s);
+      gemm_fp8_blk128(rt, w.act_fp8.fp8(), b.to_out_fp8_blk.w.fp8(),
+                      w.act_scales_blk.f32(), b.to_out_fp8_blk.scales.f32(),
+                      w.attn.bf16(), S_pad, H, kDitInner);
+      // Fused Attention gated residual + FFN RMSNorm + AdaLN + 1x128 FP8 quant!
+      gated_residual_rms_norm_adaln_to_fp8_blk128(
+          w.packed.bf16(), w.attn.bf16(), b.norm2.bf16(), adaln_t, tags,
+          w.act_fp8.fp8(), w.act_scales_blk.f32(), S, S_pad, H, 2, 3, 4,
+          kDitEps, s);
+      gemm_fp8_blk128(rt, w.act_fp8.fp8(), b.ff_proj_fp8_blk.w.fp8(),
+                      w.act_scales_blk.f32(), b.ff_proj_fp8_blk.scales.f32(),
+                      w.fused.bf16(), S_pad, kDitFfnFused, H);
     } else {
       gemm_bf16(rt, w.attn_wide.bf16(), b.to_out.bf16(), nullptr, w.attn.bf16(),
                 S, H, kDitInner);
-    }
-    gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, tags, S, H, 2,
-                         s);
-
-    // FFN branch: fused RMSNorm + AdaLN modulation
-    rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm2.bf16(), adaln_t, tags,
-                              w.normed.bf16(), S, H, 3, 4, kDitEps, s);
-
-    if (m.fp8) {
-      quantize_fp8_per_tensor_bf16_async(w.normed.bf16(), w.act_fp8.fp8(),
-                                         w.act_partial.f32(), w.act_scale.f32(),
-                                         S, S_pad, H, s);
-      gemm_fp8(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(), w.act_scale.f32(),
-               b.ff_proj_fp8.scale.f32(), w.fused.bf16(), S_pad, kDitFfnFused,
-               H);
-    } else {
+      // Fused Attention gated residual + FFN RMSNorm + AdaLN!
+      gated_residual_rms_norm_adaln_bf16(w.packed.bf16(), w.attn.bf16(),
+                                         b.norm2.bf16(), adaln_t, tags,
+                                         w.normed.bf16(), S, H, 2, 3, 4,
+                                         kDitEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
                 S, kDitFfnFused, H);
     }
 
-    swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kDitFfn, s);
-
-    // ff_down stays BF16 in both paths to avoid SwiGLU quadratic outlier loss
-    gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn.bf16(), S, H,
-              kDitFfn);
+    if (m.fp8) {
+      // Fused SwiGLU + 1x128 blockwise FP8 quant -> Hopper BLK128x128 FP8 GEMM!
+      swiglu_fused_to_fp8_blk128(w.fused.bf16(), w.act_fp8.fp8(),
+                                 w.act_scales_blk.f32(), S, S_pad, kDitFfn, s);
+      gemm_fp8_blk128(rt, w.act_fp8.fp8(), b.ff_down_fp8_blk.w.fp8(),
+                      w.act_scales_blk.f32(), b.ff_down_fp8_blk.scales.f32(),
+                      w.attn.bf16(), S_pad, H, kDitFfn);
+    } else {
+      swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kDitFfn, s);
+      gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn.bf16(), S, H,
+                kDitFfn);
+    }
     gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, tags, S, H, 5,
                          s);
   }
@@ -163,6 +170,7 @@ void DitWorkspace::reset_graph() {
   graph_cos = nullptr;
   graph_sin = nullptr;
   graph_tags = nullptr;
+  checked_tags = nullptr;
 }
 
 void DitWorkspace::ensure(int dev, int num_txt, int num_img, bool fp8_mode) {
@@ -199,6 +207,7 @@ void DitWorkspace::ensure(int dev, int num_txt, int num_img, bool fp8_mode) {
   packed = DeviceBuf({S, H}, DType::kBF16);
   temb_silu = DeviceBuf({1, kDitTimeDim}, DType::kF32);
   temb_bf16 = DeviceBuf({1, kDitTimeDim}, DType::kBF16);
+  max_tag = DeviceBuf({1}, DType::kI32);
 
   normed = DeviceBuf({S_pad, H}, DType::kBF16);
   q = DeviceBuf({S_pad, kDitInner}, DType::kBF16);
@@ -212,29 +221,19 @@ void DitWorkspace::ensure(int dev, int num_txt, int num_img, bool fp8_mode) {
   out_mod = DeviceBuf({1, 2 * H}, DType::kBF16);
   packed_f32 = DeviceBuf({num_img, H}, DType::kF32);
 
-  if (!fp8_mode) {
-    qkv_fused = DeviceBuf({S, 3 * kDitInner}, DType::kBF16);
-  } else {
-    qkv_fused = DeviceBuf();
-  }
+  qkv_fused = DeviceBuf({S_pad, 3 * kDitInner}, DType::kBF16);
 
-  if (want_bmm) {
-    attn_scores_f32 = DeviceBuf({kDitHeads, S, S}, DType::kF32);
-    attn_probs_bf16 = DeviceBuf({kDitHeads, S, S}, DType::kBF16);
-  } else {
-    attn_scores_f32 = DeviceBuf();
-    attn_probs_bf16 = DeviceBuf();
-  }
+  // Hopper SM90a WGMMA FA3 needs zero materialized [H, S, S] attention buffers!
+  attn_scores_f32 = DeviceBuf();
+  attn_probs_bf16 = DeviceBuf();
 
   if (fp8_mode) {
-    const int max_in_cols = std::max(H, kDitInner);
+    const int max_in_cols = std::max({H, kDitInner, kDitFfn});
     act_fp8 = DeviceBuf({S_pad, max_in_cols}, DType::kFP8);
-    act_partial = DeviceBuf({256}, DType::kF32);
-    act_scale = DeviceBuf({1}, DType::kF32);
+    act_scales_blk = DeviceBuf({kDitFfn / 128, S_pad}, DType::kF32);
   } else {
     act_fp8 = DeviceBuf();
-    act_partial = DeviceBuf();
-    act_scale = DeviceBuf();
+    act_scales_blk = DeviceBuf();
   }
 }
 
@@ -270,12 +269,12 @@ std::unique_ptr<H3DiT> load_dit(WeightStore& ws, bool fp8) {
     b.norm_q = ws.load_bf16(p + "attn.norm_q.weight");
     b.norm_k = ws.load_bf16(p + "attn.norm_k.weight");
     if (quantize_fp8) {
-      b.to_q_fp8 = ws.load_fp8(p + "attn.to_q.weight");
-      b.to_k_fp8 = ws.load_fp8(p + "attn.to_k.weight");
-      b.to_v_fp8 = ws.load_fp8(p + "attn.to_v.weight");
-      b.to_out_fp8 = ws.load_fp8(p + "attn.to_out.0.weight");
-      b.ff_proj_fp8 = ws.load_fp8(p + "ff.net.0.proj.weight");
-      b.ff_down = ws.load_bf16(p + "ff.net.2.weight");
+      b.qkv_fp8_blk = ws.load_fp8_blk128_qkv(
+          p + "attn.to_q.weight", p + "attn.to_k.weight",
+          p + "attn.to_v.weight");
+      b.to_out_fp8_blk = ws.load_fp8_blk128(p + "attn.to_out.0.weight");
+      b.ff_proj_fp8_blk = ws.load_fp8_blk128(p + "ff.net.0.proj.weight");
+      b.ff_down_fp8_blk = ws.load_fp8_blk128(p + "ff.net.2.weight");
     } else {
       if (fuse_qkv_bf16) {
         DeviceBuf wq = ws.load_bf16(p + "attn.to_q.weight");
@@ -313,10 +312,14 @@ std::unique_ptr<H3DiT> load_dit(WeightStore& ws, bool fp8) {
   for (int i = 0; i < kDitBlocks; ++i) {
     DitBlockW b =
         load_block("transformer_blocks." + std::to_string(i) + ".", fp8, !fp8);
-    b.adaln_w = ws.load_bf16("transformer_blocks." + std::to_string(i) +
-                             ".adaln_proj.linear.weight");
-    b.adaln_b = ws.load_bf16("transformer_blocks." + std::to_string(i) +
-                             ".adaln_proj.linear.bias");
+    const std::string adaln_p =
+        "transformer_blocks." + std::to_string(i) + ".adaln_proj.linear.";
+    if (fp8) {
+      b.adaln_fp8_row = ws.load_fp8_rowwise(adaln_p + "weight");
+    } else {
+      b.adaln_w = ws.load_bf16(adaln_p + "weight");
+    }
+    b.adaln_b = ws.load_bf16(adaln_p + "bias");
     m->blocks.push_back(std::move(b));
   }
   return m;
@@ -359,6 +362,17 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                                 cudaMemcpyDeviceToDevice, s));
   silu_inplace_f32(w.temb_silu.f32(), kDitTimeDim, s);
   f32_to_bf16(w.temb_silu.f32(), w.temb_bf16.bf16(), kDitTimeDim, s);
+
+  // Detect active modality count (2 for image+text, 3 if tag>=2) once per tags ptr.
+  if (!m.fp8 && w.checked_tags != tags) {
+    compute_max_tag_i32(tags, S, w.max_tag.i32(), s);
+    int h_max_tag = 1;
+    H3_CUDA_CHECK(cudaMemcpyAsync(&h_max_tag, w.max_tag.data, sizeof(int),
+                                  cudaMemcpyDeviceToHost, s));
+    H3_CUDA_CHECK(cudaStreamSynchronize(s));
+    w.active_modalities = (h_max_tag >= 2) ? kDitModality : 2;
+    w.checked_tags = tags;
+  }
 
   // ---- 50-block DiT stack + norm_out (with CUDA Graph caching) -----------
   const bool can_graph = (ws_ptr != nullptr);

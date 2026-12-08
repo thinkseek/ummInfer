@@ -142,6 +142,12 @@ void DeviceBuf::zeros_() {
 
 H3Runtime::H3Runtime(int gpu_id) : device(gpu_id) {
   H3_CUDA_CHECK(cudaSetDevice(gpu_id));
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, gpu_id) ==
+          cudaSuccess &&
+      sms > 0) {
+    sm_count = sms;
+  }
   H3_CUDA_CHECK(cudaStreamCreate(&stream));
   cublasLtHandle_t h;
   if (cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS)
@@ -166,6 +172,7 @@ void H3Runtime::sync() const { H3_CUDA_CHECK(cudaStreamSynchronize(stream)); }
 
 // Row-major out[m,n] = in[m,k] * w[n,k]^T (+ bias), BF16 I/O, fp32 accumulate.
 // Expressed in column-major TN form: out_cm[n,m] = w_cm[k,n]^T * in_cm[k,m].
+// Uses fused CUBLASLT_EPILOGUE_BIAS when bias != nullptr (zero extra launch).
 void gemm_bf16(H3Runtime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
                Bf16* out, int m, int n, int k) {
   cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(rt.cublaslt);
@@ -176,18 +183,42 @@ void gemm_bf16(H3Runtime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
                                  sizeof(opT));
   cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
                                  sizeof(opN));
+  bool fused_bias = false;
+  if (bias && m >= 16) {
+    cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+    cudaDataType_t bdt = CUDA_R_16BF;
+    if (cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep,
+                                       sizeof(ep)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                       &bias, sizeof(bias)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(
+            d.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bdt, sizeof(bdt)) ==
+            CUBLAS_STATUS_SUCCESS) {
+      fused_bias = true;
+    }
+  }
   cublasLtMatrixLayoutCreate(&d.a, CUDA_R_16BF, k, n, k);
   cublasLtMatrixLayoutCreate(&d.b, CUDA_R_16BF, k, m, k);
   cublasLtMatrixLayoutCreate(&d.c, CUDA_R_16BF, n, m, n);
   const cublasLtMatmulAlgo_t* algo = lookup_or_query_algo(
-      rt, AlgoKey{0, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c);
+      rt, AlgoKey{fused_bias ? 5 : 0, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c);
+  if (fused_bias && !algo) {
+    // Fallback to plain epilogue + bias_add_bf16 if no fused algo found.
+    cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_DEFAULT;
+    cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep,
+                                   sizeof(ep));
+    fused_bias = false;
+    algo = lookup_or_query_algo(rt, AlgoKey{0, m, n, k, 1}, d.op, d.a, d.b, d.c,
+                                d.c);
+  }
   const float alpha = 1.0f, beta = 0.0f;
   cublasStatus_t st = cublasLtMatmul(
       lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c, out, d.c, algo,
       rt.lt_workspace, rt.lt_workspace_bytes, rt.stream);
   d.destroy();
   check_status(st, "bf16 gemm", m, n, k);
-  if (bias) bias_add_bf16(out, bias, m, n, rt.stream);
+  if (bias && !fused_bias) bias_add_bf16(out, bias, m, n, rt.stream);
 }
 
 // Hopper SM90 FP8 E4M3 GEMM with per-tensor device scales, BF16 output:
@@ -222,6 +253,42 @@ void gemm_fp8(H3Runtime& rt, const Fp8* in, const Fp8* w, const float* scale_a,
       rt.lt_workspace, rt.lt_workspace_bytes, rt.stream);
   d.destroy();
   check_status(st, "fp8 gemm", m, n, k);
+}
+
+void gemm_fp8_blk128(H3Runtime& rt, const Fp8* in, const Fp8* w,
+                     const float* in_scales_km, const float* w_scales_nk,
+                     Bf16* out, int m, int n, int k) {
+  cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(rt.cublaslt);
+  LtDescs d;
+  cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &opT,
+                                 sizeof(opT));
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
+                                 sizeof(opN));
+  // Operand A is w (BLK128x128 [n/128, k/128]), operand B is in (VEC128 [k/128, m]).
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                 &w_scales_nk, sizeof(w_scales_nk));
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                 &in_scales_km, sizeof(in_scales_km));
+  cublasLtMatmulMatrixScale_t mode_a =
+      CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F;
+  cublasLtMatmulMatrixScale_t mode_b = CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F;
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                                 &mode_a, sizeof(mode_a));
+  cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                                 &mode_b, sizeof(mode_b));
+  cublasLtMatrixLayoutCreate(&d.a, CUDA_R_8F_E4M3, k, n, k);
+  cublasLtMatrixLayoutCreate(&d.b, CUDA_R_8F_E4M3, k, m, k);
+  cublasLtMatrixLayoutCreate(&d.c, CUDA_R_16BF, n, m, n);
+  const cublasLtMatmulAlgo_t* algo = lookup_or_query_algo(
+      rt, AlgoKey{6, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c);
+  const float alpha = 1.0f, beta = 0.0f;
+  cublasStatus_t st = cublasLtMatmul(
+      lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c, out, d.c, algo,
+      rt.lt_workspace, rt.lt_workspace_bytes, rt.stream);
+  d.destroy();
+  check_status(st, "fp8 blk128 gemm", m, n, k);
 }
 
 // F32 GEMM for the mixed-precision modules (proj_in, time MLP, PDD heads):
