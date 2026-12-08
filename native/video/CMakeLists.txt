@@ -48,7 +48,7 @@ if(UMM_VIDEO_CUDA)
     umt5_kernels.cu
     wan_dit_kernels.cu)
   target_compile_definitions(umm_video_host PUBLIC UMM_VIDEO_CUDA=1 UMM_VIDEO_WAN_FULL=1)
-  target_link_libraries(umm_video_host PUBLIC CUDA::cudart CUDA::cublas)
+  target_link_libraries(umm_video_host PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm_video_host PROPERTIES CUDA_ARCHITECTURES 90)
   add_executable(umm-video-vae-test
     ${CMAKE_CURRENT_SOURCE_DIR}/../video_tests/test_vae.cpp)
