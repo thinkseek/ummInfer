@@ -37,15 +37,16 @@ void gemm_fp8_vec128(H3Runtime& rt, const Fp8* in, const Fp8* w,
                      const float* scale_in, const float* scale_w, Bf16* out,
                      int m, int n, int k);
 
-// ---- Hopper SM90 Tensor-Core FlashAttention-2 (zero S^2 HBM traffic) -------
+// ---- Hopper SM90a WGMMA FlashAttention-3 (zero S^2 HBM traffic) ------------
 
-// Register-tiled mma.m16n8k16 FlashAttention-2 for head_dim in {64, 128}.
-// Non-causal full self-attention, 100% CUDA Graph safe, arbitrary seq_len.
+// Warpgroup-level wgmma.mma_async.m64n64k16 (SS+RS transB, 128B swizzle,
+// 3-slot overlapped cp.async, 0 spills) for head_dim in {64, 128}.
+// Supports batched sequences (batch >= 1), 100% CUDA Graph safe.
 void flash_attn_sm90_bf16(const Bf16* q, const Bf16* k, const Bf16* v,
                           Bf16* out, int rows, int heads, int head_dim,
-                          cudaStream_t s);
+                          cudaStream_t s, int batch = 1);
 
-// Fused SM90 Tensor-Core FlashAttention-2 (head_dim=128) + inline VEC128 FP8
+// Fused Hopper SM90a WGMMA FlashAttention-3 (head_dim=128) + inline VEC128 FP8
 // quantization + padding rows [rows, rows_pad). Eliminates BF16 attn_wide
 // round-trip and separate quantization launch before to_out FP8 GEMM.
 void flash_attn_sm90_d128_fp8_vec128(const Bf16* q, const Bf16* k,
@@ -53,7 +54,65 @@ void flash_attn_sm90_d128_fp8_vec128(const Bf16* q, const Bf16* k,
                                      float* scales_out, int rows, int rows_pad,
                                      int heads, cudaStream_t s);
 
-// ---- Fused DiT FP8 kernels -------------------------------------------------
+// ---- Fused DiT Hopper SM90a FP8 kernels ------------------------------------
+
+// Persistent Hopper per-row FP8 E4M3 W8A16 AdaLN GEMV for num_t timesteps
+// (k=2688): reads w_fp8 once per 2 timesteps via ld_cs_u4 + hardware
+// cvt.rn.f16x2.e4m3x2 + __hfma2 SIMD + fused BF16 bias.
+void adaln_gemv_fp8_w8a16_multi_t_bias(const Fp8* w_fp8,
+                                       const float* row_scales,
+                                       const Bf16* bias, const Bf16* x,
+                                       Bf16* out, int num_t, int n_out, int k,
+                                       int sm_count, cudaStream_t s);
+
+// 1-pass zero-barrier fused gated_residual(prev_table, gate_chunk) +
+// RMSNorm(next_norm_w) + AdaLN(next_table, shift_chunk, scale_chunk) +
+// 1x128 VEC128 FP8 quantizer (caches updated residual in registers!).
+void gated_residual_next_rms_norm_adaln_fp8_vec128(
+    Bf16* x, const Bf16* branch, const Bf16* prev_table, int gate_chunk,
+    const Bf16* next_w, const Bf16* next_table, int shift_chunk,
+    int scale_chunk, const int* indices, Fp8* dst, float* scales_out, int rows,
+    int rows_pad, int dim, float eps, cudaStream_t s);
+
+// ---- Dual-GPU NVLink TP=2 P2P Kernels (CUDA Graph safe) --------------------
+
+// GPU-side NVLink P2P barrier: flushes local writes, sets local_flag=1, waits
+// until peer_flag==1, and fences before reading peer memory.
+void p2p_signal_and_wait(int* local_flag, int* peer_flag, cudaStream_t s);
+
+// TP=2 split persistent FP8 W8A16 AdaLN GEMV: computes local_n_out rows
+// starting at row_offset and writes to BOTH local_out and peer_out over NVLink.
+void adaln_gemv_fp8_w8a16_tp2_dual_write(const Fp8* w_fp8,
+                                         const float* row_scales,
+                                         const Bf16* bias, const Bf16* x,
+                                         Bf16* local_out, Bf16* peer_out,
+                                         int num_t, int local_n_out,
+                                         int row_offset, int full_n_out,
+                                         int sm_count, cudaStream_t s);
+
+// TP=2 fused P2P all-reduce (local_branch + peer_branch via __ldcg) +
+// gated_residual + RMSNorm + AdaLN + 1x128 VEC128 FP8 quantizer in 1 pass!
+void gated_residual_p2p_next_rms_norm_adaln_fp8_vec128(
+    Bf16* x, const Bf16* local_branch, const Bf16* peer_branch,
+    const Bf16* prev_table, int gate_chunk, const Bf16* next_w,
+    const Bf16* next_table, int shift_chunk, int scale_chunk,
+    const int* indices, Fp8* dst, float* scales_out, int rows, int rows_pad,
+    int dim, float eps, cudaStream_t s);
+
+// TP=2 final-layer fused P2P all-reduce + gated residual:
+//   x += gate * (local_branch + peer_branch)
+void gated_residual_p2p_chunk_bf16(Bf16* residual, const Bf16* local_branch,
+                                   const Bf16* peer_branch, const Bf16* table,
+                                   const int* indices, int rows, int dim,
+                                   int gate_chunk, cudaStream_t s);
+
+// Zero-SMEM, 100% coalesced uint2 + warp-shuffle split QKV [rows, 3*inner] ->
+// q, k, v [rows, inner] with inline per-head affine RMSNorm (D=128) + RoPE (96).
+void split_qkv_norm_rope_vec_bf16(const Bf16* qkv, Bf16* q, Bf16* k, Bf16* v,
+                                  const Bf16* norm_q, const Bf16* norm_k,
+                                  const float* cos, const float* sin, int rows,
+                                  int heads, int rotary_dim, float eps,
+                                  cudaStream_t s);
 
 // Fused RMSNorm + AdaLN modulation + VEC128 FP8 quantization + padding rows
 // [rows, rows_pad). Replaces rms_norm_adaln_chunk_bf16 + quantize_fp8_vec128.
@@ -77,13 +136,59 @@ void rms_norm_f32_to_fp8_vec128(const float* x, const float* w, Fp8* dst,
                                 float* scales_out, int rows, int rows_pad,
                                 int dim, float eps, cudaStream_t s);
 
-// Fused QKV bias add + split Q/K/V + Q/K noaffine RMSNorm (head_dim=64) +
-// 3D RoPE (rotary_dim=48) in a single warp-per-head launch.
+// 1-pass register-cached fused BF16 bias + F32 scaled residual + F32 RMSNorm +
+// VEC128 FP8 quantization + padding rows (for VideoVAE dim=2048).
+void vae_bias_scale_res_rms_norm_to_fp8_vec128(
+    float* residual, const Bf16* branch, const Bf16* bias, const float* scale,
+    const float* norm_w, Fp8* dst, float* scales_out, int rows, int rows_pad,
+    int dim, float eps, cudaStream_t s);
+
+// 1-pass register-cached fused BF16 bias + F32 scaled residual + F32->BF16
+// RMSNorm (for BF16 VideoVAE dim=2048).
+void vae_bias_scale_res_rms_norm_f32_to_bf16(
+    float* residual, const Bf16* branch, const Bf16* bias, const float* scale,
+    const float* norm_w, Bf16* out, int rows, int dim, float eps,
+    cudaStream_t s);
+
+// Fused batched QKV bias add + split Q/K/V + Q/K noaffine RMSNorm (head_dim=64)
+// + 3D RoPE (rotary_dim=48) across `batch` tiles of `seq` tokens each.
 void split_qkv_bias_norm_rope_vae_bf16(const Bf16* qkv, const Bf16* qkv_b,
                                        Bf16* q, Bf16* k, Bf16* v,
                                        const float* cos, const float* sin,
                                        int rows, int heads, int rotary_dim,
-                                       float eps, cudaStream_t s);
+                                       float eps, cudaStream_t s,
+                                       int batch = 1);
+
+// Batched 3D latent tile crop [C, nt_full, lh_full, lw_full] ->
+// [num_tiles * nt * lh_t * lw_t, C] BF16.
+void crop_batched_cthw_to_rows_bf16(const float* cthw, Bf16* rows,
+                                    const int* tile_y0, const int* tile_x0,
+                                    int num_tiles, int c, int nt_full,
+                                    int lh_full, int lw_full, int t0, int nt,
+                                    int lh_t, int lw_t, cudaStream_t s);
+
+// Assemble batched F32 residual stream [num_tiles, seq, dim] from
+// proj_bf16 [num_tiles * npix, dim] + register_tokens [num_reg, dim] + 1 zero.
+void assemble_video_vae_hidden_f32(const Bf16* proj_bf16,
+                                   const float* reg_tokens, float* hidden_f32,
+                                   int num_tiles, int npix, int num_reg,
+                                   int seq, int dim, cudaStream_t s);
+
+// Batched LayerNorm over first `npix` rows of each tile in
+// hidden_f32 [num_tiles, seq, dim] -> out_bf16 [num_tiles * npix, dim].
+void layer_norm_f32_to_bf16_tiles(const float* hidden_f32, const float* w,
+                                  const float* bias, Bf16* out, int num_tiles,
+                                  int npix, int seq, int dim, float eps,
+                                  cudaStream_t s);
+
+// GPU 3D unpatchify + exact spatial overlap stitching of batched tiles
+// out_bf16 [num_tiles * nt * lh_t * lw_t, 3 * pt * ps * ps] ->
+// video_f32 [3, nt * pt, H, W].
+void video_vae_stitch_3d_tiles_gpu(
+    const Bf16* out_bf16, float* video_f32, const int* y_dst_d,
+    const int* x_dst_d, const int* keep_h_d, const int* keep_w_d,
+    const int* ov_y_d, const int* ov_x_d, int ny, int nx, int nt, int lh_t,
+    int lw_t, int H, int W, int pt, int ps, cudaStream_t s);
 
 // Fused BF16 bias add + FP32 scaled residual accumulation:
 //   residual[r, j] += (branch[r, j] + bias[j]) * scale[j]

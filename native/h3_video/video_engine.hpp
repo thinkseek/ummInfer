@@ -27,6 +27,7 @@ struct H3VideoParams {
   int gpu = 0;
   int warmup_runs = 0;
   int text_gpu = -1;                 // < 0 => same as gpu; != gpu => resident dual-GPU Qwen3VL
+  int dit_gpu2 = -1;                 // >= 0 && != gpu (or UMM_H3_VIDEO_TP=2) => NVLink TP=2 DiT
   float teacache_thresh = 0.0f;      // 0 = exact (OFF); >0 (e.g. 0.06/0.10) = TeaCache step reuse
 };
 
@@ -59,7 +60,8 @@ class H3VideoResidentEngine {
  public:
   H3VideoResidentEngine(const std::string& model_dir, int gpu = 0,
                         int text_gpu = -1, bool fp8 = true,
-                        size_t prompt_cache_capacity = 16);
+                        size_t prompt_cache_capacity = 16,
+                        int dit_gpu2 = -1);
   ~H3VideoResidentEngine();
   H3VideoResidentEngine(const H3VideoResidentEngine&) = delete;
   H3VideoResidentEngine& operator=(const H3VideoResidentEngine&) = delete;

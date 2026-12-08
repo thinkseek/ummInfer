@@ -54,56 +54,6 @@ struct VideoClip {
   std::vector<float> cthw;
 };
 
-VideoClip blend_dim_h(const VideoClip& a, const VideoClip& b, int extent) {
-  extent = std::min({a.h, b.h, extent});
-  VideoClip out = b;
-  const size_t ahw = static_cast<size_t>(a.h) * a.w;
-  const size_t bhw = static_cast<size_t>(b.h) * b.w;
-  for (int c = 0; c < 3; ++c) {
-    for (int f = 0; f < b.t; ++f) {
-      const float* pa =
-          a.cthw.data() + (static_cast<size_t>(c) * a.t + f) * ahw;
-      const float* pb =
-          b.cthw.data() + (static_cast<size_t>(c) * b.t + f) * bhw;
-      float* po = out.cthw.data() + (static_cast<size_t>(c) * out.t + f) * bhw;
-      for (int y = 0; y < extent; ++y) {
-        const float wb = static_cast<float>(y) / static_cast<float>(extent);
-        const float wa = 1.0f - wb;
-        const int ya = a.h - extent + y;
-        for (int x = 0; x < b.w; ++x) {
-          po[y * b.w + x] = pa[ya * a.w + x] * wa + pb[y * b.w + x] * wb;
-        }
-      }
-    }
-  }
-  return out;
-}
-
-VideoClip blend_dim_w(const VideoClip& a, const VideoClip& b, int extent) {
-  extent = std::min({a.w, b.w, extent});
-  VideoClip out = b;
-  const size_t ahw = static_cast<size_t>(a.h) * a.w;
-  const size_t bhw = static_cast<size_t>(b.h) * b.w;
-  for (int c = 0; c < 3; ++c) {
-    for (int f = 0; f < b.t; ++f) {
-      const float* pa =
-          a.cthw.data() + (static_cast<size_t>(c) * a.t + f) * ahw;
-      const float* pb =
-          b.cthw.data() + (static_cast<size_t>(c) * b.t + f) * bhw;
-      float* po = out.cthw.data() + (static_cast<size_t>(c) * out.t + f) * bhw;
-      for (int y = 0; y < b.h; ++y) {
-        for (int x = 0; x < extent; ++x) {
-          const float wb = static_cast<float>(x) / static_cast<float>(extent);
-          const float wa = 1.0f - wb;
-          const int xa = a.w - extent + x;
-          po[y * b.w + x] = pa[y * a.w + xa] * wa + pb[y * b.w + x] * wb;
-        }
-      }
-    }
-  }
-  return out;
-}
-
 VideoClip blend_dim_t(const VideoClip& a, const VideoClip& b, int extent) {
   extent = std::min({a.t, b.t, extent});
   VideoClip out = b;
@@ -141,126 +91,217 @@ VideoClip slice_time(const VideoClip& src, int t_start, int t_end) {
   return out;
 }
 
-void run_video_vae_vit_body(H3Runtime& rt, const H3VideoVae& m,
-                            VideoVaeTileWorkspace& w, int nt, int lh, int lw) {
+void run_video_vae_vit_body_batched(H3Runtime& rt, const H3VideoVae& m,
+                                    VideoVaeTileWorkspace& w, int num_tiles,
+                                    int ny, int nx, int nt, int lh_t, int lw_t,
+                                    int H, int W) {
   cudaStream_t s = rt.stream;
-  const int npix = nt * lh * lw;
+  const int npix = nt * lh_t * lw_t;
   const int C = kVideoLatentChannels, D = kVideoVaeDim;
   const int S = npix + kVideoVaeRegisters + 1;
-  const int S_pad = (S + 15) & ~15;
+  const int M_pix = num_tiles * npix;
+  const int M_all = num_tiles * S;
+  const int M_all_pad = (M_all + 15) & ~15;
 
-  // post_quant_conv + proj_in in BF16 (matching diffusers torch_dtype=bfloat16)
+  // 1. Batched post_quant_conv + proj_in in BF16 -> assemble F32 hidden stream
   gemm_bf16(rt, w.z_rows_bf16.bf16(), m.post_w.bf16(), m.post_b.bf16(),
-            w.post_bf16.bf16(), npix, C, C);
+            w.post_bf16.bf16(), M_pix, C, C);
   gemm_bf16(rt, w.post_bf16.bf16(), m.proj_in_w.bf16(), m.proj_in_b.bf16(),
-            w.proj_bf16.bf16(), npix, D, C);
+            w.proj_bf16.bf16(), M_pix, D, C);
+  assemble_video_vae_hidden_f32(w.proj_bf16.bf16(), m.register_tokens.f32(),
+                                w.hidden_f32.f32(), num_tiles, npix,
+                                kVideoVaeRegisters, S, D, s);
 
-  // Assemble F32 residual stream: [patches(npix), register_tokens(4), zero(1)]
-  bf16_to_f32(w.proj_bf16.bf16(), w.hidden_f32.f32(), npix * D, s);
-  H3_CUDA_CHECK(cudaMemcpyAsync(
-      w.hidden_f32.f32() + static_cast<size_t>(npix) * D,
-      m.register_tokens.f32(),
-      static_cast<size_t>(kVideoVaeRegisters) * D * sizeof(float),
-      cudaMemcpyDeviceToDevice, s));
-  H3_CUDA_CHECK(cudaMemsetAsync(
-      w.hidden_f32.f32() + static_cast<size_t>(npix + kVideoVaeRegisters) * D,
-      0, static_cast<size_t>(D) * sizeof(float), s));
+  // 2. Prime layer 0 norm1 (+ inline FP8 quant in FP8 mode)
+  if (m.fp8) {
+    rms_norm_f32_to_fp8_vec128(w.hidden_f32.f32(), m.blocks[0].norm1.f32(),
+                               w.act_fp8.fp8(), w.act_scales.f32(), M_all,
+                               M_all_pad, D, kVideoVaeEps, s);
+  } else {
+    rms_norm_f32_to_bf16(w.hidden_f32.f32(), m.blocks[0].norm1.f32(),
+                         w.normed.bf16(), M_all, D, kVideoVaeEps, s);
+  }
 
+  // 3. 36-layer Batched Hopper SM90a Transformer VAE stack
   for (int li = 0; li < kVideoVaeLayers; ++li) {
     const VideoVaeBlockW& b = m.blocks[li];
 
-    // Attention branch:
-    //   F32 norm1 (+ inline FP8 quant) -> QKV GEMM -> fused bias+split+QK-norm+3D RoPE
-    //   -> SM90 Tensor-Core FlashAttention-2 -> out GEMM -> fused bias+F32 scale1 residual
+    // Attention branch: batched QKV GEMM -> zero-SMEM coalesced bias+QK-norm+3D RoPE
+    // -> Batched Hopper WGMMA FA3 (D=64) -> batched out GEMM ->
+    // fused bias + F32 scale1 residual + FFN norm2 (+ inline FP8 quant)!
     if (m.fp8) {
-      rms_norm_f32_to_fp8_vec128(w.hidden_f32.f32(), b.norm1.f32(),
-                                 w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad,
-                                 D, kVideoVaeEps, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.qkv_fp8.w.fp8(),
                       w.act_scales.f32(), b.qkv_fp8.scale.f32(), w.qkv.bf16(),
-                      S_pad, 3 * D, D);
+                      M_all_pad, 3 * D, D);
     } else {
-      rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm1.f32(), w.normed.bf16(),
-                           S, D, kVideoVaeEps, s);
-      gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr, w.qkv.bf16(), S,
-                3 * D, D);
+      gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr, w.qkv.bf16(),
+                M_all, 3 * D, D);
     }
 
     split_qkv_bias_norm_rope_vae_bf16(
         w.qkv.bf16(), b.qkv_b.bf16(), w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
         w.cos.f32(), w.sin.f32(), S, kVideoVaeHeads, kVideoVaeRotaryDim,
-        kVideoVaeEps, s);
+        kVideoVaeEps, s, num_tiles);
 
     flash_attn_sm90_bf16(w.q.bf16(), w.kk.bf16(), w.vv.bf16(), w.attn_in.bf16(),
-                         S, kVideoVaeHeads, kVideoVaeHeadDim, s);
+                         S, kVideoVaeHeads, kVideoVaeHeadDim, s, num_tiles);
 
     if (m.fp8) {
-      quantize_fp8_vec128_bf16(w.attn_in.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, D, s);
+      quantize_fp8_blk128_bf16(w.attn_in.bf16(), w.act_fp8.fp8(),
+                               w.act_scales.f32(), M_all, M_all_pad, D, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.out_fp8.w.fp8(),
                       w.act_scales.f32(), b.out_fp8.scale.f32(),
-                      w.attn_out.bf16(), S_pad, D, D);
+                      w.attn_out.bf16(), M_all_pad, D, D);
+      vae_bias_scale_res_rms_norm_to_fp8_vec128(
+          w.hidden_f32.f32(), w.attn_out.bf16(), b.out_b.bf16(), b.scale1.f32(),
+          b.norm2.f32(), w.act_fp8.fp8(), w.act_scales.f32(), M_all, M_all_pad,
+          D, kVideoVaeEps, s);
     } else {
       gemm_bf16(rt, w.attn_in.bf16(), b.out.bf16(), nullptr, w.attn_out.bf16(),
-                S, D, D);
+                M_all, D, D);
+      vae_bias_scale_res_rms_norm_f32_to_bf16(
+          w.hidden_f32.f32(), w.attn_out.bf16(), b.out_b.bf16(), b.scale1.f32(),
+          b.norm2.f32(), w.normed.bf16(), M_all, D, kVideoVaeEps, s);
     }
-    bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
-                                 b.out_b.bf16(), b.scale1.f32(), S, D, s);
 
-    // FFN branch:
-    //   F32 norm2 (+ inline FP8 quant) -> ff_proj GEMM -> fused bias+SwiGLU (+ inline FP8 quant)
-    //   -> ff_down GEMM -> fused bias+F32 scale2 residual
+    // FFN branch: batched ff_proj -> coalesced bias+SwiGLU (+ FP8 quant) ->
+    // batched ff_down -> fused bias + F32 scale2 residual + next norm1!
     if (m.fp8) {
-      rms_norm_f32_to_fp8_vec128(w.hidden_f32.f32(), b.norm2.f32(),
-                                 w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad,
-                                 D, kVideoVaeEps, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
-                      w.fused.bf16(), S_pad, kVideoVaeFfnFused, D);
+                      w.fused.bf16(), M_all_pad, kVideoVaeFfnFused, D);
       bias_swiglu_quant_fp8_vec128_bf16(w.fused.bf16(), b.ff_proj_b.bf16(),
-                                        w.act_fp8.fp8(), w.act_scales.f32(), S,
-                                        S_pad, kVideoVaeFfn, s);
+                                        w.act_fp8.fp8(), w.act_scales.f32(),
+                                        M_all, M_all_pad, kVideoVaeFfn, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
-                      w.attn_out.bf16(), S_pad, D, kVideoVaeFfn);
+                      w.attn_out.bf16(), M_all_pad, D, kVideoVaeFfn);
+      if (li + 1 < kVideoVaeLayers) {
+        vae_bias_scale_res_rms_norm_to_fp8_vec128(
+            w.hidden_f32.f32(), w.attn_out.bf16(), b.ff_down_b.bf16(),
+            b.scale2.f32(), m.blocks[li + 1].norm1.f32(), w.act_fp8.fp8(),
+            w.act_scales.f32(), M_all, M_all_pad, D, kVideoVaeEps, s);
+      } else {
+        bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
+                                     b.ff_down_b.bf16(), b.scale2.f32(), M_all,
+                                     D, s);
+      }
     } else {
-      rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm2.f32(), w.normed.bf16(),
-                           S, D, kVideoVaeEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
-                S, kVideoVaeFfnFused, D);
-      bias_swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), b.ff_proj_b.bf16(), S,
-                             kVideoVaeFfn, s);
+                M_all, kVideoVaeFfnFused, D);
+      bias_swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), b.ff_proj_b.bf16(),
+                             M_all, kVideoVaeFfn, s);
       gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn_out.bf16(),
-                S, D, kVideoVaeFfn);
+                M_all, D, kVideoVaeFfn);
+      if (li + 1 < kVideoVaeLayers) {
+        vae_bias_scale_res_rms_norm_f32_to_bf16(
+            w.hidden_f32.f32(), w.attn_out.bf16(), b.ff_down_b.bf16(),
+            b.scale2.f32(), m.blocks[li + 1].norm1.f32(), w.normed.bf16(),
+            M_all, D, kVideoVaeEps, s);
+      } else {
+        bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
+                                     b.ff_down_b.bf16(), b.scale2.f32(), M_all,
+                                     D, s);
+      }
     }
-    bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
-                                 b.ff_down_b.bf16(), b.scale2.f32(), S, D, s);
   }
 
-  // F32 LayerNorm -> BF16 proj_out over the first npix tokens only
-  layer_norm_f32_to_bf16(w.hidden_f32.f32(), m.norm_out_w.f32(),
-                         m.norm_out_b.f32(), w.normed_out_bf16.bf16(), npix, D,
-                         kVideoVaeEps, s);
+  // 4. Batched F32 LayerNorm over patch tokens -> BF16 proj_out -> GPU 3D stitch!
+  layer_norm_f32_to_bf16_tiles(w.hidden_f32.f32(), m.norm_out_w.f32(),
+                               m.norm_out_b.f32(), w.normed_out_bf16.bf16(),
+                               num_tiles, npix, S, D, kVideoVaeEps, s);
   gemm_bf16(rt, w.normed_out_bf16.bf16(), m.proj_out_w.bf16(),
-            m.proj_out_b.bf16(), w.out_bf16.bf16(), npix, kVideoVaeOutPatchDim,
+            m.proj_out_b.bf16(), w.out_bf16.bf16(), M_pix, kVideoVaeOutPatchDim,
             D);
-  video_rows_bf16_to_cthw_f32(w.out_bf16.bf16(), w.video_f32.f32(), nt, lh, lw,
-                              kVaeTemporalCompression, kVaeSpatialCompression,
-                              s);
+  video_vae_stitch_3d_tiles_gpu(
+      w.out_bf16.bf16(), w.video_f32.f32(), w.y_dst_d.i32(), w.x_dst_d.i32(),
+      w.keep_h_d.i32(), w.keep_w_d.i32(), w.ov_y_d.i32(), w.ov_x_d.i32(), ny,
+      nx, nt, lh_t, lw_t, H, W, kVaeTemporalCompression, kVaeSpatialCompression,
+      s);
 }
 
-VideoClip decode_single_3d_tile(H3Runtime& rt, const H3VideoVae& m,
-                                VideoVaeTileWorkspace& w,
-                                const float* latents_dev, int nt_full,
-                                int lh_full, int lw_full, int t0, int y0,
-                                int x0, int nt, int lh, int lw) {
+// Executes batched 3D tile decoding on GPU and copies [3, out_t, H, W] into
+// w.pinned_clip via high-speed pinned DMA (zero pageable page-faults).
+const float* decode_clip_spatially_tiled_pinned(
+    H3Runtime& rt, const H3VideoVae& m, VideoVaeTileWorkspace& w,
+    const float* latents_dev, int nt_full, int lh_full, int lw_full, int t0,
+    int nt, bool use_tiling, int* out_t_out, int* out_h_out, int* out_w_out) {
   cudaStream_t s = rt.stream;
-  w.ensure(rt.device, nt, lh, lw, m.fp8);
+  const int ratio = kVaeSpatialCompression;
+  const int H = lh_full * ratio;
+  const int W = lw_full * ratio;
 
-  crop_cthw_to_rows_bf16(latents_dev, w.z_rows_bf16.bf16(),
-                         kVideoLatentChannels, nt_full, lh_full, lw_full, t0,
-                         y0, x0, nt, lh, lw, s);
+  TileSplit ys, xs;
+  if (!use_tiling || (H <= kVideoVaeTileSize && W <= kVideoVaeTileSize)) {
+    ys.starts = {0};
+    ys.lengths = {H};
+    xs.starts = {0};
+    xs.lengths = {W};
+  } else {
+    ys = split_tiles(H, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
+    xs = split_tiles(W, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
+  }
 
+  const int ny = static_cast<int>(ys.starts.size());
+  const int nx = static_cast<int>(xs.starts.size());
+  const int num_tiles = ny * nx;
+  const int th = ys.lengths[0];
+  const int tw = xs.lengths[0];
+  const int lh_t = th / ratio;
+  const int lw_t = tw / ratio;
+
+  w.ensure(rt.device, num_tiles, ny, nx, nt, lh_t, lw_t, H, W, m.fp8);
+
+  // Build tile coordinates & GPU stitch metadata and upload async.
+  std::vector<int> h_ty(num_tiles), h_tx(num_tiles);
+  for (int i = 0; i < ny; ++i) {
+    for (int j = 0; j < nx; ++j) {
+      h_ty[i * nx + j] = ys.starts[i] / ratio;
+      h_tx[i * nx + j] = xs.starts[j] / ratio;
+    }
+  }
+  std::vector<int> h_ydst(ny), h_kh(ny), h_ovy(ny);
+  int y_cur = 0;
+  for (int i = 0; i < ny; ++i) {
+    h_ydst[i] = y_cur;
+    h_kh[i] = (i < ny - 1) ? (th - ys.overlaps[i]) : th;
+    h_ovy[i] = (i > 0) ? ys.overlaps[i - 1] : 0;
+    y_cur += h_kh[i];
+  }
+  std::vector<int> h_xdst(nx), h_kw(nx), h_ovx(nx);
+  int x_cur = 0;
+  for (int j = 0; j < nx; ++j) {
+    h_xdst[j] = x_cur;
+    h_kw[j] = (j < nx - 1) ? (tw - xs.overlaps[j]) : tw;
+    h_ovx[j] = (j > 0) ? xs.overlaps[j - 1] : 0;
+    x_cur += h_kw[j];
+  }
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.tile_y0.data, h_ty.data(),
+                                num_tiles * sizeof(int), cudaMemcpyHostToDevice,
+                                s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.tile_x0.data, h_tx.data(),
+                                num_tiles * sizeof(int), cudaMemcpyHostToDevice,
+                                s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.y_dst_d.data, h_ydst.data(), ny * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.keep_h_d.data, h_kh.data(), ny * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.ov_y_d.data, h_ovy.data(), ny * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.x_dst_d.data, h_xdst.data(), nx * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.keep_w_d.data, h_kw.data(), nx * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.ov_x_d.data, h_ovx.data(), nx * sizeof(int),
+                                cudaMemcpyHostToDevice, s));
+
+  // Crop all ny * nx 3D tiles for temporal slice t0 into batched z_rows_bf16.
+  crop_batched_cthw_to_rows_bf16(latents_dev, w.z_rows_bf16.bf16(),
+                                 w.tile_y0.i32(), w.tile_x0.i32(), num_tiles,
+                                 kVideoLatentChannels, nt_full, lh_full,
+                                 lw_full, t0, nt, lh_t, lw_t, s);
+
+  // Execute all 36 layers + GPU 3D stitch as ONE CUDA Graph!
   if (w.body_graph && w.graph_model == &m) {
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else if (w.warmed) {
@@ -269,96 +310,48 @@ VideoClip decode_single_3d_tile(H3Runtime& rt, const H3VideoVae& m,
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     cudaGraph_t graph = nullptr;
     H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
-    run_video_vae_vit_body(rt, m, w, nt, lh, lw);
+    run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
+                                   H, W);
     H3_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
     H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
     H3_CUDA_CHECK(cudaGraphDestroy(graph));
     w.graph_model = &m;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else {
-    run_video_vae_vit_body(rt, m, w, nt, lh, lw);
+    run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
+                                   H, W);
     w.warmed = true;
   }
 
   const int out_t = nt * kVaeTemporalCompression;
-  const int out_h = lh * kVaeSpatialCompression;
-  const int out_w = lw * kVaeSpatialCompression;
-  VideoClip clip{out_t, out_h, out_w, {}};
-  clip.cthw.resize(static_cast<size_t>(3) * out_t * out_h * out_w);
-  H3_CUDA_CHECK(cudaMemcpyAsync(clip.cthw.data(), w.video_f32.data,
-                                clip.cthw.size() * sizeof(float),
+  const size_t clip_elems = static_cast<size_t>(3) * out_t * H * W;
+  H3_CUDA_CHECK(cudaMemcpyAsync(w.pinned_clip, w.video_f32.data,
+                                clip_elems * sizeof(float),
                                 cudaMemcpyDeviceToHost, s));
   rt.sync();
-  return clip;
-}
-
-VideoClip decode_clip_spatially_tiled(H3Runtime& rt, const H3VideoVae& m,
-                                      VideoVaeTileWorkspace& w,
-                                      const float* latents_dev, int nt_full,
-                                      int lh_full, int lw_full, int t0, int nt,
-                                      bool use_tiling) {
-  const int ratio = kVaeSpatialCompression;
-  const int H = lh_full * ratio;
-  const int W = lw_full * ratio;
-  if (!use_tiling || (H <= kVideoVaeTileSize && W <= kVideoVaeTileSize)) {
-    return decode_single_3d_tile(rt, m, w, latents_dev, nt_full, lh_full,
-                                 lw_full, t0, 0, 0, nt, lh_full, lw_full);
-  }
-
-  const TileSplit ys =
-      split_tiles(H, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
-  const TileSplit xs =
-      split_tiles(W, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
-  const int ny = static_cast<int>(ys.starts.size());
-  const int nx = static_cast<int>(xs.starts.size());
-
-  std::vector<std::vector<VideoClip>> tiles(ny, std::vector<VideoClip>(nx));
-  for (int i = 0; i < ny; ++i) {
-    for (int j = 0; j < nx; ++j) {
-      tiles[i][j] = decode_single_3d_tile(
-          rt, m, w, latents_dev, nt_full, lh_full, lw_full, t0,
-          ys.starts[i] / ratio, xs.starts[j] / ratio, nt, ys.lengths[i] / ratio,
-          xs.lengths[j] / ratio);
-    }
-  }
-
-  const int out_t = nt * kVaeTemporalCompression;
-  VideoClip out{out_t, H, W, {}};
-  out.cthw.resize(static_cast<size_t>(3) * out_t * H * W);
-
-  int y_dst = 0;
-  for (int i = 0; i < ny; ++i) {
-    int x_dst = 0;
-    int row_h = 0;
-    for (int j = 0; j < nx; ++j) {
-      VideoClip t = tiles[i][j];
-      if (i > 0) t = blend_dim_h(tiles[i - 1][j], t, ys.overlaps[i - 1]);
-      if (j > 0) t = blend_dim_w(tiles[i][j - 1], t, xs.overlaps[j - 1]);
-      const int keep_h = (i < ny - 1) ? (t.h - ys.overlaps[i]) : t.h;
-      const int keep_w = (j < nx - 1) ? (t.w - xs.overlaps[j]) : t.w;
-      for (int c = 0; c < 3; ++c) {
-        for (int f = 0; f < out_t; ++f) {
-          const float* src =
-              t.cthw.data() + (static_cast<size_t>(c) * out_t + f) * t.h * t.w;
-          float* dst =
-              out.cthw.data() + (static_cast<size_t>(c) * out_t + f) * H * W;
-          for (int yy = 0; yy < keep_h; ++yy) {
-            std::copy_n(src + static_cast<size_t>(yy) * t.w, keep_w,
-                        dst + static_cast<size_t>(y_dst + yy) * W + x_dst);
-          }
-        }
-      }
-      x_dst += keep_w;
-      row_h = keep_h;
-    }
-    y_dst += row_h;
-  }
-  return out;
+  *out_t_out = out_t;
+  *out_h_out = H;
+  *out_w_out = W;
+  return w.pinned_clip;
 }
 
 }  // namespace
 
-VideoVaeTileWorkspace::~VideoVaeTileWorkspace() { reset_graph(); }
+VideoVaeTileWorkspace::~VideoVaeTileWorkspace() {
+  reset_graph();
+  if (pinned_clip) {
+    cudaFreeHost(pinned_clip);
+    pinned_clip = nullptr;
+    pinned_clip_elems = 0;
+  }
+}
+
+void VideoVaeTileWorkspace::ensure_z_dev(int dev, size_t elems) {
+  if (device == dev && z_dev_cap >= elems && z_dev.data) return;
+  H3_CUDA_CHECK(cudaSetDevice(dev));
+  z_dev = DeviceBuf({static_cast<int64_t>(elems)}, DType::kF32);
+  z_dev_cap = elems;
+}
 
 void VideoVaeTileWorkspace::reset_graph() {
   if (body_graph) {
@@ -370,59 +363,84 @@ void VideoVaeTileWorkspace::reset_graph() {
   graph_model = nullptr;
 }
 
-void VideoVaeTileWorkspace::ensure(int dev, int nt, int lh, int lw,
+void VideoVaeTileWorkspace::ensure(int dev, int num_tiles, int ny, int nx,
+                                   int nt, int lh_t, int lw_t, int H, int W,
                                    bool fp8_mode) {
-  if (device == dev && cap_nt == nt && cap_lh == lh && cap_lw == lw &&
-      fp8 == fp8_mode) {
+  if (device == dev && cap_tiles == num_tiles && cap_ny == ny && cap_nx == nx &&
+      cap_nt == nt && cap_lh == lh_t && cap_lw == lw_t && cap_H == H &&
+      cap_W == W && fp8 == fp8_mode) {
     return;
   }
   reset_graph();
   H3_CUDA_CHECK(cudaSetDevice(dev));
   device = dev;
+  cap_tiles = num_tiles;
+  cap_ny = ny;
+  cap_nx = nx;
   cap_nt = nt;
-  cap_lh = lh;
-  cap_lw = lw;
+  cap_lh = lh_t;
+  cap_lw = lw_t;
+  cap_H = H;
+  cap_W = W;
   fp8 = fp8_mode;
 
-  const int npix = nt * lh * lw;
+  const int npix = nt * lh_t * lw_t;
   const int C = kVideoLatentChannels, D = kVideoVaeDim;
   const int S = npix + kVideoVaeRegisters + 1;
-  const int S_pad = (S + 15) & ~15;
+  const int M_pix = num_tiles * npix;
+  const int M_all = num_tiles * S;
+  const int M_all_pad = (M_all + 15) & ~15;
   const int out_t = nt * kVaeTemporalCompression;
-  const int out_h = lh * kVaeSpatialCompression;
-  const int out_w = lw * kVaeSpatialCompression;
 
-  z_rows_bf16 = DeviceBuf({npix, C}, DType::kBF16);
-  post_bf16 = DeviceBuf({npix, C}, DType::kBF16);
-  proj_bf16 = DeviceBuf({npix, D}, DType::kBF16);
-  hidden_f32 = DeviceBuf({S, D}, DType::kF32);
+  tile_y0 = DeviceBuf({num_tiles}, DType::kI32);
+  tile_x0 = DeviceBuf({num_tiles}, DType::kI32);
+  y_dst_d = DeviceBuf({ny}, DType::kI32);
+  x_dst_d = DeviceBuf({nx}, DType::kI32);
+  keep_h_d = DeviceBuf({ny}, DType::kI32);
+  keep_w_d = DeviceBuf({nx}, DType::kI32);
+  ov_y_d = DeviceBuf({ny}, DType::kI32);
+  ov_x_d = DeviceBuf({nx}, DType::kI32);
+
+  z_rows_bf16 = DeviceBuf({M_pix, C}, DType::kBF16);
+  post_bf16 = DeviceBuf({M_pix, C}, DType::kBF16);
+  proj_bf16 = DeviceBuf({M_pix, D}, DType::kBF16);
+  hidden_f32 = DeviceBuf({M_all, D}, DType::kF32);
   cos = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
   sin = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
 
-  normed = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, D}, DType::kBF16);
-  qkv = DeviceBuf({S_pad, 3 * D}, DType::kBF16);
-  q = DeviceBuf({S, D}, DType::kBF16);
-  kk = DeviceBuf({S, D}, DType::kBF16);
-  vv = DeviceBuf({S, D}, DType::kBF16);
-  attn_in = DeviceBuf({S, D}, DType::kBF16);
-  attn_out = DeviceBuf({S_pad, D}, DType::kBF16);
-  fused = DeviceBuf({S_pad, kVideoVaeFfnFused}, DType::kBF16);
-  ff = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, kVideoVaeFfn}, DType::kBF16);
+  normed = fp8_mode ? DeviceBuf() : DeviceBuf({M_all_pad, D}, DType::kBF16);
+  qkv = DeviceBuf({M_all_pad, 3 * D}, DType::kBF16);
+  q = DeviceBuf({M_all, D}, DType::kBF16);
+  kk = DeviceBuf({M_all, D}, DType::kBF16);
+  vv = DeviceBuf({M_all, D}, DType::kBF16);
+  attn_in = DeviceBuf({M_all, D}, DType::kBF16);
+  attn_out = DeviceBuf({M_all_pad, D}, DType::kBF16);
+  fused = DeviceBuf({M_all_pad, kVideoVaeFfnFused}, DType::kBF16);
+  ff = fp8_mode ? DeviceBuf() : DeviceBuf({M_all_pad, kVideoVaeFfn}, DType::kBF16);
 
   if (fp8_mode) {
-    act_fp8 = DeviceBuf({S_pad, kVideoVaeFfn}, DType::kFP8);
-    act_scales = DeviceBuf({kVideoVaeFfn / 128, S_pad}, DType::kF32);
+    act_fp8 = DeviceBuf({M_all_pad, kVideoVaeFfn}, DType::kFP8);
+    act_scales = DeviceBuf({kVideoVaeFfn / 128, M_all_pad}, DType::kF32);
   } else {
     act_fp8 = DeviceBuf();
     act_scales = DeviceBuf();
   }
 
-  normed_out_bf16 = DeviceBuf({npix, D}, DType::kBF16);
-  out_bf16 = DeviceBuf({npix, kVideoVaeOutPatchDim}, DType::kBF16);
-  video_f32 = DeviceBuf({3, out_t, out_h, out_w}, DType::kF32);
+  normed_out_bf16 = DeviceBuf({M_pix, D}, DType::kBF16);
+  out_bf16 = DeviceBuf({M_pix, kVideoVaeOutPatchDim}, DType::kBF16);
+  video_f32 = DeviceBuf({3, out_t, H, W}, DType::kF32);
+
+  const size_t need_pinned = static_cast<size_t>(3) * out_t * H * W;
+  if (pinned_clip_elems < need_pinned) {
+    if (pinned_clip) cudaFreeHost(pinned_clip);
+    pinned_clip = nullptr;
+    H3_CUDA_CHECK(cudaHostAlloc(&pinned_clip, need_pinned * sizeof(float),
+                                cudaHostAllocDefault));
+    pinned_clip_elems = need_pinned;
+  }
 
   const RotaryTable rot =
-      build_video_vae_rotary_3d(nt, lh, lw, kVideoVaeRegisters, 100.0f);
+      build_video_vae_rotary_3d(nt, lh_t, lw_t, kVideoVaeRegisters, 100.0f);
   H3_CUDA_CHECK(cudaMemcpy(cos.data, rot.cos.data(),
                            rot.cos.size() * sizeof(float),
                            cudaMemcpyHostToDevice));
@@ -542,27 +560,82 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
   const int num_chunks = (num_tokens + pad_tokens) / tokens_chunk - (token_drop > 0 ? 1 : 0);
   const int nt_padded = nt + pad_tokens;
 
-  // Pad latent frames by repeating last frame if needed.
-  std::vector<float> z_pad(static_cast<size_t>(kVideoLatentChannels) * nt_padded * lh * lw);
-  const size_t hw = static_cast<size_t>(lh) * lw;
-  for (int c = 0; c < kVideoLatentChannels; ++c) {
-    const float* src_c = latents_host + static_cast<size_t>(c) * nt * hw;
-    float* dst_c = z_pad.data() + static_cast<size_t>(c) * nt_padded * hw;
-    std::memcpy(dst_c, src_c, static_cast<size_t>(nt) * hw * sizeof(float));
-    for (int p = 0; p < pad_tokens; ++p) {
-      std::memcpy(dst_c + static_cast<size_t>(nt + p) * hw,
-                  src_c + static_cast<size_t>(nt - 1) * hw,
-                  hw * sizeof(float));
-    }
-  }
-
-  DeviceBuf z_dev({kVideoLatentChannels, nt_padded, lh, lw}, DType::kF32);
-  H3_CUDA_CHECK(cudaMemcpy(z_dev.data, z_pad.data(),
-                           z_pad.size() * sizeof(float),
-                           cudaMemcpyHostToDevice));
-
   VideoVaeTileWorkspace local_ws;
   VideoVaeTileWorkspace& ws = ws_ptr ? *ws_ptr : local_ws;
+  const size_t z_elems =
+      static_cast<size_t>(kVideoLatentChannels) * nt_padded * lh * lw;
+  ws.ensure_z_dev(rt.device, z_elems);
+  if (pad_tokens == 0) {
+    H3_CUDA_CHECK(cudaMemcpyAsync(ws.z_dev.data, latents_host,
+                                  z_elems * sizeof(float),
+                                  cudaMemcpyHostToDevice, rt.stream));
+  } else {
+    std::vector<float> z_pad(z_elems);
+    const size_t hw = static_cast<size_t>(lh) * lw;
+    for (int c = 0; c < kVideoLatentChannels; ++c) {
+      const float* src_c = latents_host + static_cast<size_t>(c) * nt * hw;
+      float* dst_c = z_pad.data() + static_cast<size_t>(c) * nt_padded * hw;
+      std::memcpy(dst_c, src_c, static_cast<size_t>(nt) * hw * sizeof(float));
+      for (int p = 0; p < pad_tokens; ++p) {
+        std::memcpy(dst_c + static_cast<size_t>(nt + p) * hw,
+                    src_c + static_cast<size_t>(nt - 1) * hw,
+                    hw * sizeof(float));
+      }
+    }
+    H3_CUDA_CHECK(cudaMemcpy(ws.z_dev.data, z_pad.data(),
+                             z_pad.size() * sizeof(float),
+                             cudaMemcpyHostToDevice));
+  }
+
+  const int H = lh * kVaeSpatialCompression;
+  const int W = lw * kVaeSpatialCompression;
+  const size_t pix_hw = static_cast<size_t>(H) * W;
+
+  // Fast zero-temporary path for single temporal chunk (e.g., 22 frames).
+  if (num_chunks == 1) {
+    const int clip_nt = std::min(tokens_chunk + kVaeTokenOverlap, nt_padded);
+    int out_t = 0, out_h = 0, out_w = 0;
+    const float* clip_ptr = decode_clip_spatially_tiled_pinned(
+        rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, 0, clip_nt, use_tiling,
+        &out_t, &out_h, &out_w);
+    const int sub0_start = kVaeFramePrePadding;
+    const int sub0_len =
+        std::max(0, std::min(chunk_num_frames, out_t) - kVaeFramePrePadding);
+    const int sub1_start = chunk_num_frames + kVaeFramePrePadding;
+    const int sub1_len =
+        (token_drop > 0) ? std::max(0, out_t - sub1_start) : 0;
+    const int total_frames = sub0_len + sub1_len;
+    int keep_frames = total_frames;
+    if (pad_tokens > 0) {
+      const int intra_tail = kVaeClipLength % temporal_ratio;
+      int pad_frames = 0;
+      for (int k = 0; k < pad_tokens; ++k) {
+        pad_frames +=
+            (intra_tail && ((nt + k) % tokens_chunk == 0)) ? intra_tail
+                                                           : temporal_ratio;
+      }
+      keep_frames = std::max(0, total_frames - pad_frames);
+    }
+    std::vector<float> out(static_cast<size_t>(3) * keep_frames * pix_hw);
+    for (int c = 0; c < 3; ++c) {
+      const float* src_c = clip_ptr + static_cast<size_t>(c) * out_t * pix_hw;
+      float* dst_c = out.data() + static_cast<size_t>(c) * keep_frames * pix_hw;
+      const int k0 = std::min(sub0_len, keep_frames);
+      if (k0 > 0) {
+        std::memcpy(dst_c, src_c + static_cast<size_t>(sub0_start) * pix_hw,
+                    static_cast<size_t>(k0) * pix_hw * sizeof(float));
+      }
+      const int k1 = std::min(sub1_len, keep_frames - k0);
+      if (k1 > 0) {
+        std::memcpy(dst_c + static_cast<size_t>(k0) * pix_hw,
+                    src_c + static_cast<size_t>(sub1_start) * pix_hw,
+                    static_cast<size_t>(k1) * pix_hw * sizeof(float));
+      }
+    }
+    if (out_frames) *out_frames = keep_frames;
+    return out;
+  }
+
   std::vector<VideoClip> decoded_chunks;
   bool has_overlap = false;
   VideoClip overlap;
@@ -570,8 +643,13 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
   for (int i = 0; i < num_chunks; ++i) {
     const int start = i * tokens_chunk;
     const int clip_nt = std::min(tokens_chunk + kVaeTokenOverlap, nt_padded - start);
-    VideoClip clip = decode_clip_spatially_tiled(
-        rt, m, ws, z_dev.f32(), nt_padded, lh, lw, start, clip_nt, use_tiling);
+    int out_t = 0, out_h = 0, out_w = 0;
+    const float* clip_ptr = decode_clip_spatially_tiled_pinned(
+        rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, start, clip_nt,
+        use_tiling, &out_t, &out_h, &out_w);
+    VideoClip clip{out_t, out_h, out_w, {}};
+    clip.cthw.assign(clip_ptr,
+                     clip_ptr + static_cast<size_t>(3) * out_t * out_h * out_w);
     const int num_sub = (token_drop > 0) ? 2 : 1;
     for (int j = 0; j < num_sub; ++j) {
       const int frame_start = j * chunk_num_frames;
@@ -610,9 +688,6 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
     keep_frames = std::max(0, total_frames - pad_frames);
   }
 
-  const int H = lh * kVaeSpatialCompression;
-  const int W = lw * kVaeSpatialCompression;
-  const size_t pix_hw = static_cast<size_t>(H) * W;
   std::vector<float> out(static_cast<size_t>(3) * keep_frames * pix_hw);
 
   int dst_f = 0;

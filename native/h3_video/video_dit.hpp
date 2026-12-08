@@ -39,7 +39,9 @@ struct VideoDitBlockW {
   Fp8ChannelWeight to_out_fp8;
   Fp8ChannelWeight ff_proj_fp8;
   Fp8ChannelWeight ff_down_fp8;
-  // AdaLN projection stays BF16 (M=2, modulation precision critical).
+  // Hopper SM90 per-row FP8 W8A16 AdaLN weights (saves 13 GiB VRAM & 2.3x faster);
+  // BF16 path uses adaln_w. Bias stays BF16 in both modes.
+  h3::Fp8RowWeight adaln_fp8_row;
   DeviceBuf adaln_w, adaln_b;
 };
 
@@ -50,6 +52,7 @@ struct VideoDitWorkspace {
   int cap_vid = 0;
   int cap_num_t = 0;
   int cap_seq_pad = 0;
+  int cap_tp_size = 1;
   bool use_full_mha = false;
   bool fp8 = false;
 
@@ -61,6 +64,7 @@ struct VideoDitWorkspace {
   const float* graph_sin = nullptr;
   const int* graph_adaln_idx = nullptr;
   const int* graph_ts_idx = nullptr;
+  const void* graph_peer_ws = nullptr;
 
   // Modality input projections
   DeviceBuf vid_emb_f32, vid_emb;
@@ -72,9 +76,13 @@ struct VideoDitWorkspace {
 
   // Main 50-block body scratch
   DeviceBuf packed, temb_silu, temb_bf16;
-  DeviceBuf normed, qkv_fused, q, kk, vv, attn_wide, attn, fused, ff;
-  DeviceBuf adaln, out_mod;
+  DeviceBuf normed, qkv_fused, q, kk, vv, attn_wide, attn, attn_alt, fused, ff;
+  DeviceBuf adaln, adaln_alt, out_mod;
   DeviceBuf video_out_f32, audio_out_f32;
+
+  // Dual-GPU NVLink TP=2 P2P barrier flags & cross-GPU sync event
+  DeviceBuf p2p_flags;
+  cudaEvent_t sync_ev = nullptr;
 
   // Attention scratch (full BMM for S <= 2048; Q-tiled BMM for S > 2048)
   int attn_bq = 512;
@@ -93,7 +101,7 @@ struct VideoDitWorkspace {
 
   void reset_graph();
   void ensure(int dev, int num_txt, int num_aud, int num_vid, int num_t,
-              bool fp8_mode);
+              bool fp8_mode, int tp_size = 1);
 };
 
 struct H3VideoDiT {
@@ -118,10 +126,15 @@ struct H3VideoDiT {
   std::vector<VideoDitBlockW> blocks;
 
   bool fp8 = false;
+  int tp_rank = 0;
+  int tp_size = 1;
 };
 
 // Loads MiniMaxH3Transformer3DModel from transformer/ directory.
-std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8);
+// When tp_size == 2 (and fp8 == true), loads shard tp_rank in {0, 1} for
+// Dual-GPU NVLink Tensor Parallelism (28 heads/GPU, 7168 FFN/GPU, half AdaLN).
+std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8,
+                                         int tp_rank = 0, int tp_size = 1);
 
 // Precomputes context_embedder + 2-layer token_refiner on raw Qwen3VL text
 // hidden states [num_txt, 5120] -> refined_text [num_txt, 5376] BF16.
@@ -153,5 +166,17 @@ void video_dit_forward(H3Runtime& rt, const H3VideoDiT& m,
                        const int* adaln_indices, const int* ts_indices,
                        float* video_vel_out, float* audio_vel_out,
                        VideoDitWorkspace* ws = nullptr);
+
+// Dual-GPU NVLink Tensor-Parallel (TP=2) 3-modality denoising forward pass.
+// Runs two synchronized CUDA Graphs concurrently on rt0 and rt1 with GPU-side
+// NVLink P2P barriers and fused all-reduce + gated residual + RMSNorm + FP8.
+void video_dit_forward_tp2(
+    H3Runtime& rt0, H3Runtime& rt1, const H3VideoDiT& m0, const H3VideoDiT& m1,
+    const float* video_rows_0, const float* audio_rows_0,
+    const Bf16* refined_text_0, int num_txt, int num_aud, int num_vid,
+    const float* temb_0, int num_t, const float* cos0, const float* sin0,
+    const int* adaln_indices0, const int* ts_indices0, const float* cos1,
+    const float* sin1, const int* adaln_indices1, float* video_vel_out_0,
+    float* audio_vel_out_0, VideoDitWorkspace& ws0, VideoDitWorkspace& ws1);
 
 }  // namespace umminfer::h3_video
