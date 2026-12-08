@@ -27,7 +27,12 @@
       "kind": "inkling2",
       "model": "/opt/umminfer/models/Inkling-2-Mini",
       "gpu": 2,
-      "args": ["--max-new-tokens", "256", "--max-seq", "4096", "--mtp", "1"]
+      "args": [
+        "--max-new-tokens", "256",
+        "--max-seq", "4096",
+        "--mtp", "1",
+        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/inkling2-reload.ipc"
+      ]
     },
     {
       "name": "image",
@@ -41,13 +46,18 @@
       "kind": "h3-video",
       "model": "/opt/umminfer/models/MiniMax-H3",
       "gpu": 5,
-      "args": ["--fp8", "1", "--steps", "20", "--size", "512x288"]
+      "args": ["--text-gpu", "6", "--fp8", "1", "--steps", "20", "--size", "512x288"]
     }
   ],
   "optional_stages": [],
   "env": {
     "LD_LIBRARY_PATH": "/opt/umminfer/deps/lib:/opt/umminfer/curl-prefix/lib",
-    "UMM_H3_FP8": "1"
+    "UMM_H3_FP8": "1",
+    "UMM_INKLING2_PREFIX_CACHE": "1",
+    "UMM_KV_L1_MB": "2048",
+    "UMM_KV_L2_MB": "8192",
+    "UMM_KV_L3_MB": "32768",
+    "UMM_KV_L3_DIR": "/tmp/umminfer-hopper-flagship-ipc/kv-l3"
   },
   "health_path": "/health",
   "ready_path": "/ready",

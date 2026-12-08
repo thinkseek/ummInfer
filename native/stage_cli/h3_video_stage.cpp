@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -52,17 +53,26 @@ std::string read_file_bytes(const std::filesystem::path& path) {
 const char* compiled_kind() { return "h3-video"; }
 
 const char* stage_usage_flags() {
-  return "[--steps N] [--fp8 0|1] [--size WxH] ";
+  return "[--text-gpu N] [--steps N] [--fp8 0|1] [--teacache F] [--size WxH] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
                       StageOptions& options) {
+  if (key == "text-gpu") {
+    options.text_gpu = parse_stage_int(value, "--text-gpu");
+    return true;
+  }
   if (key == "steps") {
     options.steps = parse_stage_int(value, "--steps");
     return true;
   }
   if (key == "fp8") {
     options.h3_fp8 = parse_bool_flag(value, "--fp8");
+    return true;
+  }
+  if (key == "teacache") {
+    options.video_teacache_thresh =
+        parse_stage_float_range(value, "--teacache", 0.0f, 1.0f);
     return true;
   }
   if (key == "size") {
@@ -76,11 +86,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   require_h3_video_paths(options.model_dir);
   const std::string model_dir = options.model_dir;
   const int gpu = options.gpu;
+  const int text_gpu = options.text_gpu >= 0 ? options.text_gpu : -1;
   const bool fp8 = options.h3_fp8;
   const int default_steps = options.steps > 0 ? options.steps : 20;
+  const float teacache_thresh = options.video_teacache_thresh;
 
-  return [model_dir, gpu, fp8, default_steps](const Value& work,
-                                              const AbortCheck& aborted) {
+  auto engine = std::make_shared<h3_video::H3VideoResidentEngine>(
+      model_dir, gpu, text_gpu, fp8);
+
+  return [engine, model_dir, gpu, text_gpu, fp8, default_steps,
+          teacache_thresh](const Value& work, const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     if (cudaSetDevice(gpu) != cudaSuccess) {
@@ -113,11 +128,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.seed = input.has_seed ? input.seed : 42ULL;
     params.fp8 = fp8;
     params.gpu = gpu;
+    params.text_gpu = text_gpu;
+    params.teacache_thresh = teacache_thresh;
 
     h3_video::H3VideoTimings timings{};
     std::string mp4_bytes;
     try {
-      h3_video::run_h3_video(params, &timings);
+      engine->generate(params, &timings);
       mp4_bytes = read_file_bytes(tmp_mp4);
     } catch (...) {
       std::error_code ec;
@@ -141,6 +158,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     std::cerr << "h3-video request prec=" << (fp8 ? "fp8" : "bf16")
               << " request_id=" << req_id << " size=" << params.width << "x"
               << params.height << " frames=" << frames << " steps=" << params.steps
+              << " dit_evals=" << timings.dit_evals
+              << " prompt_cache_hit=" << (timings.prompt_cache_hit ? 1 : 0)
               << " mp4_bytes=" << mp4_bytes.size()
               << " dit_ms=" << timings.dit_ms
               << " video_vae_ms=" << timings.video_vae_ms
