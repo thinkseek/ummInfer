@@ -27,11 +27,13 @@ constexpr int kVaeTileMinOverlap = 64;
 struct VaeBlockW {
   // Pinned to F32 per AutoencoderKLMiniMaxH3Image._keep_in_fp32_modules
   DeviceBuf norm1, norm2, scale1, scale2;
-  // Block linears run in BF16
-  DeviceBuf q, k, v, out;
-  DeviceBuf q_b, k_b, v_b, out_b;
+  // Block linears run in BF16; q/k/v fused into qkv [3072, 1024] + qkv_b [3072].
+  DeviceBuf qkv, qkv_b;
+  DeviceBuf out, out_b;
   DeviceBuf ff_proj, ff_down, ff_proj_b, ff_down_b;
 };
+
+struct VaeBatchWorkspace;
 
 struct H3Vae {
   DeviceBuf post_w, post_b;          // F32 1x1 conv 24->24
@@ -40,6 +42,12 @@ struct H3Vae {
   std::vector<VaeBlockW> blocks;
   DeviceBuf norm_out_w, norm_out_b;  // F32 LayerNorm
   DeviceBuf proj_out_w, proj_out_b;  // F32 1024->768
+  mutable std::unique_ptr<VaeBatchWorkspace> ws;
+
+  H3Vae();
+  ~H3Vae();
+  H3Vae(H3Vae&&) noexcept;
+  H3Vae& operator=(H3Vae&&) noexcept;
 };
 
 std::unique_ptr<H3Vae> load_vae(WeightStore& ws);

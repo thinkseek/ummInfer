@@ -27,13 +27,15 @@ using Fp8 = __nv_fp8_e4m3;
                                std::to_string(__LINE__));                            \
   } while (0)
 
-enum class DType : uint8_t { kF32 = 0, kBF16 = 1, kFP8 = 2 };
+enum class DType : uint8_t { kF32 = 0, kBF16 = 1, kFP8 = 2, kI32 = 3, kI8 = 4 };
 
 inline size_t dtype_bytes(DType d) {
   switch (d) {
     case DType::kF32: return 4;
     case DType::kBF16: return 2;
     case DType::kFP8: return 1;
+    case DType::kI32: return 4;
+    case DType::kI8: return 1;
   }
   return 0;
 }
@@ -62,6 +64,12 @@ struct DeviceBuf {
   const float* f32() const { return static_cast<const float*>(data); }
   Fp8* fp8() { return static_cast<Fp8*>(data); }
   const Fp8* fp8() const { return static_cast<const Fp8*>(data); }
+  int32_t* i32() { return static_cast<int32_t*>(data); }
+  const int32_t* i32() const { return static_cast<const int32_t*>(data); }
+  uint32_t* u32() { return static_cast<uint32_t*>(data); }
+  const uint32_t* u32() const { return static_cast<const uint32_t*>(data); }
+  int8_t* i8() { return static_cast<int8_t*>(data); }
+  const int8_t* i8() const { return static_cast<const int8_t*>(data); }
 };
 
 // Host-side BF16 bit conversion (mirrors image2; __nv_bfloat16 has no .bits).
@@ -86,6 +94,7 @@ struct H3Runtime {
   size_t lt_workspace_bytes = 0;
   void* algo_cache = nullptr;     // opaque heuristic cache
   int device = 0;
+  int sm_count = 78;
 
   explicit H3Runtime(int gpu_id);
   ~H3Runtime();
@@ -102,6 +111,13 @@ void gemm_f32(H3Runtime& rt, const float* in, const float* w,
               const float* bias, float* out, int m, int n, int k);
 void gemm_fp8(H3Runtime& rt, const Fp8* in, const Fp8* w, const float* scale_a,
               const float* scale_b, Bf16* out, int m, int n, int k);
+// Hopper SM90a DeepSeek-V3 style blockwise FP8 GEMM (BF16 out):
+//   in_fp8[m, k] with VEC128 scales [k/128, m],
+//   w_fp8[n, k] with BLK128x128 scales [n/128, k/128].
+// Full FP32 accumulation (handles 2900x SwiGLU outliers with ~248 TFLOPS).
+void gemm_fp8_blk128(H3Runtime& rt, const Fp8* in, const Fp8* w,
+                     const float* in_scales_km, const float* w_scales_nk,
+                     Bf16* out, int m, int n, int k);
 
 // Full multi-head attention via cuBLASLt strided batched BF16 Tensor Core GEMM
 // + exact FP32 softmax. q/k/v/out have row-major layout [rows, heads, head_dim].

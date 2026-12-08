@@ -35,12 +35,14 @@ struct DitBlockW {
   DeviceBuf qkv_w;
   DeviceBuf to_q, to_k, to_v, to_out;
   DeviceBuf ff_proj, ff_down;  // [28672,5376], [5376,14336]
-  // Hopper SM90 FP8 E4M3 weights for main blocks when fp8 == true.
-  // ff_down stays BF16 because SwiGLU produces 2900x activation outliers.
-  Fp8Weight to_q_fp8, to_k_fp8, to_v_fp8, to_out_fp8;
-  Fp8Weight ff_proj_fp8;
-  // AdaLN projection stays BF16 (M=1, modulation precision critical).
+  // Hopper SM90a DeepSeek-V3 style BLK128x128 x VEC128 FP8 E4M3 weights for
+  // all main block linears (full FP32 WGMMA promotion, fused QKV + ff_down!).
+  Fp8Blk128Weight qkv_fp8_blk, to_out_fp8_blk;
+  Fp8Blk128Weight ff_proj_fp8_blk, ff_down_fp8_blk;
+  // AdaLN projection: BF16 in reference mode, per-row FP8 W8A16 in FP8 mode
+  // (saves ~13 GiB VRAM and ~3.3x HBM3 bandwidth with high modulation fidelity).
   DeviceBuf adaln_w, adaln_b;  // [96768,2688],[96768]
+  Fp8RowWeight adaln_fp8_row;
 };
 
 struct H3DiT;
@@ -66,10 +68,13 @@ struct DitWorkspace {
   DeviceBuf img_emb_f32, img_emb, txt_emb;
   DeviceBuf r_normed, r_q, r_k, r_v, r_wide, r_attn, r_fused, r_ff;
   DeviceBuf packed, temb_silu, temb_bf16;
+  DeviceBuf max_tag;
   DeviceBuf normed, qkv_fused, q, kk, vv, attn_wide, attn, fused, ff, adaln;
   DeviceBuf out_mod, packed_f32;
   DeviceBuf attn_scores_f32, attn_probs_bf16;
-  DeviceBuf act_fp8, act_partial, act_scale;
+  DeviceBuf act_fp8, act_scales_blk;
+  int active_modalities = 2;
+  const int* checked_tags = nullptr;
 
   DitWorkspace() = default;
   ~DitWorkspace();

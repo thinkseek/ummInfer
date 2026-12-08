@@ -93,4 +93,86 @@ Fp8Weight WeightStore::load_fp8(const std::string& key) {
   return out;
 }
 
+Fp8Blk128Weight WeightStore::load_fp8_blk128(const std::string& key) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16" || t.shape.size() != 2)
+    throw std::runtime_error("expected 2D BF16 weight for blk128 FP8 " + key);
+  const int n_out = static_cast<int>(t.shape[0]);
+  const int k = static_cast<int>(t.shape[1]);
+  if ((n_out % 128) != 0 || (k % 128) != 0)
+    throw std::runtime_error("blk128 FP8 requires n_out,k % 128 == 0 for " +
+                             key);
+  DeviceBuf src(to_dims(t.shape), DType::kBF16);
+  H3_CUDA_CHECK(cudaMemcpy(src.data, st_->host_ptr(t), t.byte_size,
+                           cudaMemcpyHostToDevice));
+  Fp8Blk128Weight out;
+  out.n_out = n_out;
+  out.k = k;
+  const int kb_pad = ((k / 128) + 3) & ~3;
+  out.w = DeviceBuf({n_out, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_out / 128, kb_pad}, DType::kF32);
+  out.scales.zeros_();
+  quantize_bf16_to_fp8_blk128_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                 n_out, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+Fp8Blk128Weight WeightStore::load_fp8_blk128_qkv(const std::string& key_q,
+                                                 const std::string& key_k,
+                                                 const std::string& key_v) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& tq = st_->info(key_q);
+  const native_common::StTensor& tk = st_->info(key_k);
+  const native_common::StTensor& tv = st_->info(key_v);
+  if (tq.dtype != "BF16" || tk.dtype != "BF16" || tv.dtype != "BF16")
+    throw std::runtime_error("expected BF16 QKV weights for blk128 FP8");
+  const int n_each = static_cast<int>(tq.shape[0]);
+  const int k = static_cast<int>(tq.shape[1]);
+  const int n_out = 3 * n_each;
+  DeviceBuf src({n_out, k}, DType::kBF16);
+  const size_t slice_bytes = static_cast<size_t>(n_each) * k * sizeof(Bf16);
+  H3_CUDA_CHECK(cudaMemcpy(src.data, st_->host_ptr(tq), slice_bytes,
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(src.bf16() + static_cast<size_t>(n_each) * k,
+                           st_->host_ptr(tk), slice_bytes,
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(src.bf16() + static_cast<size_t>(2 * n_each) * k,
+                           st_->host_ptr(tv), slice_bytes,
+                           cudaMemcpyHostToDevice));
+  Fp8Blk128Weight out;
+  out.n_out = n_out;
+  out.k = k;
+  const int kb_pad = ((k / 128) + 3) & ~3;
+  out.w = DeviceBuf({n_out, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_out / 128, kb_pad}, DType::kF32);
+  out.scales.zeros_();
+  quantize_bf16_to_fp8_blk128_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                 n_out, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+Fp8RowWeight WeightStore::load_fp8_rowwise(const std::string& key) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16" || t.shape.size() != 2)
+    throw std::runtime_error("expected 2D BF16 weight for rowwise FP8 " + key);
+  const int n_out = static_cast<int>(t.shape[0]);
+  const int k = static_cast<int>(t.shape[1]);
+  DeviceBuf src(to_dims(t.shape), DType::kBF16);
+  H3_CUDA_CHECK(cudaMemcpy(src.data, st_->host_ptr(t), t.byte_size,
+                           cudaMemcpyHostToDevice));
+  Fp8RowWeight out;
+  out.n_out = n_out;
+  out.k = k;
+  out.w = DeviceBuf({n_out, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_out}, DType::kF32);
+  quantize_bf16_to_fp8_rowwise_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                  n_out, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
 }  // namespace umminfer::h3
