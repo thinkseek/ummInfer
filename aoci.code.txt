@@ -1068,3 +1068,9 @@ inkling2_stage.cpp[KG8M]: F:Flagship pure C++/CUDA Inkling-2-Mini stage adapter 
 
 ## service
 hopper-flagship-service.json[CF8S]: F:Zero-Python, zero-Qwen-VLM/Visual flagship Hopper SM90 service manifest configuring pure C++/CUDA asr, tts, inkling2 (with 3-tier KV + P3b reload), h3-image, and h3-video stages. | R:code:python/umminfer_service.py, code:native/stage_cli/CMakeLists.txt, code:tests/umminfer_service_test.py | A:umminfer-hopper-flagship; native_stages; UMM_KV_L1_MB; UMM_KV_L2_MB; UMM_KV_L3_MB | S:Enforces Ironclad Laws #1-#4 across the default Hopper deployment topology.
+
+## tools
+umminfer_rsi_loop.py[KG9L]: F:Zero-external-dep closed-loop P3b .cubin Recursive Self-Improvement (RSI) orchestrator running multi-generation coordinate hill-climbing and evolutionary CUDA kernel search with fail-closed parity gates, atomic live rollback, and append-only JSONL ledger. | R:code:tools/umminfer_kernel_iterate.py, code:tests/rsi_loop_test.py, code:native/kv_cache/paged_attention.cu | A:RsiCampaign; run_rsi_loop; evaluate_candidate; main | S:Deduplicates canonical SHA-256 macro configs and auto-reverts regressions on live resident stages or standalone SM90 benchmarks.
+
+## tests
+rsi_loop_test.py[UT8M]: F:Offline unit test suite verifying deterministic 4-generation RSI champion promotion, fail-closed parity rejection with atomic rollback, SHA-256 drift gating, and append-only ledger resume. | R:code:tools/umminfer_rsi_loop.py, code:tools/run_offline_python_tests.py | A:RsiLoopTests | S:Auto-discovered by tools/run_offline_python_tests.py with zero GPU or external dependencies.
