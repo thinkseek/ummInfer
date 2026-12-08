@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// AutoencoderKLMiniMaxH3Image decode path: post_quant pointwise conv plus the
+// 24-layer ViT decoder (16 heads x 64, 4 register + 1 zero token, 2D RoPE)
+// with default 256x256 spatial tiling (64px min overlap) matching the released
+// MiniMax-H3-Image pipeline.
+#pragma once
+
+#include "device.hpp"
+#include "weights.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace umminfer::h3 {
+
+constexpr int kVaeDim = 1024;
+constexpr int kVaeHeads = 16;
+constexpr int kVaeHeadDim = 64;
+constexpr int kVaeLayers = 24;
+constexpr int kVaeFfn = 4096;
+constexpr int kVaeFfnFused = 8192;
+constexpr int kVaeRegisters = 4;
+constexpr float kVaeEps = 1e-5f;
+constexpr int kVaeTileSize = 256;
+constexpr int kVaeTileMinOverlap = 64;
+
+struct VaeBlockW {
+  // Pinned to F32 per AutoencoderKLMiniMaxH3Image._keep_in_fp32_modules
+  DeviceBuf norm1, norm2, scale1, scale2;
+  // Block linears run in BF16
+  DeviceBuf q, k, v, out;
+  DeviceBuf q_b, k_b, v_b, out_b;
+  DeviceBuf ff_proj, ff_down, ff_proj_b, ff_down_b;
+};
+
+struct H3Vae {
+  DeviceBuf post_w, post_b;          // F32 1x1 conv 24->24
+  DeviceBuf proj_in_w, proj_in_b;    // F32 24->1024
+  DeviceBuf register_tokens;         // F32 [1,4,1024]
+  std::vector<VaeBlockW> blocks;
+  DeviceBuf norm_out_w, norm_out_b;  // F32 LayerNorm
+  DeviceBuf proj_out_w, proj_out_b;  // F32 1024->768
+};
+
+std::unique_ptr<H3Vae> load_vae(WeightStore& ws);
+
+// Decodes one latent frame with default 256x256 spatial tiling (set
+// use_tiling=false to decode as a single tile). latents are de-normalized F32
+// on device, shape [24, lh, lw]. Writes ImageNet-normalized RGB
+// [3, lh*16, lw*16] to rgb_host.
+void vae_decode(H3Runtime& rt, const H3Vae& m, const float* latents,
+                int lh, int lw, float* rgb_host, bool use_tiling = true);
+
+}  // namespace umminfer::h3
