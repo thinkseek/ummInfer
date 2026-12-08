@@ -20,6 +20,9 @@ using h3::H3Runtime;
 
 // ---- Hopper SM90 1x128 fine-grained groupwise FP8 kernels ------------------
 
+// Returns true when built with CUDA >= 12.8 native cuBLASLt VEC128_32F FP8.
+bool has_fp8_vec128_support();
+
 // Single-pass warp-per-128-group BF16 -> FP8 E4M3 quantization (CUDA Graph
 // safe, zero shared memory, zero sync). cols must be a multiple of 128.
 // scales_out layout matches cuBLASLt VEC128_32F: [cols / 128, rows_pad] F32.
@@ -28,11 +31,82 @@ void quantize_fp8_vec128_bf16(const Bf16* src, Fp8* dst, float* scales_out,
                               cudaStream_t s);
 
 // Hopper SM90 FP8 E4M3 GEMM with VEC128_32F x VEC128_32F (1x128 groupwise)
-// scaling and BF16 output:
+// scaling and BF16 output (with CUDA < 12.8 safe BF16 dequant fallback):
 //   scale_in: [k / 128, m] F32, scale_w: [k / 128, n] F32.
 void gemm_fp8_vec128(H3Runtime& rt, const Fp8* in, const Fp8* w,
                      const float* scale_in, const float* scale_w, Bf16* out,
                      int m, int n, int k);
+
+// ---- Hopper SM90 Tensor-Core FlashAttention-2 (zero S^2 HBM traffic) -------
+
+// Register-tiled mma.m16n8k16 FlashAttention-2 for head_dim in {64, 128}.
+// Non-causal full self-attention, 100% CUDA Graph safe, arbitrary seq_len.
+void flash_attn_sm90_bf16(const Bf16* q, const Bf16* k, const Bf16* v,
+                          Bf16* out, int rows, int heads, int head_dim,
+                          cudaStream_t s);
+
+// Fused SM90 Tensor-Core FlashAttention-2 (head_dim=128) + inline VEC128 FP8
+// quantization + padding rows [rows, rows_pad). Eliminates BF16 attn_wide
+// round-trip and separate quantization launch before to_out FP8 GEMM.
+void flash_attn_sm90_d128_fp8_vec128(const Bf16* q, const Bf16* k,
+                                     const Bf16* v, Fp8* fp8_out,
+                                     float* scales_out, int rows, int rows_pad,
+                                     int heads, cudaStream_t s);
+
+// ---- Fused DiT FP8 kernels -------------------------------------------------
+
+// Fused RMSNorm + AdaLN modulation + VEC128 FP8 quantization + padding rows
+// [rows, rows_pad). Replaces rms_norm_adaln_chunk_bf16 + quantize_fp8_vec128.
+void rms_norm_adaln_quant_fp8_vec128(const Bf16* x, const Bf16* w,
+                                     const Bf16* table, const int* indices,
+                                     Fp8* dst, float* scales_out, int rows,
+                                     int rows_pad, int dim, int shift_chunk,
+                                     int scale_chunk, float eps,
+                                     cudaStream_t s);
+
+// Fused Diffusers SwiGLU [rows, 2*ffn_dim] -> VEC128 FP8 [rows_pad, ffn_dim].
+// Replaces swiglu_fused_bf16 + quantize_fp8_vec128_bf16 (zero w.ff HBM traffic).
+void swiglu_quant_fp8_vec128_bf16(const Bf16* fused, Fp8* dst,
+                                  float* scales_out, int rows, int rows_pad,
+                                  int ffn_dim, cudaStream_t s);
+
+// ---- Fused 3D Video VAE kernels --------------------------------------------
+
+// Fused F32 RMSNorm + VEC128 FP8 quantization + padding rows [rows, rows_pad).
+void rms_norm_f32_to_fp8_vec128(const float* x, const float* w, Fp8* dst,
+                                float* scales_out, int rows, int rows_pad,
+                                int dim, float eps, cudaStream_t s);
+
+// Fused QKV bias add + split Q/K/V + Q/K noaffine RMSNorm (head_dim=64) +
+// 3D RoPE (rotary_dim=48) in a single warp-per-head launch.
+void split_qkv_bias_norm_rope_vae_bf16(const Bf16* qkv, const Bf16* qkv_b,
+                                       Bf16* q, Bf16* k, Bf16* v,
+                                       const float* cos, const float* sin,
+                                       int rows, int heads, int rotary_dim,
+                                       float eps, cudaStream_t s);
+
+// Fused BF16 bias add + FP32 scaled residual accumulation:
+//   residual[r, j] += (branch[r, j] + bias[j]) * scale[j]
+void bias_scale_residual_f32_bf16(float* residual, const Bf16* branch,
+                                  const Bf16* bias, const float* scale,
+                                  int rows, int dim, cudaStream_t s);
+
+// Fused BF16 bias add + SwiGLU [rows, 2*ffn_dim] -> BF16 [rows, ffn_dim].
+void bias_swiglu_fused_bf16(Bf16* out, const Bf16* fused, const Bf16* bias,
+                            int rows, int ffn_dim, cudaStream_t s);
+
+// Fused BF16 bias add + SwiGLU [rows, 2*ffn_dim] -> VEC128 FP8 [rows_pad, ffn_dim].
+void bias_swiglu_quant_fp8_vec128_bf16(const Bf16* fused, const Bf16* bias,
+                                       Fp8* dst, float* scales_out, int rows,
+                                       int rows_pad, int ffn_dim,
+                                       cudaStream_t s);
+
+// ---- TeaCache helper -------------------------------------------------------
+
+// Computes relative L1 distance sum(|a - b|) / (sum(|b|) + 1e-8) on device
+// into two-float buffer out_sums[2] = {diff_l1, ref_l1}.
+void l1_diff_and_norm_f32(const float* a, const float* b, float* out_sums,
+                          size_t n, cudaStream_t s);
 
 // ---- 3-modality DiT kernels ------------------------------------------------
 

@@ -17,21 +17,6 @@ namespace {
 
 using namespace umminfer::h3;
 
-// Split fused QKV [S, 3*D] into separate Q, K, V [S, D] BF16 buffers.
-__global__ void split_qkv_bf16_k(const Bf16* __restrict__ qkv,
-                                 Bf16* __restrict__ q, Bf16* __restrict__ k,
-                                 Bf16* __restrict__ v, int rows, int dim) {
-  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  size_t total = static_cast<size_t>(rows) * dim;
-  if (idx >= total) return;
-  int row = static_cast<int>(idx / dim);
-  int j = static_cast<int>(idx % dim);
-  const size_t base = static_cast<size_t>(row) * (3 * dim);
-  q[idx] = qkv[base + j];
-  k[idx] = qkv[base + dim + j];
-  v[idx] = qkv[base + 2 * dim + j];
-}
-
 struct TileSplit {
   std::vector<int> starts;
   std::vector<int> lengths;
@@ -156,108 +141,13 @@ VideoClip slice_time(const VideoClip& src, int t_start, int t_end) {
   return out;
 }
 
-struct VideoVaeTileWorkspace {
-  int device = -1;
-  int cap_nt = 0, cap_lh = 0, cap_lw = 0;
-  bool use_full_mha = false;
-
-  // CUDA Graph cache for the 36-block ViT decoder on this tile geometry.
-  cudaGraphExec_t body_graph = nullptr;
-  bool warmed = false;
-  const H3VideoVae* graph_model = nullptr;
-
-  DeviceBuf z_rows_bf16, post_bf16, proj_bf16, hidden_f32;
-  DeviceBuf cos, sin;
-  DeviceBuf normed, qkv, q, kk, vv, attn_in, attn_out, fused, ff;
-  DeviceBuf scores_f32, probs_bf16;
-  DeviceBuf acc_f32, tile_out_bf16, run_max, run_sum, alpha;
-  DeviceBuf normed_out_bf16, out_bf16, video_f32;
-
-  ~VideoVaeTileWorkspace() { reset_graph(); }
-
-  void reset_graph() {
-    if (body_graph) {
-      if (device >= 0) cudaSetDevice(device);
-      cudaGraphExecDestroy(body_graph);
-      body_graph = nullptr;
-    }
-    warmed = false;
-    graph_model = nullptr;
-  }
-
-  void ensure(int dev, int nt, int lh, int lw) {
-    if (device == dev && cap_nt == nt && cap_lh == lh && cap_lw == lw) return;
-    reset_graph();
-    H3_CUDA_CHECK(cudaSetDevice(dev));
-    device = dev;
-    cap_nt = nt;
-    cap_lh = lh;
-    cap_lw = lw;
-
-    const int npix = nt * lh * lw;
-    const int C = kVideoLatentChannels, D = kVideoVaeDim;
-    const int S = npix + kVideoVaeRegisters + 1;
-    const int out_t = nt * kVaeTemporalCompression;
-    const int out_h = lh * kVaeSpatialCompression;
-    const int out_w = lw * kVaeSpatialCompression;
-    use_full_mha = (S <= 2048);
-
-    z_rows_bf16 = DeviceBuf({npix, C}, DType::kBF16);
-    post_bf16 = DeviceBuf({npix, C}, DType::kBF16);
-    proj_bf16 = DeviceBuf({npix, D}, DType::kBF16);
-    hidden_f32 = DeviceBuf({S, D}, DType::kF32);
-    cos = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
-    sin = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
-
-    normed = DeviceBuf({S, D}, DType::kBF16);
-    qkv = DeviceBuf({S, 3 * D}, DType::kBF16);
-    q = DeviceBuf({S, D}, DType::kBF16);
-    kk = DeviceBuf({S, D}, DType::kBF16);
-    vv = DeviceBuf({S, D}, DType::kBF16);
-    attn_in = DeviceBuf({S, D}, DType::kBF16);
-    attn_out = DeviceBuf({S, D}, DType::kBF16);
-    fused = DeviceBuf({S, kVideoVaeFfnFused}, DType::kBF16);
-    ff = DeviceBuf({S, kVideoVaeFfn}, DType::kBF16);
-
-    if (use_full_mha) {
-      scores_f32 = DeviceBuf({kVideoVaeHeads, S, S}, DType::kF32);
-      probs_bf16 = DeviceBuf({kVideoVaeHeads, S, S}, DType::kBF16);
-      acc_f32 = DeviceBuf();
-      tile_out_bf16 = DeviceBuf();
-      run_max = DeviceBuf();
-      run_sum = DeviceBuf();
-      alpha = DeviceBuf();
-    } else {
-      scores_f32 = DeviceBuf({kVideoVaeHeads, 512, 1024}, DType::kF32);
-      probs_bf16 = DeviceBuf({kVideoVaeHeads, 512, 1024}, DType::kBF16);
-      acc_f32 = DeviceBuf({512, D}, DType::kF32);
-      tile_out_bf16 = DeviceBuf({512, D}, DType::kBF16);
-      run_max = DeviceBuf({kVideoVaeHeads, 512}, DType::kF32);
-      run_sum = DeviceBuf({kVideoVaeHeads, 512}, DType::kF32);
-      alpha = DeviceBuf({kVideoVaeHeads, 512}, DType::kF32);
-    }
-
-    normed_out_bf16 = DeviceBuf({npix, D}, DType::kBF16);
-    out_bf16 = DeviceBuf({npix, kVideoVaeOutPatchDim}, DType::kBF16);
-    video_f32 = DeviceBuf({3, out_t, out_h, out_w}, DType::kF32);
-
-    const RotaryTable rot =
-        build_video_vae_rotary_3d(nt, lh, lw, kVideoVaeRegisters, 100.0f);
-    H3_CUDA_CHECK(cudaMemcpy(cos.data, rot.cos.data(),
-                             rot.cos.size() * sizeof(float),
-                             cudaMemcpyHostToDevice));
-    H3_CUDA_CHECK(cudaMemcpy(sin.data, rot.sin.data(),
-                             rot.sin.size() * sizeof(float),
-                             cudaMemcpyHostToDevice));
-  }
-};
-
 void run_video_vae_vit_body(H3Runtime& rt, const H3VideoVae& m,
                             VideoVaeTileWorkspace& w, int nt, int lh, int lw) {
   cudaStream_t s = rt.stream;
   const int npix = nt * lh * lw;
   const int C = kVideoLatentChannels, D = kVideoVaeDim;
   const int S = npix + kVideoVaeRegisters + 1;
+  const int S_pad = (S + 15) & ~15;
 
   // post_quant_conv + proj_in in BF16 (matching diffusers torch_dtype=bfloat16)
   gemm_bf16(rt, w.z_rows_bf16.bf16(), m.post_w.bf16(), m.post_b.bf16(),
@@ -279,53 +169,72 @@ void run_video_vae_vit_body(H3Runtime& rt, const H3VideoVae& m,
   for (int li = 0; li < kVideoVaeLayers; ++li) {
     const VideoVaeBlockW& b = m.blocks[li];
 
-    // Attention branch: F32 norm1 -> BF16 fused QKV -> QK-norm + 3D RoPE -> MHA -> out -> F32 scale1 add
-    rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm1.f32(), w.normed.bf16(), S,
-                         D, kVideoVaeEps, s);
-    gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), b.qkv_b.bf16(),
-              w.qkv.bf16(), S, 3 * D, D);
-    {
-      size_t n = static_cast<size_t>(S) * D;
-      split_qkv_bf16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(
-          w.qkv.bf16(), w.q.bf16(), w.kk.bf16(), w.vv.bf16(), S, D);
-    }
-    rms_norm_noaffine_bf16(w.q.bf16(), w.q.bf16(), S * kVideoVaeHeads,
-                           kVideoVaeHeadDim, kVideoVaeEps, s);
-    rms_norm_noaffine_bf16(w.kk.bf16(), w.kk.bf16(), S * kVideoVaeHeads,
-                           kVideoVaeHeadDim, kVideoVaeEps, s);
-    rope_rotate_half_bf16(w.q.bf16(), w.cos.f32(), w.sin.f32(), S,
-                          kVideoVaeHeads, kVideoVaeHeadDim, kVideoVaeRotaryDim,
-                          s);
-    rope_rotate_half_bf16(w.kk.bf16(), w.cos.f32(), w.sin.f32(), S,
-                          kVideoVaeHeads, kVideoVaeHeadDim, kVideoVaeRotaryDim,
-                          s);
-    if (w.use_full_mha) {
-      mha_attn_bf16(rt, w.q.bf16(), w.kk.bf16(), w.vv.bf16(), w.attn_in.bf16(),
-                    w.scores_f32.f32(), w.probs_bf16.bf16(), S, kVideoVaeHeads,
-                    kVideoVaeHeadDim, false);
+    // Attention branch:
+    //   F32 norm1 (+ inline FP8 quant) -> QKV GEMM -> fused bias+split+QK-norm+3D RoPE
+    //   -> SM90 Tensor-Core FlashAttention-2 -> out GEMM -> fused bias+F32 scale1 residual
+    if (m.fp8) {
+      rms_norm_f32_to_fp8_vec128(w.hidden_f32.f32(), b.norm1.f32(),
+                                 w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad,
+                                 D, kVideoVaeEps, s);
+      gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.qkv_fp8.w.fp8(),
+                      w.act_scales.f32(), b.qkv_fp8.scale.f32(), w.qkv.bf16(),
+                      S_pad, 3 * D, D);
     } else {
-      mha_attn_tiled_bf16(rt, w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
-                          w.attn_in.bf16(), w.scores_f32.f32(),
-                          w.probs_bf16.bf16(), w.acc_f32.f32(),
-                          w.tile_out_bf16.bf16(), w.run_max.f32(),
-                          w.run_sum.f32(), w.alpha.f32(), S, kVideoVaeHeads,
-                          kVideoVaeHeadDim, 512, 1024);
+      rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm1.f32(), w.normed.bf16(),
+                           S, D, kVideoVaeEps, s);
+      gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr, w.qkv.bf16(), S,
+                3 * D, D);
     }
-    gemm_bf16(rt, w.attn_in.bf16(), b.out.bf16(), b.out_b.bf16(),
-              w.attn_out.bf16(), S, D, D);
-    scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
-                            b.scale1.f32(), S, D, s);
 
-    // FFN branch: F32 norm2 -> BF16 SwiGLU -> F32 scale2 add
-    rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm2.f32(), w.normed.bf16(), S,
-                         D, kVideoVaeEps, s);
-    gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), b.ff_proj_b.bf16(),
-              w.fused.bf16(), S, kVideoVaeFfnFused, D);
-    swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kVideoVaeFfn, s);
-    gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), b.ff_down_b.bf16(),
-              w.attn_out.bf16(), S, D, kVideoVaeFfn);
-    scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
-                            b.scale2.f32(), S, D, s);
+    split_qkv_bias_norm_rope_vae_bf16(
+        w.qkv.bf16(), b.qkv_b.bf16(), w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
+        w.cos.f32(), w.sin.f32(), S, kVideoVaeHeads, kVideoVaeRotaryDim,
+        kVideoVaeEps, s);
+
+    flash_attn_sm90_bf16(w.q.bf16(), w.kk.bf16(), w.vv.bf16(), w.attn_in.bf16(),
+                         S, kVideoVaeHeads, kVideoVaeHeadDim, s);
+
+    if (m.fp8) {
+      quantize_fp8_vec128_bf16(w.attn_in.bf16(), w.act_fp8.fp8(),
+                               w.act_scales.f32(), S, S_pad, D, s);
+      gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.out_fp8.w.fp8(),
+                      w.act_scales.f32(), b.out_fp8.scale.f32(),
+                      w.attn_out.bf16(), S_pad, D, D);
+    } else {
+      gemm_bf16(rt, w.attn_in.bf16(), b.out.bf16(), nullptr, w.attn_out.bf16(),
+                S, D, D);
+    }
+    bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
+                                 b.out_b.bf16(), b.scale1.f32(), S, D, s);
+
+    // FFN branch:
+    //   F32 norm2 (+ inline FP8 quant) -> ff_proj GEMM -> fused bias+SwiGLU (+ inline FP8 quant)
+    //   -> ff_down GEMM -> fused bias+F32 scale2 residual
+    if (m.fp8) {
+      rms_norm_f32_to_fp8_vec128(w.hidden_f32.f32(), b.norm2.f32(),
+                                 w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad,
+                                 D, kVideoVaeEps, s);
+      gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
+                      w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
+                      w.fused.bf16(), S_pad, kVideoVaeFfnFused, D);
+      bias_swiglu_quant_fp8_vec128_bf16(w.fused.bf16(), b.ff_proj_b.bf16(),
+                                        w.act_fp8.fp8(), w.act_scales.f32(), S,
+                                        S_pad, kVideoVaeFfn, s);
+      gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
+                      w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
+                      w.attn_out.bf16(), S_pad, D, kVideoVaeFfn);
+    } else {
+      rms_norm_f32_to_bf16(w.hidden_f32.f32(), b.norm2.f32(), w.normed.bf16(),
+                           S, D, kVideoVaeEps, s);
+      gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
+                S, kVideoVaeFfnFused, D);
+      bias_swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), b.ff_proj_b.bf16(), S,
+                             kVideoVaeFfn, s);
+      gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn_out.bf16(),
+                S, D, kVideoVaeFfn);
+    }
+    bias_scale_residual_f32_bf16(w.hidden_f32.f32(), w.attn_out.bf16(),
+                                 b.ff_down_b.bf16(), b.scale2.f32(), S, D, s);
   }
 
   // F32 LayerNorm -> BF16 proj_out over the first npix tokens only
@@ -346,7 +255,7 @@ VideoClip decode_single_3d_tile(H3Runtime& rt, const H3VideoVae& m,
                                 int lh_full, int lw_full, int t0, int y0,
                                 int x0, int nt, int lh, int lw) {
   cudaStream_t s = rt.stream;
-  w.ensure(rt.device, nt, lh, lw);
+  w.ensure(rt.device, nt, lh, lw, m.fp8);
 
   crop_cthw_to_rows_bf16(latents_dev, w.z_rows_bf16.bf16(),
                          kVideoLatentChannels, nt_full, lh_full, lw_full, t0,
@@ -449,8 +358,84 @@ VideoClip decode_clip_spatially_tiled(H3Runtime& rt, const H3VideoVae& m,
 
 }  // namespace
 
-std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws) {
+VideoVaeTileWorkspace::~VideoVaeTileWorkspace() { reset_graph(); }
+
+void VideoVaeTileWorkspace::reset_graph() {
+  if (body_graph) {
+    if (device >= 0) cudaSetDevice(device);
+    cudaGraphExecDestroy(body_graph);
+    body_graph = nullptr;
+  }
+  warmed = false;
+  graph_model = nullptr;
+}
+
+void VideoVaeTileWorkspace::ensure(int dev, int nt, int lh, int lw,
+                                   bool fp8_mode) {
+  if (device == dev && cap_nt == nt && cap_lh == lh && cap_lw == lw &&
+      fp8 == fp8_mode) {
+    return;
+  }
+  reset_graph();
+  H3_CUDA_CHECK(cudaSetDevice(dev));
+  device = dev;
+  cap_nt = nt;
+  cap_lh = lh;
+  cap_lw = lw;
+  fp8 = fp8_mode;
+
+  const int npix = nt * lh * lw;
+  const int C = kVideoLatentChannels, D = kVideoVaeDim;
+  const int S = npix + kVideoVaeRegisters + 1;
+  const int S_pad = (S + 15) & ~15;
+  const int out_t = nt * kVaeTemporalCompression;
+  const int out_h = lh * kVaeSpatialCompression;
+  const int out_w = lw * kVaeSpatialCompression;
+
+  z_rows_bf16 = DeviceBuf({npix, C}, DType::kBF16);
+  post_bf16 = DeviceBuf({npix, C}, DType::kBF16);
+  proj_bf16 = DeviceBuf({npix, D}, DType::kBF16);
+  hidden_f32 = DeviceBuf({S, D}, DType::kF32);
+  cos = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
+  sin = DeviceBuf({S, kVideoVaeRotaryDim}, DType::kF32);
+
+  normed = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, D}, DType::kBF16);
+  qkv = DeviceBuf({S_pad, 3 * D}, DType::kBF16);
+  q = DeviceBuf({S, D}, DType::kBF16);
+  kk = DeviceBuf({S, D}, DType::kBF16);
+  vv = DeviceBuf({S, D}, DType::kBF16);
+  attn_in = DeviceBuf({S, D}, DType::kBF16);
+  attn_out = DeviceBuf({S_pad, D}, DType::kBF16);
+  fused = DeviceBuf({S_pad, kVideoVaeFfnFused}, DType::kBF16);
+  ff = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, kVideoVaeFfn}, DType::kBF16);
+
+  if (fp8_mode) {
+    act_fp8 = DeviceBuf({S_pad, kVideoVaeFfn}, DType::kFP8);
+    act_scales = DeviceBuf({kVideoVaeFfn / 128, S_pad}, DType::kF32);
+  } else {
+    act_fp8 = DeviceBuf();
+    act_scales = DeviceBuf();
+  }
+
+  normed_out_bf16 = DeviceBuf({npix, D}, DType::kBF16);
+  out_bf16 = DeviceBuf({npix, kVideoVaeOutPatchDim}, DType::kBF16);
+  video_f32 = DeviceBuf({3, out_t, out_h, out_w}, DType::kF32);
+
+  const RotaryTable rot =
+      build_video_vae_rotary_3d(nt, lh, lw, kVideoVaeRegisters, 100.0f);
+  H3_CUDA_CHECK(cudaMemcpy(cos.data, rot.cos.data(),
+                           rot.cos.size() * sizeof(float),
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(sin.data, rot.sin.data(),
+                           rot.sin.size() * sizeof(float),
+                           cudaMemcpyHostToDevice));
+}
+
+std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws, bool fp8) {
   auto m = std::make_unique<H3VideoVae>();
+  const bool use_fp8 = fp8 && has_fp8_vec128_support();
+  m->fp8 = use_fp8;
+
   m->post_w = ws.load_f32_as_bf16("post_quant_conv.weight");
   m->post_b = ws.load_f32_as_bf16("post_quant_conv.bias");
   m->proj_in_w = ws.load_f32_as_bf16("decoder.proj_in.weight");
@@ -467,6 +452,17 @@ std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws) {
   m->proj_out_w = ws.load_f32_as_bf16("decoder.proj_out.weight");
   m->proj_out_b = ws.load_f32_as_bf16("decoder.proj_out.bias");
 
+  auto quantize_weight_vec128 = [](const DeviceBuf& bf16_w, int out_rows,
+                                   int in_cols) -> Fp8ChannelWeight {
+    Fp8ChannelWeight fw;
+    fw.w = DeviceBuf({out_rows, in_cols}, DType::kFP8);
+    fw.scale = DeviceBuf({in_cols / 128, out_rows}, DType::kF32);
+    quantize_fp8_vec128_bf16(bf16_w.bf16(), fw.w.fp8(), fw.scale.f32(),
+                             out_rows, out_rows, in_cols, nullptr);
+    H3_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    return fw;
+  };
+
   m->blocks.reserve(kVideoVaeLayers);
   for (int i = 0; i < kVideoVaeLayers; ++i) {
     const std::string p =
@@ -481,16 +477,16 @@ std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws) {
     DeviceBuf wq = ws.load_f32_as_bf16(p + "attn.to_q.weight");
     DeviceBuf wk = ws.load_f32_as_bf16(p + "attn.to_k.weight");
     DeviceBuf wv = ws.load_f32_as_bf16(p + "attn.to_v.weight");
-    b.qkv_w = DeviceBuf({3 * kVideoVaeDim, kVideoVaeDim}, DType::kBF16);
+    DeviceBuf qkv_tmp({3 * kVideoVaeDim, kVideoVaeDim}, DType::kBF16);
     const size_t w_bytes =
         static_cast<size_t>(kVideoVaeDim) * kVideoVaeDim * sizeof(Bf16);
-    H3_CUDA_CHECK(cudaMemcpy(b.qkv_w.bf16(), wq.bf16(), w_bytes,
+    H3_CUDA_CHECK(cudaMemcpy(qkv_tmp.bf16(), wq.bf16(), w_bytes,
                              cudaMemcpyDeviceToDevice));
     H3_CUDA_CHECK(cudaMemcpy(
-        b.qkv_w.bf16() + static_cast<size_t>(kVideoVaeDim) * kVideoVaeDim,
+        qkv_tmp.bf16() + static_cast<size_t>(kVideoVaeDim) * kVideoVaeDim,
         wk.bf16(), w_bytes, cudaMemcpyDeviceToDevice));
     H3_CUDA_CHECK(cudaMemcpy(
-        b.qkv_w.bf16() + static_cast<size_t>(2 * kVideoVaeDim) * kVideoVaeDim,
+        qkv_tmp.bf16() + static_cast<size_t>(2 * kVideoVaeDim) * kVideoVaeDim,
         wv.bf16(), w_bytes, cudaMemcpyDeviceToDevice));
 
     DeviceBuf bq = ws.load_f32_as_bf16(p + "attn.to_q.bias");
@@ -505,12 +501,25 @@ std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws) {
     H3_CUDA_CHECK(cudaMemcpy(b.qkv_b.bf16() + 2 * kVideoVaeDim, bv.bf16(),
                              b_bytes, cudaMemcpyDeviceToDevice));
 
-    b.out = ws.load_f32_as_bf16(p + "attn.to_out.0.weight");
     b.out_b = ws.load_f32_as_bf16(p + "attn.to_out.0.bias");
-    b.ff_proj = ws.load_f32_as_bf16(p + "ff.net.0.proj.weight");
     b.ff_proj_b = ws.load_f32_as_bf16(p + "ff.net.0.proj.bias");
-    b.ff_down = ws.load_f32_as_bf16(p + "ff.net.2.weight");
     b.ff_down_b = ws.load_f32_as_bf16(p + "ff.net.2.bias");
+
+    if (use_fp8) {
+      b.qkv_fp8 = quantize_weight_vec128(qkv_tmp, 3 * kVideoVaeDim, kVideoVaeDim);
+      DeviceBuf wout = ws.load_f32_as_bf16(p + "attn.to_out.0.weight");
+      b.out_fp8 = quantize_weight_vec128(wout, kVideoVaeDim, kVideoVaeDim);
+      DeviceBuf wffp = ws.load_f32_as_bf16(p + "ff.net.0.proj.weight");
+      b.ff_proj_fp8 =
+          quantize_weight_vec128(wffp, kVideoVaeFfnFused, kVideoVaeDim);
+      DeviceBuf wffd = ws.load_f32_as_bf16(p + "ff.net.2.weight");
+      b.ff_down_fp8 = quantize_weight_vec128(wffd, kVideoVaeDim, kVideoVaeFfn);
+    } else {
+      b.qkv_w = std::move(qkv_tmp);
+      b.out = ws.load_f32_as_bf16(p + "attn.to_out.0.weight");
+      b.ff_proj = ws.load_f32_as_bf16(p + "ff.net.0.proj.weight");
+      b.ff_down = ws.load_f32_as_bf16(p + "ff.net.2.weight");
+    }
     m->blocks.push_back(std::move(b));
   }
   return m;
@@ -518,7 +527,8 @@ std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws) {
 
 std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     const float* latents_host, int nt, int lh,
-                                    int lw, int* out_frames, bool use_tiling) {
+                                    int lw, int* out_frames, bool use_tiling,
+                                    VideoVaeTileWorkspace* ws_ptr) {
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
 
   // Exact AutoencoderKLMiniMaxH3._decode temporal chunking + cross-fade.
@@ -551,7 +561,8 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                            z_pad.size() * sizeof(float),
                            cudaMemcpyHostToDevice));
 
-  VideoVaeTileWorkspace ws;
+  VideoVaeTileWorkspace local_ws;
+  VideoVaeTileWorkspace& ws = ws_ptr ? *ws_ptr : local_ws;
   std::vector<VideoClip> decoded_chunks;
   bool has_overlap = false;
   VideoClip overlap;

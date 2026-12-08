@@ -59,18 +59,19 @@ void run_video_dit_body(H3Runtime& rt, const H3VideoDiT& m,
               w.adaln.bf16(), num_t, 6 * H * kDitModality, kDitTimeDim);
     const Bf16* adaln_t = w.adaln.bf16();
 
-    // Attention branch: fused RMSNorm + AdaLN modulation
-    rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t,
-                              adaln_indices, w.normed.bf16(), S, H, 0, 1,
-                              kDitEps, s);
-
+    // Attention branch: fused RMSNorm + AdaLN modulation (+ inline FP8 quant)
     if (m.fp8) {
-      quantize_fp8_vec128_bf16(w.normed.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, H, s);
+      rms_norm_adaln_quant_fp8_vec128(w.packed.bf16(), b.norm1.bf16(), adaln_t,
+                                      adaln_indices, w.act_fp8.fp8(),
+                                      w.act_scales.f32(), S, S_pad, H, 0, 1,
+                                      kDitEps, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.qkv_fp8.w.fp8(),
                       w.act_scales.f32(), b.qkv_fp8.scale.f32(),
                       w.qkv_fused.bf16(), S_pad, 3 * kDitInner, H);
     } else {
+      rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t,
+                                adaln_indices, w.normed.bf16(), S, H, 0, 1,
+                                kDitEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr,
                 w.qkv_fused.bf16(), S, 3 * kDitInner, H);
     }
@@ -78,57 +79,43 @@ void run_video_dit_body(H3Runtime& rt, const H3VideoDiT& m,
                              w.vv.bf16(), b.norm_q.bf16(), b.norm_k.bf16(),
                              cos, sin, S, kDitHeads, 96, kDitEps, s);
 
-    if (w.use_full_mha) {
-      mha_attn_bf16(rt, w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
-                    w.attn_wide.bf16(), w.attn_scores_f32.f32(),
-                    w.attn_probs_bf16.bf16(), S, kDitHeads, kDitHeadDim, false);
-    } else {
-      mha_attn_tiled_bf16(rt, w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
-                          w.attn_wide.bf16(), w.attn_scores_f32.f32(),
-                          w.attn_probs_bf16.bf16(), w.attn_acc_f32.f32(),
-                          w.attn_tile_out_bf16.bf16(), w.attn_run_max.f32(),
-                          w.attn_run_sum.f32(), w.attn_alpha.f32(), S,
-                          kDitHeads, kDitHeadDim, w.attn_bq, w.attn_bk);
-    }
-
     if (m.fp8) {
-      quantize_fp8_vec128_bf16(w.attn_wide.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, kDitInner, s);
+      flash_attn_sm90_d128_fp8_vec128(w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
+                                      w.act_fp8.fp8(), w.act_scales.f32(), S,
+                                      S_pad, kDitHeads, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.to_out_fp8.w.fp8(),
                       w.act_scales.f32(), b.to_out_fp8.scale.f32(),
                       w.attn.bf16(), S_pad, H, kDitInner);
     } else {
+      flash_attn_sm90_bf16(w.q.bf16(), w.kk.bf16(), w.vv.bf16(),
+                           w.attn_wide.bf16(), S, kDitHeads, kDitHeadDim, s);
       gemm_bf16(rt, w.attn_wide.bf16(), b.to_out.bf16(), nullptr, w.attn.bf16(),
                 S, H, kDitInner);
     }
     gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, adaln_indices,
                          S, H, 2, s);
 
-    // FFN branch: fused RMSNorm + AdaLN modulation
-    rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm2.bf16(), adaln_t,
-                              adaln_indices, w.normed.bf16(), S, H, 3, 4,
-                              kDitEps, s);
-
+    // FFN branch: fused RMSNorm + AdaLN modulation (+ inline FP8 quant)
     if (m.fp8) {
-      quantize_fp8_vec128_bf16(w.normed.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, H, s);
+      rms_norm_adaln_quant_fp8_vec128(w.packed.bf16(), b.norm2.bf16(), adaln_t,
+                                      adaln_indices, w.act_fp8.fp8(),
+                                      w.act_scales.f32(), S, S_pad, H, 3, 4,
+                                      kDitEps, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
                       w.fused.bf16(), S_pad, kDitFfnFused, H);
-    } else {
-      gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
-                S, kDitFfnFused, H);
-    }
-
-    swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kDitFfn, s);
-
-    if (m.fp8 && b.ff_down_fp8.w.data) {
-      quantize_fp8_vec128_bf16(w.ff.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, kDitFfn, s);
+      swiglu_quant_fp8_vec128_bf16(w.fused.bf16(), w.act_fp8.fp8(),
+                                   w.act_scales.f32(), S, S_pad, kDitFfn, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
                       w.attn.bf16(), S_pad, H, kDitFfn);
     } else {
+      rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm2.bf16(), adaln_t,
+                                adaln_indices, w.normed.bf16(), S, H, 3, 4,
+                                kDitEps, s);
+      gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
+                S, kDitFfnFused, H);
+      swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kDitFfn, s);
       gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn.bf16(), S, H,
                 kDitFfn);
     }
@@ -213,10 +200,10 @@ void VideoDitWorkspace::ensure(int dev, int num_txt, int num_aud, int num_vid,
   q = DeviceBuf({S_pad, kDitInner}, DType::kBF16);
   kk = DeviceBuf({S_pad, kDitInner}, DType::kBF16);
   vv = DeviceBuf({S_pad, kDitInner}, DType::kBF16);
-  attn_wide = DeviceBuf({S_pad, kDitInner}, DType::kBF16);
+  attn_wide = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, kDitInner}, DType::kBF16);
   attn = DeviceBuf({S_pad, H}, DType::kBF16);
   fused = DeviceBuf({S_pad, kDitFfnFused}, DType::kBF16);
-  ff = DeviceBuf({S_pad, kDitFfn}, DType::kBF16);
+  ff = fp8_mode ? DeviceBuf() : DeviceBuf({S_pad, kDitFfn}, DType::kBF16);
   adaln = DeviceBuf({num_t, 6 * H * kDitModality}, DType::kBF16);
   out_mod = DeviceBuf({num_t, 2 * H}, DType::kBF16);
   video_out_f32 = DeviceBuf({num_vid, H}, DType::kF32);
@@ -224,25 +211,14 @@ void VideoDitWorkspace::ensure(int dev, int num_txt, int num_aud, int num_vid,
 
   qkv_fused = DeviceBuf({S_pad, 3 * kDitInner}, DType::kBF16);
 
-  if (want_full) {
-    attn_scores_f32 = DeviceBuf({kDitHeads, S, S}, DType::kF32);
-    attn_probs_bf16 = DeviceBuf({kDitHeads, S, S}, DType::kBF16);
-    attn_acc_f32 = DeviceBuf();
-    attn_tile_out_bf16 = DeviceBuf();
-    attn_run_max = DeviceBuf();
-    attn_run_sum = DeviceBuf();
-    attn_alpha = DeviceBuf();
-  } else {
-    attn_bq = 512;
-    attn_bk = 1024;
-    attn_scores_f32 = DeviceBuf({kDitHeads, attn_bq, attn_bk}, DType::kF32);
-    attn_probs_bf16 = DeviceBuf({kDitHeads, attn_bq, attn_bk}, DType::kBF16);
-    attn_acc_f32 = DeviceBuf({attn_bq, kDitInner}, DType::kF32);
-    attn_tile_out_bf16 = DeviceBuf({attn_bq, kDitInner}, DType::kBF16);
-    attn_run_max = DeviceBuf({kDitHeads, attn_bq}, DType::kF32);
-    attn_run_sum = DeviceBuf({kDitHeads, attn_bq}, DType::kF32);
-    attn_alpha = DeviceBuf({kDitHeads, attn_bq}, DType::kF32);
-  }
+  // SM90 Tensor-Core FlashAttention-2 needs zero S^2 HBM scratch buffers.
+  attn_scores_f32 = DeviceBuf();
+  attn_probs_bf16 = DeviceBuf();
+  attn_acc_f32 = DeviceBuf();
+  attn_tile_out_bf16 = DeviceBuf();
+  attn_run_max = DeviceBuf();
+  attn_run_sum = DeviceBuf();
+  attn_alpha = DeviceBuf();
 
   if (fp8_mode) {
     const int max_in_cols = std::max({H, kDitInner, kDitFfn});
@@ -256,7 +232,8 @@ void VideoDitWorkspace::ensure(int dev, int num_txt, int num_aud, int num_vid,
 
 std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8) {
   auto m = std::make_unique<H3VideoDiT>();
-  m->fp8 = fp8;
+  const bool use_fp8 = fp8 && has_fp8_vec128_support();
+  m->fp8 = use_fp8;
 
   // F32 I/O & time MLP globals.
   m->proj_in_w = ws.load_f32("proj_in.weight");
@@ -360,7 +337,7 @@ std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8) {
   }
   for (int i = 0; i < kDitBlocks; ++i) {
     const std::string p = "transformer_blocks." + std::to_string(i) + ".";
-    VideoDitBlockW b = load_block(p, fp8, !fp8);
+    VideoDitBlockW b = load_block(p, use_fp8, !use_fp8);
     b.adaln_w = ws.load_bf16(p + "adaln_proj.linear.weight");
     b.adaln_b = ws.load_bf16(p + "adaln_proj.linear.bias");
     m->blocks.push_back(std::move(b));

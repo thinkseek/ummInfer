@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace umminfer::h3_video {
 
@@ -24,6 +26,8 @@ struct H3VideoParams {
   bool use_vae_tiling = true;
   int gpu = 0;
   int warmup_runs = 0;
+  int text_gpu = -1;                 // < 0 => same as gpu; != gpu => resident dual-GPU Qwen3VL
+  float teacache_thresh = 0.0f;      // 0 = exact (OFF); >0 (e.g. 0.06/0.10) = TeaCache step reuse
 };
 
 struct H3VideoTimings {
@@ -38,10 +42,37 @@ struct H3VideoTimings {
   int resolved_frames = 0;
   int dit_steps = 0;
   int seq_len = 0;
+  int dit_evals = 0;                 // Actual DiT forwards (< dit_steps when TeaCache skips)
+  bool prompt_cache_hit = false;
 };
 
 // Runs full text -> 3-modality H3VideoDiT -> 3D Video VAE + Audio VAE -> WAV/MP4.
 void run_h3_video(const H3VideoParams& params,
                   H3VideoTimings* timings = nullptr);
+
+// Resident MiniMax-H3 Video+Audio engine for production serving.
+// Keeps H3VideoDiT + 3D Video VAE (FP8/BF16) + BigVGAN Audio VAE + CUDA Graph
+// workspaces 100% resident in GPU VRAM, plus an LRU prompt-embedding cache
+// (default 16 prompts) and optional dual-GPU resident Qwen3VL text encoder.
+// Warm requests run with load_ms = 0 and zero weight reloads.
+class H3VideoResidentEngine {
+ public:
+  H3VideoResidentEngine(const std::string& model_dir, int gpu = 0,
+                        int text_gpu = -1, bool fp8 = true,
+                        size_t prompt_cache_capacity = 16);
+  ~H3VideoResidentEngine();
+  H3VideoResidentEngine(const H3VideoResidentEngine&) = delete;
+  H3VideoResidentEngine& operator=(const H3VideoResidentEngine&) = delete;
+
+  // Pre-encodes and caches prompt embeddings in a single Qwen3VL pass.
+  void preencode_prompts(const std::vector<std::string>& prompts);
+
+  // Generates MP4+WAV reusing resident models, workspaces, and prompt cache.
+  void generate(const H3VideoParams& params, H3VideoTimings* timings = nullptr);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace umminfer::h3_video
