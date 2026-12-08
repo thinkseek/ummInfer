@@ -36,7 +36,7 @@ double ms_f(Clock::time_point t0) {
 }
 }  // namespace
 
-int run_h3(const H3Params& p, H3Timings* t) {
+int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
   const auto t0 = Clock::now();
   if (p.width % kCanvasMultiple || p.height % kCanvasMultiple)
     throw std::invalid_argument("width/height must be multiples of 32");
@@ -283,15 +283,216 @@ int run_h3(const H3Params& p, H3Timings* t) {
 
   // ---- PNG in the H3 ImageNet convention ----------------------------------
   const RgbaImage img = imagenet_chw_to_rgba(rgb.data(), H, W);
-  const std::string png = encode_png(img);
-  std::ofstream out(p.out_path, std::ios::binary);
-  out.write(png.data(), static_cast<std::streamsize>(png.size()));
-  if (!out) throw std::runtime_error("cannot write " + p.out_path);
-
-  std::printf("h3 image: %dx%d seed=%llu prec=%s -> %s\n", p.width, p.height,
-              (unsigned long long)p.seed, use_fp8 ? "fp8" : "bf16",
-              p.out_path.c_str());
+  std::string png = encode_png(img);
+  if (png_out) {
+    *png_out = std::move(png);
+  } else {
+    std::ofstream out(p.out_path, std::ios::binary);
+    out.write(png.data(), static_cast<std::streamsize>(png.size()));
+    if (!out) throw std::runtime_error("cannot write " + p.out_path);
+    std::printf("h3 image: %dx%d seed=%llu prec=%s -> %s\n", p.width, p.height,
+                (unsigned long long)p.seed, use_fp8 ? "fp8" : "bf16",
+                p.out_path.c_str());
+  }
   return 0;
+}
+
+int run_h3(const H3Params& p, H3Timings* t) {
+  return run_h3_png(p, nullptr, t);
+}
+
+struct H3ResidentEngine::Impl {
+  std::string model_dir;
+  int gpu = 0;
+  int text_gpu = 0;
+  bool use_fp8 = false;
+  bool dual_gpu = false;
+  std::unique_ptr<H3Tokenizer> tokenizer;
+  H3Schedule sched;
+  std::vector<float> vae_mean;
+  std::vector<float> vae_std;
+  std::unique_ptr<H3Runtime> rt;
+  std::unique_ptr<H3Runtime> te_rt;
+  std::unique_ptr<WeightStore> te_ws;
+  std::unique_ptr<H3TextEncoder> te;
+  std::unique_ptr<WeightStore> dit_ws;
+  std::unique_ptr<H3DiT> dit;
+  std::unique_ptr<WeightStore> vae_ws;
+  std::unique_ptr<H3Vae> vae;
+  DeviceBuf mean_d;
+  DeviceBuf std_d;
+  DitWorkspace dit_work;
+};
+
+H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
+                                   int text_gpu, bool fp8)
+    : impl_(std::make_unique<Impl>()) {
+  Impl& m = *impl_;
+  m.model_dir = model_dir;
+  m.gpu = gpu;
+  m.text_gpu = text_gpu;
+  m.use_fp8 = fp8;
+  if (const char* env_fp8 = std::getenv("UMM_H3_FP8")) {
+    if (std::strcmp(env_fp8, "1") == 0 || std::strcmp(env_fp8, "true") == 0)
+      m.use_fp8 = true;
+  }
+  m.dual_gpu = (gpu != text_gpu);
+  m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
+  m.sched = build_h3_schedule();
+  {
+    std::ifstream cfg(model_dir + "/vae_diffusers/config.json");
+    nlohmann::json j;
+    cfg >> j;
+    m.vae_mean = j.at("latents_mean").get<std::vector<float>>();
+    m.vae_std = j.at("latents_std").get<std::vector<float>>();
+  }
+  if (m.dual_gpu) {
+    m.te_rt = std::make_unique<H3Runtime>(text_gpu);
+    m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
+    m.te = load_text_encoder(*m.te_ws);
+    m.te_rt->sync();
+  }
+  H3_CUDA_CHECK(cudaSetDevice(gpu));
+  m.rt = std::make_unique<H3Runtime>(gpu);
+  m.dit_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/transformer_diffusers");
+  m.dit = load_dit(*m.dit_ws, m.use_fp8);
+  m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae_diffusers");
+  m.vae = load_vae(*m.vae_ws);
+  m.mean_d = DeviceBuf({kLatentChannels}, DType::kF32);
+  m.std_d = DeviceBuf({kLatentChannels}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(m.mean_d.data, m.vae_mean.data(),
+                           kLatentChannels * 4, cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(m.std_d.data, m.vae_std.data(),
+                           kLatentChannels * 4, cudaMemcpyHostToDevice));
+  m.rt->sync();
+}
+
+H3ResidentEngine::~H3ResidentEngine() = default;
+
+std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
+                                           int height, uint64_t seed,
+                                           H3Timings* t) {
+  Impl& m = *impl_;
+  if (!m.dual_gpu) {
+    H3Params p;
+    p.model_dir = m.model_dir;
+    p.prompt = prompt;
+    p.width = width;
+    p.height = height;
+    p.seed = seed;
+    p.fp8 = m.use_fp8;
+    p.gpu = m.gpu;
+    p.text_gpu = m.text_gpu;
+    std::string png;
+    run_h3_png(p, &png, t);
+    return png;
+  }
+
+  const auto t0 = Clock::now();
+  if (width % kCanvasMultiple || height % kCanvasMultiple)
+    throw std::invalid_argument("width/height must be multiples of 32");
+
+  const std::vector<int> ids = m.tokenizer->encode_prompt(prompt);
+  const int Nt = static_cast<int>(ids.size());
+  const PackedLayout layout = build_text2image_layout(Nt, height, width);
+  const int lh = layout.latent_h, lw = layout.latent_w;
+  const int Ni = layout.num_image_rows;
+  const int S = layout.seq_len;
+
+  std::vector<float> pos_f(S * 3);
+  for (int i = 0; i < S * 3; ++i)
+    pos_f[i] = static_cast<float>(layout.position_ids[i]);
+  const RotaryTable dit_rot = build_dit_rotary(pos_f, S, 16, 10000.0f);
+
+  const auto t_enc = Clock::now();
+  H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
+  DeviceBuf text_hidden_te({Nt, kTeHidden}, DType::kBF16);
+  text_encode(*m.te_rt, *m.te, ids, text_hidden_te.bf16());
+  m.te_rt->sync();
+  const long encode_ms_val = ms(t_enc);
+
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  DeviceBuf text_hidden({Nt, kTeHidden}, DType::kBF16);
+  int can_access = 0;
+  cudaDeviceCanAccessPeer(&can_access, m.gpu, m.text_gpu);
+  if (can_access) {
+    cudaError_t pe = cudaDeviceEnablePeerAccess(m.text_gpu, 0);
+    if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    H3_CUDA_CHECK(cudaMemcpyPeer(text_hidden.data, m.gpu, text_hidden_te.data,
+                                 m.text_gpu,
+                                 static_cast<size_t>(Nt) * kTeHidden * sizeof(Bf16)));
+  } else {
+    std::vector<uint16_t> host(static_cast<size_t>(Nt) * kTeHidden);
+    H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
+    H3_CUDA_CHECK(cudaMemcpy(host.data(), text_hidden_te.data, host.size() * 2,
+                             cudaMemcpyDeviceToHost));
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+    H3_CUDA_CHECK(cudaMemcpy(text_hidden.data, host.data(), host.size() * 2,
+                             cudaMemcpyHostToDevice));
+  }
+
+  DeviceBuf tags({S}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(tags.data, layout.token_tags.data(), S * sizeof(int),
+                           cudaMemcpyHostToDevice));
+  DeviceBuf cos({S, 96}, DType::kF32), sin({S, 96}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(cos.data, dit_rot.cos.data(), dit_rot.cos.size() * 4,
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(sin.data, dit_rot.sin.data(), dit_rot.sin.size() * 4,
+                           cudaMemcpyHostToDevice));
+
+  DeviceBuf latent({kLatentChannels, lh, lw}, DType::kF32);
+  DeviceBuf rows({Ni, kPatchDim}, DType::kF32);
+  DeviceBuf vel({Ni, kPatchDim}, DType::kF32);
+  DeviceBuf time_emb({1, kDitFreqDim}, DType::kF32);
+  DeviceBuf temb_hidden({1, kDitTimeHidden}, DType::kF32);
+  DeviceBuf temb({1, kDitTimeDim}, DType::kF32);
+  m.dit_work.ensure(m.gpu, Nt, Ni, m.use_fp8);
+
+  randn_f32_philox(latent.f32(), seed,
+                   static_cast<size_t>(kLatentChannels) * lh * lw, m.rt->stream);
+  patchify_2x2_f32(latent.f32(), rows.f32(), kLatentChannels, lh, lw,
+                   m.rt->stream);
+  m.rt->sync();
+
+  const auto t_den = Clock::now();
+  for (int step = 0; step < kNumPddHeads; ++step) {
+    const float timestep = m.sched.timesteps[step];
+    const std::vector<float> te_in =
+        sinusoidal_time_embed(std::vector<float>{timestep}, kDitFreqDim);
+    H3_CUDA_CHECK(cudaMemcpyAsync(time_emb.data, te_in.data(), kDitFreqDim * 4,
+                                  cudaMemcpyHostToDevice, m.rt->stream));
+    gemm_f32(*m.rt, time_emb.f32(), m.dit->time_l1_w.f32(), m.dit->time_l1_b.f32(),
+             temb_hidden.f32(), 1, kDitTimeHidden, kDitFreqDim);
+    silu_inplace_f32(temb_hidden.f32(), kDitTimeHidden, m.rt->stream);
+    gemm_f32(*m.rt, temb_hidden.f32(), m.dit->time_l2_w.f32(),
+             m.dit->time_l2_b.f32(), temb.f32(), 1, kDitTimeDim, kDitTimeHidden);
+    dit_forward(*m.rt, *m.dit, rows.f32(), text_hidden.bf16(), Nt, Ni, temb.f32(),
+                cos.f32(), sin.f32(), static_cast<const int*>(tags.data), step,
+                vel.f32(), &m.dit_work);
+    const float delta = m.sched.sigmas[step] - m.sched.sigmas[step + 1];
+    euler_velocity_step_f32(rows.f32(), vel.f32(), delta, Ni * kPatchDim,
+                            m.rt->stream);
+  }
+  m.rt->sync();
+  const long denoise_ms_val = ms(t_den);
+
+  const int H = lh * kVaeCompression, W = lw * kVaeCompression;
+  std::vector<float> rgb(static_cast<size_t>(3) * H * W);
+  const auto t_vae = Clock::now();
+  unpatchify_2x2_f32(rows.f32(), latent.f32(), kLatentChannels, lh, lw,
+                     m.rt->stream);
+  latent_denorm_f32(latent.f32(), m.mean_d.f32(), m.std_d.f32(), kLatentChannels,
+                    lh * lw, m.rt->stream);
+  vae_decode(*m.rt, *m.vae, latent.f32(), lh, lw, rgb.data(), true);
+  const long vae_ms_val = ms(t_vae);
+
+  if (t) {
+    t->encode_ms = encode_ms_val;
+    t->denoise_ms = denoise_ms_val;
+    t->vae_ms = vae_ms_val;
+    t->total_ms = ms(t0);
+  }
+  return encode_png(imagenet_chw_to_rgba(rgb.data(), H, W));
 }
 
 }  // namespace umminfer::h3

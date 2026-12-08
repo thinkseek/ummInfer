@@ -33,7 +33,7 @@ std::atomic<bool> g_running{true};
 void on_signal(int) { g_running = false; }
 
 void usage() {
-  std::cerr << "usage: umm-native-stage-<asr|omni|qwen38|tts|image|video> --kind KIND --model DIR "
+  std::cerr << "usage: umm-native-stage-<asr|omni|qwen38|inkling2|tts|image|h3-image|video> --kind KIND --model DIR "
                "--recv-endpoint EP --coordinator-endpoint EP --abort-endpoint EP "
                "[--name NAME] [--gpu N] "
             << umminfer::stage::stage_usage_flags()

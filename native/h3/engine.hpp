@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace umminfer::h3 {
@@ -33,5 +34,25 @@ struct H3Timings {
 };
 
 int run_h3(const H3Params& p, H3Timings* t);
+int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t);
+
+// Resident MiniMax-H3-Image engine for production serving (loads tokenizer,
+// DiT, VAE, and—when text_gpu != gpu—Qwen3VL text tower once at startup so
+// warm 1024x1024 6-step requests run in ~1.6 s with zero weight reloads).
+class H3ResidentEngine {
+ public:
+  H3ResidentEngine(const std::string& model_dir, int gpu, int text_gpu,
+                   bool fp8);
+  ~H3ResidentEngine();
+  H3ResidentEngine(const H3ResidentEngine&) = delete;
+  H3ResidentEngine& operator=(const H3ResidentEngine&) = delete;
+
+  std::string generate_png(const std::string& prompt, int width, int height,
+                           uint64_t seed, H3Timings* t = nullptr);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace umminfer::h3

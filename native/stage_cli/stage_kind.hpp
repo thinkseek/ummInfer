@@ -45,10 +45,14 @@ struct StageOptions {
   // Optional P3b L3 native CUDA kernel hot-reload control endpoint (ipc:// or
   // tcp://127.0.0.1:PORT). Currently supported by the qwen38 executable.
   std::string kernel_reload_endpoint;
+  // Pure C++/CUDA flagship stages: MiniMax-H3-Image & Inkling-2-Mini.
+  int text_gpu = -1;       // H3-Image: optional text-encoder GPU (-1 -> same as gpu)
+  bool h3_fp8 = false;     // H3-Image: enable Hopper SM90 FP8 E4M3 WGMMA DiT
+  bool inkling_mtp = false;  // Inkling-2-Mini: enable 3-layer Markov MTP (block_size=8)
 };
 
-// The kind this executable was built for: "asr", "omni", "qwen38", "tts",
-// "image" or "video".
+// The kind this executable was built for: "asr", "omni", "qwen38", "inkling2",
+// "tts", "image", "h3-image", or "video".
 const char* compiled_kind();
 
 // Stage-specific CLI hooks. Each *_stage.cpp implements both for its compiled
