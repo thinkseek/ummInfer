@@ -138,6 +138,33 @@ class Engine {
   // Snapshot of the O(1) graph guard counters and active generations.
   umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
 
+  // P3b L3 native CUDA kernel hot-reload result.
+  struct KernelReloadResult {
+    bool committed = false;
+    uint64_t logic_generation = 1;
+    uint64_t incarnation = 1;
+    double drain_ms = 0.0;
+    double load_ms = 0.0;
+    double total_ms = 0.0;
+    std::string sha256;
+    std::string error;
+    umminfer::native_hot_reload::CudaGraphGuardStats guard_stats;
+  };
+
+  // Drain active decode work, load a compiled qwen38_gemm_hot.cu .cubin via
+  // CUDA Driver API (cuModuleLoadData), destroy stale captured decode CUDA
+  // graphs (triggering O(1) CudaGraphGuard recapture), swap the hot dispatch
+  // table atomically, and unload the retired CUmodule — zero weight reload.
+  KernelReloadResult reload_gemm_cubin(const std::string& cubin_path,
+                                       const std::string& expected_sha256 = "");
+
+  // Revert active decode GEMV dispatch to the statically compiled built-in
+  // kernels (or previous state) under the same drain + graph invalidation gate.
+  KernelReloadResult rollback_gemm_cubin();
+
+  // SHA-256 of the currently active hot .cubin (empty when using built-in).
+  std::string active_gemm_cubin_sha256() const;
+
   // Opaque state; public only so the translation-unit helpers can name it.
   struct Impl;
 

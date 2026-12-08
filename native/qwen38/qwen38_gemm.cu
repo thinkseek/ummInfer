@@ -10,9 +10,11 @@
 
 #include <cuda_bf16.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
+#include "common/cuda_kernel_hotload.hpp"
 #include "decode_helpers.hpp"
 
 namespace umminfer::qwen38 {
@@ -226,21 +228,29 @@ void configure_smem() {
   g_smem_configured = true;
 }
 
+__device__ __forceinline__ float2 bf16x2_to_f32x2_fast(uint32_t pair) {
+  float2 out;
+  out.x = __uint_as_float(pair << 16);
+  out.y = __uint_as_float(pair & 0xffff0000u);
+  return out;
+}
+
 // Warp-level K-dot helper shared by single-matrix and multi-projection GEMV.
 // Uses streaming cache hints (__ldcs) on weights so large weight matrices do
-// not evict the small shared activation rows x[0..kM-1] from L1/L2, and
-// read-only cache loads (__ldg) on x.
-//
-// Bitwise equality with the naive warp GEMV is preserved: lane L accumulates
-// chunks (L*8 + 256*t) in strictly increasing order with the exact same
-// `acc[b] += a*b + c*d` expression and warp shuffle reduction tree.
+// not evict the small shared activation rows x[0..kM-1] from L1/L2, read-only
+// cache loads (__ldg) on x, bit-shift BF16->FP32 unpacking, and 2-way ILP
+// FMA accumulators (a0/a1) to keep Hopper FP32 pipelines saturated.
 template <int kM, int kUnroll>
 __device__ __forceinline__ void gemv_warp_dot(const bf16* __restrict__ wr,
                                               const bf16* __restrict__ x, int k,
                                               int lane, float (&acc)[kM]) {
   constexpr int kStr = 32 * 8;
+  float a0[kM], a1[kM];
   #pragma unroll
-  for (int b = 0; b < kM; ++b) acc[b] = 0.0f;
+  for (int b = 0; b < kM; ++b) {
+    a0[b] = 0.0f;
+    a1[b] = 0.0f;
+  }
 
   int i = lane * 8;
   const int group_end = k - ((kUnroll - 1) * kStr + 8);
@@ -250,49 +260,54 @@ __device__ __forceinline__ void gemv_warp_dot(const bf16* __restrict__ wr,
     for (int u = 0; u < kUnroll; ++u) wv[u] = ld_cs_u4(wr + i + u * kStr);
     #pragma unroll
     for (int u = 0; u < kUnroll; ++u) {
-      uint4 xv[kM];
-      #pragma unroll
-      for (int b = 0; b < kM; ++b)
-        xv[b] = ld_ro_u4(x + static_cast<size_t>(b) * k + i + u * kStr);
-      const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&wv[u]);
-      float fw[8];
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const float2 fv = __bfloat1622float2(vb[e]);
-        fw[2 * e] = fv.x;
-        fw[2 * e + 1] = fv.y;
-      }
+      const uint32_t* wu = reinterpret_cast<const uint32_t*>(&wv[u]);
+      const float2 w0 = bf16x2_to_f32x2_fast(wu[0]);
+      const float2 w1 = bf16x2_to_f32x2_fast(wu[1]);
+      const float2 w2 = bf16x2_to_f32x2_fast(wu[2]);
+      const float2 w3 = bf16x2_to_f32x2_fast(wu[3]);
       #pragma unroll
       for (int b = 0; b < kM; ++b) {
-        const __nv_bfloat162* ub = reinterpret_cast<const __nv_bfloat162*>(&xv[b]);
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const float2 fu = __bfloat1622float2(ub[e]);
-          acc[b] += fw[2 * e] * fu.x + fw[2 * e + 1] * fu.y;
-        }
+        const uint4 xv = ld_ro_u4(x + static_cast<size_t>(b) * k + i + u * kStr);
+        const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
+        const float2 x0 = bf16x2_to_f32x2_fast(xu[0]);
+        const float2 x1 = bf16x2_to_f32x2_fast(xu[1]);
+        const float2 x2 = bf16x2_to_f32x2_fast(xu[2]);
+        const float2 x3 = bf16x2_to_f32x2_fast(xu[3]);
+        a0[b] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, a0[b]));
+        a1[b] = fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, a1[b]));
+        a0[b] = fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, a0[b]));
+        a1[b] = fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, a1[b]));
       }
     }
   }
   for (; i + 8 <= k; i += kStr) {
     const uint4 v = ld_cs_u4(wr + i);
-    const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&v);
+    const uint32_t* wu = reinterpret_cast<const uint32_t*>(&v);
+    const float2 w0 = bf16x2_to_f32x2_fast(wu[0]);
+    const float2 w1 = bf16x2_to_f32x2_fast(wu[1]);
+    const float2 w2 = bf16x2_to_f32x2_fast(wu[2]);
+    const float2 w3 = bf16x2_to_f32x2_fast(wu[3]);
     #pragma unroll
     for (int b = 0; b < kM; ++b) {
-      const uint4 xu = ld_ro_u4(x + static_cast<size_t>(b) * k + i);
-      const __nv_bfloat162* ub = reinterpret_cast<const __nv_bfloat162*>(&xu);
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const float2 fv = __bfloat1622float2(vb[e]);
-        const float2 fu = __bfloat1622float2(ub[e]);
-        acc[b] += fv.x * fu.x + fv.y * fu.y;
-      }
+      const uint4 xv = ld_ro_u4(x + static_cast<size_t>(b) * k + i);
+      const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
+      const float2 x0 = bf16x2_to_f32x2_fast(xu[0]);
+      const float2 x1 = bf16x2_to_f32x2_fast(xu[1]);
+      const float2 x2 = bf16x2_to_f32x2_fast(xu[2]);
+      const float2 x3 = bf16x2_to_f32x2_fast(xu[3]);
+      a0[b] = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, a0[b]));
+      a1[b] = fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, a1[b]));
+      a0[b] = fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, a0[b]));
+      a1[b] = fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, a1[b]));
     }
   }
+  #pragma unroll
+  for (int b = 0; b < kM; ++b) acc[b] = a0[b] + a1[b];
   for (; i < k; ++i) {
     const float wf = __bfloat162float(wr[i]);
     #pragma unroll
     for (int b = 0; b < kM; ++b)
-      acc[b] += wf * __bfloat162float(x[static_cast<size_t>(b) * k + i]);
+      acc[b] = fmaf(wf, __bfloat162float(x[static_cast<size_t>(b) * k + i]), acc[b]);
   }
   #pragma unroll
   for (int b = 0; b < kM; ++b) {
@@ -303,7 +318,7 @@ __device__ __forceinline__ void gemv_warp_dot(const bf16* __restrict__ wr,
 }
 
 template <int kM, int kUnroll, typename OutT>
-__global__ void __launch_bounds__(128) gemv_small_m_kernel(
+__global__ void __launch_bounds__(128, 8) gemv_small_m_kernel(
     const bf16* __restrict__ w, const bf16* __restrict__ x,
     OutT* __restrict__ out, int n_out, int k) {
   const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -328,7 +343,7 @@ __global__ void __launch_bounds__(128) gemv_small_m_kernel(
 // tiny projections (e.g. in_proj_a/b with 48 rows, k/v with 1024 rows) ride
 // alongside large projections with zero tail-effect and zero extra weight VRAM.
 template <int kM, int kUnroll>
-__global__ void __launch_bounds__(128) gemv_multi_small_m_kernel(
+__global__ void __launch_bounds__(128, 8) gemv_multi_small_m_kernel(
     MultiGemvDesc desc, const bf16* __restrict__ x, int k) {
   const int global_row = blockIdx.x * 4 + (threadIdx.x >> 5);
   const MultiGemvRowLoc loc =
@@ -357,7 +372,7 @@ __global__ void __launch_bounds__(128) gemv_multi_small_m_kernel(
 // loading activation vector x[b] only once, then applies the exact reference
 // bf16 rounding for silu(gate) * up.
 template <int kM, int kUnroll>
-__global__ void __launch_bounds__(128) gemv_swiglu_small_m_kernel(
+__global__ void __launch_bounds__(128, 8) gemv_swiglu_small_m_kernel(
     const bf16* __restrict__ w_gate, const bf16* __restrict__ w_up,
     const bf16* __restrict__ x, bf16* __restrict__ out, int n_out, int k) {
   constexpr int kStr = 32 * 8;
@@ -367,72 +382,92 @@ __global__ void __launch_bounds__(128) gemv_swiglu_small_m_kernel(
   const bf16* wgr = w_gate + static_cast<size_t>(row) * k;
   const bf16* wur = w_up + static_cast<size_t>(row) * k;
 
-  float acc_g[kM];
-  float acc_u[kM];
+  float ag0[kM], ag1[kM], au0[kM], au1[kM];
   #pragma unroll
   for (int b = 0; b < kM; ++b) {
-    acc_g[b] = 0.0f;
-    acc_u[b] = 0.0f;
+    ag0[b] = 0.0f;
+    ag1[b] = 0.0f;
+    au0[b] = 0.0f;
+    au1[b] = 0.0f;
   }
 
   int i = lane * 8;
   const int group_end = k - ((kUnroll - 1) * kStr + 8);
   for (; i <= group_end; i += kUnroll * kStr) {
-    uint4 wgv[kUnroll];
-    uint4 wuv[kUnroll];
+    uint4 gv[kUnroll];
+    uint4 uv[kUnroll];
     #pragma unroll
     for (int u = 0; u < kUnroll; ++u) {
-      wgv[u] = ld_cs_u4(wgr + i + u * kStr);
-      wuv[u] = ld_cs_u4(wur + i + u * kStr);
+      gv[u] = ld_cs_u4(wgr + i + u * kStr);
+      uv[u] = ld_cs_u4(wur + i + u * kStr);
     }
     #pragma unroll
     for (int u = 0; u < kUnroll; ++u) {
-      uint4 xv[kM];
-      #pragma unroll
-      for (int b = 0; b < kM; ++b)
-        xv[b] = ld_ro_u4(x + static_cast<size_t>(b) * k + i + u * kStr);
-      const __nv_bfloat162* vgb = reinterpret_cast<const __nv_bfloat162*>(&wgv[u]);
-      const __nv_bfloat162* vub = reinterpret_cast<const __nv_bfloat162*>(&wuv[u]);
-      float fg[8], fu_w[8];
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const float2 f2g = __bfloat1622float2(vgb[e]);
-        const float2 f2u = __bfloat1622float2(vub[e]);
-        fg[2 * e] = f2g.x;
-        fg[2 * e + 1] = f2g.y;
-        fu_w[2 * e] = f2u.x;
-        fu_w[2 * e + 1] = f2u.y;
-      }
+      const uint32_t* gu = reinterpret_cast<const uint32_t*>(&gv[u]);
+      const uint32_t* uu = reinterpret_cast<const uint32_t*>(&uv[u]);
+      const float2 g0 = bf16x2_to_f32x2_fast(gu[0]);
+      const float2 g1 = bf16x2_to_f32x2_fast(gu[1]);
+      const float2 g2 = bf16x2_to_f32x2_fast(gu[2]);
+      const float2 g3 = bf16x2_to_f32x2_fast(gu[3]);
+      const float2 u0 = bf16x2_to_f32x2_fast(uu[0]);
+      const float2 u1 = bf16x2_to_f32x2_fast(uu[1]);
+      const float2 u2 = bf16x2_to_f32x2_fast(uu[2]);
+      const float2 u3 = bf16x2_to_f32x2_fast(uu[3]);
       #pragma unroll
       for (int b = 0; b < kM; ++b) {
-        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv[b]);
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const float2 fx = __bfloat1622float2(xb[e]);
-          acc_g[b] += fg[2 * e] * fx.x + fg[2 * e + 1] * fx.y;
-          acc_u[b] += fu_w[2 * e] * fx.x + fu_w[2 * e + 1] * fx.y;
-        }
+        const uint4 xv = ld_ro_u4(x + static_cast<size_t>(b) * k + i + u * kStr);
+        const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
+        const float2 x0 = bf16x2_to_f32x2_fast(xu[0]);
+        const float2 x1 = bf16x2_to_f32x2_fast(xu[1]);
+        const float2 x2 = bf16x2_to_f32x2_fast(xu[2]);
+        const float2 x3 = bf16x2_to_f32x2_fast(xu[3]);
+        ag0[b] = fmaf(g0.x, x0.x, fmaf(g0.y, x0.y, ag0[b]));
+        ag1[b] = fmaf(g1.x, x1.x, fmaf(g1.y, x1.y, ag1[b]));
+        ag0[b] = fmaf(g2.x, x2.x, fmaf(g2.y, x2.y, ag0[b]));
+        ag1[b] = fmaf(g3.x, x3.x, fmaf(g3.y, x3.y, ag1[b]));
+        au0[b] = fmaf(u0.x, x0.x, fmaf(u0.y, x0.y, au0[b]));
+        au1[b] = fmaf(u1.x, x1.x, fmaf(u1.y, x1.y, au1[b]));
+        au0[b] = fmaf(u2.x, x2.x, fmaf(u2.y, x2.y, au0[b]));
+        au1[b] = fmaf(u3.x, x3.x, fmaf(u3.y, x3.y, au1[b]));
       }
     }
   }
   for (; i + 8 <= k; i += kStr) {
-    const uint4 wg = ld_cs_u4(wgr + i);
-    const uint4 wu = ld_cs_u4(wur + i);
-    const __nv_bfloat162* vgb = reinterpret_cast<const __nv_bfloat162*>(&wg);
-    const __nv_bfloat162* vub = reinterpret_cast<const __nv_bfloat162*>(&wu);
+    const uint4 gv = ld_cs_u4(wgr + i);
+    const uint4 uv = ld_cs_u4(wur + i);
+    const uint32_t* gu = reinterpret_cast<const uint32_t*>(&gv);
+    const uint32_t* uu = reinterpret_cast<const uint32_t*>(&uv);
+    const float2 g0 = bf16x2_to_f32x2_fast(gu[0]);
+    const float2 g1 = bf16x2_to_f32x2_fast(gu[1]);
+    const float2 g2 = bf16x2_to_f32x2_fast(gu[2]);
+    const float2 g3 = bf16x2_to_f32x2_fast(gu[3]);
+    const float2 u0 = bf16x2_to_f32x2_fast(uu[0]);
+    const float2 u1 = bf16x2_to_f32x2_fast(uu[1]);
+    const float2 u2 = bf16x2_to_f32x2_fast(uu[2]);
+    const float2 u3 = bf16x2_to_f32x2_fast(uu[3]);
     #pragma unroll
     for (int b = 0; b < kM; ++b) {
-      const uint4 xu = ld_ro_u4(x + static_cast<size_t>(b) * k + i);
-      const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xu);
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const float2 f2g = __bfloat1622float2(vgb[e]);
-        const float2 f2u = __bfloat1622float2(vub[e]);
-        const float2 fx = __bfloat1622float2(xb[e]);
-        acc_g[b] += f2g.x * fx.x + f2g.y * fx.y;
-        acc_u[b] += f2u.x * fx.x + f2u.y * fx.y;
-      }
+      const uint4 xv = ld_ro_u4(x + static_cast<size_t>(b) * k + i);
+      const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
+      const float2 x0 = bf16x2_to_f32x2_fast(xu[0]);
+      const float2 x1 = bf16x2_to_f32x2_fast(xu[1]);
+      const float2 x2 = bf16x2_to_f32x2_fast(xu[2]);
+      const float2 x3 = bf16x2_to_f32x2_fast(xu[3]);
+      ag0[b] = fmaf(g0.x, x0.x, fmaf(g0.y, x0.y, ag0[b]));
+      ag1[b] = fmaf(g1.x, x1.x, fmaf(g1.y, x1.y, ag1[b]));
+      ag0[b] = fmaf(g2.x, x2.x, fmaf(g2.y, x2.y, ag0[b]));
+      ag1[b] = fmaf(g3.x, x3.x, fmaf(g3.y, x3.y, ag1[b]));
+      au0[b] = fmaf(u0.x, x0.x, fmaf(u0.y, x0.y, au0[b]));
+      au1[b] = fmaf(u1.x, x1.x, fmaf(u1.y, x1.y, au1[b]));
+      au0[b] = fmaf(u2.x, x2.x, fmaf(u2.y, x2.y, au0[b]));
+      au1[b] = fmaf(u3.x, x3.x, fmaf(u3.y, x3.y, au1[b]));
     }
+  }
+  float acc_g[kM], acc_u[kM];
+  #pragma unroll
+  for (int b = 0; b < kM; ++b) {
+    acc_g[b] = ag0[b] + ag1[b];
+    acc_u[b] = au0[b] + au1[b];
   }
   for (; i < k; ++i) {
     const float wgf = __bfloat162float(wgr[i]);
@@ -440,8 +475,8 @@ __global__ void __launch_bounds__(128) gemv_swiglu_small_m_kernel(
     #pragma unroll
     for (int b = 0; b < kM; ++b) {
       const float xf = __bfloat162float(x[static_cast<size_t>(b) * k + i]);
-      acc_g[b] += wgf * xf;
-      acc_u[b] += wuf * xf;
+      acc_g[b] = fmaf(wgf, xf, acc_g[b]);
+      acc_u[b] = fmaf(wuf, xf, acc_u[b]);
     }
   }
   #pragma unroll
@@ -515,6 +550,31 @@ void launch_swiglu_m(const bf16* w_gate, const bf16* w_up, const bf16* x,
 
 }  // namespace
 
+namespace {
+
+std::atomic<const HotGemmTable*> g_hot_gemm{nullptr};
+
+void launch_hot_or_throw(void* fn, uint32_t blocks, uint32_t threads,
+                         cudaStream_t stream, void** args, const char* label) {
+  std::string err;
+  if (!umminfer::native_common::HotKernelModule::launch(
+          fn, blocks, 1, 1, threads, 1, 1, 0,
+          static_cast<void*>(stream), args, &err)) {
+    throw std::runtime_error(std::string("hot kernel launch failed (") + label +
+                             "): " + err);
+  }
+}
+
+}  // namespace
+
+void set_hot_gemm_table(const HotGemmTable* table) noexcept {
+  g_hot_gemm.store(table, std::memory_order_release);
+}
+
+const HotGemmTable* get_hot_gemm_table() noexcept {
+  return g_hot_gemm.load(std::memory_order_acquire);
+}
+
 void gemm_bf16(Bf16* y, const Bf16* x, const Bf16* w, const Bf16* bias, int m,
                int k, int n, cudaStream_t stream) {
   if (m <= 0 || n <= 0 || k <= 0) return;
@@ -538,6 +598,16 @@ void gemm_bf16_f32(float* y, const Bf16* x, const Bf16* w, int m, int k, int n,
 void gemv_bf16_f32(const Bf16* w, const Bf16* x, float* out, int n_out, int k,
                    cudaStream_t stream) {
   if (n_out <= 0 || k <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const uint32_t blocks = static_cast<uint32_t>((n_out + 3) / 4);
+    const void* wp = w;
+    const void* xp = x;
+    void* op = out;
+    void* args[] = {&wp, &xp, &op, &n_out, &k};
+    launch_hot_or_throw(hot->gemv_f32[0], blocks, 128, stream, args,
+                        "qwen38_gemv_f32_m1");
+    return;
+  }
   launch_small_m<1, float>(reinterpret_cast<const bf16*>(w),
                            reinterpret_cast<const bf16*>(x), out, n_out, k,
                            stream);
@@ -546,6 +616,16 @@ void gemv_bf16_f32(const Bf16* w, const Bf16* x, float* out, int n_out, int k,
 void gemv_bf16_bf16(const Bf16* w, const Bf16* x, Bf16* out, int n_out, int k,
                     cudaStream_t stream) {
   if (n_out <= 0 || k <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const uint32_t blocks = static_cast<uint32_t>((n_out + 3) / 4);
+    const void* wp = w;
+    const void* xp = x;
+    void* op = out;
+    void* args[] = {&wp, &xp, &op, &n_out, &k};
+    launch_hot_or_throw(hot->gemv_bf16[0], blocks, 128, stream, args,
+                        "qwen38_gemv_bf16_m1");
+    return;
+  }
   launch_small_m<1, bf16>(reinterpret_cast<const bf16*>(w),
                           reinterpret_cast<const bf16*>(x),
                           reinterpret_cast<bf16*>(out), n_out, k, stream);
@@ -554,6 +634,17 @@ void gemv_bf16_bf16(const Bf16* w, const Bf16* x, Bf16* out, int n_out, int k,
 void gemv_bf16_f32_batch(const Bf16* w, const Bf16* x, float* out, int m,
                          int n_out, int k, cudaStream_t stream) {
   if (m <= 0 || n_out <= 0 || k <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const int idx = (m >= 1 && m <= 8) ? (m - 1) : 7;
+    const uint32_t blocks = static_cast<uint32_t>((n_out + 3) / 4);
+    const void* wp = w;
+    const void* xp = x;
+    void* op = out;
+    void* args[] = {&wp, &xp, &op, &n_out, &k};
+    launch_hot_or_throw(hot->gemv_f32[idx], blocks, 128, stream, args,
+                        "qwen38_gemv_f32_batch");
+    return;
+  }
   launch_small_m_dyn(reinterpret_cast<const bf16*>(w),
                      reinterpret_cast<const bf16*>(x), out, m, n_out, k,
                      stream);
@@ -562,6 +653,17 @@ void gemv_bf16_f32_batch(const Bf16* w, const Bf16* x, float* out, int m,
 void gemv_bf16_bf16_batch(const Bf16* w, const Bf16* x, Bf16* out, int m,
                           int n_out, int k, cudaStream_t stream) {
   if (m <= 0 || n_out <= 0 || k <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const int idx = (m >= 1 && m <= 8) ? (m - 1) : 7;
+    const uint32_t blocks = static_cast<uint32_t>((n_out + 3) / 4);
+    const void* wp = w;
+    const void* xp = x;
+    void* op = out;
+    void* args[] = {&wp, &xp, &op, &n_out, &k};
+    launch_hot_or_throw(hot->gemv_bf16[idx], blocks, 128, stream, args,
+                        "qwen38_gemv_bf16_batch");
+    return;
+  }
   launch_small_m_dyn(reinterpret_cast<const bf16*>(w),
                      reinterpret_cast<const bf16*>(x),
                      reinterpret_cast<bf16*>(out), m, n_out, k, stream);
@@ -573,6 +675,16 @@ void gemv_bf16_bf16_multi_batch(const MultiGemvDesc& desc, const Bf16* x, int m,
   int total_n = 0;
   for (int p = 0; p < desc.count; ++p) total_n += desc.n_out[p];
   if (total_n <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const int idx = (m >= 1 && m <= 8) ? (m - 1) : 7;
+    const uint32_t blocks = static_cast<uint32_t>((total_n + 3) / 4);
+    MultiGemvDesc desc_copy = desc;
+    const void* xp = x;
+    void* args[] = {&desc_copy, &xp, &k};
+    launch_hot_or_throw(hot->gemv_multi[idx], blocks, 128, stream, args,
+                        "qwen38_gemv_multi_batch");
+    return;
+  }
   const bf16* xb = reinterpret_cast<const bf16*>(x);
   switch (m) {
     case 1: launch_multi_m<1>(desc, xb, total_n, k, stream); break;
@@ -590,6 +702,18 @@ void gemv_bf16_swiglu_batch(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
                             Bf16* out, int m, int n_out, int k,
                             cudaStream_t stream) {
   if (m <= 0 || n_out <= 0 || k <= 0) return;
+  if (const HotGemmTable* hot = g_hot_gemm.load(std::memory_order_acquire)) {
+    const int idx = (m >= 1 && m <= 8) ? (m - 1) : 7;
+    const uint32_t blocks = static_cast<uint32_t>((n_out + 3) / 4);
+    const void* wgp = w_gate;
+    const void* wup = w_up;
+    const void* xp = x;
+    void* op = out;
+    void* args[] = {&wgp, &wup, &xp, &op, &n_out, &k};
+    launch_hot_or_throw(hot->gemv_swiglu[idx], blocks, 128, stream, args,
+                        "qwen38_gemv_swiglu_batch");
+    return;
+  }
   const bf16* wg = reinterpret_cast<const bf16*>(w_gate);
   const bf16* wu = reinterpret_cast<const bf16*>(w_up);
   const bf16* xb = reinterpret_cast<const bf16*>(x);

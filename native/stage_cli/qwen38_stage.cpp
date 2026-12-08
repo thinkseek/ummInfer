@@ -7,16 +7,20 @@
 // stream chunk {"text": ...}. The HTTP layer forwards them as SSE deltas and
 // still receives the aggregate result at completion.
 #include <cuda_runtime.h>
+#include <zmq.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -98,12 +102,170 @@ std::string mrope_digest(const qwen38::MRoPEPositions& positions) {
   return hex_u64(hash);
 }
 
+bool is_safe_local_reload_endpoint(const std::string& ep) {
+  return ep.rfind("ipc://", 0) == 0 || ep.rfind("tcp://127.0.0.1:", 0) == 0;
+}
+
+nlohmann::json guard_stats_json(
+    const umminfer::native_hot_reload::CudaGraphGuardStats& st) {
+  return nlohmann::json{
+      {"replays", st.replays},
+      {"captures", st.captures},
+      {"guard_invalidations", st.guard_invalidations},
+      {"active_logic_gen", st.active_logic_gen},
+      {"active_layout_epoch", st.active_layout_epoch},
+  };
+}
+
+nlohmann::json reload_result_json(const qwen38::Engine::KernelReloadResult& r) {
+  return nlohmann::json{
+      {"status", r.committed ? "committed" : "rejected"},
+      {"committed", r.committed},
+      {"logic_generation", r.logic_generation},
+      {"incarnation", r.incarnation},
+      {"drain_ms", r.drain_ms},
+      {"load_ms", r.load_ms},
+      {"total_ms", r.total_ms},
+      {"sha256", r.sha256},
+      {"error", r.error},
+      {"weights_preserved", true},
+      {"guard_stats", guard_stats_json(r.guard_stats)},
+  };
+}
+
+// Background ZMQ REP control listener for P3b L3 native .cubin hot-reload.
+// Owned by the stage compute closure so it tears down cleanly on stage exit.
+class KernelReloadControlServer {
+ public:
+  KernelReloadControlServer(std::shared_ptr<qwen38::Engine> engine,
+                            std::string endpoint)
+      : engine_(std::move(engine)), endpoint_(std::move(endpoint)) {
+    if (!is_safe_local_reload_endpoint(endpoint_)) {
+      throw std::runtime_error(
+          "--kernel-reload-endpoint must use ipc:// or tcp://127.0.0.1:PORT");
+    }
+    if (endpoint_.rfind("ipc://", 0) == 0) {
+      const size_t slash = endpoint_.rfind('/');
+      if (slash != std::string::npos && slash > 6) {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::path(endpoint_.substr(6, slash - 6)), ec);
+      }
+    }
+    ctx_ = zmq_ctx_new();
+    sock_ = zmq_socket(ctx_, ZMQ_REP);
+    const int linger = 0;
+    zmq_setsockopt(sock_, ZMQ_LINGER, &linger, sizeof(linger));
+    if (zmq_bind(sock_, endpoint_.c_str()) != 0) {
+      const std::string err = zmq_strerror(zmq_errno());
+      zmq_close(sock_);
+      zmq_ctx_term(ctx_);
+      sock_ = nullptr;
+      ctx_ = nullptr;
+      throw std::runtime_error("failed to bind --kernel-reload-endpoint " +
+                               endpoint_ + ": " + err);
+    }
+    thread_ = std::thread([this] { run(); });
+    std::cerr << "qwen38 kernel reload control listening on " << endpoint_
+              << std::endl;
+  }
+
+  ~KernelReloadControlServer() {
+    stop_.store(true, std::memory_order_release);
+    if (thread_.joinable()) thread_.join();
+    if (sock_) zmq_close(sock_);
+    if (ctx_) zmq_ctx_term(ctx_);
+  }
+
+  KernelReloadControlServer(const KernelReloadControlServer&) = delete;
+  KernelReloadControlServer& operator=(const KernelReloadControlServer&) = delete;
+
+ private:
+  void run() {
+    zmq_pollitem_t item{sock_, 0, ZMQ_POLLIN, 0};
+    while (!stop_.load(std::memory_order_acquire)) {
+      const int rc = zmq_poll(&item, 1, 50);
+      if (rc <= 0 || !(item.revents & ZMQ_POLLIN)) continue;
+      zmq_msg_t msg;
+      zmq_msg_init(&msg);
+      const int n = zmq_msg_recv(&msg, sock_, 0);
+      std::string req_str;
+      if (n >= 0) {
+        req_str.assign(static_cast<const char*>(zmq_msg_data(&msg)),
+                       static_cast<size_t>(n));
+      }
+      zmq_msg_close(&msg);
+      if (n < 0) continue;
+
+      nlohmann::json reply;
+      try {
+        const nlohmann::json req = nlohmann::json::parse(req_str);
+        const std::string op = req.value("op", "");
+        if (op == "status") {
+          const auto st = engine_->graph_guard_stats();
+          reply = nlohmann::json{
+              {"status", "ok"},
+              {"logic_generation", st.active_logic_gen},
+              {"layout_epoch", st.active_layout_epoch},
+              {"active_cubin_sha256", engine_->active_gemm_cubin_sha256()},
+              {"weights_preserved", true},
+              {"guard_stats", guard_stats_json(st)},
+          };
+        } else if (op == "reload_cubin") {
+          const std::string path = req.value("cubin_path", "");
+          const std::string expected_sha = req.value("expected_sha256", "");
+          const auto res = engine_->reload_gemm_cubin(path, expected_sha);
+          reply = reload_result_json(res);
+          std::cerr << "qwen38 kernel reload status="
+                    << (res.committed ? "committed" : "rejected")
+                    << " gen=" << res.logic_generation
+                    << " drain_ms=" << res.drain_ms
+                    << " load_ms=" << res.load_ms
+                    << " total_ms=" << res.total_ms
+                    << " sha256=" << res.sha256.substr(0, 12)
+                    << (res.error.empty() ? "" : (" error=" + res.error))
+                    << std::endl;
+        } else if (op == "rollback") {
+          const auto res = engine_->rollback_gemm_cubin();
+          reply = reload_result_json(res);
+          std::cerr << "qwen38 kernel rollback status="
+                    << (res.committed ? "committed" : "rejected")
+                    << " gen=" << res.logic_generation
+                    << " total_ms=" << res.total_ms << std::endl;
+        } else {
+          reply = nlohmann::json{
+              {"status", "rejected"},
+              {"committed", false},
+              {"error", "unsupported op: " + op},
+          };
+        }
+      } catch (const std::exception& ex) {
+        reply = nlohmann::json{
+            {"status", "rejected"},
+            {"committed", false},
+            {"error", ex.what()},
+        };
+      }
+      const std::string wire = reply.dump();
+      (void)zmq_send(sock_, wire.data(), wire.size(), 0);
+    }
+  }
+
+  std::shared_ptr<qwen38::Engine> engine_;
+  std::string endpoint_;
+  void* ctx_ = nullptr;
+  void* sock_ = nullptr;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
 }  // namespace
 
 const char* compiled_kind() { return "qwen38"; }
 
 const char* stage_usage_flags() {
-  return "[--max-new-tokens N] [--max-seq N] [--batch-size N] ";
+  return "[--max-new-tokens N] [--max-seq N] [--batch-size N] "
+         "[--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -118,6 +280,10 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
   }
   if (key == "batch-size") {
     options.batch_size = parse_stage_int(value, "--batch-size");
+    return true;
+  }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
     return true;
   }
   return false;
@@ -147,9 +313,15 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   auto engine = std::make_shared<qwen38::Engine>(
       options.model_dir, options.gpu, max_seq, batch_size);
 
+  std::shared_ptr<KernelReloadControlServer> reload_server;
+  if (!options.kernel_reload_endpoint.empty()) {
+    reload_server = std::make_shared<KernelReloadControlServer>(
+        engine, options.kernel_reload_endpoint);
+  }
+
   const int gpu = options.gpu;
-  return [tokenizer, tokenizer_sha256, engine, max_new_tokens, max_seq, gpu](
-             const Value& work, const AbortCheck& aborted) {
+  return [tokenizer, tokenizer_sha256, engine, reload_server, max_new_tokens,
+          max_seq, gpu](const Value& work, const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     // The compute function runs on the Stage scheduler thread, whose CUDA
     // current device defaults to 0. The engine's buffers belong to --gpu.

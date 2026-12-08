@@ -75,6 +75,7 @@ target_link_libraries(umm_stage_common PUBLIC umm_stage_core)
 # tokenizers and image preprocessing. One static library keeps the image
 # executable's two backend OBJECT libraries from defining these symbols twice.
 add_library(umm_native_common STATIC
+  ${NATIVE_DIR}/common/cuda_kernel_hotload.cpp
   ${NATIVE_DIR}/common/safetensors_mmap.cpp
   ${NATIVE_DIR}/common/safetensors_shard.cpp
   ${NATIVE_DIR}/common/qwen_bpe_tokenizer.cpp
@@ -82,6 +83,7 @@ add_library(umm_native_common STATIC
   ${NATIVE_DIR}/common/image_preprocess_common.cpp
 )
 target_include_directories(umm_native_common PUBLIC ${NATIVE_DIR})
+target_link_libraries(umm_native_common PUBLIC ${CMAKE_DL_LIBS})
 if(nlohmann_json_FOUND)
   target_link_libraries(umm_native_common PUBLIC nlohmann_json::nlohmann_json)
 else()

@@ -57,6 +57,22 @@ void gemv_bf16_swiglu_batch(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
                             Bf16* out, int m, int n_out, int k,
                             cudaStream_t stream);
 
+// P3b hot-swappable CUDA Driver API dispatch table for decode GEMV kernels
+// (m = 1..8). When null, qwen38_gemm.cu executes the statically linked kernels.
+// When non-null, cuLaunchKernel dispatches into the loaded .cubin CUmodule
+// (captured directly into decode_graphs[slot] for zero replay overhead).
+struct HotGemmTable {
+  void* gemv_bf16[8]{};
+  void* gemv_f32[8]{};
+  void* gemv_multi[8]{};
+  void* gemv_swiglu[8]{};
+};
+
+// Publish a new active hot GEMV table (or nullptr to revert to built-in).
+// Caller must hold the engine's L3 drain barrier so no decode kernel is active.
+void set_hot_gemm_table(const HotGemmTable* table) noexcept;
+const HotGemmTable* get_hot_gemm_table() noexcept;
+
 // ---- Normalisation and elementwise ----------------------------------------
 // Plain RMSNorm (weight applied as-is), fp32 math, bf16 output.
 void rms_norm(const Bf16* x, const Bf16* weight, Bf16* out, int rows, int dim,
