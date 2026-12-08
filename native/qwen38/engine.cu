@@ -1624,16 +1624,20 @@ void run_decode_step_m1_body(Engine::Impl& im, int slot) {
   compute_text_mrope_devpos(im.d_rope_inv, d_rope_pos, im.mrope_cos,
                             im.mrope_sin, st);
   index_embeddings(im.embed_w, d_token_id, im.hidden, 1, kHidden, st);
-  rms_norm_zero_centered(im.hidden, im.layers[0].input_norm, im.norm, 1,
-                         kHidden, kEps, st);
+  if (im.use_w4a8_decode) {
+    umminfer::hopper::launch_rms_norm_zero_centered_to_i8(
+        reinterpret_cast<const __nv_bfloat16*>(im.hidden),
+        reinterpret_cast<const __nv_bfloat16*>(im.layers[0].input_norm),
+        im.d_w4_x_i8, im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, kEps, st);
+  } else {
+    rms_norm_zero_centered(im.hidden, im.layers[0].input_norm, im.norm, 1,
+                           kHidden, kEps, st);
+  }
 
   for (int l = 0; l < kLayers; ++l) {
     const LayerWeights& lw = im.layers[l];
     if ((l % 4) == 3) {
       if (im.use_w4a8_decode) {
-        umminfer::hopper::quantize_vec_bf16_to_i8(
-            reinterpret_cast<const __nv_bfloat16*>(im.norm), im.d_w4_x_i8,
-            im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, st);
         const umminfer::hopper::W4A8MultiDesc desc{
             {lw.w4_q_proj.qw, lw.w4_k_proj.qw, lw.w4_v_proj.qw, nullptr},
             {lw.w4_q_proj.scales, lw.w4_k_proj.scales, lw.w4_v_proj.scales, nullptr},
@@ -1670,16 +1674,18 @@ void run_decode_step_m1_body(Engine::Impl& im, int slot) {
             lw.w4_o_proj.qw, lw.w4_o_proj.scales, im.d_w4_x_i8, im.d_w4_x_bias32,
             im.d_w4_x_scale, reinterpret_cast<__nv_bfloat16*>(im.qg),
             im.d_w4_partials, kHidden, kQHeads * kHeadDim, 1, st);
+        umminfer::hopper::launch_add_residual_rms_norm_zero_centered_to_i8(
+            reinterpret_cast<__nv_bfloat16*>(im.hidden),
+            reinterpret_cast<const __nv_bfloat16*>(im.qg),
+            reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_norm),
+            im.d_w4_x_i8, im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, kEps, st);
       } else {
         gemv_bf16_bf16(lw.o_proj, im.o, im.qg, kHidden, kQHeads * kHeadDim, st);
+        add_residual_rms_norm_zero_centered(im.hidden, im.qg, lw.post_attn_norm,
+                                            im.norm, 1, kHidden, kEps, st);
       }
-      add_residual_rms_norm_zero_centered(im.hidden, im.qg, lw.post_attn_norm,
-                                          im.norm, 1, kHidden, kEps, st);
     } else {
       if (im.use_w4a8_decode) {
-        umminfer::hopper::quantize_vec_bf16_to_i8(
-            reinterpret_cast<const __nv_bfloat16*>(im.norm), im.d_w4_x_i8,
-            im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, st);
         const umminfer::hopper::W4A8MultiDesc desc{
             {lw.w4_in_proj_qkv.qw, lw.w4_in_proj_z.qw, lw.w4_in_proj_b.qw,
              lw.w4_in_proj_a.qw},
@@ -1720,19 +1726,21 @@ void run_decode_step_m1_body(Engine::Impl& im, int slot) {
             lw.w4_linear_out_proj.qw, lw.w4_linear_out_proj.scales, im.d_w4_x_i8,
             im.d_w4_x_bias32, im.d_w4_x_scale, reinterpret_cast<__nv_bfloat16*>(im.o),
             im.d_w4_partials, kHidden, kValueDim, 1, st);
+        umminfer::hopper::launch_add_residual_rms_norm_zero_centered_to_i8(
+            reinterpret_cast<__nv_bfloat16*>(im.hidden),
+            reinterpret_cast<const __nv_bfloat16*>(im.o),
+            reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_norm),
+            im.d_w4_x_i8, im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, kEps, st);
       } else {
         gemv_bf16_bf16(lw.linear_out_proj, im.gated, im.o, kHidden, kValueDim,
                        st);
+        add_residual_rms_norm_zero_centered(im.hidden, im.o, lw.post_attn_norm,
+                                            im.norm, 1, kHidden, kEps, st);
       }
-      add_residual_rms_norm_zero_centered(im.hidden, im.o, lw.post_attn_norm,
-                                          im.norm, 1, kHidden, kEps, st);
     }
     const Bf16* next_w =
         (l + 1 < kLayers) ? im.layers[l + 1].input_norm : im.final_norm_w;
     if (im.use_w4a8_decode) {
-      umminfer::hopper::quantize_vec_bf16_to_i8(
-          reinterpret_cast<const __nv_bfloat16*>(im.norm), im.d_w4_x_i8,
-          im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, st);
       umminfer::hopper::launch_gemv_w4a8_dp4a_swiglu_m1(
           lw.w4_mlp_gate.qw, lw.w4_mlp_gate.scales, lw.w4_mlp_up.qw,
           lw.w4_mlp_up.scales, im.d_w4_x_i8, im.d_w4_x_bias32, im.d_w4_x_scale,
@@ -1744,19 +1752,26 @@ void run_decode_step_m1_body(Engine::Impl& im, int slot) {
           lw.w4_mlp_down.qw, lw.w4_mlp_down.scales, im.d_w4_x_i8,
           im.d_w4_x_bias32, im.d_w4_x_scale, reinterpret_cast<__nv_bfloat16*>(im.o),
           im.d_w4_partials, kHidden, kInter, 1, st);
+      if ((l + 1 < kLayers) || im.use_w4a8_lm_head) {
+        umminfer::hopper::launch_add_residual_rms_norm_zero_centered_to_i8(
+            reinterpret_cast<__nv_bfloat16*>(im.hidden),
+            reinterpret_cast<const __nv_bfloat16*>(im.o),
+            reinterpret_cast<const __nv_bfloat16*>(next_w), im.d_w4_x_i8,
+            im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, kEps, st);
+      } else {
+        add_residual_rms_norm_zero_centered(im.hidden, im.o, next_w, im.norm, 1,
+                                            kHidden, kEps, st);
+      }
     } else {
       gemv_bf16_swiglu_batch(lw.mlp_gate, lw.mlp_up, im.norm, im.mlp_act, 1,
                              kInter, kHidden, st);
       gemv_bf16_bf16(lw.mlp_down, im.mlp_act, im.o, kHidden, kInter, st);
+      add_residual_rms_norm_zero_centered(im.hidden, im.o, next_w, im.norm, 1,
+                                          kHidden, kEps, st);
     }
-    add_residual_rms_norm_zero_centered(im.hidden, im.o, next_w, im.norm, 1,
-                                        kHidden, kEps, st);
   }
 
   if (im.use_w4a8_lm_head) {
-    umminfer::hopper::quantize_vec_bf16_to_i8(
-        reinterpret_cast<const __nv_bfloat16*>(im.norm), im.d_w4_x_i8,
-        im.d_w4_x_bias32, im.d_w4_x_scale, kHidden, st);
     umminfer::hopper::launch_splitk_gemv_w4a8_dp4a<float>(
         im.w4_lm_head.qw, im.w4_lm_head.scales, im.d_w4_x_i8, im.d_w4_x_bias32,
         im.d_w4_x_scale, im.logits, im.d_w4_partials, kVocab, kHidden, 1, st);
