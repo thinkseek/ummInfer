@@ -175,4 +175,181 @@ Fp8RowWeight WeightStore::load_fp8_rowwise(const std::string& key) {
   return out;
 }
 
+Fp8Blk128Weight WeightStore::load_fp8_blk128_qkv_shard(const std::string& key_q,
+                                                       const std::string& key_k,
+                                                       const std::string& key_v,
+                                                       int tp_rank,
+                                                       int tp_size) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& tq = st_->info(key_q);
+  const native_common::StTensor& tk = st_->info(key_k);
+  const native_common::StTensor& tv = st_->info(key_v);
+  if (tq.dtype != "BF16" || tk.dtype != "BF16" || tv.dtype != "BF16")
+    throw std::runtime_error("expected BF16 QKV weights for TP shard");
+  const int n_each = static_cast<int>(tq.shape[0]);
+  const int k = static_cast<int>(tq.shape[1]);
+  const int n_local = n_each / tp_size;
+  if ((n_each % tp_size) != 0 || (n_local % 128) != 0 || (k % 128) != 0)
+    throw std::runtime_error("QKV TP shard requires n_local,k % 128 == 0");
+  const int n_out = 3 * n_local;
+  DeviceBuf src({n_out, k}, DType::kBF16);
+  const size_t slice_bytes = static_cast<size_t>(n_local) * k * sizeof(Bf16);
+  const size_t src_off_bytes =
+      static_cast<size_t>(tp_rank) * n_local * k * sizeof(Bf16);
+  H3_CUDA_CHECK(cudaMemcpy(
+      src.data, static_cast<const uint8_t*>(st_->host_ptr(tq)) + src_off_bytes,
+      slice_bytes, cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(
+      src.bf16() + static_cast<size_t>(n_local) * k,
+      static_cast<const uint8_t*>(st_->host_ptr(tk)) + src_off_bytes,
+      slice_bytes, cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(
+      src.bf16() + static_cast<size_t>(2 * n_local) * k,
+      static_cast<const uint8_t*>(st_->host_ptr(tv)) + src_off_bytes,
+      slice_bytes, cudaMemcpyHostToDevice));
+  Fp8Blk128Weight out;
+  out.n_out = n_out;
+  out.k = k;
+  const int kb_pad = ((k / 128) + 3) & ~3;
+  out.w = DeviceBuf({n_out, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_out / 128, kb_pad}, DType::kF32);
+  out.scales.zeros_();
+  quantize_bf16_to_fp8_blk128_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                 n_out, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+Fp8Blk128Weight WeightStore::load_fp8_blk128_col_shard(const std::string& key,
+                                                       int tp_rank,
+                                                       int tp_size) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16" || t.shape.size() != 2)
+    throw std::runtime_error("expected 2D BF16 weight for col TP shard " + key);
+  const int n_out = static_cast<int>(t.shape[0]);
+  const int k_full = static_cast<int>(t.shape[1]);
+  const int k_local = k_full / tp_size;
+  if ((k_full % tp_size) != 0 || (n_out % 128) != 0 || (k_local % 128) != 0)
+    throw std::runtime_error("col TP shard requires n_out,k_local % 128 == 0");
+  DeviceBuf src({n_out, k_local}, DType::kBF16);
+  const size_t col_off_bytes =
+      static_cast<size_t>(tp_rank) * k_local * sizeof(Bf16);
+  H3_CUDA_CHECK(cudaMemcpy2D(
+      src.data, static_cast<size_t>(k_local) * sizeof(Bf16),
+      static_cast<const uint8_t*>(st_->host_ptr(t)) + col_off_bytes,
+      static_cast<size_t>(k_full) * sizeof(Bf16),
+      static_cast<size_t>(k_local) * sizeof(Bf16), static_cast<size_t>(n_out),
+      cudaMemcpyHostToDevice));
+  Fp8Blk128Weight out;
+  out.n_out = n_out;
+  out.k = k_local;
+  const int kb_pad = ((k_local / 128) + 3) & ~3;
+  out.w = DeviceBuf({n_out, k_local}, DType::kFP8);
+  out.scales = DeviceBuf({n_out / 128, kb_pad}, DType::kF32);
+  out.scales.zeros_();
+  quantize_bf16_to_fp8_blk128_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                 n_out, k_local, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+Fp8Blk128Weight WeightStore::load_fp8_blk128_ff_proj_shard(
+    const std::string& key, int tp_rank, int tp_size) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16" || t.shape.size() != 2)
+    throw std::runtime_error("expected 2D BF16 weight for ff_proj TP shard");
+  const int n_full = static_cast<int>(t.shape[0]);  // 2 * ffn_dim
+  const int k = static_cast<int>(t.shape[1]);
+  const int ffn_full = n_full / 2;
+  const int ffn_local = ffn_full / tp_size;
+  if ((n_full % 2) != 0 || (ffn_full % tp_size) != 0 ||
+      (ffn_local % 128) != 0 || (k % 128) != 0)
+    throw std::runtime_error("ff_proj TP shard alignment mismatch");
+  const int n_out = 2 * ffn_local;
+  DeviceBuf src({n_out, k}, DType::kBF16);
+  const size_t half_bytes = static_cast<size_t>(ffn_local) * k * sizeof(Bf16);
+  const auto* base = static_cast<const uint8_t*>(st_->host_ptr(t));
+  const size_t up_off = static_cast<size_t>(tp_rank) * ffn_local * k * sizeof(Bf16);
+  const size_t gate_off =
+      static_cast<size_t>(ffn_full + tp_rank * ffn_local) * k * sizeof(Bf16);
+  H3_CUDA_CHECK(
+      cudaMemcpy(src.data, base + up_off, half_bytes, cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(src.bf16() + static_cast<size_t>(ffn_local) * k,
+                           base + gate_off, half_bytes,
+                           cudaMemcpyHostToDevice));
+  Fp8Blk128Weight out;
+  out.n_out = n_out;
+  out.k = k;
+  const int kb_pad = ((k / 128) + 3) & ~3;
+  out.w = DeviceBuf({n_out, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_out / 128, kb_pad}, DType::kF32);
+  out.scales.zeros_();
+  quantize_bf16_to_fp8_blk128_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                 n_out, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+Fp8RowWeight WeightStore::load_fp8_rowwise_adaln_shard(const std::string& key,
+                                                       int tp_rank, int tp_size,
+                                                       int modalities) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16" || t.shape.size() != 2)
+    throw std::runtime_error("expected 2D BF16 adaln weight for TP shard");
+  const int n_full = static_cast<int>(t.shape[0]);
+  const int k = static_cast<int>(t.shape[1]);
+  const int per_mod = n_full / modalities;
+  const int per_mod_local = per_mod / tp_size;
+  const int n_local = modalities * per_mod_local;
+  DeviceBuf src({n_local, k}, DType::kBF16);
+  const auto* base = static_cast<const uint8_t*>(st_->host_ptr(t));
+  const size_t chunk_bytes =
+      static_cast<size_t>(per_mod_local) * k * sizeof(Bf16);
+  for (int m = 0; m < modalities; ++m) {
+    const size_t src_off =
+        static_cast<size_t>(m * per_mod + tp_rank * per_mod_local) * k *
+        sizeof(Bf16);
+    H3_CUDA_CHECK(cudaMemcpy(
+        src.bf16() + static_cast<size_t>(m) * per_mod_local * k, base + src_off,
+        chunk_bytes, cudaMemcpyHostToDevice));
+  }
+  Fp8RowWeight out;
+  out.n_out = n_local;
+  out.k = k;
+  out.w = DeviceBuf({n_local, k}, DType::kFP8);
+  out.scales = DeviceBuf({n_local}, DType::kF32);
+  quantize_bf16_to_fp8_rowwise_h3(src.bf16(), out.w.fp8(), out.scales.f32(),
+                                  n_local, k, rt_.stream);
+  H3_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  return out;
+}
+
+DeviceBuf WeightStore::load_bf16_adaln_bias_shard(const std::string& key,
+                                                  int tp_rank, int tp_size,
+                                                  int modalities) {
+  H3_CUDA_CHECK(cudaSetDevice(rt_.device));
+  const native_common::StTensor& t = st_->info(key);
+  if (t.dtype != "BF16")
+    throw std::runtime_error("expected BF16 adaln bias for TP shard");
+  const int n_full = static_cast<int>(t.shape[0]);
+  const int per_mod = n_full / modalities;
+  const int per_mod_local = per_mod / tp_size;
+  const int n_local = modalities * per_mod_local;
+  DeviceBuf buf({n_local}, DType::kBF16);
+  const auto* base = static_cast<const uint8_t*>(st_->host_ptr(t));
+  const size_t chunk_bytes = static_cast<size_t>(per_mod_local) * sizeof(Bf16);
+  for (int m = 0; m < modalities; ++m) {
+    const size_t src_off =
+        static_cast<size_t>(m * per_mod + tp_rank * per_mod_local) *
+        sizeof(Bf16);
+    H3_CUDA_CHECK(cudaMemcpy(
+        buf.bf16() + static_cast<size_t>(m) * per_mod_local, base + src_off,
+        chunk_bytes, cudaMemcpyHostToDevice));
+  }
+  return buf;
+}
+
 }  // namespace umminfer::h3
