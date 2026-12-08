@@ -1087,27 +1087,49 @@ __global__ void attention_output_kernel(const float* __restrict__ tiles,
 }
 
 // Fused linear output bias + optional gated residual add (vectorized Bf16x2).
-__global__ void residual_bias_kernel(Bf16* __restrict__ hidden,
-                                     const Bf16* __restrict__ update,
-                                     const float* __restrict__ bias,
-                                     const float* __restrict__ gate,
-                                     size_t pairs) {
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= pairs) return;
-  const int channel_pair = static_cast<int>(i % (kDim / 2));
-  const float2 h = __bfloat1622float2(reinterpret_cast<const Bf16x2*>(hidden)[i]);
-  const float2 u = __bfloat1622float2(reinterpret_cast<const Bf16x2*>(update)[i]);
-  const float2 b = reinterpret_cast<const float2*>(bias)[channel_pair];
-  const float2 ub =
-      __bfloat1622float2(__floats2bfloat162_rn(u.x + b.x, u.y + b.y));
-  if (gate != nullptr) {
-    const float2 g = reinterpret_cast<const float2*>(gate)[channel_pair];
-    reinterpret_cast<Bf16x2*>(hidden)[i] =
-        __floats2bfloat162_rn(h.x + ub.x * g.x, h.y + ub.y * g.y);
-  } else {
-    reinterpret_cast<Bf16x2*>(hidden)[i] =
-        __floats2bfloat162_rn(h.x + ub.x, h.y + ub.y);
+// uint4-widened variant: four consecutive BF16x2 pairs per thread. The inner
+// math is unchanged per pair (same FP32 ops and __floats2bfloat162_rn order),
+// so results are bit-identical; only load/store width and grid size change.
+// kDim/2 is a compile-time multiple of 4, and every launch uses a pair count
+// that is a whole multiple of kDim/2, but the per-j bounds check keeps a tail
+// safe for any count.
+__global__ void residual_bias_vec4_kernel(Bf16* __restrict__ hidden,
+                                          const Bf16* __restrict__ update,
+                                          const float* __restrict__ bias,
+                                          const float* __restrict__ gate,
+                                          size_t pairs) {
+  static_assert((kDim / 2) % 4 == 0, "residual vec4 requires kDim/2 % 4 == 0");
+  const size_t base = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+  if (base >= pairs) return;
+  const size_t remaining = pairs - base;
+  const int end = static_cast<int>(remaining < 4 ? remaining : 4);
+  for (int j = 0; j < end; ++j) {
+    const size_t i = base + static_cast<size_t>(j);
+    const int channel_pair = static_cast<int>(i % (kDim / 2));
+    const float2 h =
+        __bfloat1622float2(reinterpret_cast<const Bf16x2*>(hidden)[i]);
+    const float2 u =
+        __bfloat1622float2(reinterpret_cast<const Bf16x2*>(update)[i]);
+    const float2 b = reinterpret_cast<const float2*>(bias)[channel_pair];
+    const float2 ub =
+        __bfloat1622float2(__floats2bfloat162_rn(u.x + b.x, u.y + b.y));
+    if (gate != nullptr) {
+      const float2 g = reinterpret_cast<const float2*>(gate)[channel_pair];
+      reinterpret_cast<Bf16x2*>(hidden)[i] =
+          __floats2bfloat162_rn(h.x + ub.x * g.x, h.y + ub.y * g.y);
+    } else {
+      reinterpret_cast<Bf16x2*>(hidden)[i] =
+          __floats2bfloat162_rn(h.x + ub.x, h.y + ub.y);
+    }
   }
+}
+
+void launch_residual_bias(Bf16* hidden, const Bf16* update,
+                          const float* bias, const float* gate,
+                          size_t pairs, cudaStream_t stream) {
+  residual_bias_vec4_kernel<<<grid_for((pairs + 3) / 4), kThreads, 0, stream>>>(
+      hidden, update, bias, gate, pairs);
+  UMM_DIT_CUDA(cudaGetLastError());
 }
 
 __global__ void modulation_kernel(const float* __restrict__ table,
@@ -2045,9 +2067,9 @@ struct WanDit::Impl {
             x_buf, update, bias, ws_.modulation.as<float>(), 6, gate_row,
             total_model_pairs, tokens, first_frame_tokens);
       } else {
-        residual_bias_kernel<<<grid_for(total_model_pairs), kThreads, 0, stream>>>(
+        launch_residual_bias(
             x_buf, update, bias, ws_.modulation.as<float>() + gate_row * kDim,
-            total_model_pairs);
+            total_model_pairs, stream);
       }
       UMM_DIT_CUDA(cudaGetLastError());
     };
@@ -2115,8 +2137,8 @@ struct WanDit::Impl {
       }
       gemm_bf16(lw.attn2_out_w, kDim, kDim, total_tokens, ws_.attended.data(),
                 ws_.q.data());
-      residual_bias_kernel<<<grid_for(total_model_pairs), kThreads, 0, stream>>>(
-          x_buf, ws_.q.as<Bf16>(), lw.attn2_out_b, nullptr, total_model_pairs);
+      launch_residual_bias(x_buf, ws_.q.as<Bf16>(), lw.attn2_out_b, nullptr,
+                           total_model_pairs, stream);
       UMM_DIT_CUDA(cudaGetLastError());
 
       // Feed-forward: fused bias + GELU on [total_tokens, 14336], and fused

@@ -59,6 +59,9 @@ if(UMM_VIDEO_CUDA)
   add_executable(umm-video-dit-test
     ${CMAKE_CURRENT_SOURCE_DIR}/../video_tests/test_dit.cpp)
   target_link_libraries(umm-video-dit-test PRIVATE umm_video_host)
+  add_executable(umm-video-bench
+    ${CMAKE_CURRENT_SOURCE_DIR}/../video_tests/video_bench.cpp)
+  target_link_libraries(umm-video-bench PRIVATE umm_video_host)
 endif()
 
 enable_testing()

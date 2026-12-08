@@ -1447,8 +1447,8 @@ void test_wan_vae_pool_policy_and_pointwise() {
 
   // 2. Default policy upper bound (1.25x) and overflow safety.
   WanVaePoolPolicy policy;
-  check(policy.max_cached_bytes == (1536ULL << 20),
-        "default VAE pool cache cap is 1.5 GiB");
+  check(policy.max_cached_bytes == (16ULL << 30),
+        "default VAE pool cache cap is 16 GiB");
   check(policy.max_reusable_bytes(0) == 0, "0-byte request has 0 upper bound");
   check(policy.max_reusable_bytes(1000) == 1250,
         "1000 bytes -> exact 1250 byte 1.25x upper bound");

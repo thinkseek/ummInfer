@@ -253,7 +253,11 @@ UMM_VAE_HD inline constexpr size_t wan_vae_rgb8_pixel_offset(
 #undef UMM_VAE_HD
 
 // Default cap on idle cached blocks in the Wan2.2 3D-VAE GPU scratch pool.
-inline constexpr size_t kWanVaePoolDefaultMaxCachedBytes = 1536ULL << 20;
+// One 704x480 decode touches ~10 GiB of scratch across its 8 causal chunks;
+// a 1.5 GiB cap forced cudaFree/cudaMalloc churn (each a context sync) between
+// chunks. H20 has 96+ GiB VRAM and peak residency is ~29 GiB, so 16 GiB keeps
+// every warm block cached without memory pressure.
+inline constexpr size_t kWanVaePoolDefaultMaxCachedBytes = 16ULL << 30;
 
 // Deterministic best-fit reuse and bounded-cap eviction policy for Wan2.2
 // 3D-VAE GPU scratch allocations. Shared between CUDA runtime and host tests.
