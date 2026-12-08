@@ -212,7 +212,7 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/video/wan_dit_kernels.cu
   )
   target_compile_definitions(umm-native-stage-video PRIVATE UMM_VIDEO_CUDA=1 UMM_VIDEO_WAN_FULL=1 UMM_NATIVE_REQUEST_ALLOCATOR=1)
-  target_link_libraries(umm-native-stage-video PRIVATE CUDA::cudart CUDA::cublas)
+  target_link_libraries(umm-native-stage-video PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-video PROPERTIES CUDA_ARCHITECTURES 90)
 
   # ---- ASR ----
@@ -373,4 +373,41 @@ if(UMM_STAGE_CUDA)
   target_link_libraries(umm-native-stage-image PRIVATE
     umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
   set_target_properties(umm-native-stage-image PROPERTIES CUDA_ARCHITECTURES 90)
+
+  # ---- Flagship MiniMax-H3-Image (100% Pure C++/CUDA) ----
+  add_executable(umm-native-stage-h3-image
+    main.cpp h3_image_stage.cpp
+    ${NATIVE_DIR}/h3/scheduler.cpp
+    ${NATIVE_DIR}/h3/layout.cpp
+    ${NATIVE_DIR}/h3/embeddings.cpp
+    ${NATIVE_DIR}/h3/tokenizer.cpp
+    ${NATIVE_DIR}/h3/png.cpp
+    ${NATIVE_DIR}/h3/device.cu
+    ${NATIVE_DIR}/h3/weights.cu
+    ${NATIVE_DIR}/h3/kernels.cu
+    ${NATIVE_DIR}/h3/text_encoder.cu
+    ${NATIVE_DIR}/h3/dit.cu
+    ${NATIVE_DIR}/h3/vae.cu
+    ${NATIVE_DIR}/h3/engine.cu
+  )
+  target_include_directories(umm-native-stage-h3-image PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/h3)
+  target_link_libraries(umm-native-stage-h3-image PRIVATE
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
+  set_target_properties(umm-native-stage-h3-image PROPERTIES CUDA_ARCHITECTURES 90)
+
+  # ---- Flagship Inkling-2-Mini Loop Transformer (100% Pure C++/CUDA) ----
+  add_executable(umm-native-stage-inkling2
+    main.cpp inkling2_stage.cpp
+    ${NATIVE_DIR}/inkling2/inkling2_safetensors.cpp
+    ${NATIVE_DIR}/inkling2/inkling2_tokenizer.cpp
+    ${NATIVE_DIR}/inkling2/inkling2_weights.cpp
+    ${NATIVE_DIR}/inkling2/inkling2_kernels.cu
+    ${NATIVE_DIR}/inkling2/engine.cu
+  )
+  target_include_directories(umm-native-stage-inkling2 PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/inkling2)
+  target_link_libraries(umm-native-stage-inkling2 PRIVATE
+    umm_stage_common CUDA::cudart CUDA::cublas)
+  set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90)
 endif()
