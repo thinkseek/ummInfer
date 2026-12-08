@@ -9,6 +9,7 @@
 // P3 ABI header lives under the repo-root include/ tree; the relative path
 // keeps this target buildable with only native/ on the include path.
 #include "../../include/umminfer/native/hot_reload_abi.hpp"
+#include "common/cuda_kernel_hotload.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1086,12 +1087,12 @@ void test_decode_helpers() {
   using umminfer::qwen38::swizzle_gemm_cta;
 
   // 1) Unroll schedules match the latency-bound vs issue-bound split.
-  check(gemv_unroll_for(1) == 4 && gemv_unroll_for(2) == 4 &&
-            gemv_unroll_for(3) == 1 && gemv_unroll_for(8) == 1,
-        "gemv_unroll_for uses 4x unroll for m<=2 and 1x for m>=3");
-  check(swiglu_gemv_unroll_for(1) == 2 && swiglu_gemv_unroll_for(2) == 2 &&
+  check(gemv_unroll_for(1) == 4 && gemv_unroll_for(4) == 4 &&
+            gemv_unroll_for(5) == 1 && gemv_unroll_for(8) == 1,
+        "gemv_unroll_for uses 4x unroll for m<=4 and 1x for m>=5");
+  check(swiglu_gemv_unroll_for(1) == 1 && swiglu_gemv_unroll_for(2) == 2 &&
             swiglu_gemv_unroll_for(3) == 1 && swiglu_gemv_unroll_for(8) == 1,
-        "swiglu_gemv_unroll_for uses 2x dual-weight unroll for m<=2 and 1x for m>=3");
+        "swiglu_gemv_unroll_for uses 2x dual-weight unroll at m==2 and 1x otherwise");
 
   // 2) swizzle_gemm_cta must be an exact bijection over [0, gx) x [0, gy) for
   //    every combination of grid dimensions (including non-multiples of group_m).
@@ -1465,6 +1466,45 @@ void test_two_phase_commit_machine() {
         "rejected bare commit mutates nothing");
 }
 
+void test_cuda_kernel_hotload_host() {
+  using umminfer::native_common::HotKernelModule;
+  using umminfer::native_common::sha256_hex;
+
+  // FIPS 180-4 SHA-256 test vectors.
+  check(sha256_hex("") ==
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 empty vector matches FIPS 180-4");
+  check(sha256_hex("abc") ==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256 'abc' vector matches FIPS 180-4");
+  check(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "sha256 2-block vector matches FIPS 180-4");
+
+  HotKernelModule mod;
+  std::string err;
+  check(!mod.loaded(), "fresh HotKernelModule starts unloaded");
+  check(mod.find_symbol("qwen38_gemv_bf16_m1") == nullptr,
+        "unloaded module finds no symbols");
+  check(!mod.load_from_file("", {"qwen38_gemv_bf16_m1"}, "", err),
+        "empty path rejected fail-closed");
+  check(!err.empty(), "empty path sets error");
+  check(!mod.load_from_file("/nonexistent/path/bad.cubin",
+                            {"qwen38_gemv_bf16_m1"}, "", err),
+        "missing cubin file rejected fail-closed");
+  check(!mod.load_from_bytes("", {"qwen38_gemv_bf16_m1"}, "", err),
+        "empty image bytes rejected fail-closed");
+  check(!mod.load_from_bytes("dummy", {}, "", err),
+        "empty required_symbols rejected fail-closed");
+  check(!mod.load_from_bytes("dummy", {"sym"},
+                             "0000000000000000000000000000000000000000000000000000000000000000",
+                             err),
+        "mismatched sha256 rejected before CUDA driver load");
+  check(err.find("sha256 mismatch") != std::string::npos,
+        "sha256 mismatch reports clear diagnostic");
+  check(!mod.loaded(), "rejected load leaves module unloaded");
+}
+
 }  // namespace
 
 int main() {
@@ -1492,6 +1532,7 @@ int main() {
   test_cuda_graph_guard_lifecycle();
   test_hot_reload_rung_invariants();
   test_two_phase_commit_machine();
+  test_cuda_kernel_hotload_host();
   if (g_failures != 0) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

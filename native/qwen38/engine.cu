@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include "common/cuda_kernel_hotload.hpp"
 #include "common/cuda_request_allocator.hpp"
 
 #include <algorithm>
@@ -312,6 +313,19 @@ struct Engine::Impl {
   // guard_stat_* atomic_ref helpers below so the public inspection snapshot
   // is race-free against the decode thread's increments.
   umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats{};
+  // P3b L3 native .cubin kernel hot-reload state. `reload_mu` serializes
+  // control-plane reload calls; `serial_exec_mu` drains batch_capacity==1
+  // generate() calls; `reload_requested`/`reload_quiesced` drain batch_loop().
+  std::mutex reload_mu;
+  std::mutex serial_exec_mu;
+  bool reload_requested = false;
+  bool reload_quiesced = false;
+  std::condition_variable reload_cv;
+  umminfer::native_hot_reload::TwoPhaseCommitMachine tpc_machine;
+  uint64_t next_reload_tx_id = 1;
+  umminfer::native_common::HotKernelModule active_hot_mod;
+  HotGemmTable active_hot_gemm_table{};
+  std::string hot_gemm_sha256;
   double* d_rope_inv = nullptr;  // [kTextRotaryHalf] fp64 inv_freq (256 B)
   int* d_step_meta = nullptr;    // [3]: {token_id, kv_pos, rope_pos} (12 B)
 
@@ -612,6 +626,7 @@ Engine::~Engine() {
       impl_->stopping = true;
     }
     impl_->queue_cv.notify_all();
+    impl_->reload_cv.notify_all();
     impl_->batch_thread.join();
   }
   Impl& im = *impl_;
@@ -621,6 +636,10 @@ Engine::~Engine() {
       im.decode_graphs[i] = nullptr;
     }
   }
+  if (get_hot_gemm_table() == &im.active_hot_gemm_table) {
+    set_hot_gemm_table(nullptr);
+  }
+  im.active_hot_mod.unload();
   for (const auto& [name, t] : impl_->weights)
     request_cuda_free(const_cast<void*>(t.ptr));
   auto fb = [](Bf16*& p) {
@@ -1792,10 +1811,23 @@ void batch_loop(Engine::Impl& im) {
     std::vector<std::shared_ptr<BatchJob>> incoming;
     {
       std::unique_lock<std::mutex> lock(im.queue_mu);
-      if (im.active.empty() && im.queue.empty())
-        im.queue_cv.wait(lock, [&] { return im.stopping || !im.queue.empty(); });
+      if (im.reload_requested && im.active.empty()) {
+        im.reload_quiesced = true;
+        im.reload_cv.notify_all();
+        im.reload_cv.wait(lock,
+                          [&] { return !im.reload_requested || im.stopping; });
+        im.reload_quiesced = false;
+        if (im.stopping) break;
+      }
+      if (im.active.empty() && im.queue.empty()) {
+        im.queue_cv.wait(lock, [&] {
+          return im.stopping || im.reload_requested || !im.queue.empty();
+        });
+      }
       if (im.stopping) break;
-      const int room = static_cast<int>(im.free_slots.size());
+      if (im.reload_requested && im.active.empty()) continue;
+      const int room =
+          im.reload_requested ? 0 : static_cast<int>(im.free_slots.size());
       for (int i = 0; i < room && !im.queue.empty(); ++i) {
         incoming.push_back(std::move(im.queue.front()));
         im.queue.pop_front();
@@ -1953,6 +1985,7 @@ GenResult Engine::generate(const std::vector<int>& prompt_ids,
   if (im.batch_capacity > 1)
     throw std::runtime_error(
         "generate() cannot run on an engine built for continuous batching");
+  std::lock_guard<std::mutex> serial_lock(im.serial_exec_mu);
   auto& st = im.stream;
   // Checked on the host between kernel launches, so it changes no result.
   auto check_abort = [&abort](const char* boundary) {
@@ -2300,6 +2333,216 @@ umminfer::native_hot_reload::CudaGraphGuardStats Engine::graph_guard_stats()
   out.active_layout_epoch =
       im.active_layout_epoch.load(std::memory_order_acquire);
   return out;
+}
+
+namespace {
+
+std::vector<std::string> required_hot_gemm_symbols() {
+  std::vector<std::string> syms;
+  syms.reserve(32);
+  for (int m = 1; m <= 8; ++m) {
+    const std::string ms = std::to_string(m);
+    syms.push_back("qwen38_gemv_bf16_m" + ms);
+    syms.push_back("qwen38_gemv_f32_m" + ms);
+    syms.push_back("qwen38_gemv_multi_m" + ms);
+    syms.push_back("qwen38_gemv_swiglu_m" + ms);
+  }
+  return syms;
+}
+
+HotGemmTable bind_hot_gemm_table(
+    const umminfer::native_common::HotKernelModule& mod) {
+  HotGemmTable tbl{};
+  for (int m = 1; m <= 8; ++m) {
+    const std::string ms = std::to_string(m);
+    tbl.gemv_bf16[m - 1] = mod.find_symbol("qwen38_gemv_bf16_m" + ms);
+    tbl.gemv_f32[m - 1] = mod.find_symbol("qwen38_gemv_f32_m" + ms);
+    tbl.gemv_multi[m - 1] = mod.find_symbol("qwen38_gemv_multi_m" + ms);
+    tbl.gemv_swiglu[m - 1] = mod.find_symbol("qwen38_gemv_swiglu_m" + ms);
+  }
+  return tbl;
+}
+
+void invalidate_all_decode_graphs_drained(Engine::Impl& im) {
+  for (int slot = 0; slot < kMaxBatch; ++slot) {
+    if (im.decode_graphs[slot] != nullptr) {
+      UMM_QWEN38_CUDA_CHECK(cudaGraphExecDestroy(im.decode_graphs[slot]));
+      im.decode_graphs[slot] = nullptr;
+      guard_stat_add(im.graph_guard_stats.guard_invalidations);
+    }
+    im.decode_graph_guards[slot].reset();
+    im.decode_graph_tried[slot] = false;
+  }
+}
+
+struct EngineDrainGuard {
+  Engine::Impl& im;
+  std::unique_lock<std::mutex> serial_lock;
+  bool batched = false;
+
+  explicit EngineDrainGuard(Engine::Impl& impl) : im(impl) {
+    if (im.batch_capacity <= 1) {
+      serial_lock = std::unique_lock<std::mutex>(im.serial_exec_mu);
+      return;
+    }
+    batched = true;
+    std::unique_lock<std::mutex> qlock(im.queue_mu);
+    im.reload_requested = true;
+    if (im.batch_thread.joinable()) {
+      im.queue_cv.notify_all();
+      im.reload_cv.wait(qlock, [&] { return im.reload_quiesced || im.stopping; });
+    }
+  }
+
+  ~EngineDrainGuard() {
+    if (!batched) return;
+    {
+      std::lock_guard<std::mutex> qlock(im.queue_mu);
+      im.reload_requested = false;
+    }
+    im.reload_cv.notify_all();
+    im.queue_cv.notify_all();
+  }
+};
+
+}  // namespace
+
+Engine::KernelReloadResult Engine::reload_gemm_cubin(
+    const std::string& cubin_path, const std::string& expected_sha256) {
+  const auto t_total0 = Clock::now();
+  Impl& im = *impl_;
+  std::lock_guard<std::mutex> reload_guard(im.reload_mu);
+  KernelReloadResult res;
+  res.logic_generation = im.active_logic_gen.load(std::memory_order_acquire);
+  res.incarnation = im.tpc_machine.incarnation();
+  res.sha256 = im.hot_gemm_sha256;
+
+  // Bind caller thread to engine GPU before cuModuleLoadData / stream sync.
+  const cudaError_t dev_rc = cudaSetDevice(im.gpu);
+  if (dev_rc != cudaSuccess) {
+    res.error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  const auto t_drain0 = Clock::now();
+  EngineDrainGuard drain(im);
+  const cudaError_t sync_rc = cudaStreamSynchronize(im.stream);
+  res.drain_ms = ms_since(t_drain0);
+  if (sync_rc != cudaSuccess) {
+    res.error = std::string("cudaStreamSynchronize failed during drain: ") +
+                cudaGetErrorString(sync_rc);
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  const uint64_t tx_id = im.next_reload_tx_id++;
+  const uint64_t cur_gen = im.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t cur_epoch = im.active_layout_epoch.load(std::memory_order_acquire);
+  std::string tpc_err;
+  if (!im.tpc_machine.prepare(tx_id, cur_gen + 1, cur_epoch,
+                              umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+                              tpc_err)) {
+    res.error = tpc_err;
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  const auto t_load0 = Clock::now();
+  umminfer::native_common::HotKernelModule candidate;
+  std::string load_err;
+  if (!candidate.load_from_file(cubin_path, required_hot_gemm_symbols(),
+                                expected_sha256, load_err)) {
+    im.tpc_machine.abort(tx_id);
+    res.load_ms = ms_since(t_load0);
+    res.error = load_err;
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+  res.load_ms = ms_since(t_load0);
+
+  // Safe commit window: stream is synchronized, batch is drained.
+  // 1) Destroy stale decode CUDA graphs referencing any prior CUmodule.
+  invalidate_all_decode_graphs_drained(im);
+  // 2) Publish new dispatch table & keep previous CUmodule alive until swap done.
+  HotGemmTable new_table = bind_hot_gemm_table(candidate);
+  umminfer::native_common::HotKernelModule retired = std::move(im.active_hot_mod);
+  im.active_hot_mod = std::move(candidate);
+  im.active_hot_gemm_table = new_table;
+  im.hot_gemm_sha256 = im.active_hot_mod.sha256();
+  set_hot_gemm_table(&im.active_hot_gemm_table);
+  // 3) Advance logic generation + 2PC incarnation.
+  const uint64_t new_gen = bump_logic_generation();
+  (void)im.tpc_machine.commit(tx_id, tpc_err);
+  // 4) Safely unload retired CUmodule (zero active kernels or graphs reference it).
+  retired.unload();
+
+  res.committed = true;
+  res.logic_generation = new_gen;
+  res.incarnation = im.tpc_machine.incarnation();
+  res.sha256 = im.hot_gemm_sha256;
+  res.guard_stats = graph_guard_stats();
+  res.total_ms = ms_since(t_total0);
+  return res;
+}
+
+Engine::KernelReloadResult Engine::rollback_gemm_cubin() {
+  const auto t_total0 = Clock::now();
+  Impl& im = *impl_;
+  std::lock_guard<std::mutex> reload_guard(im.reload_mu);
+  KernelReloadResult res;
+  const cudaError_t dev_rc = cudaSetDevice(im.gpu);
+  if (dev_rc != cudaSuccess) {
+    res.error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  const auto t_drain0 = Clock::now();
+  EngineDrainGuard drain(im);
+  const cudaError_t sync_rc = cudaStreamSynchronize(im.stream);
+  res.drain_ms = ms_since(t_drain0);
+  if (sync_rc != cudaSuccess) {
+    res.error = std::string("cudaStreamSynchronize failed during rollback: ") +
+                cudaGetErrorString(sync_rc);
+    res.guard_stats = graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  invalidate_all_decode_graphs_drained(im);
+  set_hot_gemm_table(nullptr);
+  im.active_hot_mod.unload();
+  im.hot_gemm_sha256.clear();
+  const uint64_t tx_id = im.next_reload_tx_id++;
+  const uint64_t cur_gen = im.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t cur_epoch = im.active_layout_epoch.load(std::memory_order_acquire);
+  std::string tpc_err;
+  if (im.tpc_machine.prepare(tx_id, cur_gen + 1, cur_epoch,
+                             umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+                             tpc_err)) {
+    (void)im.tpc_machine.commit(tx_id, tpc_err);
+  }
+  const uint64_t new_gen = bump_logic_generation();
+
+  res.committed = true;
+  res.logic_generation = new_gen;
+  res.incarnation = im.tpc_machine.incarnation();
+  res.sha256.clear();
+  res.guard_stats = graph_guard_stats();
+  res.total_ms = ms_since(t_total0);
+  return res;
+}
+
+std::string Engine::active_gemm_cubin_sha256() const {
+  Impl& im = *impl_;
+  std::lock_guard<std::mutex> reload_guard(im.reload_mu);
+  return im.hot_gemm_sha256;
 }
 
 }  // namespace umminfer::qwen38

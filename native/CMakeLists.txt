@@ -53,6 +53,7 @@ endif()
 option(UMM_QWEN38_CUDA "Build the native Qwen3.8-27B executor" OFF)
 
 add_library(qwen38_host STATIC
+  common/cuda_kernel_hotload.cpp
   common/safetensors_mmap.cpp
   common/qwen_bpe_tokenizer.cpp
   common/image_preprocess_common.cpp
@@ -62,6 +63,7 @@ add_library(qwen38_host STATIC
   qwen38/video_input.cpp
 )
 target_include_directories(qwen38_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_host PUBLIC ${CMAKE_DL_LIBS})
 if(nlohmann_json_FOUND)
   target_link_libraries(qwen38_host PUBLIC nlohmann_json::nlohmann_json)
 elseif(NLOHMANN_JSON_INCLUDE)

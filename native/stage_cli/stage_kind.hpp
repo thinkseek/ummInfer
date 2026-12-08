@@ -42,6 +42,9 @@ struct StageOptions {
   std::string identity_out;
   std::string model_id;
   std::string model_revision;
+  // Optional P3b L3 native CUDA kernel hot-reload control endpoint (ipc:// or
+  // tcp://127.0.0.1:PORT). Currently supported by the qwen38 executable.
+  std::string kernel_reload_endpoint;
 };
 
 // The kind this executable was built for: "asr", "omni", "qwen38", "tts",

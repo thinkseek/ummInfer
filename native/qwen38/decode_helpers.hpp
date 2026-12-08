@@ -21,14 +21,15 @@ inline constexpr int kTextRotaryDim = 64;
 inline constexpr int kTextRotaryHalf = kTextRotaryDim / 2;
 inline constexpr float kTextRopeTheta = 1e7f;
 
-// Measured K-unroll split for decode GEMV: m = 1..2 are latency-bound and need
-// four 128-bit weight loads in flight; m >= 3 are issue-bound.
-UMM_QWEN38_HD constexpr int gemv_unroll_for(int m) { return m <= 2 ? 4 : 1; }
+// Measured K-unroll split for decode GEMV on Hopper SM90: m = 1..4 benefit
+// from four 128-bit weight loads in flight; m >= 5 are register/issue-bound.
+UMM_QWEN38_HD constexpr int gemv_unroll_for(int m) { return m <= 4 ? 4 : 1; }
 
-// Dual-weight SwiGLU GEMV loads both gate and up rows per K step, so kUnroll=2
-// already places four 128-bit weight loads in flight at m = 1..2.
+// Dual-weight SwiGLU GEMV loads both gate and up rows per K step; kUnroll=1 at
+// m = 1 avoids register pressure while keeping 32 warps/SM under
+// __launch_bounds__(128, 8), and m = 2 uses kUnroll=2.
 UMM_QWEN38_HD constexpr int swiglu_gemv_unroll_for(int m) {
-  return m <= 2 ? 2 : 1;
+  return m == 2 ? 2 : 1;
 }
 
 struct GemmTileCoord {
