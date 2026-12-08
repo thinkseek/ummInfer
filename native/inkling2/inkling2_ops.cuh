@@ -94,6 +94,12 @@ void launch_embed_norm(const int* ids, const dev_bf16* embed,
                        const dev_bf16* gamma, dev_bf16* out, int m, int n,
                        cudaStream_t st, float eps = 1e-6f);
 
+// Scatter BF16 vision embeddings [num_tokens, n] into dst[positions[i], :]
+// after text embed_norm (matching HF Inkling2LoopModel masked_scatter order).
+void launch_scatter_embeddings_bf16(const dev_bf16* src_embeds,
+                                    const int* positions, dev_bf16* dst,
+                                    int num_tokens, int n, cudaStream_t st);
+
 // y = RMSNorm(x) * gamma, BF16 in -> BF16 out.
 void launch_rmsnorm(const dev_bf16* x, const dev_bf16* gamma, dev_bf16* y,
                     int m, int n, cudaStream_t st, float eps = 1e-6f);
@@ -183,6 +189,15 @@ void launch_quantize_bf16_to_fp8_rowwise(const dev_bf16* src, uint8_t* dst_fp8,
 void launch_dequant_fp8_rowwise_to_bf16(const uint8_t* src_fp8,
                                         const float* src_scale, dev_bf16* dst,
                                         int rows, int cols, cudaStream_t st);
+
+// Row-wise Biased-INT8 (u8 = round(w/scale) + 128, 7-bit mantissa precision)
+// quantization / dequantization for high-accuracy W8A16 dense projections.
+void launch_quantize_bf16_to_u8_rowwise(const dev_bf16* src, uint8_t* dst_u8,
+                                        float* dst_scale, int rows, int cols,
+                                        cudaStream_t st);
+void launch_dequant_u8_rowwise_to_bf16(const uint8_t* src_u8,
+                                       const float* src_scale, dev_bf16* dst,
+                                       int rows, int cols, cudaStream_t st);
 
 // Row-wise FP8 E4M3 W8A16 fused unembed + softcap + argmax (m == 1).
 void launch_unembed_softcap_argmax_fp8_m1(
