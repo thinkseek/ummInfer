@@ -14,6 +14,7 @@ namespace umminfer::image {
 class VaeDecoder {
  public:
   VaeDecoder(CudaRuntime& rt, const std::string& component_dir);
+  ~VaeDecoder();
 
   // lat_denorm [16,h,w] (already mean/std de-normalized). Returns RGB CHW
   // [3, 8h, 8w] clamped to [-1,1] in a freshly allocated BF16 tensor.
@@ -23,8 +24,9 @@ class VaeDecoder {
   static constexpr int kBase = 96;
 
  private:
+  struct Weights;
   CudaRuntime& rt_;
-  std::unique_ptr<ShardedSafeTensors> st_;
+  std::unique_ptr<Weights> w_;
 };
 
 }  // namespace umminfer::image

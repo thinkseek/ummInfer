@@ -154,21 +154,22 @@ GenerateResult ImageEngine::generate(const GenerateParams& gp, const AbortCheck&
   SchedulerConfig scfg;
   FlowMatchSchedule sched = build_schedule(scfg, packed_tokens, gp.steps);
 
-  // CFG work buffers.
+  // CFG work buffers (persistent across steps so DiT CUDA Graphs stay bound).
+  DeviceTensor cond_v({packed_tokens, 64});
   DeviceTensor neg_v({packed_tokens, 64});
 
   const auto t_denoise_start = clock::now();
   for (int step = 0; step < gp.steps; ++step) {
     const float t_scaled = sched.timesteps[step] / 1000.0f;
-    DeviceTensor vc = dit.forward(latent, cond_embed, t_scaled, grid_h, grid_w,
-                                  static_cast<int>(cond_ids.size()));
-    DeviceTensor vn = dit.forward(latent, neg_embed, t_scaled, grid_h, grid_w,
-                                  static_cast<int>(neg_ids.size()));
-    neg_v = std::move(vn);
-    // cfg_combine writes the guided prediction into vc.
-    cfg_combine(vc.data, vc.data, neg_v.data, gp.guidance, packed_tokens, 64, rt.stream);
+    dit.forward_into(latent, cond_embed, t_scaled, grid_h, grid_w,
+                     static_cast<int>(cond_ids.size()), cond_v);
+    dit.forward_into(latent, neg_embed, t_scaled, grid_h, grid_w,
+                     static_cast<int>(neg_ids.size()), neg_v);
+    // cfg_combine writes the guided prediction into cond_v.
+    cfg_combine(cond_v.data, cond_v.data, neg_v.data, gp.guidance, packed_tokens, 64,
+                rt.stream);
     const float dt = sched.sigmas[step + 1] - sched.sigmas[step];
-    euler_step_bf16(latent.data, vc.data, dt, packed_tokens * 64, rt.stream);
+    euler_step_bf16(latent.data, cond_v.data, dt, packed_tokens * 64, rt.stream);
     // One synchronized boundary per step prevents the host from queueing the
     // whole trajectory past an abort request.
     rt.sync();

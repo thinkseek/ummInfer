@@ -19,9 +19,19 @@ void layer_norm_no_affine(const Bf16* x, Bf16* out, int rows, int dim, float eps
 // one modulation vector (mod is per-batch, applied to every token row).
 void adaln_modulate(const Bf16* normed, const Bf16* shift, const Bf16* scale, Bf16* out,
                     int rows, int dim, cudaStream_t s);
+// Fused affine-free LayerNorm + AdaLN modulation (bit-exact with unfused pair).
+void layer_norm_adaln(const Bf16* x, const Bf16* shift, const Bf16* scale, Bf16* out,
+                      int rows, int dim, float eps, cudaStream_t s);
+// Fused per-head RMSNorm + complex-pair RoPE in-place on [rows, n_heads, head_dim].
+void per_head_rms_norm_rope_complex(Bf16* x, const Bf16* weight, const float* cos,
+                                    const float* sin, int rows, int n_heads, int head_dim,
+                                    float eps, cudaStream_t s);
 // VAE RMS norm over channel dim of NCHW: x/||x||_2 * sqrt(C) * gamma[c].
 void rms_norm_nchw(const Bf16* x, const Bf16* gamma, Bf16* out, int n, int c, int hw,
                    cudaStream_t s);
+// Fused VAE NCHW RMS norm + SiLU activation.
+void rms_norm_nchw_silu(const Bf16* x, const Bf16* gamma, Bf16* out, int n, int c, int hw,
+                        cudaStream_t s);
 
 void silu_inplace(Bf16* x, int n, cudaStream_t s);
 void gelu_tanh_inplace(Bf16* x, int n, cudaStream_t s);
@@ -68,9 +78,15 @@ void gqa_causal_attn(const Bf16* q, const Bf16* k, const Bf16* v, Bf16* out, int
 // last time slice of the CausalConv3d kernel), out [n,co,h,w].
 void conv2d_3x3(const Bf16* in, const Bf16* weight, const Bf16* bias, Bf16* out, int n,
                 int ci, int co, int h, int width, cudaStream_t s);
+// Tensor-Core tiled im2col + cuBLASLt 3x3 conv + bias (n==1 NCHW).
+void conv2d_3x3_cublas(CudaRuntime& rt, const Bf16* in, const Bf16* weight,
+                       const Bf16* bias, Bf16* out, int ci, int co, int h, int width);
 // 1x1 conv + bias.
 void conv2d_1x1(const Bf16* in, const Bf16* weight, const Bf16* bias, Bf16* out, int n,
                 int ci, int co, int hw, cudaStream_t s);
+// Tensor-Core cuBLASLt 1x1 conv + bias (n==1 NCHW).
+void conv2d_1x1_cublas(CudaRuntime& rt, const Bf16* in, const Bf16* weight,
+                       const Bf16* bias, Bf16* out, int ci, int co, int hw);
 // Nearest-neighbor 2x upsample (nearest-exact, output i reads floor(i/2)).
 void upsample_nearest_2x(const Bf16* in, Bf16* out, int n, int c, int h, int w,
                          cudaStream_t s);
@@ -106,6 +122,10 @@ void euler_step_bf16(Bf16* sample, const Bf16* velocity, float dt, int n,
 void euler_f32(float* sample, const float* velocity, float dt, int n, cudaStream_t s);
 // Add a per-column bias to every row of [rows, cols] row-major tensor.
 void bias_broadcast(Bf16* out, const Bf16* bias, int rows, int cols, cudaStream_t s);
+// High-bandwidth Hopper SM90 m=1 BF16 GEMV + optional bias:
+//   out[n] = w[n, k] * x[k] + bias[n]  (requires (k & 7) == 0).
+void gemv_bf16_m1(const Bf16* w, const Bf16* x, const Bf16* bias, Bf16* out,
+                  int n, int k, cudaStream_t s);
 // Gather embedding rows: out[r, :] = table[ids[r], :].
 void gather_rows(const Bf16* table, const int* ids, Bf16* out, int rows, int dim,
                  cudaStream_t s);

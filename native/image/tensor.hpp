@@ -84,22 +84,39 @@ struct DeviceTensorF {
   }
 };
 
-// One-process-per-GPU runtime state: stream + cuBLAS handle created once.
+// One-process-per-GPU runtime state: stream + cuBLASLt handle + persistent
+// workspace & heuristic algorithm cache created once.
 struct CudaRuntime {
   cudaStream_t stream = nullptr;
-  void* cublas = nullptr;  // cublasHandle_t, opaque to keep cublas out of headers
+  void* cublas = nullptr;  // cublasHandle_t / cublasLtHandle_t, opaque
+  void* lt_cache = nullptr;  // opaque heuristic cache + 32 MiB workspace
+  Bf16* scratch = nullptr;
+  size_t scratch_numel = 0;
   int device = 0;
 
   explicit CudaRuntime(int gpu_id);
   ~CudaRuntime();
+  CudaRuntime(const CudaRuntime&) = delete;
+  CudaRuntime& operator=(const CudaRuntime&) = delete;
   void sync() const;
+  Bf16* ensure_scratch(size_t numel);
 };
 
 // Row-major BF16 GEMM with fp32 accumulation:
-//   out[m, n] = in[m, k] * w_t[k, n] + bias[n]   (bias optional)
+//   out[m, n] = in[m, k] * w_t[k, n] + bias[n]   (bias optional, fused via cuBLASLt)
 // `w` is the PyTorch [n, k] row-major weight (out_features first); it is
-// fed to cuBLAS transposed without any host-side copy.
+// fed to cuBLASLt transposed without any host-side copy.
 void linear_forward(CudaRuntime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
                     Bf16* out, int m, int n, int k);
+
+// Same as linear_forward with fused tanh-approximate GELU epilogue.
+void linear_forward_gelu(CudaRuntime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
+                         Bf16* out, int m, int n, int k);
+
+// Col-major BF16 GEMM with fp32 accumulation:
+//   c[m, n] = a[m, k] * b[k, n]  (no transpose, arbitrary leading dims).
+// Used by NCHW 1x1 and tiled im2col 3x3 VAE convolutions.
+void gemm_col_bf16(CudaRuntime& rt, const Bf16* a, int lda, const Bf16* b, int ldb,
+                   Bf16* c, int ldc, int m, int n, int k);
 
 }  // namespace umminfer::image
