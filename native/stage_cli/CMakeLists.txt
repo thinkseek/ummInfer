@@ -396,7 +396,7 @@ if(UMM_STAGE_CUDA)
     umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt ZLIB::ZLIB)
   set_target_properties(umm-native-stage-h3-image PROPERTIES CUDA_ARCHITECTURES 90a)
 
-  # ---- Flagship Inkling-2-Mini Loop Transformer (100% Pure C++/CUDA) ----
+  # ---- Flagship Inkling-2-Mini Loop Transformer + Vision (100% Pure C++/CUDA) ----
   add_executable(umm-native-stage-inkling2
     main.cpp inkling2_stage.cpp
     ${NATIVE_DIR}/inkling2/inkling2_safetensors.cpp
@@ -404,14 +404,18 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/inkling2/inkling2_weights.cpp
     ${NATIVE_DIR}/inkling2/inkling2_kernels.cu
     ${NATIVE_DIR}/inkling2/engine.cu
+    ${NATIVE_DIR}/inkling2_vision/vision_preprocess.cpp
+    ${NATIVE_DIR}/inkling2_vision/vision_kernels.cu
+    ${NATIVE_DIR}/inkling2_vision/vision_encoder.cu
     ${NATIVE_DIR}/kv_cache/tiered_kv_cache.cpp
   )
   target_include_directories(umm-native-stage-inkling2 PRIVATE
-    ${NATIVE_DIR} ${NATIVE_DIR}/inkling2 ${NATIVE_DIR}/kv_cache ${UMM_ROOT}/include)
+    ${NATIVE_DIR} ${NATIVE_DIR}/inkling2 ${NATIVE_DIR}/inkling2_vision
+    ${NATIVE_DIR}/kv_cache ${UMM_ROOT}/include)
   target_compile_definitions(umm-native-stage-inkling2 PRIVATE
-    UMM_KV_CACHE_CUDA=1)
+    UMM_KV_CACHE_CUDA=1 UMM_INKLING2_HAS_VISION=1)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
-    umm_stage_common CUDA::cudart CUDA::cublas)
+    umm_stage_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)
 
   # ---- Flagship MiniMax-H3 Video+Audio (100% Pure C++/CUDA) ----
