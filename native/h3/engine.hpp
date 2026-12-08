@@ -21,6 +21,7 @@ struct H3Params {
   bool fp8 = false;
   int gpu = 0;            // DiT + VAE device
   int text_gpu = 0;       // text encoder device (same as gpu = single-GPU)
+  int dit_gpu2 = -1;      // optional 2nd DiT GPU for NVLink TP=2 (-1 = off)
   int warmup_runs = 0;    // optional warm runs before timed measurement
 };
 
@@ -42,7 +43,7 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t);
 class H3ResidentEngine {
  public:
   H3ResidentEngine(const std::string& model_dir, int gpu, int text_gpu,
-                   bool fp8);
+                   bool fp8, int dit_gpu2 = -1);
   ~H3ResidentEngine();
   H3ResidentEngine(const H3ResidentEngine&) = delete;
   H3ResidentEngine& operator=(const H3ResidentEngine&) = delete;

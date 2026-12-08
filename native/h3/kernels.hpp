@@ -102,11 +102,13 @@ void rms_norm_adaln_to_fp8_blk128(const Bf16* x, const Bf16* w,
                                   int rows_pad, int dim, int shift_chunk,
                                   int scale_chunk, float eps, cudaStream_t s);
 // 1-pass zero-barrier fused gated_residual + RMSNorm + AdaLN + 1x128 FP8 quant!
+// Supports distinct gate_table (e.g. previous layer's AdaLN) and table (current
+// layer's AdaLN) for cross-layer fusion when gate_table != nullptr.
 void gated_residual_rms_norm_adaln_to_fp8_blk128(
     Bf16* x, const Bf16* branch, const Bf16* w, const Bf16* table,
     const int* indices, Fp8* fp8_out, float* scales_km, int rows, int rows_pad,
     int dim, int gate_chunk, int shift_chunk, int scale_chunk, float eps,
-    cudaStream_t s);
+    cudaStream_t s, const Bf16* gate_table = nullptr);
 // Fused QK affine RMSNorm (head_dim=128) + pairwise RoPE in registers for both
 // q and k in one launch.
 void qk_norm_rope_bf16(Bf16* q, Bf16* k, const Bf16* norm_q, const Bf16* norm_k,
@@ -173,6 +175,46 @@ void flash_attn_bf16(const Bf16* q, const Bf16* k, const Bf16* v, Bf16* out,
 void flash_attn_mma_bf16(const Bf16* q, const Bf16* k, const Bf16* v, Bf16* out,
                          int batch, int rows, int heads, int head_dim,
                          bool causal, cudaStream_t s);
+// Hopper SM90a WGMMA FlashAttention-3 (D=128, non-causal) with fused 1x128
+// blockwise FP8 E4M3 quantization epilogue (zero BF16 round-trip to O_proj!).
+void flash_attn_mma_bf16_to_fp8_blk128(const Bf16* q, const Bf16* k,
+                                       const Bf16* v, Fp8* fp8_out,
+                                       float* scales_km, int rows, int rows_pad,
+                                       int heads, cudaStream_t s);
+
+// ---- Dual-GPU NVLink Tensor-Parallel (TP=2) Hopper kernels ----------------
+void tp2_increment_epoch(uint32_t* epoch_dev, cudaStream_t s);
+void tp2_nvlink_barrier(uint32_t* my_slots, uint32_t* peer_slots,
+                        const uint32_t* epoch_dev, int slot, cudaStream_t s);
+// Sharded per-row FP8 W8A16 AdaLN GEMV (3*H rows/modality per rank) that
+// writes its half to both local_out and peer_out directly over NVLink P2P.
+void adaln_gemv_fp8_w8a16_bias_tp2(const Fp8* w_fp8, const float* row_scales,
+                                   const Bf16* bias, const Bf16* x,
+                                   const int* max_tag_dev, Bf16* local_out,
+                                   Bf16* peer_out, int rank,
+                                   int rows_per_modality_local, int k,
+                                   int sm_count, cudaStream_t s);
+// L2-coherent (__ldcg) RMSNorm + AdaLN + 1x128 FP8 quant (reads peer-written
+// AdaLN chunks coherently across NVLink).
+void rms_norm_adaln_to_fp8_blk128_tp2(const Bf16* x, const Bf16* w,
+                                      const Bf16* table, const int* indices,
+                                      Fp8* fp8_out, float* scales_km, int rows,
+                                      int rows_pad, int dim, int shift_chunk,
+                                      int scale_chunk, float eps,
+                                      cudaStream_t s);
+// Fused NVLink P2P AllReduce (BF16 branch_local + branch_peer) +
+// gated_residual + RMSNorm + AdaLN + 1x128 FP8 quant in one single pass.
+void gated_residual_tp2_rms_norm_adaln_to_fp8_blk128(
+    Bf16* x, const Bf16* branch_local, const Bf16* branch_peer, const Bf16* w,
+    const Bf16* table, const int* indices, Fp8* fp8_out, float* scales_km,
+    int rows, int rows_pad, int dim, int gate_chunk, int shift_chunk,
+    int scale_chunk, float eps, cudaStream_t s,
+    const Bf16* gate_table = nullptr);
+// Fused NVLink P2P AllReduce (BF16 branch_local + branch_peer) + gated_residual.
+void gated_residual_chunk_tp2(Bf16* residual, const Bf16* branch_local,
+                              const Bf16* branch_peer, const Bf16* table,
+                              const int* indices, int rows, int dim,
+                              int gate_chunk, cudaStream_t s);
 void flash_attn_bf16_gqa(const Bf16* q, const Bf16* k, const Bf16* v,
                          Bf16* out, int rows, int heads, int kv_heads,
                          int head_dim, bool causal, cudaStream_t s);

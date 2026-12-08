@@ -34,6 +34,33 @@ long ms(Clock::time_point t0) {
 double ms_f(Clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
+
+int resolve_dit_gpu2(int gpu, int text_gpu, int explicit_gpu2, bool use_fp8) {
+  int g2 = explicit_gpu2;
+  if (g2 < 0) {
+    if (const char* env_g2 = std::getenv("UMM_H3_DIT_GPU2");
+        env_g2 && env_g2[0] != '\0') {
+      g2 = std::atoi(env_g2);
+    } else if (const char* env_tp = std::getenv("UMM_H3_TP");
+               env_tp && std::strcmp(env_tp, "2") == 0) {
+      if (text_gpu != gpu) {
+        g2 = text_gpu;
+      } else {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+          g2 = (gpu + 1) % ndev;
+        }
+      }
+    }
+  }
+  if (g2 < 0 || g2 == gpu) return -1;
+  if (!use_fp8) {
+    throw std::invalid_argument(
+        "H3DiT TP=2 (dit_gpu2=" + std::to_string(g2) +
+        ") requires FP8 precision (--prec fp8 or UMM_H3_FP8=1)");
+  }
+  return g2;
+}
 }  // namespace
 
 int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
@@ -124,14 +151,37 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
     }
   }
 
-  // ---- load DiT and VAE on p.gpu ------------------------------------------
+  // ---- load DiT (1-GPU or NVLink TP=2) and VAE ----------------------------
+  const int dit_gpu2 = resolve_dit_gpu2(p.gpu, p.text_gpu, p.dit_gpu2, use_fp8);
+  const bool use_tp2 = (dit_gpu2 >= 0);
+  std::unique_ptr<H3Runtime> dit_rt1_owned;
+  H3Runtime* dit_rt1_ptr = nullptr;
+  if (use_tp2) {
+    if (!single_gpu && dit_gpu2 == p.text_gpu) {
+      dit_rt1_ptr = te_rt_ptr;
+    } else {
+      dit_rt1_owned = std::make_unique<H3Runtime>(dit_gpu2);
+      dit_rt1_ptr = dit_rt1_owned.get();
+    }
+  }
+
   H3_CUDA_CHECK(cudaSetDevice(p.gpu));
   auto t_load_dv = Clock::now();
-  WeightStore dit_ws(rt, p.model_dir + "/transformer_diffusers");
-  auto dit = load_dit(dit_ws, use_fp8);
+  std::unique_ptr<H3DiT> dit;
+  std::unique_ptr<H3DiTTp2> dit_tp2;
+  if (use_tp2) {
+    WeightStore dit_ws0(rt, p.model_dir + "/transformer_diffusers");
+    WeightStore dit_ws1(*dit_rt1_ptr, p.model_dir + "/transformer_diffusers");
+    dit_tp2 = load_dit_tp2(dit_ws0, dit_ws1, p.gpu, dit_gpu2, use_fp8);
+  } else {
+    WeightStore dit_ws(rt, p.model_dir + "/transformer_diffusers");
+    dit = load_dit(dit_ws, use_fp8);
+  }
+  H3_CUDA_CHECK(cudaSetDevice(p.gpu));
   WeightStore vae_ws(rt, p.model_dir + "/vae_diffusers");
   auto vae = load_vae(vae_ws);
   rt.sync();
+  if (dit_rt1_ptr) dit_rt1_ptr->sync();
   sample_vram();
   load_ms_accum += ms(t_load_dv);
   if (t) t->load_ms = load_ms_accum;
@@ -199,7 +249,12 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
   DeviceBuf temb_hidden({1, kDitTimeHidden}, DType::kF32);
   DeviceBuf temb({1, kDitTimeDim}, DType::kF32);
   DitWorkspace dit_work;
-  dit_work.ensure(p.gpu, Nt, Ni, use_fp8);
+  DitWorkspaceTp2 dit_work_tp2;
+  if (use_tp2) {
+    dit_work_tp2.ensure(p.gpu, dit_gpu2, Nt, Ni, use_fp8);
+  } else {
+    dit_work.ensure(p.gpu, Nt, Ni, use_fp8);
+  }
   sample_vram();
 
   const int H = lh * kVaeCompression, W = lw * kVaeCompression;
@@ -230,6 +285,7 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
                      rt.stream);
     rt.sync();
 
+    const H3DiT& dit_ref = use_tp2 ? *dit_tp2->rank0 : *dit;
     auto t_den = Clock::now();
     for (int step = 0; step < kNumPddHeads; ++step) {
       const float timestep = sched.timesteps[step];
@@ -238,21 +294,32 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t) {
       H3_CUDA_CHECK(cudaMemcpyAsync(time_emb.data, te_in.data(),
                                     kDitFreqDim * 4, cudaMemcpyHostToDevice,
                                     rt.stream));
-      gemm_f32(rt, time_emb.f32(), dit->time_l1_w.f32(), dit->time_l1_b.f32(),
-               temb_hidden.f32(), 1, kDitTimeHidden, kDitFreqDim);
+      gemm_f32(rt, time_emb.f32(), dit_ref.time_l1_w.f32(),
+               dit_ref.time_l1_b.f32(), temb_hidden.f32(), 1, kDitTimeHidden,
+               kDitFreqDim);
       silu_inplace_f32(temb_hidden.f32(), kDitTimeHidden, rt.stream);
-      gemm_f32(rt, temb_hidden.f32(), dit->time_l2_w.f32(),
-               dit->time_l2_b.f32(), temb.f32(), 1, kDitTimeDim,
+      gemm_f32(rt, temb_hidden.f32(), dit_ref.time_l2_w.f32(),
+               dit_ref.time_l2_b.f32(), temb.f32(), 1, kDitTimeDim,
                kDitTimeHidden);
 
-      dit_forward(rt, *dit, rows.f32(), text_hidden.bf16(), Nt, Ni, temb.f32(),
-                  cos.f32(), sin.f32(), static_cast<const int*>(tags.data),
-                  step, vel.f32(), &dit_work);
+      if (use_tp2) {
+        dit_forward_tp2(rt, *dit_rt1_ptr, *dit_tp2, rows.f32(),
+                        text_hidden.bf16(), Nt, Ni, temb.f32(), cos.f32(),
+                        sin.f32(), static_cast<const int*>(tags.data), step,
+                        vel.f32(), &dit_work_tp2,
+                        /*reuse_refined_text=*/step > 0);
+      } else {
+        dit_forward(rt, *dit, rows.f32(), text_hidden.bf16(), Nt, Ni,
+                    temb.f32(), cos.f32(), sin.f32(),
+                    static_cast<const int*>(tags.data), step, vel.f32(),
+                    &dit_work, /*reuse_refined_text=*/step > 0);
+      }
       const float delta = sched.sigmas[step] - sched.sigmas[step + 1];
       euler_velocity_step_f32(rows.f32(), vel.f32(), delta, Ni * kPatchDim,
                               rt.stream);
     }
     rt.sync();
+    if (dit_rt1_ptr) dit_rt1_ptr->sync();
     denoise_ms_val = ms(t_den);
     sample_vram();
 
@@ -305,27 +372,34 @@ struct H3ResidentEngine::Impl {
   std::string model_dir;
   int gpu = 0;
   int text_gpu = 0;
+  int dit_gpu2 = -1;
   bool use_fp8 = false;
   bool dual_gpu = false;
+  bool use_tp2 = false;
   std::unique_ptr<H3Tokenizer> tokenizer;
   H3Schedule sched;
   std::vector<float> vae_mean;
   std::vector<float> vae_std;
   std::unique_ptr<H3Runtime> rt;
   std::unique_ptr<H3Runtime> te_rt;
+  std::unique_ptr<H3Runtime> dit_rt1_owned;
+  H3Runtime* dit_rt1 = nullptr;
   std::unique_ptr<WeightStore> te_ws;
   std::unique_ptr<H3TextEncoder> te;
   std::unique_ptr<WeightStore> dit_ws;
+  std::unique_ptr<WeightStore> dit_ws1;
   std::unique_ptr<H3DiT> dit;
+  std::unique_ptr<H3DiTTp2> dit_tp2;
   std::unique_ptr<WeightStore> vae_ws;
   std::unique_ptr<H3Vae> vae;
   DeviceBuf mean_d;
   DeviceBuf std_d;
   DitWorkspace dit_work;
+  DitWorkspaceTp2 dit_work_tp2;
 };
 
 H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
-                                   int text_gpu, bool fp8)
+                                   int text_gpu, bool fp8, int dit_gpu2)
     : impl_(std::make_unique<Impl>()) {
   Impl& m = *impl_;
   m.model_dir = model_dir;
@@ -337,6 +411,8 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
       m.use_fp8 = true;
   }
   m.dual_gpu = (gpu != text_gpu);
+  m.dit_gpu2 = resolve_dit_gpu2(gpu, text_gpu, dit_gpu2, m.use_fp8);
+  m.use_tp2 = (m.dit_gpu2 >= 0);
   m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
   m.sched = build_h3_schedule();
   {
@@ -355,7 +431,21 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
   H3_CUDA_CHECK(cudaSetDevice(gpu));
   m.rt = std::make_unique<H3Runtime>(gpu);
   m.dit_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/transformer_diffusers");
-  m.dit = load_dit(*m.dit_ws, m.use_fp8);
+  if (m.use_tp2) {
+    if (m.dual_gpu && m.dit_gpu2 == text_gpu) {
+      m.dit_rt1 = m.te_rt.get();
+    } else {
+      m.dit_rt1_owned = std::make_unique<H3Runtime>(m.dit_gpu2);
+      m.dit_rt1 = m.dit_rt1_owned.get();
+    }
+    m.dit_ws1 = std::make_unique<WeightStore>(*m.dit_rt1,
+                                              model_dir + "/transformer_diffusers");
+    m.dit_tp2 = load_dit_tp2(*m.dit_ws, *m.dit_ws1, gpu, m.dit_gpu2, m.use_fp8);
+    m.dit_rt1->sync();
+  } else {
+    m.dit = load_dit(*m.dit_ws, m.use_fp8);
+  }
+  H3_CUDA_CHECK(cudaSetDevice(gpu));
   m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae_diffusers");
   m.vae = load_vae(*m.vae_ws);
   m.mean_d = DeviceBuf({kLatentChannels}, DType::kF32);
@@ -383,6 +473,7 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
     p.fp8 = m.use_fp8;
     p.gpu = m.gpu;
     p.text_gpu = m.text_gpu;
+    p.dit_gpu2 = m.dit_gpu2;
     std::string png;
     run_h3_png(p, &png, t);
     return png;
@@ -446,7 +537,11 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
   DeviceBuf time_emb({1, kDitFreqDim}, DType::kF32);
   DeviceBuf temb_hidden({1, kDitTimeHidden}, DType::kF32);
   DeviceBuf temb({1, kDitTimeDim}, DType::kF32);
-  m.dit_work.ensure(m.gpu, Nt, Ni, m.use_fp8);
+  if (m.use_tp2) {
+    m.dit_work_tp2.ensure(m.gpu, m.dit_gpu2, Nt, Ni, m.use_fp8);
+  } else {
+    m.dit_work.ensure(m.gpu, Nt, Ni, m.use_fp8);
+  }
 
   randn_f32_philox(latent.f32(), seed,
                    static_cast<size_t>(kLatentChannels) * lh * lw, m.rt->stream);
@@ -454,6 +549,7 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
                    m.rt->stream);
   m.rt->sync();
 
+  const H3DiT& dit_ref = m.use_tp2 ? *m.dit_tp2->rank0 : *m.dit;
   const auto t_den = Clock::now();
   for (int step = 0; step < kNumPddHeads; ++step) {
     const float timestep = m.sched.timesteps[step];
@@ -461,19 +557,31 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
         sinusoidal_time_embed(std::vector<float>{timestep}, kDitFreqDim);
     H3_CUDA_CHECK(cudaMemcpyAsync(time_emb.data, te_in.data(), kDitFreqDim * 4,
                                   cudaMemcpyHostToDevice, m.rt->stream));
-    gemm_f32(*m.rt, time_emb.f32(), m.dit->time_l1_w.f32(), m.dit->time_l1_b.f32(),
-             temb_hidden.f32(), 1, kDitTimeHidden, kDitFreqDim);
+    gemm_f32(*m.rt, time_emb.f32(), dit_ref.time_l1_w.f32(),
+             dit_ref.time_l1_b.f32(), temb_hidden.f32(), 1, kDitTimeHidden,
+             kDitFreqDim);
     silu_inplace_f32(temb_hidden.f32(), kDitTimeHidden, m.rt->stream);
-    gemm_f32(*m.rt, temb_hidden.f32(), m.dit->time_l2_w.f32(),
-             m.dit->time_l2_b.f32(), temb.f32(), 1, kDitTimeDim, kDitTimeHidden);
-    dit_forward(*m.rt, *m.dit, rows.f32(), text_hidden.bf16(), Nt, Ni, temb.f32(),
-                cos.f32(), sin.f32(), static_cast<const int*>(tags.data), step,
-                vel.f32(), &m.dit_work);
+    gemm_f32(*m.rt, temb_hidden.f32(), dit_ref.time_l2_w.f32(),
+             dit_ref.time_l2_b.f32(), temb.f32(), 1, kDitTimeDim,
+             kDitTimeHidden);
+    if (m.use_tp2) {
+      dit_forward_tp2(*m.rt, *m.dit_rt1, *m.dit_tp2, rows.f32(),
+                      text_hidden.bf16(), Nt, Ni, temb.f32(), cos.f32(),
+                      sin.f32(), static_cast<const int*>(tags.data), step,
+                      vel.f32(), &m.dit_work_tp2,
+                      /*reuse_refined_text=*/step > 0);
+    } else {
+      dit_forward(*m.rt, *m.dit, rows.f32(), text_hidden.bf16(), Nt, Ni,
+                  temb.f32(), cos.f32(), sin.f32(),
+                  static_cast<const int*>(tags.data), step, vel.f32(),
+                  &m.dit_work, /*reuse_refined_text=*/step > 0);
+    }
     const float delta = m.sched.sigmas[step] - m.sched.sigmas[step + 1];
     euler_velocity_step_f32(rows.f32(), vel.f32(), delta, Ni * kPatchDim,
                             m.rt->stream);
   }
   m.rt->sync();
+  if (m.dit_rt1) m.dit_rt1->sync();
   const long denoise_ms_val = ms(t_den);
 
   const int H = lh * kVaeCompression, W = lw * kVaeCompression;

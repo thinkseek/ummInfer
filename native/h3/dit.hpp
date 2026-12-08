@@ -107,10 +107,72 @@ struct H3DiT {
 std::unique_ptr<H3DiT> load_dit(WeightStore& ws, bool fp8);
 
 // One denoise forward. All pointers are device buffers on the DiT GPU.
+// When reuse_refined_text is true (steps 1..5 of a multi-step denoise with a
+// persistent DitWorkspace), skips recomputing the constant text refiner.
 void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                  const Bf16* text_rows, int num_txt, int num_img,
                  const float* temb, const float* cos, const float* sin,
                  const int* tags, int pdd_step, float* velocity,
-                 DitWorkspace* ws = nullptr);
+                 DitWorkspace* ws = nullptr, bool reuse_refined_text = false);
+
+// ---- Dual-GPU NVLink Tensor-Parallel (TP=2) DiT ---------------------------
+struct H3DiTTp2 {
+  std::unique_ptr<H3DiT> rank0;
+  std::unique_ptr<H3DiT> rank1;
+  int gpu0 = 0;
+  int gpu1 = 1;
+  bool fp8 = true;
+};
+
+struct DitWorkspaceTp2 {
+  int gpu0 = -1;
+  int gpu1 = -1;
+  int cap_txt = 0;
+  int cap_img = 0;
+
+  DitWorkspace w0;
+  DitWorkspace w1;
+
+  // Replicated layout tables on GPU 1 (copied once when host/GPU0 ptrs change).
+  DeviceBuf tags1, cos1, sin1;
+  const float* src_cos = nullptr;
+  const float* src_sin = nullptr;
+  const int* src_tags = nullptr;
+
+  // NVLink P2P barrier slots (128 uint32s per GPU) + monotonic step epoch.
+  DeviceBuf slots0, slots1;
+  DeviceBuf epoch0, epoch1;
+  cudaEvent_t copy_done = nullptr;
+
+  // Dual-GPU CUDA Graph cache for the entire 50-block TP=2 body.
+  cudaGraphExec_t graph0 = nullptr;
+  cudaGraphExec_t graph1 = nullptr;
+  bool warmed = false;
+  const H3DiTTp2* graph_model = nullptr;
+  const float* graph_cos = nullptr;
+  const float* graph_sin = nullptr;
+  const int* graph_tags = nullptr;
+
+  DitWorkspaceTp2() = default;
+  ~DitWorkspaceTp2();
+  DitWorkspaceTp2(const DitWorkspaceTp2&) = delete;
+  DitWorkspaceTp2& operator=(const DitWorkspaceTp2&) = delete;
+
+  void reset_graphs();
+  void ensure(int dev0, int dev1, int num_txt, int num_img, bool fp8_mode);
+};
+
+// Loads a TP=2 sharded FP8 DiT across two NVLink-connected GPUs in parallel.
+std::unique_ptr<H3DiTTp2> load_dit_tp2(WeightStore& ws0, WeightStore& ws1,
+                                       int gpu0, int gpu1, bool fp8);
+
+// One denoise forward across 2 GPUs with NVLink TP=2 + fused P2P AllReduce +
+// dual-GPU CUDA Graph replay. Inputs/outputs live on rt0.device (gpu0).
+void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
+                     const float* image_rows, const Bf16* text_rows,
+                     int num_txt, int num_img, const float* temb,
+                     const float* cos, const float* sin, const int* tags,
+                     int pdd_step, float* velocity, DitWorkspaceTp2* ws = nullptr,
+                     bool reuse_refined_text = false);
 
 }  // namespace umminfer::h3

@@ -68,6 +68,20 @@ class WeightStore {
   // Per-row FP8 E4M3 quantization of a 2D BF16 weight [n_out, k].
   Fp8RowWeight load_fp8_rowwise(const std::string& key);
 
+  // Tensor-Parallel (TP=2) sharded FP8 weight loaders (exact 128x128 block alignment).
+  Fp8Blk128Weight load_fp8_blk128_qkv_shard(const std::string& key_q,
+                                            const std::string& key_k,
+                                            const std::string& key_v,
+                                            int tp_rank, int tp_size);
+  Fp8Blk128Weight load_fp8_blk128_col_shard(const std::string& key, int tp_rank,
+                                            int tp_size);
+  Fp8Blk128Weight load_fp8_blk128_ff_proj_shard(const std::string& key,
+                                                int tp_rank, int tp_size);
+  Fp8RowWeight load_fp8_rowwise_adaln_shard(const std::string& key, int tp_rank,
+                                            int tp_size, int modalities);
+  DeviceBuf load_bf16_adaln_bias_shard(const std::string& key, int tp_rank,
+                                       int tp_size, int modalities);
+
  private:
   H3Runtime& rt_;
   std::unique_ptr<native_common::ShardedSafeTensors> st_;

@@ -7,6 +7,9 @@
 #include <cublas_v2.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -15,7 +18,8 @@ namespace umminfer::h3 {
 
 namespace {
 
-constexpr size_t kLtWorkspaceBytes = 32ull * 1024ull * 1024ull;
+constexpr size_t kLtWorkspaceBytes = 64ull * 1024ull * 1024ull;
+constexpr int kMaxHeuristicAlgos = 32;
 
 struct AlgoKey {
   int kind;  // 0=bf16, 1=f32, 2=fp8, 3=bmm_qk, 4=bmm_pv
@@ -68,7 +72,9 @@ void check_status(cublasStatus_t st, const char* what, int m, int n, int k) {
 const cublasLtMatmulAlgo_t* lookup_or_query_algo(
     H3Runtime& rt, const AlgoKey& key, cublasLtMatmulDesc_t op,
     cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
-    cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld) {
+    cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld,
+    const void* a_ptr = nullptr, const void* b_ptr = nullptr,
+    void* c_ptr = nullptr, bool autotune = false) {
   auto* cache = static_cast<AlgoMap*>(rt.algo_cache);
   auto it = cache->find(key);
   if (it != cache->end()) {
@@ -79,17 +85,91 @@ const cublasLtMatmulAlgo_t* lookup_or_query_algo(
   cublasLtMatmulPreferenceSetAttribute(
       pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &rt.lt_workspace_bytes,
       sizeof(rt.lt_workspace_bytes));
-  cublasLtMatmulHeuristicResult_t res{};
+  cublasLtMatmulHeuristicResult_t results[kMaxHeuristicAlgos];
   int returned = 0;
+  const int req = autotune ? kMaxHeuristicAlgos : 1;
   cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
-      static_cast<cublasLtHandle_t>(rt.cublaslt), op, la, lb, lc, ld, pref, 1,
-      &res, &returned);
+      static_cast<cublasLtHandle_t>(rt.cublaslt), op, la, lb, lc, ld, pref, req,
+      results, &returned);
   cublasLtMatmulPreferenceDestroy(pref);
+
   AlgoEntry entry;
-  if (st == CUBLAS_STATUS_SUCCESS && returned > 0 &&
-      res.state == CUBLAS_STATUS_SUCCESS) {
-    entry.valid = true;
-    entry.algo = res.algo;
+  if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
+    // Pick first valid heuristic as fallback.
+    int best_idx = -1;
+    for (int i = 0; i < returned; ++i) {
+      if (results[i].state == CUBLAS_STATUS_SUCCESS &&
+          results[i].workspaceSize <= rt.lt_workspace_bytes) {
+        best_idx = i;
+        break;
+      }
+    }
+    // Benchmark top heuristic candidates (min-of-5) when outside CUDA Graph capture.
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool can_bench =
+        autotune && best_idx >= 0 && returned > 1 && a_ptr && b_ptr && c_ptr &&
+        (cudaStreamIsCapturing(rt.stream, &cap_st) == cudaSuccess) &&
+        (cap_st == cudaStreamCaptureStatusNone);
+    if (can_bench) {
+      cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(rt.cublaslt);
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      cudaEventCreate(&ev0);
+      cudaEventCreate(&ev1);
+      const float alpha = 1.0f, beta = 0.0f;
+      float best_ms = std::numeric_limits<float>::infinity();
+      float heur0_ms = std::numeric_limits<float>::infinity();
+      const int bench_limit = std::min(returned, 16);
+      for (int i = 0; i < bench_limit; ++i) {
+        if (results[i].state != CUBLAS_STATUS_SUCCESS ||
+            results[i].workspaceSize > rt.lt_workspace_bytes) {
+          continue;
+        }
+        // 1 warmup iteration to verify legality & prime instruction cache.
+        cublasStatus_t wst = cublasLtMatmul(
+            lt, op, &alpha, a_ptr, la, b_ptr, lb, &beta, c_ptr, lc, c_ptr, ld,
+            &results[i].algo, rt.lt_workspace, rt.lt_workspace_bytes,
+            rt.stream);
+        if (wst != CUBLAS_STATUS_SUCCESS) continue;
+        float min_ms = std::numeric_limits<float>::infinity();
+        bool ok = true;
+        for (int iters = 0; iters < 5; ++iters) {
+          cudaEventRecord(ev0, rt.stream);
+          cublasStatus_t bst = cublasLtMatmul(
+              lt, op, &alpha, a_ptr, la, b_ptr, lb, &beta, c_ptr, lc, c_ptr, ld,
+              &results[i].algo, rt.lt_workspace, rt.lt_workspace_bytes,
+              rt.stream);
+          cudaEventRecord(ev1, rt.stream);
+          if (bst != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+            break;
+          }
+          cudaEventSynchronize(ev1);
+          float dt = 0.0f;
+          cudaEventElapsedTime(&dt, ev0, ev1);
+          if (dt < min_ms) min_ms = dt;
+        }
+        if (!ok) continue;
+        if (i == best_idx) heur0_ms = min_ms;
+        if (min_ms < best_ms) {
+          best_ms = min_ms;
+          best_idx = i;
+        }
+      }
+      cudaEventDestroy(ev0);
+      cudaEventDestroy(ev1);
+      if (const char* log_env = std::getenv("UMM_H3_AUTOTUNE_LOG");
+          log_env && std::strcmp(log_env, "1") == 0) {
+        std::fprintf(stderr,
+                     "[h3 autotune] kind=%d (%d,%d,%d) cands=%d best_idx=%d "
+                     "heur0=%.3fms best=%.3fms\n",
+                     key.kind, key.m, key.n, key.k, returned, best_idx,
+                     heur0_ms, best_ms);
+      }
+    }
+    if (best_idx >= 0) {
+      entry.valid = true;
+      entry.algo = results[best_idx].algo;
+    }
   }
   auto [ins, _] = cache->emplace(key, entry);
   return ins->second.valid ? &ins->second.algo : nullptr;
@@ -201,8 +281,11 @@ void gemm_bf16(H3Runtime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
   cublasLtMatrixLayoutCreate(&d.a, CUDA_R_16BF, k, n, k);
   cublasLtMatrixLayoutCreate(&d.b, CUDA_R_16BF, k, m, k);
   cublasLtMatrixLayoutCreate(&d.c, CUDA_R_16BF, n, m, n);
+  const bool want_tune =
+      (m >= 64 && static_cast<int64_t>(n) * k >= 1024 * 1024);
   const cublasLtMatmulAlgo_t* algo = lookup_or_query_algo(
-      rt, AlgoKey{fused_bias ? 5 : 0, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c);
+      rt, AlgoKey{fused_bias ? 5 : 0, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c, w,
+      in, out, want_tune);
   if (fused_bias && !algo) {
     // Fallback to plain epilogue + bias_add_bf16 if no fused algo found.
     cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_DEFAULT;
@@ -210,7 +293,7 @@ void gemm_bf16(H3Runtime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
                                    sizeof(ep));
     fused_bias = false;
     algo = lookup_or_query_algo(rt, AlgoKey{0, m, n, k, 1}, d.op, d.a, d.b, d.c,
-                                d.c);
+                                d.c, w, in, out, want_tune);
   }
   const float alpha = 1.0f, beta = 0.0f;
   cublasStatus_t st = cublasLtMatmul(
@@ -258,6 +341,7 @@ void gemm_fp8(H3Runtime& rt, const Fp8* in, const Fp8* w, const float* scale_a,
 void gemm_fp8_blk128(H3Runtime& rt, const Fp8* in, const Fp8* w,
                      const float* in_scales_km, const float* w_scales_nk,
                      Bf16* out, int m, int n, int k) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
   cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(rt.cublaslt);
   LtDescs d;
   cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -282,13 +366,27 @@ void gemm_fp8_blk128(H3Runtime& rt, const Fp8* in, const Fp8* w,
   cublasLtMatrixLayoutCreate(&d.b, CUDA_R_8F_E4M3, k, m, k);
   cublasLtMatrixLayoutCreate(&d.c, CUDA_R_16BF, n, m, n);
   const cublasLtMatmulAlgo_t* algo = lookup_or_query_algo(
-      rt, AlgoKey{6, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c);
+      rt, AlgoKey{6, m, n, k, 1}, d.op, d.a, d.b, d.c, d.c, w, in, out,
+      /*autotune=*/true);
   const float alpha = 1.0f, beta = 0.0f;
   cublasStatus_t st = cublasLtMatmul(
       lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c, out, d.c, algo,
       rt.lt_workspace, rt.lt_workspace_bytes, rt.stream);
   d.destroy();
   check_status(st, "fp8 blk128 gemm", m, n, k);
+#else
+  (void)rt;
+  (void)in;
+  (void)w;
+  (void)in_scales_km;
+  (void)w_scales_nk;
+  (void)out;
+  (void)m;
+  (void)n;
+  (void)k;
+  throw std::runtime_error(
+      "gemm_fp8_blk128 requires CUDA 12.8+ cuBLASLt blockwise FP8 support");
+#endif
 }
 
 // F32 GEMM for the mixed-precision modules (proj_in, time MLP, PDD heads):
