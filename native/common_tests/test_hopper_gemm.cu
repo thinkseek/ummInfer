@@ -554,6 +554,226 @@ void test_fused_norm_and_moe_nvfp4(cudaStream_t stream) {
   CK(cudaFree(d_ids)); CK(cudaFree(d_x)); CK(cudaFree(d_out));
 }
 
+void test_partial_persistent_megakernels(int sm_count, cudaStream_t stream) {
+  std::printf("\n=== 6. Partial Persistent Megakernels (CUDA-Graph-Safe Grid Barrier, SM=%d) ===\n",
+              sm_count);
+  std::mt19937 rng(777);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+
+  // 6a. Qwen3.8-27B W4A8-DP4A MLP: Multi-Launch (3 kernels) vs 1-Launch Partial Persistent Megakernel
+  {
+    const int H = 5120, I = 17408;
+    std::vector<Bf16> h_wg(static_cast<size_t>(I) * H), h_wu(static_cast<size_t>(I) * H),
+        h_wd(static_cast<size_t>(H) * I), h_x(H), h_hid(H);
+    for (auto& v : h_wg) v = __float2bfloat16(dist(rng) * 0.1f);
+    for (auto& v : h_wu) v = __float2bfloat16(dist(rng) * 0.1f);
+    for (auto& v : h_wd) v = __float2bfloat16(dist(rng) * 0.1f);
+    for (auto& v : h_x) v = __float2bfloat16(dist(rng));
+    for (auto& v : h_hid) v = __float2bfloat16(dist(rng) * 0.5f);
+
+    Bf16 *d_wg, *d_wu, *d_wd, *d_sg, *d_su, *d_sd, *d_x, *d_act, *d_o, *d_h1, *d_h2;
+    uint32_t *d_qwg, *d_qwu, *d_qwd;
+    int8_t *d_xi8, *d_ai8;
+    int32_t *d_xb, *d_ab;
+    float *d_xs, *d_as, *d_part;
+    int* d_ctrl;
+    CK(cudaMalloc(&d_wg, h_wg.size() * 2)); CK(cudaMalloc(&d_wu, h_wu.size() * 2));
+    CK(cudaMalloc(&d_wd, h_wd.size() * 2));
+    CK(cudaMalloc(&d_qwg, static_cast<size_t>(I) * (H / 8) * 4));
+    CK(cudaMalloc(&d_qwu, static_cast<size_t>(I) * (H / 8) * 4));
+    CK(cudaMalloc(&d_qwd, static_cast<size_t>(H) * (I / 8) * 4));
+    CK(cudaMalloc(&d_sg, static_cast<size_t>(I) * (H / 128) * 2));
+    CK(cudaMalloc(&d_su, static_cast<size_t>(I) * (H / 128) * 2));
+    CK(cudaMalloc(&d_sd, static_cast<size_t>(H) * (I / 128) * 2));
+    CK(cudaMalloc(&d_x, H * 2)); CK(cudaMalloc(&d_act, I * 2)); CK(cudaMalloc(&d_o, H * 2));
+    CK(cudaMalloc(&d_h1, H * 2)); CK(cudaMalloc(&d_h2, H * 2));
+    CK(cudaMalloc(&d_xi8, H)); CK(cudaMalloc(&d_ai8, I));
+    CK(cudaMalloc(&d_xb, (H / 32) * 4)); CK(cudaMalloc(&d_ab, (I / 32) * 4));
+    CK(cudaMalloc(&d_xs, 4)); CK(cudaMalloc(&d_as, 4));
+    CK(cudaMalloc(&d_part, 8 * H * 4));
+    CK(cudaMalloc(&d_ctrl, 3 * sizeof(int)));
+    CK(cudaMemset(d_ctrl, 0, 3 * sizeof(int)));
+
+    CK(cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_wd, h_wd.data(), h_wd.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x, h_x.data(), H * 2, cudaMemcpyHostToDevice));
+    quantize_bf16_to_w4a8_dp4a(d_wg, d_qwg, d_sg, I, H, stream);
+    quantize_bf16_to_w4a8_dp4a(d_wu, d_qwu, d_su, I, H, stream);
+    quantize_bf16_to_w4a8_dp4a(d_wd, d_qwd, d_sd, H, I, stream);
+    quantize_vec_bf16_to_i8(d_x, d_xi8, d_xb, d_xs, H, stream);
+    CK(cudaStreamSynchronize(stream));
+
+    // Parity: Multi-launch vs 1-launch megakernel on identical initial hidden=0.
+    CK(cudaMemset(d_h1, 0, H * 2));
+    CK(cudaMemset(d_h2, 0, H * 2));
+    launch_gemv_w4a8_dp4a_swiglu_m1(d_qwg, d_sg, d_qwu, d_su, d_xi8, d_xb, d_xs, d_act, I, H, stream);
+    quantize_vec_bf16_to_i8(d_act, d_ai8, d_ab, d_as, I, stream);
+    launch_splitk_gemv_w4a8_dp4a(d_qwd, d_sd, d_ai8, d_ab, d_as, d_h1, d_part, H, I, 1, stream);
+
+    launch_persistent_mlp_w4a8_dp4a_megakernel(
+        d_qwg, d_sg, d_qwu, d_su, d_qwd, d_sd, d_xi8, d_xb, d_xs,
+        d_act, d_ai8, d_ab, d_as, d_h2, d_ctrl, H, I, sm_count, stream);
+    CK(cudaStreamSynchronize(stream));
+
+    std::vector<Bf16> o1(H), o2(H);
+    CK(cudaMemcpy(o1.data(), d_h1, H * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(o2.data(), d_h2, H * 2, cudaMemcpyDeviceToHost));
+    std::vector<float> f1(H), f2(H);
+    for (int i = 0; i < H; ++i) { f1[i] = __bfloat162float(o1[i]); f2[i] = __bfloat162float(o2[i]); }
+    const auto p = compare_f32(f1, f2);
+
+    // Benchmark inside CUDA Graph (real production replay path!).
+    cudaGraph_t g_multi = nullptr, g_mega = nullptr;
+    cudaGraphExec_t e_multi = nullptr, e_mega = nullptr;
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_gemv_w4a8_dp4a_swiglu_m1(d_qwg, d_sg, d_qwu, d_su, d_xi8, d_xb, d_xs, d_act, I, H, stream);
+    quantize_vec_bf16_to_i8(d_act, d_ai8, d_ab, d_as, I, stream);
+    launch_splitk_gemv_w4a8_dp4a(d_qwd, d_sd, d_ai8, d_ab, d_as, d_h1, d_part, H, I, 1, stream);
+    CK(cudaStreamEndCapture(stream, &g_multi));
+    CK(cudaGraphInstantiate(&e_multi, g_multi, 0));
+
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_persistent_mlp_w4a8_dp4a_megakernel(
+        d_qwg, d_sg, d_qwu, d_su, d_qwd, d_sd, d_xi8, d_xb, d_xs,
+        d_act, d_ai8, d_ab, d_as, d_h2, d_ctrl, H, I, sm_count, stream);
+    CK(cudaStreamEndCapture(stream, &g_mega));
+    CK(cudaGraphInstantiate(&e_mega, g_mega, 0));
+
+    const float t_multi = bench_ms(stream, 10, 100, [&] { cudaGraphLaunch(e_multi, stream); });
+    const float t_mega = bench_ms(stream, 10, 100, [&] { cudaGraphLaunch(e_mega, stream); });
+    std::printf("W4A8 MLP [5120->17408->5120] CUDA-Graph | Multi(3-kern)=%.4fms | Persistent-Mega(1-kern)=%.4fms (%.2fx) | cos=%.7f\n",
+                t_multi, t_mega, t_multi / t_mega, p.cosine);
+    if (p.cosine < 0.99999) {
+      std::fprintf(stderr, "FAIL persistent W4A8 MLP megakernel parity!\n");
+      std::exit(2);
+    }
+    cudaGraphExecDestroy(e_multi); cudaGraphDestroy(g_multi);
+    cudaGraphExecDestroy(e_mega); cudaGraphDestroy(g_mega);
+    CK(cudaFree(d_wg)); CK(cudaFree(d_wu)); CK(cudaFree(d_wd));
+    CK(cudaFree(d_qwg)); CK(cudaFree(d_qwu)); CK(cudaFree(d_qwd));
+    CK(cudaFree(d_sg)); CK(cudaFree(d_su)); CK(cudaFree(d_sd));
+    CK(cudaFree(d_x)); CK(cudaFree(d_act)); CK(cudaFree(d_o));
+    CK(cudaFree(d_h1)); CK(cudaFree(d_h2));
+    CK(cudaFree(d_xi8)); CK(cudaFree(d_ai8)); CK(cudaFree(d_xb)); CK(cudaFree(d_ab));
+    CK(cudaFree(d_xs)); CK(cudaFree(d_as)); CK(cudaFree(d_part)); CK(cudaFree(d_ctrl));
+  }
+
+  // 6b. Inkling-2-Mini NVFP4 Top-8 MoE Partial Persistent Megakernel [2304 -> 8x1152 -> 2304]
+  {
+    const int n_exp = 16, top_k = 8, H = 2304, I = 1152;
+    const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    std::vector<uint8_t> h_qwg(static_cast<size_t>(n_exp) * I * (H / 2));
+    std::vector<uint8_t> h_qwu(h_qwg.size()), h_qwd(static_cast<size_t>(n_exp) * H * (I / 2));
+    std::vector<Fp8E4M3> h_bsg(static_cast<size_t>(n_exp) * I * (H / 16));
+    std::vector<Fp8E4M3> h_bsu(h_bsg.size()), h_bsd(static_cast<size_t>(n_exp) * H * (I / 16));
+    std::vector<float> h_tsg(n_exp, 0.25f), h_tsu(n_exp, 0.25f), h_tsd(n_exp, 0.25f);
+    std::vector<int32_t> h_ids = {0, 2, 4, 6, 8, 10, 12, 14};
+    std::vector<float> h_ew = {0.2f, 0.15f, 0.15f, 0.12f, 0.12f, 0.1f, 0.08f, 0.08f};
+    std::vector<Bf16> h_x(H);
+    for (auto& b : h_qwg) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : h_qwu) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : h_qwd) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& s : h_bsg) s = Fp8E4M3(0.5f);
+    for (auto& s : h_bsu) s = Fp8E4M3(0.5f);
+    for (auto& s : h_bsd) s = Fp8E4M3(0.5f);
+    for (auto& v : h_x) v = __float2bfloat16(dist(rng) * 0.2f);
+
+    uint8_t *d_qwg, *d_qwu, *d_qwd;
+    Fp8E4M3 *d_bsg, *d_bsu, *d_bsd;
+    float *d_tsg, *d_tsu, *d_tsd, *d_ew;
+    int32_t* d_ids;
+    Bf16 *d_x, *d_act, *d_hid;
+    int* d_bar;
+    CK(cudaMalloc(&d_qwg, h_qwg.size())); CK(cudaMalloc(&d_qwu, h_qwu.size())); CK(cudaMalloc(&d_qwd, h_qwd.size()));
+    CK(cudaMalloc(&d_bsg, h_bsg.size())); CK(cudaMalloc(&d_bsu, h_bsu.size())); CK(cudaMalloc(&d_bsd, h_bsd.size()));
+    CK(cudaMalloc(&d_tsg, n_exp * 4)); CK(cudaMalloc(&d_tsu, n_exp * 4)); CK(cudaMalloc(&d_tsd, n_exp * 4));
+    CK(cudaMalloc(&d_ids, top_k * 4)); CK(cudaMalloc(&d_ew, top_k * 4));
+    CK(cudaMalloc(&d_x, H * 2)); CK(cudaMalloc(&d_act, top_k * I * 2)); CK(cudaMalloc(&d_hid, H * 2));
+    CK(cudaMalloc(&d_bar, 2 * sizeof(int)));
+    CK(cudaMemset(d_bar, 0, 2 * sizeof(int)));
+    CK(cudaMemset(d_hid, 0, H * 2));
+    CK(cudaMemcpy(d_qwg, h_qwg.data(), h_qwg.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qwu, h_qwu.data(), h_qwu.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qwd, h_qwd.data(), h_qwd.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bsg, h_bsg.data(), h_bsg.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bsu, h_bsu.data(), h_bsu.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bsd, h_bsd.data(), h_bsd.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tsg, h_tsg.data(), n_exp * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tsu, h_tsu.data(), n_exp * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tsd, h_tsd.data(), n_exp * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ids, h_ids.data(), top_k * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ew, h_ew.data(), top_k * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x, h_x.data(), H * 2, cudaMemcpyHostToDevice));
+
+    launch_persistent_moe_nvfp4_megakernel(
+        d_qwg, d_bsg, d_tsg, d_qwu, d_bsu, d_tsu, d_qwd, d_bsd, d_tsd,
+        d_ids, d_ew, d_x, d_act, d_hid, d_bar, top_k, H, I, sm_count, stream);
+    CK(cudaStreamSynchronize(stream));
+
+    std::vector<Bf16> h_got_b(H);
+    CK(cudaMemcpy(h_got_b.data(), d_hid, H * 2, cudaMemcpyDeviceToHost));
+    // CPU reference on first 16 output rows.
+    std::vector<float> cpu_act(top_k * I);
+    for (int s = 0; s < top_k; ++s) {
+      const int eid = h_ids[s];
+      for (int r = 0; r < I; ++r) {
+        double ag = 0.0, au = 0.0;
+        for (int j = 0; j < H; ++j) {
+          const size_t wi = (static_cast<size_t>(eid) * I + r) * (H / 2) + (j / 2);
+          const uint8_t ng = (j & 1) ? (h_qwg[wi] >> 4) : (h_qwg[wi] & 0xFu);
+          const uint8_t nu = (j & 1) ? (h_qwu[wi] >> 4) : (h_qwu[wi] & 0xFu);
+          float vg = lut[ng & 7u] * ((ng & 8u) ? -1.0f : 1.0f);
+          float vu = lut[nu & 7u] * ((nu & 8u) ? -1.0f : 1.0f);
+          const float xv = __bfloat162float(h_x[j]);
+          ag += static_cast<double>(vg * 0.5f * 0.25f) * xv;
+          au += static_cast<double>(vu * 0.5f * 0.25f) * xv;
+        }
+        const float g = static_cast<float>(ag), u = static_cast<float>(au);
+        cpu_act[s * I + r] = __bfloat162float(__float2bfloat16((g / (1.0f + std::exp(-g))) * u));
+      }
+    }
+    std::vector<float> ref16(16), got16(16);
+    for (int r = 0; r < 16; ++r) {
+      double tot = 0.0;
+      for (int s = 0; s < top_k; ++s) {
+        const int eid = h_ids[s];
+        double a = 0.0;
+        for (int j = 0; j < I; ++j) {
+          const size_t wi = (static_cast<size_t>(eid) * H + r) * (I / 2) + (j / 2);
+          const uint8_t nd = (j & 1) ? (h_qwd[wi] >> 4) : (h_qwd[wi] & 0xFu);
+          float vd = lut[nd & 7u] * ((nd & 8u) ? -1.0f : 1.0f);
+          a += static_cast<double>(vd * 0.5f * 0.25f) * cpu_act[s * I + j];
+        }
+        tot += a * h_ew[s];
+      }
+      ref16[r] = static_cast<float>(tot);
+      got16[r] = __bfloat162float(h_got_b[r]);
+    }
+    const auto pm = compare_f32(ref16, got16);
+    cudaGraph_t g_moe = nullptr; cudaGraphExec_t e_moe = nullptr;
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_persistent_moe_nvfp4_megakernel(
+        d_qwg, d_bsg, d_tsg, d_qwu, d_bsu, d_tsu, d_qwd, d_bsd, d_tsd,
+        d_ids, d_ew, d_x, d_act, d_hid, d_bar, top_k, H, I, sm_count, stream);
+    CK(cudaStreamEndCapture(stream, &g_moe));
+    CK(cudaGraphInstantiate(&e_moe, g_moe, 0));
+    const float t_moe = bench_ms(stream, 10, 100, [&] { cudaGraphLaunch(e_moe, stream); });
+    std::printf("NVFP4 Top-8 MoE Partial Persistent Megakernel [2304->8x1152->2304] (1-kern CUDA-Graph): %.4f ms (%.0f GB/s eff), cos=%.6f\n",
+                t_moe, (8.0 * (2.0 * I * H + H * I) * 0.5625) / (t_moe * 1e6), pm.cosine);
+    if (pm.cosine < 0.9999) {
+      std::fprintf(stderr, "FAIL persistent NVFP4 MoE megakernel parity!\n");
+      std::exit(2);
+    }
+    cudaGraphExecDestroy(e_moe); cudaGraphDestroy(g_moe);
+    CK(cudaFree(d_qwg)); CK(cudaFree(d_qwu)); CK(cudaFree(d_qwd));
+    CK(cudaFree(d_bsg)); CK(cudaFree(d_bsu)); CK(cudaFree(d_bsd));
+    CK(cudaFree(d_tsg)); CK(cudaFree(d_tsu)); CK(cudaFree(d_tsd));
+    CK(cudaFree(d_ids)); CK(cudaFree(d_ew)); CK(cudaFree(d_x));
+    CK(cudaFree(d_act)); CK(cudaFree(d_hid)); CK(cudaFree(d_bar));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -567,6 +787,7 @@ int main() {
   test_nvfp4_suite(prop.multiProcessorCount, stream);
   test_streamk_and_fp8_suite(prop.multiProcessorCount, stream);
   test_fused_norm_and_moe_nvfp4(stream);
+  test_partial_persistent_megakernels(prop.multiProcessorCount, stream);
   CK(cudaStreamDestroy(stream));
   std::printf("\nHOPPER_GEMM_ALL_PASS\n");
   return 0;
