@@ -32,10 +32,14 @@ constexpr int kMaxFrames = 8192;
 // Bounded chunk size for stateful streaming & chunked one-shot decode.
 // Keeps peak scratch VRAM constant (~118 MB for a..e instead of up to 8.8 GB).
 constexpr int kCodecChunk = 32;
-// Rolling KV cache capacity for the 8-layer pre-transformer:
-// 192 >= 2*(kWindow - 1) + kCodecChunk = 174, so compaction copies are strictly
-// non-overlapping.
-constexpr int kTrKvCap = 192;
+// Circular ring-buffer KV cache capacity for the 8-layer pre-transformer:
+// power of two >= (kWindow - 1) + kCodecChunk = 103, eliminating all HBM D2D
+// compaction copies while shrinking KV VRAM by 33% (192 -> 128 slots).
+constexpr int kTrKvCap = 128;
+static_assert((kTrKvCap & (kTrKvCap - 1)) == 0,
+              "kTrKvCap must be a power of two");
+static_assert(kTrKvCap >= (kWindow - 1) + kCodecChunk,
+              "kTrKvCap must cover window history plus max chunk");
 
 constexpr float kRmsEps = 1e-5f;
 constexpr float kLnEps = 1e-6f;
@@ -122,6 +126,7 @@ struct CodecDecoder::Impl {
 
   // Device buffers (fixed-size, allocated once in constructor).
   float* codebooks = nullptr;  // 16 dequantized tables, each [2048, 256]
+  float* repacked_w = nullptr;  // 16B-aligned [K, co, ci] / [K, ci, co] conv weights
   float *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr, *e = nullptr;
   float *rvq_first = nullptr, *rvq_rest = nullptr;
   float *q = nullptr, *k = nullptr, *v = nullptr, *attn = nullptr;
@@ -145,7 +150,6 @@ struct CodecDecoder::Impl {
   float* h_pcm_pinned = nullptr;   // [kCodecChunk * kUpsample]
 
   // Streaming state.
-  int tr_cached = 0;
   int total_frames = 0;
 
   // Cached diagnostic env flag so production decode never calls getenv().
@@ -237,6 +241,71 @@ CodecDecoder::CodecDecoder(std::unordered_map<std::string, const float*> weights
   im.dec5_b = wt("decoder.decoder.5.beta");
   im.dec6_w = wt("decoder.decoder.6.conv.weight");
   im.dec6_b = wt("decoder.decoder.6.conv.bias");
+
+  // Repack dense Conv1d ([co, ci, K] -> [K, co, ci]) and ConvTranspose1d
+  // ([ci, co, K] -> [K, ci, co]) weights once into a single 16B-aligned slab
+  // so tiled kernels issue coalesced 128-bit float4 loads with zero overfetch.
+  {
+    const int rates[4] = {8, 5, 4, 3};
+    size_t w_off = 0;
+    auto alloc_w = [&w_off](size_t n) {
+      const size_t cur = w_off;
+      w_off += (n + 15u) & ~size_t(15u);
+      return cur;
+    };
+    const size_t o_rvq0 = alloc_w(static_cast<size_t>(kLatent) * kVqDim * 1u);
+    const size_t o_rvq1 = alloc_w(static_cast<size_t>(kLatent) * kVqDim * 1u);
+    const size_t o_pre = alloc_w(static_cast<size_t>(kHidden) * kLatent * 3u);
+    const size_t o_up0 = alloc_w(static_cast<size_t>(kHidden) * kHidden * 2u);
+    const size_t o_up1 = alloc_w(static_cast<size_t>(kHidden) * kHidden * 2u);
+    const size_t o_dec0 =
+        alloc_w(static_cast<size_t>(kDecoderDim) * kHidden * 7u);
+    size_t o_tconv[4];
+    size_t o_c1[4][3];
+    size_t o_c2[4][3];
+    int in_ch = kDecoderDim;
+    for (int i = 0; i < 4; ++i) {
+      const int out_ch = kDecoderDim / (1 << (i + 1));
+      o_tconv[i] =
+          alloc_w(static_cast<size_t>(in_ch) * out_ch * (2 * rates[i]));
+      for (int u = 0; u < 3; ++u) {
+        o_c1[i][u] = alloc_w(static_cast<size_t>(out_ch) * out_ch * 7u);
+        o_c2[i][u] = alloc_w(static_cast<size_t>(out_ch) * out_ch * 1u);
+      }
+      in_ch = out_ch;
+    }
+    UMM_CUDA_CHECK(
+        request_cuda_malloc(&im.repacked_w, w_off * sizeof(float)));
+    auto repack_c = [&](const float*& ptr, size_t off, int co, int ci, int k) {
+      float* dst = im.repacked_w + off;
+      repack_conv1d_weight_kco_f32(ptr, dst, co, ci, k, stream);
+      ptr = dst;
+    };
+    auto repack_t = [&](const float*& ptr, size_t off, int ci, int co, int k) {
+      float* dst = im.repacked_w + off;
+      repack_transconv_weight_kic_f32(ptr, dst, ci, co, k, stream);
+      ptr = dst;
+    };
+    repack_c(im.rvq_first_proj_w, o_rvq0, kLatent, kVqDim, 1);
+    repack_c(im.rvq_rest_proj_w, o_rvq1, kLatent, kVqDim, 1);
+    repack_c(im.pre_conv_w, o_pre, kHidden, kLatent, 3);
+    repack_t(im.upsample[0].up_w, o_up0, kHidden, kHidden, 2);
+    repack_t(im.upsample[1].up_w, o_up1, kHidden, kHidden, 2);
+    repack_c(im.dec0_w, o_dec0, kDecoderDim, kHidden, 7);
+    in_ch = kDecoderDim;
+    for (int i = 0; i < 4; ++i) {
+      const int out_ch = kDecoderDim / (1 << (i + 1));
+      repack_t(im.dec_blocks[i].tconv_w, o_tconv[i], in_ch, out_ch,
+               2 * rates[i]);
+      for (int u = 0; u < 3; ++u) {
+        repack_c(im.dec_blocks[i].units[u].conv1_w, o_c1[i][u], out_ch, out_ch,
+                 7);
+        repack_c(im.dec_blocks[i].units[u].conv2_w, o_c2[i][u], out_ch, out_ch,
+                 1);
+      }
+      in_ch = out_ch;
+    }
+  }
 
   // Dequantize the 16 RVQ codebooks once.
   UMM_CUDA_CHECK(request_cuda_malloc(&im.codebooks,
@@ -373,13 +442,13 @@ CodecDecoder::~CodecDecoder() {
   request_cuda_free(im.d_codes_all);
   request_cuda_free(im.rvq_first);
   request_cuda_free(im.rvq_rest);
+  request_cuda_free(im.repacked_w);
   request_cuda_free(im.codebooks);
   for (float* p : {im.a, im.b, im.c, im.d, im.e}) request_cuda_free(p);
 }
 
 void CodecDecoder::reset_stream() {
   Impl& im = *impl_;
-  im.tr_cached = 0;
   im.total_frames = 0;
   UMM_CUDA_CHECK(cudaMemsetAsync(im.hist_buf, 0, im.hist_floats * sizeof(float),
                                  im.stream));
@@ -413,13 +482,13 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
     rvq_gather_sum_transposed_f32(im.codebooks, im.d_codes_all, im.b,
                                   /*first_group=*/0, /*count=*/1, T, kGroups,
                                   kCodebook, kVqDim, st);
-    conv1d_causal_f32(im.b, im.rvq_first_proj_w, nullptr, im.rvq_first, kVqDim,
-                      kLatent, T, 1, 1, 1, st);
+    conv1d_causal_stateful_kco_f32(im.b, nullptr, im.rvq_first_proj_w, nullptr,
+                                   im.rvq_first, kVqDim, kLatent, T, 1, 1, st);
     rvq_gather_sum_transposed_f32(im.codebooks, im.d_codes_all, im.b,
                                   /*first_group=*/1, /*count=*/15, T, kGroups,
                                   kCodebook, kVqDim, st);
-    conv1d_causal_f32(im.b, im.rvq_rest_proj_w, nullptr, im.rvq_rest, kVqDim,
-                      kLatent, T, 1, 1, 1, st);
+    conv1d_causal_stateful_kco_f32(im.b, nullptr, im.rvq_rest_proj_w, nullptr,
+                                   im.rvq_rest, kVqDim, kLatent, T, 1, 1, st);
     // Latent [512, T] in im.d = rvq_first + rvq_rest.
     UMM_CUDA_CHECK(cudaMemcpyAsync(im.d, im.rvq_first,
                                    static_cast<size_t>(T) * kLatent * sizeof(float),
@@ -438,8 +507,9 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
     }
 
     // ---- Stateful pre_conv (K=3, pad=2) -------------------------------------
-    conv1d_causal_stateful_f32(im.d, im.h_pre_conv, im.pre_conv_w, im.pre_conv_b,
-                               im.c, kLatent, kHidden, T, 3, 1, 1, st);
+    conv1d_causal_stateful_kco_f32(im.d, im.h_pre_conv, im.pre_conv_w,
+                                   im.pre_conv_b, im.c, kLatent, kHidden, T, 3,
+                                   1, st);
     update_conv_history_f32(im.h_pre_conv, im.d, kLatent, 2, T, st);
     if (im.any_dump) {
       if (const char* dump = std::getenv("UMM_CODEC_DUMP_PRECONV")) {
@@ -452,39 +522,41 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
       }
     }
 
-    // ---- Stateful pre-transformer with rolling KV window --------------------
+    // ---- Stateful pre-transformer with zero-copy circular ring-buffer KV ----
     transpose_f32(im.c, im.a, kHidden, T, st);  // [1024, T] -> [T, 1024]
     im.linear(im.ffn_out, im.a, im.tr_in_w, im.tr_in_b, T, kHidden, kTrHidden);
 
-    const RollingKvPlan kv_plan =
-        rolling_kv_plan(im.tr_cached, T, kWindow, kTrKvCap);
-    if (kv_plan.need_shift) {
-      shift_kv_window_f32(im.tr_kv, kTrLayers * 2, kTrKvCap,
-                          kTrKvHeads * kHeadDim, kv_plan.shift_src,
-                          kv_plan.keep_len, st);
-      im.tr_cached = kv_plan.keep_len;
-    }
-
     const int pos_base = im.total_frames;
     const int kvw = kTrKvHeads * kHeadDim;
+    const RingKvWriteSplit kv_w = ring_kv_write_split(pos_base, T, kTrKvCap);
     float* hidden = im.ffn_out;
     for (int l = 0; l < kTrLayers; ++l) {
       const TrLayerWeights& tw = im.tr_layers[l];
       float* k_slab = im.kv_slab(l, false);
       float* v_slab = im.kv_slab(l, true);
-      float* k_dst = k_slab + static_cast<size_t>(im.tr_cached) * kvw;
-      float* v_dst = v_slab + static_cast<size_t>(im.tr_cached) * kvw;
+      float* k_dst0 = k_slab + static_cast<size_t>(kv_w.first_slot) * kvw;
+      float* v_dst0 = v_slab + static_cast<size_t>(kv_w.first_slot) * kvw;
 
       rms_norm_t<float>(hidden, tw.input_ln, im.a, T, kTrHidden, kRmsEps, st);
       im.linear(im.q, im.a, tw.q_w, nullptr, T, kTrHidden, kTrHeads * kHeadDim);
-      im.linear(k_dst, im.a, tw.k_w, nullptr, T, kTrHidden, kvw);
-      im.linear(v_dst, im.a, tw.v_w, nullptr, T, kTrHidden, kvw);
+      im.linear(k_dst0, im.a, tw.k_w, nullptr, kv_w.first_len, kTrHidden, kvw);
+      im.linear(v_dst0, im.a, tw.v_w, nullptr, kv_w.first_len, kTrHidden, kvw);
       rope_half_offset_f32(im.q, pos_base, im.d_inv, T, kTrHeads, kHeadDim, st);
-      rope_half_offset_f32(k_dst, pos_base, im.d_inv, T, kTrKvHeads, kHeadDim,
-                           st);
-      gqa_attention_t<float>(im.q, k_slab, v_slab, im.attn, T,
-                             im.tr_cached + T, kTrHeads, kTrKvHeads, kHeadDim,
-                             /*mask=*/1, kWindow, /*q_offset=*/im.tr_cached, st);
+      rope_half_offset_f32(k_dst0, pos_base, im.d_inv, kv_w.first_len,
+                           kTrKvHeads, kHeadDim, st);
+      if (kv_w.second_len > 0) {
+        const float* a_wrap =
+            im.a + static_cast<size_t>(kv_w.first_len) * kTrHidden;
+        im.linear(k_slab, a_wrap, tw.k_w, nullptr, kv_w.second_len, kTrHidden,
+                  kvw);
+        im.linear(v_slab, a_wrap, tw.v_w, nullptr, kv_w.second_len, kTrHidden,
+                  kvw);
+        rope_half_offset_f32(k_slab, pos_base + kv_w.first_len, im.d_inv,
+                             kv_w.second_len, kTrKvHeads, kHeadDim, st);
+      }
+      gqa_attention_ring_f32(im.q, k_slab, v_slab, im.attn, T, kTrHeads,
+                             kTrKvHeads, kHeadDim, kWindow, pos_base, kTrKvCap,
+                             st);
       if (im.any_dump && l == 0 && std::getenv("UMM_CODEC_DUMP_ATTN0")) {
         std::vector<float> h(static_cast<size_t>(T) * kTrHeads * kHeadDim);
         cudaMemcpy(h.data(), im.attn, h.size() * sizeof(float),
@@ -506,7 +578,6 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
       layer_scale_t<float>(im.a, im.a, tw.mlp_scale, T, kTrHidden, st);
       add_residual_t<float>(hidden, im.a, T * kTrHidden, st);
     }
-    im.tr_cached += T;
     im.total_frames += T;
 
     rms_norm_t<float>(hidden, im.tr_norm_w, im.a, T, kTrHidden, kRmsEps, st);
@@ -528,8 +599,8 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
     for (int s = 0; s < 2; ++s) {
       const UpsampleStageWeights& uw = im.upsample[s];
       // ConvTranspose1d(K=2, stride=2) has zero cross-frame history.
-      conv_transpose1d_f32(im.a, uw.up_w, uw.up_b, im.b, kHidden, kHidden, len,
-                           2, 2, st);
+      conv_transpose1d_stateful_kic_f32(im.a, nullptr, uw.up_w, uw.up_b, im.b,
+                                        kHidden, kHidden, len, 2, 2, st);
       len *= 2;
       // Depthwise causal Conv1d (K=7, pad=6); im.b is read-only so kept as residual.
       conv1d_causal_stateful_f32(im.b, im.h_upsample_dw[s], uw.dw_w, uw.dw_b,
@@ -548,8 +619,8 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
     }
 
     // ---- Waveform decoder ---------------------------------------------------
-    conv1d_causal_stateful_f32(im.a, im.h_dec0, im.dec0_w, im.dec0_b, im.b,
-                               kHidden, kDecoderDim, len, 7, 1, 1, st);
+    conv1d_causal_stateful_kco_f32(im.a, im.h_dec0, im.dec0_w, im.dec0_b, im.b,
+                                   kHidden, kDecoderDim, len, 7, 1, st);
     update_conv_history_f32(im.h_dec0, im.a, kHidden, 6, len, st);
 
     const int rates[4] = {8, 5, 4, 3};
@@ -559,9 +630,9 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
       const int out_ch = kDecoderDim / (1 << (i + 1));
       const DecoderBlockWeights& db = im.dec_blocks[i];
       snake_beta_f32(im.b, db.act_a, db.act_b, in_ch, len, st);
-      conv_transpose1d_stateful_f32(im.b, im.h_tconv[i], db.tconv_w, db.tconv_b,
-                                    im.c, in_ch, out_ch, len, 2 * rates[i],
-                                    rates[i], st);
+      conv_transpose1d_stateful_kic_f32(im.b, im.h_tconv[i], db.tconv_w,
+                                        db.tconv_b, im.c, in_ch, out_ch, len,
+                                        2 * rates[i], rates[i], st);
       save_last_sample_f32(im.h_tconv[i], im.b, in_ch, len, st);
       len *= rates[i];
       for (int u = 0; u < 3; ++u) {
@@ -569,14 +640,14 @@ std::vector<float> CodecDecoder::decode_chunk(const int* codes, int frames,
         const int pad = 6 * dilations[u];
         // Out-of-place act1 keeps im.c intact as the residual (no D2D copy).
         snake_beta_out_f32(im.c, im.d, rw.act1_a, rw.act1_b, out_ch, len, st);
-        conv1d_causal_stateful_f32(im.d, im.h_res_conv1[i][u], rw.conv1_w,
-                                   rw.conv1_b, im.a, out_ch, out_ch, len, 7,
-                                   dilations[u], 1, st);
+        conv1d_causal_stateful_kco_f32(im.d, im.h_res_conv1[i][u], rw.conv1_w,
+                                       rw.conv1_b, im.a, out_ch, out_ch, len, 7,
+                                       dilations[u], st);
         update_conv_history_f32(im.h_res_conv1[i][u], im.d, out_ch, pad, len,
                                 st);
         snake_beta_f32(im.a, rw.act2_a, rw.act2_b, out_ch, len, st);
-        conv1d_causal_f32(im.a, rw.conv2_w, rw.conv2_b, im.e, out_ch, out_ch,
-                          len, 1, 1, 1, st);
+        conv1d_causal_stateful_kco_f32(im.a, nullptr, rw.conv2_w, rw.conv2_b,
+                                       im.e, out_ch, out_ch, len, 1, 1, st);
         add_residual_t<float>(im.c, im.e, len * out_ch, st);
       }
       std::swap(im.b, im.c);

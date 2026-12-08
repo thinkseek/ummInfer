@@ -81,12 +81,26 @@ void gemm_bf16_add_residual(Bf16* y, const Bf16* x, const Bf16* w, int m, int k,
 // Fused 3-way Q/K/V BF16 projection sharing `x`.
 void gemv_qkv_bf16(const QkvGemvDesc& desc, const Bf16* x, int m, int k,
                    cudaStream_t stream);
+// Fused RMSNorm + 3-way Q/K/V BF16 GEMV for single-token decode (m == 1).
+// Matches rms_norm_t<Bf16> + gemv_qkv_bf16 bit-for-bit while eliminating the
+// standalone RMSNorm launch and intermediate global memory round-trip.
+void gemv_rms_qkv_bf16(const QkvGemvDesc& desc, const Bf16* x,
+                       const Bf16* norm_w, int k, float eps,
+                       cudaStream_t stream);
 // Fused dual-output SwiGLU BF16 projection: out = silu(x*W_gate^T) * (x*W_up^T)
 // with exact BF16 intermediate rounding.
 void gemv_swiglu_bf16(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
                       Bf16* out, int m, int n_out, int k, cudaStream_t stream);
+// Fused RMSNorm + SwiGLU BF16 GEMV for single-token decode (m == 1).
+void gemv_rms_swiglu_bf16(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
+                          const Bf16* norm_w, Bf16* out, int n_out, int k,
+                          float eps, cudaStream_t stream);
 template <typename T>
 void gemv_t(const T* w, const T* x, float* out, int n_out, int k, cudaStream_t stream);
+// Fused RMSNorm + BF16->F32 GEMV (used by CodePredictor lm_head, m == 1).
+void gemv_rms_bf16_f32(const Bf16* w, const Bf16* x, const Bf16* norm_w,
+                       float* out, int n_out, int k, float eps,
+                       cudaStream_t stream);
 int argmax_f32(const float* logits, int n, int* scratch, cudaStream_t stream);
 // Same kernel and same tie-breaking, but the winning index stays on the device:
 // it is written to `out` and the caller reads it after its own synchronisation.
@@ -151,6 +165,16 @@ void gqa_attention_devpos_bf16(const Bf16* q, const Bf16* k, const Bf16* v,
                                int head_dim, const int* d_pos_ptr,
                                cudaStream_t stream);
 
+// Sliding-window causal GQA over a zero-copy circular ring-buffer KV cache
+// (head_dim == 64 FP32, power-of-two capacity `kv_cap`). Logical query
+// positions are [pos_base, pos_base + nq), and each logical key position `g`
+// resides at physical slot `g & (kv_cap - 1)`.
+void gqa_attention_ring_f32(const float* q, const float* k_ring,
+                            const float* v_ring, float* out, int nq,
+                            int n_q_heads, int n_kv_heads, int head_dim,
+                            int window_len, int pos_base, int kv_cap,
+                            cudaStream_t stream);
+
 // ---- 1-D convolution family & codec helpers (all F32) ------------------------
 
 // Causal Conv1d stride 1. Left zero pad = (kernel-1)*dilation, length preserved.
@@ -165,6 +189,16 @@ void conv1d_causal_stateful_f32(const float* in, const float* hist,
                                 int channels_in, int channels_out, int length,
                                 int kernel, int dilation, int groups,
                                 cudaStream_t stream);
+// Repacks dense Conv1d weight [co, ci, K] -> 16B-aligned [K, co, ci] once at
+// init so tiled Conv1d loads weights via coalesced 128-bit float4 transactions.
+void repack_conv1d_weight_kco_f32(const float* w_src, float* w_dst, int co,
+                                  int ci, int kernel, cudaStream_t stream);
+// Dense (groups==1) stateful causal Conv1d using repacked [K, co, ci] weights.
+void conv1d_causal_stateful_kco_f32(const float* in, const float* hist,
+                                    const float* w_kco, const float* bias,
+                                    float* out, int channels_in,
+                                    int channels_out, int length, int kernel,
+                                    int dilation, cudaStream_t stream);
 // Updates causal Conv1d history [channels, pad] in-place after processing `in`
 // [channels, length]. Race-free for both length >= pad and length < pad.
 void update_conv_history_f32(float* hist, const float* in, int channels, int pad,
@@ -179,6 +213,16 @@ void conv_transpose1d_stateful_f32(const float* in, const float* hist,
                                    const float* w, const float* bias, float* out,
                                    int ch_in, int ch_out, int length, int kernel,
                                    int stride, cudaStream_t stream);
+// Repacks ConvTranspose1d weight [ci, co, K] -> 16B-aligned [K, ci, co] once at
+// init so tiled ConvTranspose1d loads weights via coalesced float4 transactions.
+void repack_transconv_weight_kic_f32(const float* w_src, float* w_dst, int ci,
+                                     int co, int kernel, cudaStream_t stream);
+// Stateful ConvTranspose1d using repacked [K, ci, co] weights.
+void conv_transpose1d_stateful_kic_f32(const float* in, const float* hist,
+                                       const float* w_kic, const float* bias,
+                                       float* out, int ch_in, int ch_out,
+                                       int length, int kernel, int stride,
+                                       cudaStream_t stream);
 // Copies the last sample in[c, length - 1] into hist[c] for ConvTranspose1d state.
 void save_last_sample_f32(float* hist, const float* in, int channels, int length,
                           cudaStream_t stream);
@@ -192,10 +236,6 @@ void rvq_gather_sum_transposed_f32(const float* codebooks, const int* codes,
                                    float* out, int first_group, int count,
                                    int frames, int groups, int codebook_size,
                                    int vq_dim, cudaStream_t stream);
-// Compacts non-overlapping rolling KV cache slabs [src_slot, src_slot + keep_len)
-// down to [0, keep_len) across all (n_layers * 2) K/V buffers in one launch.
-void shift_kv_window_f32(float* kv, int num_slabs, int slot_cap, int width,
-                         int src_slot, int keep_len, cudaStream_t stream);
 // Sum 16 per-group gathered [T,256] tables into one [T,256] buffer.
 void sum_tables_f32(float* dst, const float* const* srcs, int count, int rows,
                     int dim, cudaStream_t stream);
