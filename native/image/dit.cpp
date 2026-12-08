@@ -11,10 +11,17 @@ namespace umminfer::image {
 namespace {
 constexpr float kEps = 1e-6f;
 constexpr int kTheta = 10000;
+
+bool fp8_env_enabled() {
+  const char* env = std::getenv("UMM_IMAGE_FP8");
+  return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+}
 }  // namespace
 
 DiT::DiT(CudaRuntime& rt, const std::string& dir)
-    : rt_(rt), st_(std::make_unique<ShardedSafeTensors>(dir)) {
+    : rt_(rt),
+      st_(std::make_unique<ShardedSafeTensors>(dir)),
+      fp8_enabled_(fp8_env_enabled()) {
   auto L = [&](DeviceTensor& dst, const std::string& n) { dst = load_bf16(*st_, n); };
   L(img_in_w, "img_in.weight"); L(img_in_b, "img_in.bias");
   L(txt_in_w, "txt_in.weight"); L(txt_in_b, "txt_in.bias");
@@ -25,26 +32,76 @@ DiT::DiT(CudaRuntime& rt, const std::string& dir)
   L(time_l2_b, "time_text_embed.timestep_embedder.linear_2.bias");
   L(norm_out_w, "norm_out.linear.weight"); L(norm_out_b, "norm_out.linear.bias");
   L(proj_out_w, "proj_out.weight"); L(proj_out_b, "proj_out.bias");
+
+  DeviceTensor stage_bf16;
+  if (fp8_enabled_) {
+    ws_.fp8_amax = DeviceScalarU32(true);
+  }
+  auto L_fp8 = [&](DeviceTensorFp8& dst, const std::string& n) {
+    const StTensor& info = st_->info(n);
+    if (info.dtype != "BF16")
+      throw std::invalid_argument("expected BF16 tensor: " + n);
+    std::vector<int64_t> dims(info.shape.begin(), info.shape.end());
+    const size_t numel = product(dims);
+    if (numel > stage_bf16.numel) {
+      stage_bf16 = DeviceTensor({static_cast<int64_t>(numel)});
+    }
+    IMG_CUDA_CHECK(cudaMemcpyAsync(stage_bf16.data, st_->host_ptr(info),
+                                   numel * sizeof(Bf16), cudaMemcpyHostToDevice,
+                                   rt_.stream));
+    dst = DeviceTensorFp8(std::move(dims));
+    quantize_bf16_to_fp8(stage_bf16.data, dst.data, dst.scale, ws_.fp8_amax.data,
+                         numel, rt_.stream);
+    IMG_CUDA_CHECK(cudaStreamSynchronize(rt_.stream));
+  };
+
   blocks_.reserve(kBlocks);
   for (int i = 0; i < kBlocks; ++i) {
     const std::string p = "transformer_blocks." + std::to_string(i) + ".";
     BlockW b;
     L(b.img_mod_w, p + "img_mod.1.weight"); L(b.img_mod_b, p + "img_mod.1.bias");
     L(b.txt_mod_w, p + "txt_mod.1.weight"); L(b.txt_mod_b, p + "txt_mod.1.bias");
-    L(b.q_w, p + "attn.to_q.weight"); L(b.q_b, p + "attn.to_q.bias");
-    L(b.k_w, p + "attn.to_k.weight"); L(b.k_b, p + "attn.to_k.bias");
-    L(b.v_w, p + "attn.to_v.weight"); L(b.v_b, p + "attn.to_v.bias");
-    L(b.out_w, p + "attn.to_out.0.weight"); L(b.out_b, p + "attn.to_out.0.bias");
-    L(b.aq_w, p + "attn.add_q_proj.weight"); L(b.aq_b, p + "attn.add_q_proj.bias");
-    L(b.ak_w, p + "attn.add_k_proj.weight"); L(b.ak_b, p + "attn.add_k_proj.bias");
-    L(b.av_w, p + "attn.add_v_proj.weight"); L(b.av_b, p + "attn.add_v_proj.bias");
-    L(b.aout_w, p + "attn.to_add_out.weight"); L(b.aout_b, p + "attn.to_add_out.bias");
+    L(b.q_b, p + "attn.to_q.bias");
+    L(b.k_b, p + "attn.to_k.bias");
+    L(b.v_b, p + "attn.to_v.bias");
+    L(b.out_b, p + "attn.to_out.0.bias");
+    L(b.aq_b, p + "attn.add_q_proj.bias");
+    L(b.ak_b, p + "attn.add_k_proj.bias");
+    L(b.av_b, p + "attn.add_v_proj.bias");
+    L(b.aout_b, p + "attn.to_add_out.bias");
     L(b.nq, p + "attn.norm_q.weight"); L(b.nk, p + "attn.norm_k.weight");
     L(b.anq, p + "attn.norm_added_q.weight"); L(b.ank, p + "attn.norm_added_k.weight");
-    L(b.imlp0_w, p + "img_mlp.net.0.proj.weight"); L(b.imlp0_b, p + "img_mlp.net.0.proj.bias");
-    L(b.imlp2_w, p + "img_mlp.net.2.weight"); L(b.imlp2_b, p + "img_mlp.net.2.bias");
-    L(b.tmlp0_w, p + "txt_mlp.net.0.proj.weight"); L(b.tmlp0_b, p + "txt_mlp.net.0.proj.bias");
-    L(b.tmlp2_w, p + "txt_mlp.net.2.weight"); L(b.tmlp2_b, p + "txt_mlp.net.2.bias");
+    L(b.imlp0_b, p + "img_mlp.net.0.proj.bias");
+    L(b.imlp2_b, p + "img_mlp.net.2.bias");
+    L(b.tmlp0_b, p + "txt_mlp.net.0.proj.bias");
+    L(b.tmlp2_b, p + "txt_mlp.net.2.bias");
+    if (fp8_enabled_) {
+      L_fp8(b.q_w_fp8, p + "attn.to_q.weight");
+      L_fp8(b.k_w_fp8, p + "attn.to_k.weight");
+      L_fp8(b.v_w_fp8, p + "attn.to_v.weight");
+      L_fp8(b.out_w_fp8, p + "attn.to_out.0.weight");
+      L_fp8(b.aq_w_fp8, p + "attn.add_q_proj.weight");
+      L_fp8(b.ak_w_fp8, p + "attn.add_k_proj.weight");
+      L_fp8(b.av_w_fp8, p + "attn.add_v_proj.weight");
+      L_fp8(b.aout_w_fp8, p + "attn.to_add_out.weight");
+      L_fp8(b.imlp0_w_fp8, p + "img_mlp.net.0.proj.weight");
+      L_fp8(b.imlp2_w_fp8, p + "img_mlp.net.2.weight");
+      L_fp8(b.tmlp0_w_fp8, p + "txt_mlp.net.0.proj.weight");
+      L_fp8(b.tmlp2_w_fp8, p + "txt_mlp.net.2.weight");
+    } else {
+      L(b.q_w, p + "attn.to_q.weight");
+      L(b.k_w, p + "attn.to_k.weight");
+      L(b.v_w, p + "attn.to_v.weight");
+      L(b.out_w, p + "attn.to_out.0.weight");
+      L(b.aq_w, p + "attn.add_q_proj.weight");
+      L(b.ak_w, p + "attn.add_k_proj.weight");
+      L(b.av_w, p + "attn.add_v_proj.weight");
+      L(b.aout_w, p + "attn.to_add_out.weight");
+      L(b.imlp0_w, p + "img_mlp.net.0.proj.weight");
+      L(b.imlp2_w, p + "img_mlp.net.2.weight");
+      L(b.tmlp0_w, p + "txt_mlp.net.0.proj.weight");
+      L(b.tmlp2_w, p + "txt_mlp.net.2.weight");
+    }
     blocks_.push_back(std::move(b));
   }
   const char* no_graph = std::getenv("UMM_IMAGE_NO_GRAPH");
@@ -178,6 +235,9 @@ void DiT::forward_into(const DeviceTensor& img_packed, const DeviceTensor& txt_e
     ws_.attn_out = DeviceTensor({joint_cap, kInner});
     ws_.mlp0 = DeviceTensor({mlp_rows, kMlp});
     ws_.mlp2 = DeviceTensor({mlp_rows, kInner});
+    if (fp8_enabled_) {
+      ws_.fp8_act = DeviceTensorFp8({mlp_rows, kMlp});
+    }
   }
   // Cache image RoPE and 2-slot text RoPE (cond + neg in CFG).
   if (ws_.vid_gh != gh || ws_.vid_gw != gw) {
@@ -257,29 +317,63 @@ void DiT::forward_into(const DeviceTensor& img_packed, const DeviceTensor& txt_e
                                    cudaMemcpyDeviceToDevice, s));
     silu_inplace(temb_silu.data, kInner, s);
 
+    auto quant_act = [&](const Bf16* src, int m, int k) {
+      quantize_bf16_to_fp8(src, ws_.fp8_act.data, ws_.fp8_act.scale, ws_.fp8_amax.data,
+                           static_cast<size_t>(m) * k, s);
+    };
+    auto quant_act_from_amax = [&](const Bf16* src, int m, int k) {
+      quantize_bf16_to_fp8_from_amax(src, ws_.fp8_act.data, ws_.fp8_act.scale,
+                                     ws_.fp8_amax.data, static_cast<size_t>(m) * k, s);
+    };
+
     for (int bi = 0; bi < kBlocks; ++bi) {
       const BlockW& w = blocks_[bi];
       linear_forward(rt_, temb_silu.data, w.img_mod_w.data, w.img_mod_b.data, img_mod.data,
                      1, 6 * kInner, kInner);
       linear_forward(rt_, temb_silu.data, w.txt_mod_w.data, w.txt_mod_b.data, txt_mod.data,
                      1, 6 * kInner, kInner);
-      layer_norm_adaln(img.data, img_mod.data, img_mod.data + kInner, work_i.data, s_img,
-                       kInner, kEps, s);
-      layer_norm_adaln(txt.data, txt_mod.data, txt_mod.data + kInner, work_t.data, txt_len,
-                       kInner, kEps, s);
 
-      linear_forward(rt_, work_i.data, w.q_w.data, w.q_b.data,
-                     qj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
-      linear_forward(rt_, work_i.data, w.k_w.data, w.k_b.data,
-                     kj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
-      linear_forward(rt_, work_i.data, w.v_w.data, w.v_b.data,
-                     vj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
-      linear_forward(rt_, work_t.data, w.aq_w.data, w.aq_b.data, qj.data, txt_len, kInner,
-                     kInner);
-      linear_forward(rt_, work_t.data, w.ak_w.data, w.ak_b.data, kj.data, txt_len, kInner,
-                     kInner);
-      linear_forward(rt_, work_t.data, w.av_w.data, w.av_b.data, vj.data, txt_len, kInner,
-                     kInner);
+      if (fp8_enabled_) {
+        layer_norm_adaln_amax(img.data, img_mod.data, img_mod.data + kInner, work_i.data,
+                              ws_.fp8_amax.data, s_img, kInner, kEps, s);
+        quant_act_from_amax(work_i.data, s_img, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.q_w_fp8.data,
+                           w.q_w_fp8.scale, w.q_b.data,
+                           qj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.k_w_fp8.data,
+                           w.k_w_fp8.scale, w.k_b.data,
+                           kj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.v_w_fp8.data,
+                           w.v_w_fp8.scale, w.v_b.data,
+                           vj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+
+        layer_norm_adaln_amax(txt.data, txt_mod.data, txt_mod.data + kInner, work_t.data,
+                              ws_.fp8_amax.data, txt_len, kInner, kEps, s);
+        quant_act_from_amax(work_t.data, txt_len, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.aq_w_fp8.data,
+                           w.aq_w_fp8.scale, w.aq_b.data, qj.data, txt_len, kInner, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.ak_w_fp8.data,
+                           w.ak_w_fp8.scale, w.ak_b.data, kj.data, txt_len, kInner, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.av_w_fp8.data,
+                           w.av_w_fp8.scale, w.av_b.data, vj.data, txt_len, kInner, kInner);
+      } else {
+        layer_norm_adaln(img.data, img_mod.data, img_mod.data + kInner, work_i.data, s_img,
+                         kInner, kEps, s);
+        layer_norm_adaln(txt.data, txt_mod.data, txt_mod.data + kInner, work_t.data, txt_len,
+                         kInner, kEps, s);
+        linear_forward(rt_, work_i.data, w.q_w.data, w.q_b.data,
+                       qj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+        linear_forward(rt_, work_i.data, w.k_w.data, w.k_b.data,
+                       kj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+        linear_forward(rt_, work_i.data, w.v_w.data, w.v_b.data,
+                       vj.data + (size_t)txt_len * kInner, s_img, kInner, kInner);
+        linear_forward(rt_, work_t.data, w.aq_w.data, w.aq_b.data, qj.data, txt_len, kInner,
+                       kInner);
+        linear_forward(rt_, work_t.data, w.ak_w.data, w.ak_b.data, kj.data, txt_len, kInner,
+                       kInner);
+        linear_forward(rt_, work_t.data, w.av_w.data, w.av_b.data, vj.data, txt_len, kInner,
+                       kInner);
+      }
 
       per_head_rms_norm_rope_complex(qj.data, w.anq.data, txt_cos_ptr, txt_sin_ptr, txt_len,
                                      kHeads, kHeadDim, kEps, s);
@@ -294,28 +388,65 @@ void DiT::forward_into(const DeviceTensor& img_packed, const DeviceTensor& txt_e
 
       flash_attn(qj.data, kj.data, vj.data, attn_out.data, 1, kHeads, s_joint, s_joint,
                  kHeadDim, s);
-      linear_forward(rt_, attn_out.data, w.aout_w.data, w.aout_b.data, work_t.data, txt_len,
-                     kInner, kInner);
-      linear_forward(rt_, attn_out.data + (size_t)txt_len * kInner, w.out_w.data,
-                     w.out_b.data, work_i.data, s_img, kInner, kInner);
+      if (fp8_enabled_) {
+        quant_act(attn_out.data, txt_len, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.aout_w_fp8.data,
+                           w.aout_w_fp8.scale, w.aout_b.data, work_t.data, txt_len, kInner,
+                           kInner);
+        quant_act(attn_out.data + (size_t)txt_len * kInner, s_img, kInner);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.out_w_fp8.data,
+                           w.out_w_fp8.scale, w.out_b.data, work_i.data, s_img, kInner,
+                           kInner);
+      } else {
+        linear_forward(rt_, attn_out.data, w.aout_w.data, w.aout_b.data, work_t.data, txt_len,
+                       kInner, kInner);
+        linear_forward(rt_, attn_out.data + (size_t)txt_len * kInner, w.out_w.data,
+                       w.out_b.data, work_i.data, s_img, kInner, kInner);
+      }
 
       gated_residual(img.data, work_i.data, img_mod.data + 2 * kInner, s_img, kInner, s);
       gated_residual(txt.data, work_t.data, txt_mod.data + 2 * kInner, txt_len, kInner, s);
 
-      layer_norm_adaln(img.data, img_mod.data + 3 * kInner, img_mod.data + 4 * kInner,
-                       work_i.data, s_img, kInner, kEps, s);
-      linear_forward_gelu(rt_, work_i.data, w.imlp0_w.data, w.imlp0_b.data, mlp0.data,
-                          s_img, kMlp, kInner);
-      linear_forward(rt_, mlp0.data, w.imlp2_w.data, w.imlp2_b.data, mlp2.data, s_img,
-                     kInner, kMlp);
+      if (fp8_enabled_) {
+        layer_norm_adaln_amax(img.data, img_mod.data + 3 * kInner, img_mod.data + 4 * kInner,
+                              work_i.data, ws_.fp8_amax.data, s_img, kInner, kEps, s);
+        quant_act_from_amax(work_i.data, s_img, kInner);
+        linear_forward_fp8_gelu(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.imlp0_w_fp8.data,
+                                w.imlp0_w_fp8.scale, w.imlp0_b.data, mlp0.data, s_img, kMlp,
+                                kInner);
+        quant_act(mlp0.data, s_img, kMlp);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.imlp2_w_fp8.data,
+                           w.imlp2_w_fp8.scale, w.imlp2_b.data, mlp2.data, s_img, kInner,
+                           kMlp);
+      } else {
+        layer_norm_adaln(img.data, img_mod.data + 3 * kInner, img_mod.data + 4 * kInner,
+                         work_i.data, s_img, kInner, kEps, s);
+        linear_forward_gelu(rt_, work_i.data, w.imlp0_w.data, w.imlp0_b.data, mlp0.data,
+                            s_img, kMlp, kInner);
+        linear_forward(rt_, mlp0.data, w.imlp2_w.data, w.imlp2_b.data, mlp2.data, s_img,
+                       kInner, kMlp);
+      }
       gated_residual(img.data, mlp2.data, img_mod.data + 5 * kInner, s_img, kInner, s);
 
-      layer_norm_adaln(txt.data, txt_mod.data + 3 * kInner, txt_mod.data + 4 * kInner,
-                       work_t.data, txt_len, kInner, kEps, s);
-      linear_forward_gelu(rt_, work_t.data, w.tmlp0_w.data, w.tmlp0_b.data, mlp0.data,
-                          txt_len, kMlp, kInner);
-      linear_forward(rt_, mlp0.data, w.tmlp2_w.data, w.tmlp2_b.data, mlp2.data, txt_len,
-                     kInner, kMlp);
+      if (fp8_enabled_) {
+        layer_norm_adaln_amax(txt.data, txt_mod.data + 3 * kInner, txt_mod.data + 4 * kInner,
+                              work_t.data, ws_.fp8_amax.data, txt_len, kInner, kEps, s);
+        quant_act_from_amax(work_t.data, txt_len, kInner);
+        linear_forward_fp8_gelu(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.tmlp0_w_fp8.data,
+                                w.tmlp0_w_fp8.scale, w.tmlp0_b.data, mlp0.data, txt_len, kMlp,
+                                kInner);
+        quant_act(mlp0.data, txt_len, kMlp);
+        linear_forward_fp8(rt_, ws_.fp8_act.data, ws_.fp8_act.scale, w.tmlp2_w_fp8.data,
+                           w.tmlp2_w_fp8.scale, w.tmlp2_b.data, mlp2.data, txt_len, kInner,
+                           kMlp);
+      } else {
+        layer_norm_adaln(txt.data, txt_mod.data + 3 * kInner, txt_mod.data + 4 * kInner,
+                         work_t.data, txt_len, kInner, kEps, s);
+        linear_forward_gelu(rt_, work_t.data, w.tmlp0_w.data, w.tmlp0_b.data, mlp0.data,
+                            txt_len, kMlp, kInner);
+        linear_forward(rt_, mlp0.data, w.tmlp2_w.data, w.tmlp2_b.data, mlp2.data, txt_len,
+                       kInner, kMlp);
+      }
       gated_residual(txt.data, mlp2.data, txt_mod.data + 5 * kInner, txt_len, kInner, s);
     }
 

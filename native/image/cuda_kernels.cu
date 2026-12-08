@@ -3,6 +3,7 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <math.h>
 #include <math_constants.h>
 #include <algorithm>
@@ -154,9 +155,11 @@ void adaln_modulate(const Bf16* normed, const Bf16* shift, const Bf16* scale, Bf
 }
 
 // Fused affine-free LayerNorm + AdaLN modulation with vectorized 128-bit loads.
+// When kRecordAmax is true, also reduces per-tensor output amax into `amax_u32`.
+template <bool kRecordAmax>
 __global__ void ln_adaln_vec_k(const Bf16* __restrict__ x, const Bf16* __restrict__ shift,
                                const Bf16* __restrict__ scale, Bf16* __restrict__ out,
-                               int dim, float eps) {
+                               uint32_t* __restrict__ amax_u32, int dim, float eps) {
   const int row = blockIdx.x;
   const Bf16* xr = x + (size_t)row * dim;
   Bf16* orow = out + (size_t)row * dim;
@@ -196,6 +199,7 @@ __global__ void ln_adaln_vec_k(const Bf16* __restrict__ x, const Bf16* __restric
   const uint4* sv = reinterpret_cast<const uint4*>(scale);
   const uint4* hv = reinterpret_cast<const uint4*>(shift);
   uint4* ov = reinterpret_cast<uint4*>(orow);
+  float local_amax = 0.0f;
   for (int i = threadIdx.x; i < vec; i += blockDim.x) {
     const uint4 v = xv[i];
     const uint4 sc = __ldg(sv + i);
@@ -212,21 +216,65 @@ __global__ void ln_adaln_vec_k(const Bf16* __restrict__ x, const Bf16* __restric
       const float2 shf = __bfloat1622float2(shb[e]);
       const float n0 = bf(__float2bfloat16((xf.x - m) * iv));
       const float n1 = bf(__float2bfloat16((xf.y - m) * iv));
-      ob[e] = __floats2bfloat162_rn(n0 * (1.0f + scf.x) + shf.x,
-                                    n1 * (1.0f + scf.y) + shf.y);
+      const __nv_bfloat162 o2 = __floats2bfloat162_rn(n0 * (1.0f + scf.x) + shf.x,
+                                                      n1 * (1.0f + scf.y) + shf.y);
+      ob[e] = o2;
+      if constexpr (kRecordAmax) {
+        const float2 of = __bfloat1622float2(o2);
+        local_amax = fmaxf(local_amax, fmaxf(fabsf(of.x), fabsf(of.y)));
+      }
     }
     ov[i] = res;
+  }
+  if constexpr (kRecordAmax) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_amax = fmaxf(local_amax, __shfl_down_sync(0xffffffffu, local_amax, off));
+    }
+    if (lane == 0) scratch[wid] = local_amax;
+    __syncthreads();
+    if (wid == 0) {
+      float v = (lane < 8) ? scratch[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+      }
+      if (lane == 0 && v > 0.0f) {
+        if (!isfinite(v)) v = 65504.0f;
+        atomicMax(amax_u32, __float_as_uint(v));
+      }
+    }
   }
 }
 
 void layer_norm_adaln(const Bf16* x, const Bf16* shift, const Bf16* scale, Bf16* out,
                       int rows, int dim, float eps, cudaStream_t s) {
   if ((dim & 7) == 0) {
-    ln_adaln_vec_k<<<rows, kBlock, 0, s>>>(x, shift, scale, out, dim, eps);
+    ln_adaln_vec_k<false><<<rows, kBlock, 0, s>>>(x, shift, scale, out, nullptr, dim, eps);
     return;
   }
   layer_norm_no_affine(x, out, rows, dim, eps, s);
   adaln_modulate(out, shift, scale, out, rows, dim, s);
+}
+
+__global__ void bf16_amax_u32_k(const Bf16* __restrict__ src,
+                                uint32_t* __restrict__ amax_u32, size_t numel);
+
+void layer_norm_adaln_amax(const Bf16* x, const Bf16* shift, const Bf16* scale, Bf16* out,
+                           uint32_t* amax_u32, int rows, int dim, float eps, cudaStream_t s) {
+  IMG_CUDA_CHECK(cudaMemsetAsync(amax_u32, 0, sizeof(uint32_t), s));
+  if ((dim & 7) == 0) {
+    ln_adaln_vec_k<true><<<rows, kBlock, 0, s>>>(x, shift, scale, out, amax_u32, dim, eps);
+    return;
+  }
+  layer_norm_no_affine(x, out, rows, dim, eps, s);
+  adaln_modulate(out, shift, scale, out, rows, dim, s);
+  const size_t numel = static_cast<size_t>(rows) * dim;
+  const int blocks = static_cast<int>(
+      std::min<size_t>(std::max<size_t>(1, ((numel >> 3) + kBlock - 1) / kBlock), 256));
+  bf16_amax_u32_k<<<blocks, kBlock, 0, s>>>(out, amax_u32, numel);
 }
 
 // Fused warp-level per-head RMSNorm + complex-pair RoPE for head_dim == 128.
@@ -1207,6 +1255,211 @@ void gemv_bf16_m1(const Bf16* w, const Bf16* x, const Bf16* bias, Bf16* out,
                   int n, int k, cudaStream_t s) {
   const int blocks = (n + 3) / 4;
   gemv_bf16_m1_k<<<blocks, 128, 0, s>>>(w, x, bias, out, n, k);
+}
+
+__global__ void bf16_amax_u32_k(const Bf16* __restrict__ src,
+                                uint32_t* __restrict__ amax_u32, size_t numel) {
+  __shared__ float smem[8];  // kBlock == 256 -> 8 warps
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  float local_max = 0.0f;
+  const size_t vec_n = numel >> 3;
+  const uint4* sv = reinterpret_cast<const uint4*>(src);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + tid; i < vec_n;
+       i += stride) {
+    const uint4 v = sv[i];
+    const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float2 f = bf16x2_to_f32x2_fast(u[e]);
+      local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  const size_t tail_base = vec_n << 3;
+  for (size_t i = tail_base + static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+       i < numel; i += stride) {
+    local_max = fmaxf(local_max, fabsf(bf(src[i])));
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) smem[wid] = local_max;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? smem[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    if (lane == 0 && v > 0.0f) {
+      if (!isfinite(v)) v = 65504.0f;
+      atomicMax(amax_u32, __float_as_uint(v));
+    }
+  }
+}
+
+__global__ void bf16_to_fp8_quant_vec_k(const Bf16* __restrict__ src,
+                                        uint8_t* __restrict__ dst,
+                                        const uint32_t* __restrict__ amax_u32,
+                                        float* __restrict__ scale_out,
+                                        size_t vec_n) {
+  constexpr float kFp8Max = 448.0f;
+  const float raw_amax = __uint_as_float(*amax_u32);
+  const float safe_amax = (raw_amax > 0.0f) ? fmaxf(raw_amax, 1e-12f) : 0.0f;
+  const float scale = (safe_amax > 0.0f) ? (safe_amax / kFp8Max) : 1.0f;
+  const float inv_scale = (safe_amax > 0.0f) ? (kFp8Max / safe_amax) : 0.0f;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *scale_out = scale;
+  }
+
+  const uint4* sv = reinterpret_cast<const uint4*>(src);
+  uint2* dv = reinterpret_cast<uint2*>(dst);
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < vec_n; i += stride) {
+    const uint4 v = sv[i];
+    const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+    const float2 f0 = bf16x2_to_f32x2_fast(u[0]);
+    const float2 f1 = bf16x2_to_f32x2_fast(u[1]);
+    const float2 f2 = bf16x2_to_f32x2_fast(u[2]);
+    const float2 f3 = bf16x2_to_f32x2_fast(u[3]);
+    const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f2.x * inv_scale, f2.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f3.x * inv_scale, f3.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    uint2 out_v;
+    out_v.x = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    out_v.y = static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16);
+    dv[i] = out_v;
+  }
+}
+
+__global__ void bf16_to_fp8_quant_scalar_k(const Bf16* __restrict__ src,
+                                           uint8_t* __restrict__ dst,
+                                           const uint32_t* __restrict__ amax_u32,
+                                           float* __restrict__ scale_out,
+                                           size_t numel) {
+  constexpr float kFp8Max = 448.0f;
+  const float raw_amax = __uint_as_float(*amax_u32);
+  const float safe_amax = (raw_amax > 0.0f) ? fmaxf(raw_amax, 1e-12f) : 0.0f;
+  const float scale = (safe_amax > 0.0f) ? (safe_amax / kFp8Max) : 1.0f;
+  const float inv_scale = (safe_amax > 0.0f) ? (kFp8Max / safe_amax) : 0.0f;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *scale_out = scale;
+  }
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel; i += stride) {
+    dst[i] = static_cast<uint8_t>(
+        __nv_cvt_float_to_fp8(bf(src[i]) * inv_scale, __NV_SATFINITE, __NV_E4M3));
+  }
+}
+
+// Single-block fused amax + FP8 quantize for small tensors (e.g. text stream):
+// zero cudaMemsetAsync, zero atomicMax, L2-resident second pass.
+__global__ void bf16_to_fp8_small_k(const Bf16* __restrict__ src,
+                                    uint8_t* __restrict__ dst,
+                                    float* __restrict__ scale_out, size_t vec_n) {
+  __shared__ float smem[16];  // 512 threads = 16 warps
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const uint4* sv = reinterpret_cast<const uint4*>(src);
+  float local_max = 0.0f;
+  for (size_t i = tid; i < vec_n; i += blockDim.x) {
+    const uint4 v = sv[i];
+    const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float2 f = bf16x2_to_f32x2_fast(u[e]);
+      local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) smem[wid] = local_max;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 16) ? smem[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    if (lane == 0) {
+      if (!isfinite(v)) v = 65504.0f;
+      smem[0] = v;
+    }
+  }
+  __syncthreads();
+  constexpr float kFp8Max = 448.0f;
+  const float raw_amax = smem[0];
+  const float safe_amax = (raw_amax > 0.0f) ? fmaxf(raw_amax, 1e-12f) : 0.0f;
+  const float scale = (safe_amax > 0.0f) ? (safe_amax / kFp8Max) : 1.0f;
+  const float inv_scale = (safe_amax > 0.0f) ? (kFp8Max / safe_amax) : 0.0f;
+  if (tid == 0) *scale_out = scale;
+
+  uint2* dv = reinterpret_cast<uint2*>(dst);
+  for (size_t i = tid; i < vec_n; i += blockDim.x) {
+    const uint4 v = sv[i];
+    const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+    const float2 f0 = bf16x2_to_f32x2_fast(u[0]);
+    const float2 f1 = bf16x2_to_f32x2_fast(u[1]);
+    const float2 f2 = bf16x2_to_f32x2_fast(u[2]);
+    const float2 f3 = bf16x2_to_f32x2_fast(u[3]);
+    const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f2.x * inv_scale, f2.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(
+        make_float2(f3.x * inv_scale, f3.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    uint2 out_v;
+    out_v.x = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    out_v.y = static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16);
+    dv[i] = out_v;
+  }
+}
+
+void quantize_bf16_to_fp8_from_amax(const Bf16* src, uint8_t* dst_fp8, float* scale_out,
+                                    const uint32_t* amax_u32, size_t numel, cudaStream_t s) {
+  if ((numel & 7u) == 0) {
+    const size_t vec_n = numel >> 3;
+    const int q_blocks = static_cast<int>(
+        std::min<size_t>(std::max<size_t>(1, (vec_n + kBlock - 1) / kBlock), 512));
+    bf16_to_fp8_quant_vec_k<<<q_blocks, kBlock, 0, s>>>(
+        src, dst_fp8, amax_u32, scale_out, vec_n);
+  } else {
+    const int q_blocks = static_cast<int>(
+        std::min<size_t>(std::max<size_t>(1, (numel + kBlock - 1) / kBlock), 512));
+    bf16_to_fp8_quant_scalar_k<<<q_blocks, kBlock, 0, s>>>(
+        src, dst_fp8, amax_u32, scale_out, numel);
+  }
+}
+
+void quantize_bf16_to_fp8(const Bf16* src, uint8_t* dst_fp8, float* scale_out,
+                          uint32_t* amax_u32_scratch, size_t numel, cudaStream_t s) {
+  if ((numel & 7u) == 0 && numel <= 524288u) {
+    bf16_to_fp8_small_k<<<1, 512, 0, s>>>(src, dst_fp8, scale_out, numel >> 3);
+    return;
+  }
+  IMG_CUDA_CHECK(cudaMemsetAsync(amax_u32_scratch, 0, sizeof(uint32_t), s));
+  const size_t vec_n = numel >> 3;
+  const int amax_blocks = static_cast<int>(
+      std::min<size_t>(std::max<size_t>(1, (vec_n + kBlock - 1) / kBlock), 256));
+  bf16_amax_u32_k<<<amax_blocks, kBlock, 0, s>>>(src, amax_u32_scratch, numel);
+  quantize_bf16_to_fp8_from_amax(src, dst_fp8, scale_out, amax_u32_scratch, numel, s);
 }
 
 __global__ void gather_k(const Bf16* table, const int* ids, Bf16* out, int dim) {

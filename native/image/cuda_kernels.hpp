@@ -22,6 +22,10 @@ void adaln_modulate(const Bf16* normed, const Bf16* shift, const Bf16* scale, Bf
 // Fused affine-free LayerNorm + AdaLN modulation (bit-exact with unfused pair).
 void layer_norm_adaln(const Bf16* x, const Bf16* shift, const Bf16* scale, Bf16* out,
                       int rows, int dim, float eps, cudaStream_t s);
+// Same as layer_norm_adaln while also recording per-tensor amax (as uint32 bits)
+// into `amax_u32` so subsequent FP8 quantization skips the amax HBM read pass.
+void layer_norm_adaln_amax(const Bf16* x, const Bf16* shift, const Bf16* scale, Bf16* out,
+                           uint32_t* amax_u32, int rows, int dim, float eps, cudaStream_t s);
 // Fused per-head RMSNorm + complex-pair RoPE in-place on [rows, n_heads, head_dim].
 void per_head_rms_norm_rope_complex(Bf16* x, const Bf16* weight, const float* cos,
                                     const float* sin, int rows, int n_heads, int head_dim,
@@ -126,6 +130,15 @@ void bias_broadcast(Bf16* out, const Bf16* bias, int rows, int cols, cudaStream_
 //   out[n] = w[n, k] * x[k] + bias[n]  (requires (k & 7) == 0).
 void gemv_bf16_m1(const Bf16* w, const Bf16* x, const Bf16* bias, Bf16* out,
                   int n, int k, cudaStream_t s);
+// Per-tensor BF16 -> FP8 E4M3 quantization on GPU (zero host sync, CUDA-Graph safe):
+//   scale = amax(src[0..numel)) / 448.0f  (stored to device `scale_out`)
+//   dst_fp8[i] = fp8_e4m3_satfinite(src[i] / scale)
+// `amax_u32_scratch` is a 1-uint32 device scratch buffer.
+void quantize_bf16_to_fp8(const Bf16* src, uint8_t* dst_fp8, float* scale_out,
+                          uint32_t* amax_u32_scratch, size_t numel, cudaStream_t s);
+// Pass-2 FP8 quantizer reusing a precomputed `amax_u32` (e.g. from layer_norm_adaln_amax).
+void quantize_bf16_to_fp8_from_amax(const Bf16* src, uint8_t* dst_fp8, float* scale_out,
+                                    const uint32_t* amax_u32, size_t numel, cudaStream_t s);
 // Gather embedding rows: out[r, :] = table[ids[r], :].
 void gather_rows(const Bf16* table, const int* ids, Bf16* out, int rows, int dim,
                  cudaStream_t s);

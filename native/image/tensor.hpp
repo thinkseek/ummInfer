@@ -38,6 +38,7 @@ struct DeviceTensor {
   DeviceTensor& operator=(DeviceTensor&& o) noexcept;
 
   void zeros_();
+  void reset();
   // Copy BF16 host bytes (numel*2) into the allocation.
   void copy_from_host(const void* bf16_bytes);
   std::vector<uint16_t> to_host_u16() const;
@@ -61,6 +62,46 @@ inline float bits_to_bf16_float(uint16_t bits) {
   __builtin_memcpy(&f, &u, 4);
   return f;
 }
+
+// Contiguous FP8 E4M3 device tensor (1 byte/element, raw uint8_t storage so
+// host C++ headers do not require <cuda_fp8.h>) + 1-float device per-tensor
+// scale (amax / 448.0f) for Hopper SM90 cuBLASLt FP8 GEMMs.
+struct DeviceTensorFp8 {
+  std::vector<int64_t> shape;
+  uint8_t* data = nullptr;
+  float* scale = nullptr;  // 1-float device pointer (amax / 448.0f)
+  size_t numel = 0;
+
+  DeviceTensorFp8() = default;
+  explicit DeviceTensorFp8(std::vector<int64_t> dims);
+  ~DeviceTensorFp8();
+  DeviceTensorFp8(const DeviceTensorFp8&) = delete;
+  DeviceTensorFp8& operator=(const DeviceTensorFp8&) = delete;
+  DeviceTensorFp8(DeviceTensorFp8&& o) noexcept { *this = std::move(o); }
+  DeviceTensorFp8& operator=(DeviceTensorFp8&& o) noexcept;
+  void reset();
+};
+
+// RAII 1-word uint32 device scalar (used for atomicMax amax reduction).
+struct DeviceScalarU32 {
+  uint32_t* data = nullptr;
+  DeviceScalarU32() = default;
+  explicit DeviceScalarU32(bool allocate) {
+    if (allocate) IMG_CUDA_CHECK(cudaMalloc(&data, sizeof(uint32_t)));
+  }
+  ~DeviceScalarU32() { if (data) cudaFree(data); }
+  DeviceScalarU32(const DeviceScalarU32&) = delete;
+  DeviceScalarU32& operator=(const DeviceScalarU32&) = delete;
+  DeviceScalarU32(DeviceScalarU32&& o) noexcept : data(o.data) { o.data = nullptr; }
+  DeviceScalarU32& operator=(DeviceScalarU32&& o) noexcept {
+    if (this != &o) {
+      if (data) cudaFree(data);
+      data = o.data;
+      o.data = nullptr;
+    }
+    return *this;
+  }
+};
 
 // Contiguous fp32 device buffer for RoPE tables and fp32 scratch.
 struct DeviceTensorF {
@@ -112,6 +153,21 @@ void linear_forward(CudaRuntime& rt, const Bf16* in, const Bf16* w, const Bf16* 
 // Same as linear_forward with fused tanh-approximate GELU epilogue.
 void linear_forward_gelu(CudaRuntime& rt, const Bf16* in, const Bf16* w, const Bf16* bias,
                          Bf16* out, int m, int n, int k);
+
+// Hopper SM90 FP8 E4M3 Tensor Core linear forward using pre-quantized
+// activation `in_fp8` [m, k] (with device `in_scale`) and pre-quantized
+// weight `w_fp8` [n, k] (with device `w_scale`).
+// Computes: out[m, n] = (in_fp8 * in_scale) * (w_fp8 * w_scale)^T + bias[n].
+// Requires (n % 16) == 0 and (k % 16) == 0; supports arbitrary m >= 1.
+void linear_forward_fp8(CudaRuntime& rt, const uint8_t* in_fp8, const float* in_scale,
+                        const uint8_t* w_fp8, const float* w_scale, const Bf16* bias,
+                        Bf16* out, int m, int n, int k);
+
+// Same as linear_forward_fp8 with fused tanh-approximate GELU epilogue (falls
+// back to FP8 GEMM + bias + gelu_tanh_inplace if epilogue is unsupported).
+void linear_forward_fp8_gelu(CudaRuntime& rt, const uint8_t* in_fp8, const float* in_scale,
+                             const uint8_t* w_fp8, const float* w_scale, const Bf16* bias,
+                             Bf16* out, int m, int n, int k);
 
 // Col-major BF16 GEMM with fp32 accumulation:
 //   c[m, n] = a[m, k] * b[k, n]  (no transpose, arbitrary leading dims).
