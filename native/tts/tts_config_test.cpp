@@ -5,6 +5,7 @@
 // mismatched configs are rejected. No CUDA and no weights, so this runs on the
 // development host. With a model directory as argv[1] (or UMM_TTS_TEST_DATA)
 // it also parses that real config.json.
+#include "decode_helpers.hpp"
 #include "model_config.hpp"
 #include "speaker_encoder.hpp"
 
@@ -684,12 +685,57 @@ static void test_real_config(const std::string& model_dir) {
             << "\n";
 }
 
+static void test_ring_kv_helpers() {
+  constexpr int kWin = 72;
+  constexpr int kCap = 128;
+  // Test multiple chunk schedules (streaming 2+8*N, one-shot 32*N, irregular
+  // primes straddling every multiple of 128) over >600 frames.
+  const std::vector<std::vector<int>> schedules = {
+      [] {
+        std::vector<int> s = {2};
+        while (static_cast<int>(s.size()) < 85) s.push_back(8);
+        s.push_back(32);
+        return s;
+      }(),
+      std::vector<int>(22, 32),
+      std::vector<int>{1, 7, 13, 31, 32, 19, 25, 29, 32, 11, 17, 23, 32, 32,
+                       32, 15, 32, 32, 32, 32, 32},
+  };
+  for (const auto& sched : schedules) {
+    std::vector<int> ring(kCap, -1);
+    int global_t = 0;
+    for (int chunk : sched) {
+      const RingKvWriteSplit w = ring_kv_write_split(global_t, chunk, kCap);
+      CHECK(w.first_slot == (global_t & (kCap - 1)));
+      CHECK(w.first_len > 0 && w.first_len + w.second_len == chunk);
+      CHECK(w.first_slot + w.first_len <= kCap);
+      if (w.second_len > 0) CHECK(w.first_slot + w.first_len == kCap);
+      for (int i = 0; i < w.first_len; ++i)
+        ring[w.first_slot + i] = global_t + i;
+      for (int i = 0; i < w.second_len; ++i)
+        ring[i] = global_t + w.first_len + i;
+      // Verify every query in this chunk reads the exact causal window
+      // [max(0, pos - kWin + 1), pos] in chronological order with zero copy.
+      for (int qi = 0; qi < chunk; ++qi) {
+        const int pos = global_t + qi;
+        const int lo = std::max(0, pos - kWin + 1);
+        const int hi = pos + 1;
+        for (int g = lo; g < hi; ++g) {
+          CHECK(ring[ring_kv_slot(g, kCap)] == g);
+        }
+      }
+      global_t += chunk;
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   test_parsing();
   test_shape_plan();
   test_rejects();
   test_projection_rule();
   test_speaker_mel();
+  test_ring_kv_helpers();
   const char* env = std::getenv("UMM_TTS_TEST_DATA");
   test_real_config(argc > 1 ? argv[1] : (env ? env : ""));
   std::cout << "all tts config tests passed\n";

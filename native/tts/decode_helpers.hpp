@@ -109,10 +109,10 @@ struct RollingKvPlan {
   int shift_src;  // starting slot copied down to slot 0
 };
 
-// Plans whether the pre-transformer rolling KV cache (capacity `cap`, sliding
-// window `window`) needs to compact before appending `chunk_len` new frames.
-// When `cap >= 2 * (window - 1) + max_chunk`, the compacted copy [shift_src,
-// shift_src + keep_len) -> [0, keep_len) is strictly non-overlapping.
+// Plans whether a linear rolling KV cache (capacity `cap`, sliding window
+// `window`) needs to compact before appending `chunk_len` new frames.
+// Kept for host-test compatibility; Code2Wav uses the zero-copy ring helpers
+// below.
 UMM_TTS_HD RollingKvPlan rolling_kv_plan(int cached, int chunk_len, int window,
                                          int cap) {
   if (cached + chunk_len <= cap) {
@@ -121,6 +121,31 @@ UMM_TTS_HD RollingKvPlan rolling_kv_plan(int cached, int chunk_len, int window,
   const int keep = (window > 1 && cached > window - 1) ? (window - 1) : cached;
   const int src = cached - keep;
   return RollingKvPlan{true, keep, src};
+}
+
+// Power-of-two circular ring-buffer slot index for the Code2Wav pre-transformer
+// sliding-window KV cache (cap must be a power of two >= (window - 1) + max_chunk).
+UMM_TTS_HD constexpr int ring_kv_slot(int global_pos, int cap) {
+  return global_pos & (cap - 1);
+}
+
+struct RingKvWriteSplit {
+  int first_slot;  // starting physical slot in [0, cap)
+  int first_len;   // contiguous frames written starting at first_slot
+  int second_len;  // wrapped frames written starting at slot 0 (0 if no wrap)
+};
+
+// Splits a logical append [pos_base, pos_base + chunk_len) into 1 or 2
+// contiguous slices inside a circular ring buffer of power-of-two capacity
+// `cap`, avoiding any D2D compaction copy.
+UMM_TTS_HD RingKvWriteSplit ring_kv_write_split(int pos_base, int chunk_len,
+                                                int cap) {
+  const int start = ring_kv_slot(pos_base, cap);
+  const int to_end = cap - start;
+  if (chunk_len <= to_end) {
+    return RingKvWriteSplit{start, chunk_len, 0};
+  }
+  return RingKvWriteSplit{start, to_end, chunk_len - to_end};
 }
 
 // Exact peak F32 elements across all Qwen3-TTS 12Hz codec decoder stages for a

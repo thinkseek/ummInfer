@@ -201,12 +201,18 @@ struct TtsEngine::Impl {
       Bf16* v_cache_dst =
           kv + kv_off(l, true, history, n_kv_heads, head_dim, slot_cap);
 
-      rms_norm_t<Bf16>(x, lw.input_ln, s.norm, m, h, cfg.rms_norm_eps, stream);
       // Fused Q/K/V projection writing V directly into v_cache[history..].
       QkvGemvDesc qkv_desc{{lw.q_proj, lw.k_proj, lw.v_proj},
                            {s.q, s.k, v_cache_dst},
                            {qw, kw, kw}};
-      gemv_qkv_bf16(qkv_desc, s.norm, m, h, stream);
+      if (m == 1) {
+        gemv_rms_qkv_bf16(qkv_desc, x, lw.input_ln, h, cfg.rms_norm_eps,
+                          stream);
+      } else {
+        rms_norm_t<Bf16>(x, lw.input_ln, s.norm, m, h, cfg.rms_norm_eps,
+                         stream);
+        gemv_qkv_bf16(qkv_desc, s.norm, m, h, stream);
+      }
       // Fused Q-norm + K-norm + RoPE + K-cache append (V already in place).
       qk_norm_rope_kv_append_bf16(s.q, s.k, nullptr, lw.q_norm, lw.k_norm, d_inv,
                                   k_cache_base, nullptr, m, n_q_heads, n_kv_heads,
@@ -219,10 +225,15 @@ struct TtsEngine::Impl {
       // Fused O-proj + residual add directly into x.
       gemm_bf16_add_residual(x, s.attn, lw.o_proj, m, qw, h, stream);
 
-      rms_norm_t<Bf16>(x, lw.post_ln, s.norm, m, h, cfg.rms_norm_eps, stream);
-      // Fused SwiGLU (gate_proj + up_proj + silu*mul) into s.gate [m, inter].
-      gemv_swiglu_bf16(lw.gate_proj, lw.up_proj, s.norm, s.gate, m, inter, h,
-                       stream);
+      // Fused (RMSNorm +) SwiGLU (gate_proj + up_proj + silu*mul) into s.gate.
+      if (m == 1) {
+        gemv_rms_swiglu_bf16(lw.gate_proj, lw.up_proj, x, lw.post_ln, s.gate,
+                             inter, h, cfg.rms_norm_eps, stream);
+      } else {
+        rms_norm_t<Bf16>(x, lw.post_ln, s.norm, m, h, cfg.rms_norm_eps, stream);
+        gemv_swiglu_bf16(lw.gate_proj, lw.up_proj, s.norm, s.gate, m, inter, h,
+                         stream);
+      }
       // Fused down_proj + residual add directly into x.
       gemm_bf16_add_residual(x, s.gate, lw.down_proj, m, inter, h, stream);
     }
@@ -247,12 +258,11 @@ struct TtsEngine::Impl {
       Bf16* v_cache_base =
           talker_kv + kv_off(l, true, 0, n_kv_heads, head_dim, kMaxSlots);
 
-      rms_norm_t<Bf16>(decode_x, lw.input_ln, tk.norm, 1, h, cfg.rms_norm_eps,
-                       stream);
       QkvGemvDesc qkv_desc{{lw.q_proj, lw.k_proj, lw.v_proj},
                            {tk.q, tk.k, tk.v},
                            {qw, kw, kw}};
-      gemv_qkv_bf16(qkv_desc, tk.norm, 1, h, stream);
+      gemv_rms_qkv_bf16(qkv_desc, decode_x, lw.input_ln, h, cfg.rms_norm_eps,
+                        stream);
       qk_norm_rope_kv_append_devpos_bf16(
           tk.q, tk.k, tk.v, lw.q_norm, lw.k_norm, d_inv, k_cache_base,
           v_cache_base, n_q_heads, n_kv_heads, head_dim, d_step_pos,
@@ -262,10 +272,8 @@ struct TtsEngine::Impl {
                                 stream);
       gemm_bf16_add_residual(decode_x, tk.attn, lw.o_proj, 1, qw, h, stream);
 
-      rms_norm_t<Bf16>(decode_x, lw.post_ln, tk.norm, 1, h, cfg.rms_norm_eps,
-                       stream);
-      gemv_swiglu_bf16(lw.gate_proj, lw.up_proj, tk.norm, tk.gate, 1, inter, h,
-                       stream);
+      gemv_rms_swiglu_bf16(lw.gate_proj, lw.up_proj, decode_x, lw.post_ln,
+                           tk.gate, inter, h, cfg.rms_norm_eps, stream);
       gemm_bf16_add_residual(decode_x, tk.gate, lw.down_proj, 1, inter, h,
                              stream);
     }
@@ -298,9 +306,8 @@ struct TtsEngine::Impl {
     to_cp_width(cp_x + CPH, proj);
     run_layers(cp_x, 2, 0, cp_layers, cp_kv, kCpSlots, CPH, CPI, CPQH, CPKH,
                CPHD, /*mask=*/0, /*window_len=*/0, cp);
-    rms_norm_t<Bf16>(cp_x + CPH, cp_norm_w, cp_norm, 1, CPH, cfg.rms_norm_eps,
-                     stream);
-    gemv_t<Bf16>(cp_lm_head_w[0], cp_norm, logits, cfg.cp_vocab, CPH, stream);
+    gemv_rms_bf16_f32(cp_lm_head_w[0], cp_x + CPH, cp_norm_w, logits,
+                      cfg.cp_vocab, CPH, cfg.rms_norm_eps, stream);
     argmax_f32_dev(logits, cfg.cp_vocab, d_codes + 1, stream);
 
     int cp_len = 2;
@@ -311,9 +318,8 @@ struct TtsEngine::Impl {
       run_layers(cp_x, 1, cp_len, cp_layers, cp_kv, kCpSlots, CPH, CPI, CPQH,
                  CPKH, CPHD, /*mask=*/0, /*window_len=*/0, cp);
       ++cp_len;
-      rms_norm_t<Bf16>(cp_x, cp_norm_w, cp_norm, 1, CPH, cfg.rms_norm_eps,
-                       stream);
-      gemv_t<Bf16>(cp_lm_head_w[j], cp_norm, logits, cfg.cp_vocab, CPH, stream);
+      gemv_rms_bf16_f32(cp_lm_head_w[j], cp_x, cp_norm_w, logits, cfg.cp_vocab,
+                        CPH, cfg.rms_norm_eps, stream);
       argmax_f32_dev(logits, cfg.cp_vocab, d_codes + j + 1, stream);
     }
   }
