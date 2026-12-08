@@ -38,26 +38,16 @@
     },
     {
       "name": "video",
-      "kind": "video",
-      "model": "/opt/umminfer/models/Wan2.2-TI2V-5B-Diffusers",
+      "kind": "h3-video",
+      "model": "/opt/umminfer/models/MiniMax-H3",
       "gpu": 5,
-      "args": ["--video-backend", "cuda", "--size", "704x480", "--fps", "16", "--steps", "15"]
+      "args": ["--fp8", "1", "--steps", "20", "--size", "512x288"]
     }
   ],
-  "optional_stages": [
-    {
-      "name": "qwen38",
-      "kind": "qwen38",
-      "model": "/opt/umminfer/models/qwen3.8-27b",
-      "gpu": 6,
-      "args": ["--max-new-tokens", "256"]
-    }
-  ],
+  "optional_stages": [],
   "env": {
     "LD_LIBRARY_PATH": "/opt/umminfer/deps/lib:/opt/umminfer/curl-prefix/lib",
-    "UMM_H3_FP8": "1",
-    "UMM_VIDEO_FP8": "1",
-    "UMM_QWEN38_QUANT": "w4a8_all"
+    "UMM_H3_FP8": "1"
   },
   "health_path": "/health",
   "ready_path": "/ready",
