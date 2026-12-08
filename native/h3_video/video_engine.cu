@@ -22,9 +22,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace umminfer::h3_video {
@@ -33,9 +36,215 @@ namespace {
 using namespace umminfer::h3;
 using Clock = std::chrono::steady_clock;
 
+constexpr size_t kTextEncoderMinFreeBytes = 68ull * 1024ull * 1024ull * 1024ull;
+
 long elapsed_ms(Clock::time_point t0) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0)
       .count();
+}
+
+bool env_flag_enabled(const char* name, bool default_val) {
+  if (const char* v = std::getenv(name)) {
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+        std::strcmp(v, "TRUE") == 0) {
+      return true;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+        std::strcmp(v, "FALSE") == 0) {
+      return false;
+    }
+  }
+  return default_val;
+}
+
+float resolve_teacache_thresh(float param_thresh) {
+  if (param_thresh > 0.0f) return param_thresh;
+  if (const char* v = std::getenv("UMM_H3_VIDEO_TEACACHE")) {
+    const float parsed = std::strtof(v, nullptr);
+    if (parsed > 0.0f) return parsed;
+  }
+  return 0.0f;
+}
+
+void read_norm_stats(const std::string& config_path,
+                     std::vector<float>& mean_out,
+                     std::vector<float>& std_out) {
+  std::ifstream f(config_path);
+  if (!f) throw std::runtime_error("cannot open " + config_path);
+  nlohmann::json j;
+  f >> j;
+  mean_out = j.at("latents_mean").get<std::vector<float>>();
+  std_out = j.at("latents_std").get<std::vector<float>>();
+}
+
+struct CachedPromptEmbed {
+  int num_tokens = 0;
+  std::vector<uint16_t> hidden_bf16;  // [num_tokens, kTeHidden]
+};
+
+class PromptEmbedLruCache {
+ public:
+  explicit PromptEmbedLruCache(size_t capacity)
+      : cap_(std::max<size_t>(1, capacity)) {}
+
+  const CachedPromptEmbed* get(const std::string& prompt) {
+    auto it = index_.find(prompt);
+    if (it == index_.end()) return nullptr;
+    entries_.splice(entries_.begin(), entries_, it->second);
+    return &it->second->second;
+  }
+
+  const CachedPromptEmbed* put(const std::string& prompt,
+                               CachedPromptEmbed val) {
+    auto it = index_.find(prompt);
+    if (it != index_.end()) {
+      it->second->second = std::move(val);
+      entries_.splice(entries_.begin(), entries_, it->second);
+      return &it->second->second;
+    }
+    if (entries_.size() >= cap_) {
+      index_.erase(entries_.back().first);
+      entries_.pop_back();
+    }
+    entries_.emplace_front(prompt, std::move(val));
+    index_[prompt] = entries_.begin();
+    return &entries_.front().second;
+  }
+
+ private:
+  using Entry = std::pair<std::string, CachedPromptEmbed>;
+  size_t cap_ = 16;
+  std::list<Entry> entries_;
+  std::unordered_map<std::string, std::list<Entry>::iterator> index_;
+};
+
+// Shared 3-modality denoising loop with optional TeaCache step-delta reuse.
+// Returns the number of actual DiT forward evaluations executed.
+int run_dit_denoise_loop(
+    H3Runtime& rt, const H3VideoDiT& dit, VideoDitWorkspace& dit_work,
+    const FlowSchedule& v_sched, const FlowSchedule& a_sched,
+    const Bf16* refined_text_d, int Nt, int Na, int Nv, const float* cos_d,
+    const float* sin_d, const int* adaln_idx_d, const int* ts_idx_d,
+    float* v_rows_d, float* a_rows_d, float* v_vel_d, float* a_vel_d,
+    float* sin_emb_d, float* temb_hid_d, float* temb_d,
+    float teacache_thresh) {
+  constexpr int kNumT = 2;
+  const int num_denoise_steps = static_cast<int>(
+      std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
+
+  const bool use_teacache =
+      (teacache_thresh > 0.0f && num_denoise_steps > 4);
+  DeviceBuf temb_prev_d;
+  DeviceBuf l1_sums_d;
+  if (use_teacache) {
+    temb_prev_d = DeviceBuf({kNumT, kDitTimeDim}, DType::kF32);
+    l1_sums_d = DeviceBuf({2}, DType::kF32);
+  }
+
+  float accum_rel_delta = 0.0f;
+  int consec_skips = 0;
+  int dit_evals = 0;
+
+  for (int step = 0; step < num_denoise_steps; ++step) {
+    const float tv = v_sched.timesteps[step];
+    const float ta = a_sched.timesteps[step];
+    const std::vector<float> te_in =
+        sinusoidal_time_embed(std::vector<float>{tv, ta}, kDitFreqDim);
+    H3_CUDA_CHECK(cudaMemcpyAsync(
+        sin_emb_d, te_in.data(),
+        static_cast<size_t>(kNumT) * kDitFreqDim * sizeof(float),
+        cudaMemcpyHostToDevice, rt.stream));
+    video_dit_time_embed(rt, dit, sin_emb_d, kNumT, temb_hid_d, temb_d);
+
+    bool skip_dit = false;
+    if (use_teacache && step >= 2 && step < num_denoise_steps - 2) {
+      l1_diff_and_norm_f32(temb_d, temb_prev_d.f32(), l1_sums_d.f32(),
+                           static_cast<size_t>(kNumT) * kDitTimeDim, rt.stream);
+      float host_sums[2] = {0.0f, 0.0f};
+      H3_CUDA_CHECK(cudaMemcpyAsync(host_sums, l1_sums_d.data,
+                                    2 * sizeof(float), cudaMemcpyDeviceToHost,
+                                    rt.stream));
+      rt.sync();
+      const float step_rel = host_sums[0] / (host_sums[1] + 1e-8f);
+      accum_rel_delta += step_rel;
+      if (accum_rel_delta < teacache_thresh && consec_skips < 1) {
+        skip_dit = true;
+        ++consec_skips;
+      }
+    }
+
+    if (!skip_dit) {
+      video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na, Nv,
+                        temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d,
+                        v_vel_d, a_vel_d, &dit_work);
+      ++dit_evals;
+      accum_rel_delta = 0.0f;
+      consec_skips = 0;
+    }
+
+    if (use_teacache) {
+      H3_CUDA_CHECK(cudaMemcpyAsync(
+          temb_prev_d.data, temb_d,
+          static_cast<size_t>(kNumT) * kDitTimeDim * sizeof(float),
+          cudaMemcpyDeviceToDevice, rt.stream));
+    }
+
+    euler_blend_step_f32(v_rows_d, v_vel_d, tv, v_sched.sigmas[step],
+                         v_sched.sigmas[step + 1],
+                         static_cast<size_t>(Nv) * kVideoPatchDim, rt.stream);
+    euler_blend_step_f32(a_rows_d, a_vel_d, ta, a_sched.sigmas[step],
+                         a_sched.sigmas[step + 1],
+                         static_cast<size_t>(Na) * kAudioLatentChannels,
+                         rt.stream);
+  }
+  return dit_evals;
+}
+
+void write_video_and_audio_outputs(const H3VideoParams& p,
+                                   const std::vector<float>& decoded_video_cthw,
+                                   int decoded_frames,
+                                   const std::vector<float>& decoded_audio,
+                                   int na_per_ch) {
+  const int audio_samples = na_per_ch * kAudioHopLength;
+  const bool keep_wav = !p.out_wav_path.empty();
+  const std::string wav_path =
+      keep_wav ? p.out_wav_path : (p.out_mp4_path + ".tmp.wav");
+  if (!wav_path.empty() && wav_path != ".tmp.wav") {
+    write_wav_file(wav_path, decoded_audio.data(), kAudioChannels,
+                   audio_samples, kAudioSamplingRate);
+  }
+
+  if (!p.out_mp4_path.empty()) {
+    const std::vector<uint8_t> rgb24 = video_imagenet_to_rgb24(
+        decoded_video_cthw.data(), decoded_frames, p.height, p.width);
+    mux_rgb24_and_wav_to_mp4(rgb24.data(), decoded_frames, p.height, p.width,
+                             kVideoFps, wav_path, p.out_mp4_path);
+    if (!keep_wav) {
+      std::remove(wav_path.c_str());
+    }
+  }
+}
+
+void load_optional_init_latents(const H3VideoParams& p, int lf, int lh, int lw,
+                                int Na, std::vector<float>& init_vid_host,
+                                std::vector<float>& init_aud_host) {
+  if (!p.init_video_latent_npy.empty()) {
+    const NpyArray arr = read_npy(p.init_video_latent_npy);
+    const size_t expected =
+        static_cast<size_t>(kVideoLatentChannels) * lf * lh * lw;
+    if (arr.descr != "<f4" || arr.numel() != expected) {
+      throw std::runtime_error("init_video_latent_npy shape/dtype mismatch");
+    }
+    init_vid_host.assign(arr.f32(), arr.f32() + expected);
+  }
+  if (!p.init_audio_latent_npy.empty()) {
+    const NpyArray arr = read_npy(p.init_audio_latent_npy);
+    const size_t expected = static_cast<size_t>(Na) * kAudioLatentChannels;
+    if (arr.descr != "<f4" || arr.numel() != expected) {
+      throw std::runtime_error("init_audio_latent_npy shape/dtype mismatch");
+    }
+    init_aud_host.assign(arr.f32(), arr.f32() + expected);
+  }
 }
 
 }  // namespace
@@ -49,12 +258,9 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
     throw std::invalid_argument("steps must be >= 2");
   }
 
-  bool use_fp8 = p.fp8;
-  if (const char* env = std::getenv("UMM_H3_VIDEO_FP8")) {
-    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) {
-      use_fp8 = true;
-    }
-  }
+  const bool use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", p.fp8);
+  const bool use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", use_fp8);
+  const float teacache_thresh = resolve_teacache_thresh(p.teacache_thresh);
 
   // 1. Tokenize prompt & build packed 3-modality layout + dual schedules.
   H3Tokenizer tokenizer(p.model_dir + "/tokenizer");
@@ -78,34 +284,25 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
   }
   const RotaryTable dit_rot = build_dit_rotary(pos_f, S, 16, 10000.0f);
 
-  // Build dual rectified-flow schedules (video shift=12, audio shift=3).
   const FlowSchedule v_sched = build_flow_schedule(p.steps, kVideoFlowShift);
   const FlowSchedule a_sched = build_flow_schedule(p.steps, kAudioFlowShift);
   const int num_denoise_steps = static_cast<int>(
       std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
 
-  // Read VAE normalization stats.
-  std::vector<float> vae_mean(kVideoLatentChannels), vae_std(kVideoLatentChannels);
-  {
-    std::ifstream f(p.model_dir + "/vae/config.json");
-    if (!f) throw std::runtime_error("cannot open vae/config.json");
-    nlohmann::json j;
-    f >> j;
-    vae_mean = j.at("latents_mean").get<std::vector<float>>();
-    vae_std = j.at("latents_std").get<std::vector<float>>();
-  }
-  std::vector<float> audio_mean(kAudioLatentChannels),
-      audio_std(kAudioLatentChannels);
-  {
-    std::ifstream f(p.model_dir + "/audio_vae/config.json");
-    if (!f) throw std::runtime_error("cannot open audio_vae/config.json");
-    nlohmann::json j;
-    f >> j;
-    audio_mean = j.at("latents_mean").get<std::vector<float>>();
-    audio_std = j.at("latents_std").get<std::vector<float>>();
+  std::vector<float> vae_mean, vae_std, audio_mean, audio_std;
+  read_norm_stats(p.model_dir + "/vae/config.json", vae_mean, vae_std);
+  read_norm_stats(p.model_dir + "/audio_vae/config.json", audio_mean,
+                  audio_std);
+
+  const int text_gpu = (p.text_gpu >= 0) ? p.text_gpu : p.gpu;
+  H3Runtime rt(p.gpu);
+  std::unique_ptr<H3Runtime> te_rt_owned;
+  H3Runtime* te_rt = &rt;
+  if (text_gpu != p.gpu) {
+    te_rt_owned = std::make_unique<H3Runtime>(text_gpu);
+    te_rt = te_rt_owned.get();
   }
 
-  H3Runtime rt(p.gpu);
   size_t total_vram = 0, min_free_vram = 0;
   auto sample_vram = [&]() {
     H3_CUDA_CHECK(cudaSetDevice(p.gpu));
@@ -122,21 +319,24 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
   long video_vae_ms = 0;
   long audio_vae_ms = 0;
   long mux_ms = 0;
+  int dit_evals = 0;
 
   // 2. Text Encoder (Qwen3-VL-32B, hidden_states[50]) -> unload after encoding.
   std::vector<uint16_t> text_hidden_host(static_cast<size_t>(Nt) * kTeHidden);
   {
+    H3_CUDA_CHECK(cudaSetDevice(te_rt->device));
     auto t0 = Clock::now();
-    WeightStore te_ws(rt, p.model_dir + "/text_encoder");
+    WeightStore te_ws(*te_rt, p.model_dir + "/text_encoder");
     auto te = load_text_encoder(te_ws);
-    rt.sync();
+    te_rt->sync();
     sample_vram();
     load_ms += elapsed_ms(t0);
 
     auto t1 = Clock::now();
+    H3_CUDA_CHECK(cudaSetDevice(te_rt->device));
     DeviceBuf text_dev({Nt, kTeHidden}, DType::kBF16);
-    text_encode(rt, *te, token_ids, text_dev.bf16());
-    rt.sync();
+    text_encode(*te_rt, *te, token_ids, text_dev.bf16());
+    te_rt->sync();
     text_encode_ms = elapsed_ms(t1);
 
     H3_CUDA_CHECK(cudaMemcpy(text_hidden_host.data(), text_dev.data,
@@ -144,26 +344,9 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
                              cudaMemcpyDeviceToHost));
   }
 
-  // Optional pre-generated initial noise from .npy
-  std::vector<float> init_vid_host;
-  if (!p.init_video_latent_npy.empty()) {
-    const NpyArray arr = read_npy(p.init_video_latent_npy);
-    const size_t expected =
-        static_cast<size_t>(kVideoLatentChannels) * lf * lh * lw;
-    if (arr.descr != "<f4" || arr.numel() != expected) {
-      throw std::runtime_error("init_video_latent_npy shape/dtype mismatch");
-    }
-    init_vid_host.assign(arr.f32(), arr.f32() + expected);
-  }
-  std::vector<float> init_aud_host;
-  if (!p.init_audio_latent_npy.empty()) {
-    const NpyArray arr = read_npy(p.init_audio_latent_npy);
-    const size_t expected = static_cast<size_t>(Na) * kAudioLatentChannels;
-    if (arr.descr != "<f4" || arr.numel() != expected) {
-      throw std::runtime_error("init_audio_latent_npy shape/dtype mismatch");
-    }
-    init_aud_host.assign(arr.f32(), arr.f32() + expected);
-  }
+  H3_CUDA_CHECK(cudaSetDevice(p.gpu));
+  std::vector<float> init_vid_host, init_aud_host;
+  load_optional_init_latents(p, lf, lh, lw, Na, init_vid_host, init_aud_host);
 
   // 3. 3-Modality H3VideoDiT denoising -> unload after denoising.
   std::vector<float> denoised_video_latents_host(
@@ -178,9 +361,6 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
     sample_vram();
     load_ms += elapsed_ms(t0);
 
-    // Upload static layout tensors. We always use num_t = 2 ([t_video, t_audio])
-    // so ts_indices & adaln_indices are 100% invariant across all steps and
-    // one single CUDA Graph executes the entire 50-block stack!
     constexpr int kNumT = 2;
     std::vector<int> ts_indices_host(S, 0);
     std::vector<int> adaln_indices_host(S, 0);
@@ -245,7 +425,7 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
                              cudaMemcpyHostToDevice));
 
     VideoDitWorkspace dit_work;
-    dit_work.ensure(p.gpu, Nt, Na, Nv, kNumT, use_fp8);
+    dit_work.ensure(p.gpu, Nt, Na, Nv, kNumT, dit->fp8);
     sample_vram();
 
     const int total_runs = 1 + std::max(0, p.warmup_runs);
@@ -274,48 +454,23 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
       rt.sync();
 
       auto t_den = Clock::now();
-      // Refine text once per generation!
       video_dit_refine_text(rt, *dit, text_raw_d.bf16(), Nt,
                             refined_text_d.bf16(), dit_work);
 
-      for (int step = 0; step < num_denoise_steps; ++step) {
-        const float tv = v_sched.timesteps[step];
-        const float ta = a_sched.timesteps[step];
-        const std::vector<float> te_in =
-            sinusoidal_time_embed(std::vector<float>{tv, ta}, kDitFreqDim);
-        H3_CUDA_CHECK(cudaMemcpyAsync(
-            sin_emb_d.data, te_in.data(),
-            static_cast<size_t>(kNumT) * kDitFreqDim * sizeof(float),
-            cudaMemcpyHostToDevice, rt.stream));
-        video_dit_time_embed(rt, *dit, sin_emb_d.f32(), kNumT,
-                             temb_hid_d.f32(), temb_d.f32());
-
-        video_dit_forward(
-            rt, *dit, v_rows_d.f32(), a_rows_d.f32(), refined_text_d.bf16(),
-            Nt, Na, Nv, temb_d.f32(), kNumT, cos_d.f32(), sin_d.f32(),
-            static_cast<const int*>(adaln_idx_d.data),
-            static_cast<const int*>(ts_idx_d.data), v_vel_d.f32(),
-            a_vel_d.f32(), &dit_work);
-
-        euler_blend_step_f32(v_rows_d.f32(), v_vel_d.f32(), tv,
-                             v_sched.sigmas[step], v_sched.sigmas[step + 1],
-                             static_cast<size_t>(Nv) * kVideoPatchDim,
-                             rt.stream);
-        euler_blend_step_f32(a_rows_d.f32(), a_vel_d.f32(), ta,
-                             a_sched.sigmas[step], a_sched.sigmas[step + 1],
-                             static_cast<size_t>(Na) * kAudioLatentChannels,
-                             rt.stream);
-      }
+      dit_evals = run_dit_denoise_loop(
+          rt, *dit, dit_work, v_sched, a_sched, refined_text_d.bf16(), Nt, Na,
+          Nv, cos_d.f32(), sin_d.f32(), static_cast<const int*>(adaln_idx_d.data),
+          static_cast<const int*>(ts_idx_d.data), v_rows_d.f32(),
+          a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
+          temb_hid_d.f32(), temb_d.f32(), teacache_thresh);
       rt.sync();
       dit_ms = elapsed_ms(t_den);
     }
 
-    // Unpatchify + denormalize video latents & audio latents.
     unpatchify_video_3d_f32(v_rows_d.f32(), v_latent_d.f32(),
                             kVideoLatentChannels, lf, lh, lw, rt.stream);
     latent_denorm_f32(v_latent_d.f32(), v_mean_d.f32(), v_std_d.f32(),
                       kVideoLatentChannels, lf * lh * lw, rt.stream);
-
     unpack_denorm_audio_rows_f32(a_rows_d.f32(), a_planar_d.f32(),
                                  a_mean_d.f32(), a_std_d.f32(), kAudioChannels,
                                  Na_per_ch, kAudioLatentChannels, rt.stream);
@@ -337,7 +492,7 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
   {
     auto t0 = Clock::now();
     WeightStore vae_ws(rt, p.model_dir + "/vae");
-    auto vvae = load_video_vae(vae_ws);
+    auto vvae = load_video_vae(vae_ws, use_fp8_vae);
     rt.sync();
     sample_vram();
     load_ms += elapsed_ms(t0);
@@ -368,22 +523,8 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
 
   // 6. Write WAV + mux video & audio to MP4.
   auto t_mux0 = Clock::now();
-  const int audio_samples = Na_per_ch * kAudioHopLength;
-  const bool keep_wav = !p.out_wav_path.empty();
-  const std::string wav_path =
-      keep_wav ? p.out_wav_path : (p.out_mp4_path + ".tmp.wav");
-  write_wav_file(wav_path, decoded_audio_stereo.data(), kAudioChannels,
-                 audio_samples, kAudioSamplingRate);
-
-  if (!p.out_mp4_path.empty()) {
-    const std::vector<uint8_t> rgb24 = video_imagenet_to_rgb24(
-        decoded_video_cthw.data(), decoded_frames, p.height, p.width);
-    mux_rgb24_and_wav_to_mp4(rgb24.data(), decoded_frames, p.height, p.width,
-                             kVideoFps, wav_path, p.out_mp4_path);
-    if (!keep_wav) {
-      std::remove(wav_path.c_str());
-    }
-  }
+  write_video_and_audio_outputs(p, decoded_video_cthw, decoded_frames,
+                                decoded_audio_stereo, Na_per_ch);
   mux_ms = elapsed_ms(t_mux0);
 
   if (tm) {
@@ -399,6 +540,443 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
     tm->resolved_frames = decoded_frames;
     tm->dit_steps = num_denoise_steps;
     tm->seq_len = S;
+    tm->dit_evals = dit_evals;
+    tm->prompt_cache_hit = false;
+  }
+}
+
+// ============================================================================
+// H3VideoResidentEngine — 0-reload production serving engine + LRU prompt cache
+// ============================================================================
+
+struct H3VideoResidentEngine::Impl {
+  std::string model_dir;
+  int gpu = 0;
+  int text_gpu = 0;
+  bool dual_gpu = false;
+  bool use_fp8 = true;
+  bool use_fp8_vae = true;
+
+  std::unique_ptr<H3Tokenizer> tokenizer;
+  std::unique_ptr<H3Runtime> rt;
+  std::unique_ptr<H3Runtime> te_rt;
+
+  // Resident models
+  std::unique_ptr<WeightStore> te_ws;
+  std::unique_ptr<H3TextEncoder> te;
+  std::unique_ptr<WeightStore> dit_ws;
+  std::unique_ptr<H3VideoDiT> dit;
+  std::unique_ptr<WeightStore> vae_ws;
+  std::unique_ptr<H3VideoVae> vvae;
+  std::unique_ptr<WeightStore> avae_ws;
+  std::unique_ptr<H3AudioVae> avae;
+
+  // Resident device normalization stats
+  DeviceBuf v_mean_d, v_std_d, a_mean_d, a_std_d;
+
+  // Persistent workspaces + CUDA Graphs across requests
+  std::unique_ptr<VideoDitWorkspace> dit_work;
+  std::unique_ptr<VideoVaeTileWorkspace> vae_work;
+
+  // Persistent layout tables so CUDA Graph pointer checks stay valid across requests
+  int layout_nt = 0, layout_w = 0, layout_h = 0, layout_frames = 0;
+  VideoPackedLayout cached_layout;
+  DeviceBuf ts_idx_d, adaln_idx_d, cos_d, sin_d;
+
+  // LRU prompt embedding cache
+  PromptEmbedLruCache prompt_cache;
+
+  explicit Impl(size_t cache_cap) : prompt_cache(cache_cap) {}
+
+  void ensure_dit_loaded(long* load_ms_out = nullptr) {
+    if (dit) return;
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    auto t0 = Clock::now();
+    dit_ws = std::make_unique<WeightStore>(*rt, model_dir + "/transformer");
+    dit = load_video_dit(*dit_ws, use_fp8);
+    rt->sync();
+    if (load_ms_out) *load_ms_out += elapsed_ms(t0);
+  }
+
+  void ensure_layout(int nt, int width, int height, int aligned_frames) {
+    if (layout_nt == nt && layout_w == width && layout_h == height &&
+        layout_frames == aligned_frames) {
+      return;
+    }
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    cached_layout = build_t2va_layout(nt, height, width, aligned_frames);
+    const int S = cached_layout.seq_len;
+    std::vector<float> pos_f(static_cast<size_t>(S) * 3);
+    for (size_t i = 0; i < pos_f.size(); ++i) {
+      pos_f[i] = static_cast<float>(cached_layout.position_ids[i]);
+    }
+    const RotaryTable dit_rot = build_dit_rotary(pos_f, S, 16, 10000.0f);
+
+    std::vector<int> ts_h(S, 0), adaln_h(S, 0);
+    for (int r = 0; r < S; ++r) {
+      const int tag = cached_layout.token_tags[r];
+      const int t_idx = (tag == kAudioTag) ? 1 : 0;
+      ts_h[r] = t_idx;
+      adaln_h[r] = t_idx * kDitModality + tag;
+    }
+
+    ts_idx_d = DeviceBuf({S}, DType::kF32);
+    adaln_idx_d = DeviceBuf({S}, DType::kF32);
+    cos_d = DeviceBuf({S, 96}, DType::kF32);
+    sin_d = DeviceBuf({S, 96}, DType::kF32);
+    H3_CUDA_CHECK(cudaMemcpy(ts_idx_d.data, ts_h.data(), S * sizeof(int),
+                             cudaMemcpyHostToDevice));
+    H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d.data, adaln_h.data(), S * sizeof(int),
+                             cudaMemcpyHostToDevice));
+    H3_CUDA_CHECK(cudaMemcpy(cos_d.data, dit_rot.cos.data(),
+                             dit_rot.cos.size() * sizeof(float),
+                             cudaMemcpyHostToDevice));
+    H3_CUDA_CHECK(cudaMemcpy(sin_d.data, dit_rot.sin.data(),
+                             dit_rot.sin.size() * sizeof(float),
+                             cudaMemcpyHostToDevice));
+
+    layout_nt = nt;
+    layout_w = width;
+    layout_h = height;
+    layout_frames = aligned_frames;
+  }
+
+  // Encodes a batch of prompts with Qwen3VL and populates prompt_cache.
+  // On dual-GPU (or large-VRAM single-GPU), uses resident Qwen3VL with 0 load.
+  // On 98 GiB single-GPU, swaps DiT out only if free VRAM < 68 GiB, encodes,
+  // and releases Qwen3VL so DiT stays resident afterward.
+  void encode_prompts_uncached(const std::vector<std::string>& prompts,
+                               long* load_ms_out, long* encode_ms_out) {
+    if (prompts.empty()) return;
+
+    if (te) {
+      H3Runtime& trt = dual_gpu ? *te_rt : *rt;
+      H3_CUDA_CHECK(cudaSetDevice(trt.device));
+      auto t1 = Clock::now();
+      for (const std::string& prompt : prompts) {
+        const std::vector<int> ids = tokenizer->encode_prompt(prompt);
+        const int nt = static_cast<int>(ids.size());
+        DeviceBuf text_dev({nt, kTeHidden}, DType::kBF16);
+        text_encode(trt, *te, ids, text_dev.bf16());
+        trt.sync();
+        CachedPromptEmbed entry;
+        entry.num_tokens = nt;
+        entry.hidden_bf16.resize(static_cast<size_t>(nt) * kTeHidden);
+        H3_CUDA_CHECK(cudaMemcpy(entry.hidden_bf16.data(), text_dev.data,
+                                 entry.hidden_bf16.size() * sizeof(uint16_t),
+                                 cudaMemcpyDeviceToHost));
+        prompt_cache.put(prompt, std::move(entry));
+      }
+      if (encode_ms_out) *encode_ms_out += elapsed_ms(t1);
+      return;
+    }
+
+    // Single-GPU on-demand text encode (or keep resident if huge VRAM >= 135 GiB)
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    size_t free_b = 0, total_b = 0;
+    H3_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    if (free_b < kTextEncoderMinFreeBytes && dit) {
+      // Temporarily release DiT + workspace so 63 GiB Qwen3VL fits cleanly.
+      dit_work.reset();
+      dit.reset();
+      dit_ws.reset();
+      H3_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    auto t0 = Clock::now();
+    auto tmp_te_ws = std::make_unique<WeightStore>(*rt, model_dir + "/text_encoder");
+    auto tmp_te = load_text_encoder(*tmp_te_ws);
+    rt->sync();
+    if (load_ms_out) *load_ms_out += elapsed_ms(t0);
+
+    auto t1 = Clock::now();
+    for (const std::string& prompt : prompts) {
+      const std::vector<int> ids = tokenizer->encode_prompt(prompt);
+      const int nt = static_cast<int>(ids.size());
+      DeviceBuf text_dev({nt, kTeHidden}, DType::kBF16);
+      text_encode(*rt, *tmp_te, ids, text_dev.bf16());
+      rt->sync();
+      CachedPromptEmbed entry;
+      entry.num_tokens = nt;
+      entry.hidden_bf16.resize(static_cast<size_t>(nt) * kTeHidden);
+      H3_CUDA_CHECK(cudaMemcpy(entry.hidden_bf16.data(), text_dev.data,
+                               entry.hidden_bf16.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost));
+      prompt_cache.put(prompt, std::move(entry));
+    }
+    if (encode_ms_out) *encode_ms_out += elapsed_ms(t1);
+
+    // Keep Qwen3VL resident on the same GPU if plenty of VRAM remains for DiT!
+    H3_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    if (free_b >= 60ull * 1024ull * 1024ull * 1024ull) {
+      te_ws = std::move(tmp_te_ws);
+      te = std::move(tmp_te);
+    }
+  }
+};
+
+H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
+                                             int gpu, int text_gpu, bool fp8,
+                                             size_t prompt_cache_capacity)
+    : impl_(std::make_unique<Impl>(prompt_cache_capacity)) {
+  Impl& m = *impl_;
+  m.model_dir = model_dir;
+  m.gpu = gpu;
+  m.text_gpu = (text_gpu >= 0) ? text_gpu : gpu;
+  m.dual_gpu = (m.text_gpu != m.gpu);
+  m.use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", fp8);
+  m.use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", m.use_fp8);
+
+  m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
+
+  std::vector<float> vae_mean, vae_std, audio_mean, audio_std;
+  read_norm_stats(model_dir + "/vae/config.json", vae_mean, vae_std);
+  read_norm_stats(model_dir + "/audio_vae/config.json", audio_mean, audio_std);
+
+  if (m.dual_gpu) {
+    m.te_rt = std::make_unique<H3Runtime>(m.text_gpu);
+    m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
+    m.te = load_text_encoder(*m.te_ws);
+    m.te_rt->sync();
+  }
+
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  m.rt = std::make_unique<H3Runtime>(m.gpu);
+
+  m.v_mean_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
+  m.v_std_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(m.v_mean_d.data, vae_mean.data(),
+                           kVideoLatentChannels * sizeof(float),
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(m.v_std_d.data, vae_std.data(),
+                           kVideoLatentChannels * sizeof(float),
+                           cudaMemcpyHostToDevice));
+
+  m.a_mean_d = DeviceBuf({kAudioLatentChannels}, DType::kF32);
+  m.a_std_d = DeviceBuf({kAudioLatentChannels}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(m.a_mean_d.data, audio_mean.data(),
+                           kAudioLatentChannels * sizeof(float),
+                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpy(m.a_std_d.data, audio_std.data(),
+                           kAudioLatentChannels * sizeof(float),
+                           cudaMemcpyHostToDevice));
+
+  // Always keep 3D Video VAE (FP8 when enabled) + BigVGAN Audio VAE resident.
+  m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae");
+  m.vvae = load_video_vae(*m.vae_ws, m.use_fp8_vae);
+  m.avae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/audio_vae");
+  m.avae = load_audio_vae(*m.rt, *m.avae_ws);
+
+  // On dual-GPU (or large-VRAM single GPU >= 135 GiB), load DiT immediately in
+  // constructor. On 98 GiB single-GPU, DiT loads once right after the first
+  // prompt encode (avoiding loading DiT twice on cold start) and stays resident
+  // for all subsequent requests.
+  size_t free_b = 0, total_b = 0;
+  H3_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+  if (m.dual_gpu || free_b >= 130ull * 1024ull * 1024ull * 1024ull) {
+    m.ensure_dit_loaded();
+  }
+  m.rt->sync();
+}
+
+H3VideoResidentEngine::~H3VideoResidentEngine() = default;
+
+void H3VideoResidentEngine::preencode_prompts(
+    const std::vector<std::string>& prompts) {
+  Impl& m = *impl_;
+  std::vector<std::string> missing;
+  missing.reserve(prompts.size());
+  for (const std::string& p : prompts) {
+    if (!m.prompt_cache.get(p)) missing.push_back(p);
+  }
+  if (!missing.empty()) {
+    m.encode_prompts_uncached(missing, nullptr, nullptr);
+  }
+  m.ensure_dit_loaded();
+}
+
+void H3VideoResidentEngine::generate(const H3VideoParams& p,
+                                     H3VideoTimings* tm) {
+  const auto t_total0 = Clock::now();
+  Impl& m = *impl_;
+  if (p.width % kCanvasMultiple != 0 || p.height % kCanvasMultiple != 0) {
+    throw std::invalid_argument("width and height must be multiples of 32");
+  }
+  if (p.steps < 2) {
+    throw std::invalid_argument("steps must be >= 2");
+  }
+
+  const float teacache_thresh = resolve_teacache_thresh(p.teacache_thresh);
+  const int aligned_frames = align_num_frames(p.frames);
+
+  long load_ms = 0;
+  long text_encode_ms = 0;
+  bool cache_hit = false;
+
+  const CachedPromptEmbed* cached = m.prompt_cache.get(p.prompt);
+  if (cached) {
+    cache_hit = true;
+  } else {
+    m.encode_prompts_uncached({p.prompt}, &load_ms, &text_encode_ms);
+    cached = m.prompt_cache.get(p.prompt);
+  }
+
+  m.ensure_dit_loaded(&load_ms);
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+
+  size_t total_vram = 0, min_free_vram = 0;
+  auto sample_vram = [&]() {
+    size_t fr = 0, tot = 0;
+    H3_CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    total_vram = tot;
+    if (min_free_vram == 0 || fr < min_free_vram) min_free_vram = fr;
+  };
+  sample_vram();
+
+  const int Nt = cached->num_tokens;
+  m.ensure_layout(Nt, p.width, p.height, aligned_frames);
+  const VideoPackedLayout& layout = m.cached_layout;
+  const int lf = layout.num_latent_frames;
+  const int lh = layout.latent_h;
+  const int lw = layout.latent_w;
+  const int Na_per_ch = layout.num_audio_latents;
+  const int Na = layout.num_audio_rows;
+  const int Nv = layout.num_video_rows;
+  const int S = layout.seq_len;
+
+  const FlowSchedule v_sched = build_flow_schedule(p.steps, kVideoFlowShift);
+  const FlowSchedule a_sched = build_flow_schedule(p.steps, kAudioFlowShift);
+  const int num_denoise_steps = static_cast<int>(
+      std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
+
+  std::vector<float> init_vid_host, init_aud_host;
+  load_optional_init_latents(p, lf, lh, lw, Na, init_vid_host, init_aud_host);
+
+  constexpr int kNumT = 2;
+  DeviceBuf text_raw_d({Nt, kTeHidden}, DType::kBF16);
+  H3_CUDA_CHECK(cudaMemcpyAsync(
+      text_raw_d.data, cached->hidden_bf16.data(),
+      cached->hidden_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice,
+      m.rt->stream));
+  DeviceBuf refined_text_d({Nt, kDitHidden}, DType::kBF16);
+
+  DeviceBuf v_latent_d({kVideoLatentChannels, lf, lh, lw}, DType::kF32);
+  DeviceBuf v_rows_d({Nv, kVideoPatchDim}, DType::kF32);
+  DeviceBuf v_vel_d({Nv, kVideoPatchDim}, DType::kF32);
+  DeviceBuf a_rows_d({Na, kAudioLatentChannels}, DType::kF32);
+  DeviceBuf a_vel_d({Na, kAudioLatentChannels}, DType::kF32);
+  DeviceBuf a_planar_d({kAudioChannels, kAudioLatentChannels, Na_per_ch},
+                       DType::kF32);
+  DeviceBuf sin_emb_d({kNumT, kDitFreqDim}, DType::kF32);
+  DeviceBuf temb_hid_d({kNumT, kDitTimeHidden}, DType::kF32);
+  DeviceBuf temb_d({kNumT, kDitTimeDim}, DType::kF32);
+
+  if (!m.dit_work) m.dit_work = std::make_unique<VideoDitWorkspace>();
+  m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8);
+  sample_vram();
+
+  long dit_ms = 0;
+  int dit_evals = 0;
+  const int total_runs = 1 + std::max(0, p.warmup_runs);
+  for (int run = 0; run < total_runs; ++run) {
+    if (!init_vid_host.empty()) {
+      H3_CUDA_CHECK(cudaMemcpyAsync(v_latent_d.data, init_vid_host.data(),
+                                    init_vid_host.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.rt->stream));
+    } else {
+      randn_f32_philox(v_latent_d.f32(), p.seed,
+                       static_cast<size_t>(kVideoLatentChannels) * lf * lh * lw,
+                       m.rt->stream);
+    }
+    patchify_video_3d_f32(v_latent_d.f32(), v_rows_d.f32(),
+                          kVideoLatentChannels, lf, lh, lw, m.rt->stream);
+
+    if (!init_aud_host.empty()) {
+      H3_CUDA_CHECK(cudaMemcpyAsync(a_rows_d.data, init_aud_host.data(),
+                                    init_aud_host.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, m.rt->stream));
+    } else {
+      randn_f32_philox(a_rows_d.f32(), p.seed + 1,
+                       static_cast<size_t>(Na) * kAudioLatentChannels,
+                       m.rt->stream);
+    }
+    m.rt->sync();
+
+    auto t_den = Clock::now();
+    video_dit_refine_text(*m.rt, *m.dit, text_raw_d.bf16(), Nt,
+                          refined_text_d.bf16(), *m.dit_work);
+    dit_evals = run_dit_denoise_loop(
+        *m.rt, *m.dit, *m.dit_work, v_sched, a_sched, refined_text_d.bf16(), Nt,
+        Na, Nv, m.cos_d.f32(), m.sin_d.f32(),
+        static_cast<const int*>(m.adaln_idx_d.data),
+        static_cast<const int*>(m.ts_idx_d.data), v_rows_d.f32(),
+        a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
+        temb_hid_d.f32(), temb_d.f32(), teacache_thresh);
+    m.rt->sync();
+    dit_ms = elapsed_ms(t_den);
+  }
+
+  unpatchify_video_3d_f32(v_rows_d.f32(), v_latent_d.f32(),
+                          kVideoLatentChannels, lf, lh, lw, m.rt->stream);
+  latent_denorm_f32(v_latent_d.f32(), m.v_mean_d.f32(), m.v_std_d.f32(),
+                    kVideoLatentChannels, lf * lh * lw, m.rt->stream);
+  unpack_denorm_audio_rows_f32(a_rows_d.f32(), a_planar_d.f32(),
+                               m.a_mean_d.f32(), m.a_std_d.f32(),
+                               kAudioChannels, Na_per_ch, kAudioLatentChannels,
+                               m.rt->stream);
+
+  std::vector<float> denoised_video_latents_host(
+      static_cast<size_t>(kVideoLatentChannels) * lf * lh * lw);
+  std::vector<float> denoised_audio_latents_host(
+      static_cast<size_t>(kAudioChannels) * kAudioLatentChannels * Na_per_ch);
+  H3_CUDA_CHECK(cudaMemcpyAsync(
+      denoised_video_latents_host.data(), v_latent_d.data,
+      denoised_video_latents_host.size() * sizeof(float),
+      cudaMemcpyDeviceToHost, m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(
+      denoised_audio_latents_host.data(), a_planar_d.data,
+      denoised_audio_latents_host.size() * sizeof(float),
+      cudaMemcpyDeviceToHost, m.rt->stream));
+  m.rt->sync();
+
+  // 3D Video VAE Decode using resident model + persistent workspace/CUDA Graph
+  if (!m.vae_work) m.vae_work = std::make_unique<VideoVaeTileWorkspace>();
+  int decoded_frames = 0;
+  auto t_vvae = Clock::now();
+  std::vector<float> decoded_video_cthw = video_vae_decode(
+      *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
+      &decoded_frames, p.use_vae_tiling, m.vae_work.get());
+  const long video_vae_ms = elapsed_ms(t_vvae);
+  sample_vram();
+
+  // BigVGAN Audio VAE Decode using resident model
+  auto t_avae = Clock::now();
+  std::vector<float> decoded_audio_stereo = audio_vae_decode(
+      *m.rt, *m.avae, denoised_audio_latents_host.data(), kAudioChannels,
+      Na_per_ch);
+  const long audio_vae_ms = elapsed_ms(t_avae);
+  sample_vram();
+
+  auto t_mux0 = Clock::now();
+  write_video_and_audio_outputs(p, decoded_video_cthw, decoded_frames,
+                                decoded_audio_stereo, Na_per_ch);
+  const long mux_ms = elapsed_ms(t_mux0);
+
+  if (tm) {
+    tm->load_ms = load_ms;
+    tm->text_encode_ms = text_encode_ms;
+    tm->dit_ms = dit_ms;
+    tm->video_vae_ms = video_vae_ms;
+    tm->audio_vae_ms = audio_vae_ms;
+    tm->mux_ms = mux_ms;
+    tm->total_ms = elapsed_ms(t_total0);
+    tm->peak_vram_bytes =
+        (total_vram > min_free_vram) ? (total_vram - min_free_vram) : 0;
+    tm->resolved_frames = decoded_frames;
+    tm->dit_steps = num_denoise_steps;
+    tm->seq_len = S;
+    tm->dit_evals = dit_evals;
+    tm->prompt_cache_hit = cache_hit;
   }
 }
 

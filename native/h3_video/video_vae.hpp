@@ -9,6 +9,9 @@
 
 #include "h3/device.hpp"
 #include "h3/weights.hpp"
+#include "video_dit.hpp"
+
+#include <cuda_runtime.h>
 
 #include <memory>
 #include <vector>
@@ -35,10 +38,15 @@ constexpr int kVideoVaeOutPatchDim = 3 * 4 * 16 * 16;  // 3072
 struct VideoVaeBlockW {
   // Pinned FP32 per AutoencoderKLMiniMaxH3._keep_in_fp32_modules
   DeviceBuf norm1, norm2, scale1, scale2;
-  // Block linears run in BF16 (QKV fused for fewer launches)
+  // Block linears: BF16 weights (when fp8 == false) or Hopper SM90 VEC128 FP8
+  // weights (when fp8 == true). Biases stay BF16 in both modes.
   DeviceBuf qkv_w, qkv_b;
   DeviceBuf out, out_b;
   DeviceBuf ff_proj, ff_proj_b, ff_down, ff_down_b;
+  Fp8ChannelWeight qkv_fp8;
+  Fp8ChannelWeight out_fp8;
+  Fp8ChannelWeight ff_proj_fp8;
+  Fp8ChannelWeight ff_down_fp8;
 };
 
 struct H3VideoVae {
@@ -48,16 +56,49 @@ struct H3VideoVae {
   std::vector<VideoVaeBlockW> blocks;
   DeviceBuf norm_out_w, norm_out_b;  // F32 LayerNorm [2048]
   DeviceBuf proj_out_w, proj_out_b;  // BF16 [3072, 2048], [3072]
+  bool fp8 = false;
 };
 
-std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws);
+// Reusable tile workspace + CUDA Graph cache for H3VideoVae decoding.
+// Passing a persistent workspace to video_vae_decode eliminates per-request
+// buffer allocations and CUDA Graph re-capture across resident requests.
+struct VideoVaeTileWorkspace {
+  int device = -1;
+  int cap_nt = 0, cap_lh = 0, cap_lw = 0;
+  bool fp8 = false;
 
-// Decodes de-normalized video latents [24, nt, lh, lw] (F32 on host or device).
+  cudaGraphExec_t body_graph = nullptr;
+  bool warmed = false;
+  const H3VideoVae* graph_model = nullptr;
+
+  DeviceBuf z_rows_bf16, post_bf16, proj_bf16, hidden_f32;
+  DeviceBuf cos, sin;
+  DeviceBuf normed, qkv, q, kk, vv, attn_in, attn_out, fused, ff;
+  DeviceBuf act_fp8, act_scales;
+  DeviceBuf normed_out_bf16, out_bf16, video_f32;
+
+  VideoVaeTileWorkspace() = default;
+  ~VideoVaeTileWorkspace();
+  VideoVaeTileWorkspace(const VideoVaeTileWorkspace&) = delete;
+  VideoVaeTileWorkspace& operator=(const VideoVaeTileWorkspace&) = delete;
+
+  void reset_graph();
+  void ensure(int dev, int nt, int lh, int lw, bool fp8_mode);
+};
+
+// Loads AutoencoderKLMiniMaxH3 3D Video VAE decoder.
+// When fp8 == true (and CUDA >= 12.8 VEC128 FP8 is available), quantizes the
+// 36 ViT block weights to Hopper FP8 E4M3 while keeping norms, scales, biases,
+// post_quant_conv, proj_in, norm_out, and proj_out in FP32/BF16.
+std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws, bool fp8 = false);
+
+// Decodes de-normalized video latents [24, nt, lh, lw] (F32 on host).
 // Returns ImageNet-normalized RGB video on host of shape
 // [3, out_frames, lh*16, lw*16], setting out_frames.
 std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     const float* latents_host, int nt, int lh,
                                     int lw, int* out_frames,
-                                    bool use_tiling = true);
+                                    bool use_tiling = true,
+                                    VideoVaeTileWorkspace* ws = nullptr);
 
 }  // namespace umminfer::h3_video
