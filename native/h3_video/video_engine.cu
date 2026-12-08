@@ -26,6 +26,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -64,6 +65,35 @@ float resolve_teacache_thresh(float param_thresh) {
     if (parsed > 0.0f) return parsed;
   }
   return 0.0f;
+}
+
+int resolve_dit_gpu2(int gpu, int param_dit_gpu2, bool use_fp8) {
+  if (!use_fp8 || !has_fp8_vec128_support()) return -1;
+  int cand = param_dit_gpu2;
+  if (cand < 0) {
+    if (const char* v = std::getenv("UMM_H3_VIDEO_DIT_GPU2")) {
+      cand = std::atoi(v);
+    } else if (const char* tp = std::getenv("UMM_H3_VIDEO_TP")) {
+      if (std::atoi(tp) >= 2) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+          cand = (gpu == 0) ? 1 : 0;
+        }
+      }
+    }
+  }
+  if (cand >= 0 && cand != gpu) {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && cand < ndev) {
+      int can01 = 0, can10 = 0;
+      if (cudaDeviceCanAccessPeer(&can01, gpu, cand) == cudaSuccess &&
+          cudaDeviceCanAccessPeer(&can10, cand, gpu) == cudaSuccess &&
+          can01 && can10) {
+        return cand;
+      }
+    }
+  }
+  return -1;
 }
 
 void read_norm_stats(const std::string& config_path,
@@ -118,7 +148,8 @@ class PromptEmbedLruCache {
   std::unordered_map<std::string, std::list<Entry>::iterator> index_;
 };
 
-// Shared 3-modality denoising loop with optional TeaCache step-delta reuse.
+// Shared 3-modality denoising loop with optional TeaCache step-delta reuse and
+// optional Dual-GPU NVLink TP=2 execution.
 // Returns the number of actual DiT forward evaluations executed.
 int run_dit_denoise_loop(
     H3Runtime& rt, const H3VideoDiT& dit, VideoDitWorkspace& dit_work,
@@ -127,7 +158,10 @@ int run_dit_denoise_loop(
     const float* sin_d, const int* adaln_idx_d, const int* ts_idx_d,
     float* v_rows_d, float* a_rows_d, float* v_vel_d, float* a_vel_d,
     float* sin_emb_d, float* temb_hid_d, float* temb_d,
-    float teacache_thresh) {
+    float teacache_thresh, H3Runtime* rt2 = nullptr,
+    const H3VideoDiT* dit2 = nullptr, VideoDitWorkspace* dit_work2 = nullptr,
+    const float* cos_d2 = nullptr, const float* sin_d2 = nullptr,
+    const int* adaln_idx_d2 = nullptr) {
   constexpr int kNumT = 2;
   const int num_denoise_steps = static_cast<int>(
       std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
@@ -137,6 +171,7 @@ int run_dit_denoise_loop(
   DeviceBuf temb_prev_d;
   DeviceBuf l1_sums_d;
   if (use_teacache) {
+    H3_CUDA_CHECK(cudaSetDevice(rt.device));
     temb_prev_d = DeviceBuf({kNumT, kDitTimeDim}, DType::kF32);
     l1_sums_d = DeviceBuf({2}, DType::kF32);
   }
@@ -144,8 +179,10 @@ int run_dit_denoise_loop(
   float accum_rel_delta = 0.0f;
   int consec_skips = 0;
   int dit_evals = 0;
+  const bool use_tp2 = (rt2 && dit2 && dit_work2 && cos_d2 && sin_d2 && adaln_idx_d2);
 
   for (int step = 0; step < num_denoise_steps; ++step) {
+    H3_CUDA_CHECK(cudaSetDevice(rt.device));
     const float tv = v_sched.timesteps[step];
     const float ta = a_sched.timesteps[step];
     const std::vector<float> te_in =
@@ -174,14 +211,22 @@ int run_dit_denoise_loop(
     }
 
     if (!skip_dit) {
-      video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na, Nv,
-                        temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d,
-                        v_vel_d, a_vel_d, &dit_work);
+      if (use_tp2) {
+        video_dit_forward_tp2(
+            rt, *rt2, dit, *dit2, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
+            Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, cos_d2,
+            sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, dit_work, *dit_work2);
+      } else {
+        video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
+                          Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d,
+                          ts_idx_d, v_vel_d, a_vel_d, &dit_work);
+      }
       ++dit_evals;
       accum_rel_delta = 0.0f;
       consec_skips = 0;
     }
 
+    H3_CUDA_CHECK(cudaSetDevice(rt.device));
     if (use_teacache) {
       H3_CUDA_CHECK(cudaMemcpyAsync(
           temb_prev_d.data, temb_d,
@@ -553,12 +598,15 @@ struct H3VideoResidentEngine::Impl {
   std::string model_dir;
   int gpu = 0;
   int text_gpu = 0;
+  int dit_gpu2 = -1;
   bool dual_gpu = false;
+  bool tp2 = false;
   bool use_fp8 = true;
   bool use_fp8_vae = true;
 
   std::unique_ptr<H3Tokenizer> tokenizer;
   std::unique_ptr<H3Runtime> rt;
+  std::unique_ptr<H3Runtime> rt2;
   std::unique_ptr<H3Runtime> te_rt;
 
   // Resident models
@@ -566,6 +614,8 @@ struct H3VideoResidentEngine::Impl {
   std::unique_ptr<H3TextEncoder> te;
   std::unique_ptr<WeightStore> dit_ws;
   std::unique_ptr<H3VideoDiT> dit;
+  std::unique_ptr<WeightStore> dit_ws2;
+  std::unique_ptr<H3VideoDiT> dit2;
   std::unique_ptr<WeightStore> vae_ws;
   std::unique_ptr<H3VideoVae> vvae;
   std::unique_ptr<WeightStore> avae_ws;
@@ -576,12 +626,14 @@ struct H3VideoResidentEngine::Impl {
 
   // Persistent workspaces + CUDA Graphs across requests
   std::unique_ptr<VideoDitWorkspace> dit_work;
+  std::unique_ptr<VideoDitWorkspace> dit_work2;
   std::unique_ptr<VideoVaeTileWorkspace> vae_work;
 
   // Persistent layout tables so CUDA Graph pointer checks stay valid across requests
   int layout_nt = 0, layout_w = 0, layout_h = 0, layout_frames = 0;
   VideoPackedLayout cached_layout;
   DeviceBuf ts_idx_d, adaln_idx_d, cos_d, sin_d;
+  DeviceBuf adaln_idx_d2, cos_d2, sin_d2;
 
   // LRU prompt embedding cache
   PromptEmbedLruCache prompt_cache;
@@ -589,12 +641,36 @@ struct H3VideoResidentEngine::Impl {
   explicit Impl(size_t cache_cap) : prompt_cache(cache_cap) {}
 
   void ensure_dit_loaded(long* load_ms_out = nullptr) {
-    if (dit) return;
-    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    if (dit && (!tp2 || dit2)) return;
     auto t0 = Clock::now();
-    dit_ws = std::make_unique<WeightStore>(*rt, model_dir + "/transformer");
-    dit = load_video_dit(*dit_ws, use_fp8);
-    rt->sync();
+    if (tp2) {
+      std::exception_ptr err2;
+      std::thread t2([&]() {
+        try {
+          if (!dit2) {
+            H3_CUDA_CHECK(cudaSetDevice(dit_gpu2));
+            dit_ws2 = std::make_unique<WeightStore>(*rt2, model_dir + "/transformer");
+            dit2 = load_video_dit(*dit_ws2, use_fp8, 1, 2);
+            rt2->sync();
+          }
+        } catch (...) {
+          err2 = std::current_exception();
+        }
+      });
+      if (!dit) {
+        H3_CUDA_CHECK(cudaSetDevice(gpu));
+        dit_ws = std::make_unique<WeightStore>(*rt, model_dir + "/transformer");
+        dit = load_video_dit(*dit_ws, use_fp8, 0, 2);
+        rt->sync();
+      }
+      t2.join();
+      if (err2) std::rethrow_exception(err2);
+    } else {
+      H3_CUDA_CHECK(cudaSetDevice(gpu));
+      dit_ws = std::make_unique<WeightStore>(*rt, model_dir + "/transformer");
+      dit = load_video_dit(*dit_ws, use_fp8, 0, 1);
+      rt->sync();
+    }
     if (load_ms_out) *load_ms_out += elapsed_ms(t0);
   }
 
@@ -634,6 +710,22 @@ struct H3VideoResidentEngine::Impl {
     H3_CUDA_CHECK(cudaMemcpy(sin_d.data, dit_rot.sin.data(),
                              dit_rot.sin.size() * sizeof(float),
                              cudaMemcpyHostToDevice));
+
+    if (tp2) {
+      H3_CUDA_CHECK(cudaSetDevice(dit_gpu2));
+      adaln_idx_d2 = DeviceBuf({S}, DType::kI32);
+      cos_d2 = DeviceBuf({S, 96}, DType::kF32);
+      sin_d2 = DeviceBuf({S, 96}, DType::kF32);
+      H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d2.data, adaln_h.data(),
+                               S * sizeof(int), cudaMemcpyHostToDevice));
+      H3_CUDA_CHECK(cudaMemcpy(cos_d2.data, dit_rot.cos.data(),
+                               dit_rot.cos.size() * sizeof(float),
+                               cudaMemcpyHostToDevice));
+      H3_CUDA_CHECK(cudaMemcpy(sin_d2.data, dit_rot.sin.data(),
+                               dit_rot.sin.size() * sizeof(float),
+                               cudaMemcpyHostToDevice));
+      H3_CUDA_CHECK(cudaSetDevice(gpu));
+    }
 
     layout_nt = nt;
     layout_w = width;
@@ -717,7 +809,8 @@ struct H3VideoResidentEngine::Impl {
 
 H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
                                              int gpu, int text_gpu, bool fp8,
-                                             size_t prompt_cache_capacity)
+                                             size_t prompt_cache_capacity,
+                                             int dit_gpu2)
     : impl_(std::make_unique<Impl>(prompt_cache_capacity)) {
   Impl& m = *impl_;
   m.model_dir = model_dir;
@@ -726,6 +819,8 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
   m.dual_gpu = (m.text_gpu != m.gpu);
   m.use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", fp8);
   m.use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", m.use_fp8);
+  m.dit_gpu2 = resolve_dit_gpu2(gpu, dit_gpu2, m.use_fp8);
+  m.tp2 = (m.dit_gpu2 >= 0);
 
   m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
 
@@ -738,6 +833,10 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
     m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
     m.te = load_text_encoder(*m.te_ws);
     m.te_rt->sync();
+  }
+
+  if (m.tp2) {
+    m.rt2 = std::make_unique<H3Runtime>(m.dit_gpu2);
   }
 
   H3_CUDA_CHECK(cudaSetDevice(m.gpu));
@@ -762,10 +861,14 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
                            cudaMemcpyHostToDevice));
 
   // Always keep 3D Video VAE (FP8 when enabled) + BigVGAN Audio VAE resident.
+  // In TP=2 mode, place Audio VAE on GPU 2 so AudioVAE overlaps 100% with VideoVAE!
   m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae");
   m.vvae = load_video_vae(*m.vae_ws, m.use_fp8_vae);
-  m.avae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/audio_vae");
-  m.avae = load_audio_vae(*m.rt, *m.avae_ws);
+  H3Runtime& avae_rt = m.tp2 ? *m.rt2 : *m.rt;
+  H3_CUDA_CHECK(cudaSetDevice(avae_rt.device));
+  m.avae_ws = std::make_unique<WeightStore>(avae_rt, model_dir + "/audio_vae");
+  m.avae = load_audio_vae(avae_rt, *m.avae_ws);
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
 
   // On dual-GPU (or large-VRAM single GPU >= 135 GiB), load DiT immediately in
   // constructor. On 98 GiB single-GPU, DiT loads once right after the first
@@ -777,6 +880,7 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
     m.ensure_dit_loaded();
   }
   m.rt->sync();
+  if (m.rt2) m.rt2->sync();
 }
 
 H3VideoResidentEngine::~H3VideoResidentEngine() = default;
@@ -872,13 +976,19 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   DeviceBuf temb_d({kNumT, kDitTimeDim}, DType::kF32);
 
   if (!m.dit_work) m.dit_work = std::make_unique<VideoDitWorkspace>();
-  m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8);
+  m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8, m.tp2 ? 2 : 1);
+  if (m.tp2) {
+    if (!m.dit_work2) m.dit_work2 = std::make_unique<VideoDitWorkspace>();
+    m.dit_work2->ensure(m.dit_gpu2, Nt, Na, Nv, kNumT, m.dit2->fp8, 2);
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  }
   sample_vram();
 
   long dit_ms = 0;
   int dit_evals = 0;
   const int total_runs = 1 + std::max(0, p.warmup_runs);
   for (int run = 0; run < total_runs; ++run) {
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
     if (!init_vid_host.empty()) {
       H3_CUDA_CHECK(cudaMemcpyAsync(v_latent_d.data, init_vid_host.data(),
                                     init_vid_host.size() * sizeof(float),
@@ -901,6 +1011,7 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
                        m.rt->stream);
     }
     m.rt->sync();
+    if (m.tp2) m.rt2->sync();
 
     auto t_den = Clock::now();
     video_dit_refine_text(*m.rt, *m.dit, text_raw_d.bf16(), Nt,
@@ -911,11 +1022,17 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
         static_cast<const int*>(m.adaln_idx_d.data),
         static_cast<const int*>(m.ts_idx_d.data), v_rows_d.f32(),
         a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
-        temb_hid_d.f32(), temb_d.f32(), teacache_thresh);
+        temb_hid_d.f32(), temb_d.f32(), teacache_thresh,
+        m.tp2 ? m.rt2.get() : nullptr, m.tp2 ? m.dit2.get() : nullptr,
+        m.tp2 ? m.dit_work2.get() : nullptr,
+        m.tp2 ? m.cos_d2.f32() : nullptr, m.tp2 ? m.sin_d2.f32() : nullptr,
+        m.tp2 ? m.adaln_idx_d2.i32() : nullptr);
     m.rt->sync();
+    if (m.tp2) m.rt2->sync();
     dit_ms = elapsed_ms(t_den);
   }
 
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
   unpatchify_video_3d_f32(v_rows_d.f32(), v_latent_d.f32(),
                           kVideoLatentChannels, lf, lh, lw, m.rt->stream);
   latent_denorm_f32(v_latent_d.f32(), m.v_mean_d.f32(), m.v_std_d.f32(),
@@ -939,23 +1056,55 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
       cudaMemcpyDeviceToHost, m.rt->stream));
   m.rt->sync();
 
-  // 3D Video VAE Decode using resident model + persistent workspace/CUDA Graph
+  // 3D Video VAE Decode + BigVGAN Audio VAE Decode
+  // In TP=2 dual-GPU mode, run AudioVAE on GPU 2 concurrently with VideoVAE on GPU 0!
   if (!m.vae_work) m.vae_work = std::make_unique<VideoVaeTileWorkspace>();
   int decoded_frames = 0;
-  auto t_vvae = Clock::now();
-  std::vector<float> decoded_video_cthw = video_vae_decode(
-      *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
-      &decoded_frames, p.use_vae_tiling, m.vae_work.get());
-  const long video_vae_ms = elapsed_ms(t_vvae);
-  sample_vram();
+  long video_vae_ms = 0;
+  long audio_vae_ms = 0;
+  std::vector<float> decoded_video_cthw;
+  std::vector<float> decoded_audio_stereo;
 
-  // BigVGAN Audio VAE Decode using resident model
-  auto t_avae = Clock::now();
-  std::vector<float> decoded_audio_stereo = audio_vae_decode(
-      *m.rt, *m.avae, denoised_audio_latents_host.data(), kAudioChannels,
-      Na_per_ch);
-  const long audio_vae_ms = elapsed_ms(t_avae);
-  sample_vram();
+  if (m.tp2) {
+    std::exception_ptr avae_err;
+    auto t_both = Clock::now();
+    std::thread audio_thr([&]() {
+      try {
+        auto t_a0 = Clock::now();
+        decoded_audio_stereo = audio_vae_decode(
+            *m.rt2, *m.avae, denoised_audio_latents_host.data(),
+            kAudioChannels, Na_per_ch);
+        audio_vae_ms = elapsed_ms(t_a0);
+      } catch (...) {
+        avae_err = std::current_exception();
+      }
+    });
+    auto t_vvae = Clock::now();
+    decoded_video_cthw = video_vae_decode(
+        *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
+        &decoded_frames, p.use_vae_tiling, m.vae_work.get());
+    video_vae_ms = elapsed_ms(t_vvae);
+    audio_thr.join();
+    if (avae_err) std::rethrow_exception(avae_err);
+    // AudioVAE ran overlapped behind VideoVAE; report wall delta if any.
+    const long both_ms = elapsed_ms(t_both);
+    audio_vae_ms = std::max(0L, both_ms - video_vae_ms);
+    sample_vram();
+  } else {
+    auto t_vvae = Clock::now();
+    decoded_video_cthw = video_vae_decode(
+        *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
+        &decoded_frames, p.use_vae_tiling, m.vae_work.get());
+    video_vae_ms = elapsed_ms(t_vvae);
+    sample_vram();
+
+    auto t_avae = Clock::now();
+    decoded_audio_stereo = audio_vae_decode(
+        *m.rt, *m.avae, denoised_audio_latents_host.data(), kAudioChannels,
+        Na_per_ch);
+    audio_vae_ms = elapsed_ms(t_avae);
+    sample_vram();
+  }
 
   auto t_mux0 = Clock::now();
   write_video_and_audio_outputs(p, decoded_video_cthw, decoded_frames,

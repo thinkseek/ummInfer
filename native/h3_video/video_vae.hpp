@@ -64,12 +64,18 @@ struct H3VideoVae {
 // buffer allocations and CUDA Graph re-capture across resident requests.
 struct VideoVaeTileWorkspace {
   int device = -1;
+  int cap_tiles = 0, cap_ny = 0, cap_nx = 0;
   int cap_nt = 0, cap_lh = 0, cap_lw = 0;
+  int cap_H = 0, cap_W = 0;
   bool fp8 = false;
 
   cudaGraphExec_t body_graph = nullptr;
   bool warmed = false;
   const H3VideoVae* graph_model = nullptr;
+
+  // Batched tile coordinates & GPU 3D stitching metadata
+  DeviceBuf tile_y0, tile_x0;
+  DeviceBuf y_dst_d, x_dst_d, keep_h_d, keep_w_d, ov_y_d, ov_x_d;
 
   DeviceBuf z_rows_bf16, post_bf16, proj_bf16, hidden_f32;
   DeviceBuf cos, sin;
@@ -77,13 +83,21 @@ struct VideoVaeTileWorkspace {
   DeviceBuf act_fp8, act_scales;
   DeviceBuf normed_out_bf16, out_bf16, video_f32;
 
+  // Persistent latent device buffer & pinned host D2H staging buffer
+  DeviceBuf z_dev;
+  size_t z_dev_cap = 0;
+  float* pinned_clip = nullptr;
+  size_t pinned_clip_elems = 0;
+
   VideoVaeTileWorkspace() = default;
   ~VideoVaeTileWorkspace();
   VideoVaeTileWorkspace(const VideoVaeTileWorkspace&) = delete;
   VideoVaeTileWorkspace& operator=(const VideoVaeTileWorkspace&) = delete;
 
   void reset_graph();
-  void ensure(int dev, int nt, int lh, int lw, bool fp8_mode);
+  void ensure(int dev, int num_tiles, int ny, int nx, int nt, int lh_t,
+              int lw_t, int H, int W, bool fp8_mode);
+  void ensure_z_dev(int dev, size_t elems);
 };
 
 // Loads AutoencoderKLMiniMaxH3 3D Video VAE decoder.
