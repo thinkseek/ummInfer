@@ -83,7 +83,8 @@ Every reload transaction declares its changed unit(s) against a static dependenc
 
 - **Phase P1 (Workstream H1)**: `POST /admin/drain`, `POST /admin/undrain`, draining 503 gate, `umminfer_service.py` drain + hot-swap + atomic rollback + `incarnation` telemetry + full C++/Python contract tests + live SM90 5-GPU 1–2s reload measurement.
 - **Phase P2 (Workstream H2)**: `python/umminfer_hot_reload.py` (dependency graph, `L0`–`L4` action ladder, `StageStateHolder`, `ReloadableLogicUnit`, 2PC coordinator) + wired into `umminfer_h3_image_stage.py`, `umminfer_inkling2_stage.py`, and shared `umminfer_stage_runtime.py` + offline & real-ZMQ unit test suite (`tests/hot_reload_p2_test.py`).
-- **Phase P3 Foundation (Workstream H3)**: `include/umminfer/native/hot_reload_abi.hpp` + O(1) `CudaGraphGuard` wired into `native/qwen38/engine.hpp/.cu` + host unit tests & SM90 CUDA build verification. Follow-up P3b: `cuModule` `.cubin` kernel loader + multi-GPU 2PC TLA+ specification & TLC model checking.
+- **Phase P3 Foundation (Workstream H3)**: `include/umminfer/native/hot_reload_abi.hpp` + O(1) `CudaGraphGuard` wired into `native/qwen38/engine.hpp/.cu` + host unit tests & SM90 CUDA build verification.
+- **Phase P3b Native `.cubin` Kernel Hot-Load (Workstream K1)**: `native/common/cuda_kernel_hotload.{hpp,cpp}` (dynamic `dlopen("libcuda.so.1")` Driver API loader + built-in FIPS 180-4 SHA-256), standalone 32-kernel `native/qwen38/qwen38_gemm_hot.cu` pack, deadlock-free `EngineDrainGuard` + `reload_gemm_cubin()` / `rollback_gemm_cubin()`, loopback/IPC `--kernel-reload-endpoint` control server in `native/stage_cli/qwen38_stage.cpp`, and `tools/umminfer_kernel_iterate.py` CLI.
 
 ---
 
@@ -98,3 +99,18 @@ Measured on the live 5-GPU resident serving stack (`ASR` + `TTS` on GPU 2, `Qwen
 | Incarnation / status | `1` | `2` / `committed` |
 | Control plane (`server`) | Swapped atomically | New PID, uptime `0.5 s`, immediate `/v1/chat/completions` 200 OK |
 | Resident GPU stages (5/5) | Cold-loaded | All 5 PIDs (`asr`, `tts`, `qwen38`, `video`, `h3-image` container) & HBM allocations **100% unchanged** (`restarts=0`) |
+
+---
+
+## 6. Live SM90 P3b `.cubin` Kernel Hot-Load & Evolution Proof
+
+Measured on a live resident 60 GiB `Qwen3.8-27B` stage (`umm-native-stage-qwen38` + `--kernel-reload-endpoint`) across **50 consecutive live incarnations** (36 distinct GEMV kernel variants evaluated in ~12 minutes without restarting the stage or reloading weights):
+
+| Metric | Cold Engine Rebuild + 51 GiB Weight Load | Live P3b `.cubin` Hot-Reload (`tools/umminfer_kernel_iterate.py`) |
+|---|---|---|
+| Single `.cubin` compile (`nvcc --cubin -arch=sm_90 -O3`) | ~30 s full link + 341.7 s weight load | **`2,658 ms`** (32-kernel `qwen38_gemm_hot.cu`, `411 KiB` `.cubin`) |
+| Live GPU kernel swap (`cuModuleLoadData` + drain + graph invalidate + `cuModuleUnload`) | **341,738 ms** (5m 42s cold load) | **`10.89 ms`** (`drain 0.036 ms`, `load 9.22 ms` — **>27,000× faster** than cold reload; **>110×** including `nvcc` compile) |
+| Live rollback to built-in kernels | Full restart | **`1.19 ms`** |
+| GPU weight reload / PID stability | 50.96 GiB / new PID | **0 MiB** (`weights_preserved=true`, same PID across 50 incarnations, `33,437` CUDA Graph replays) |
+| Output parity | Reference | **100% bit-exact** (`parity_ok=true`, identical greedy token SHA-256) |
+| Champion GEMV speedup promoted to `qwen38_gemm*.cu` | `m=1`: `18.18 ms/tok` (`55.0 tok/s`) · `m=4`: `29.28 ms` (`136.6 agg tok/s`) · `m=8`: `54.37 ms` (`147.1 agg tok/s`) | `m=1`: **`16.92 ms/tok` (`59.1 tok/s`, +7.4%, 3,234 GB/s)** · `m=4`: **`25.84 ms` (`154.8 agg tok/s`, +13.3%)** · `m=8`: **`41.91 ms` (`190.9 agg tok/s`, +29.8%)** |
