@@ -410,4 +410,31 @@ if(UMM_STAGE_CUDA)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
     umm_stage_common CUDA::cudart CUDA::cublas)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90)
+
+  # ---- Flagship MiniMax-H3 Video+Audio (100% Pure C++/CUDA) ----
+  add_executable(umm-native-stage-h3-video
+    main.cpp h3_video_stage.cpp
+    ${NATIVE_DIR}/h3/scheduler.cpp
+    ${NATIVE_DIR}/h3/layout.cpp
+    ${NATIVE_DIR}/h3/embeddings.cpp
+    ${NATIVE_DIR}/h3/tokenizer.cpp
+    ${NATIVE_DIR}/h3/png.cpp
+    ${NATIVE_DIR}/h3/device.cu
+    ${NATIVE_DIR}/h3/weights.cu
+    ${NATIVE_DIR}/h3/kernels.cu
+    ${NATIVE_DIR}/h3/text_encoder.cu
+    ${NATIVE_DIR}/h3_video/video_scheduler.cpp
+    ${NATIVE_DIR}/h3_video/video_layout.cpp
+    ${NATIVE_DIR}/h3_video/wav_writer.cpp
+    ${NATIVE_DIR}/h3_video/video_kernels.cu
+    ${NATIVE_DIR}/h3_video/video_dit.cu
+    ${NATIVE_DIR}/h3_video/video_vae.cu
+    ${NATIVE_DIR}/h3_video/audio_vae.cu
+    ${NATIVE_DIR}/h3_video/video_engine.cu
+  )
+  target_include_directories(umm-native-stage-h3-video PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/h3 ${NATIVE_DIR}/h3_video)
+  target_link_libraries(umm-native-stage-h3-video PRIVATE
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::curand ZLIB::ZLIB)
+  set_target_properties(umm-native-stage-h3-video PROPERTIES CUDA_ARCHITECTURES 90a)
 endif()

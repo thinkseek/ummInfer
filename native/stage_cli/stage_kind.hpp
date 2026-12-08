@@ -52,7 +52,7 @@ struct StageOptions {
 };
 
 // The kind this executable was built for: "asr", "omni", "qwen38", "inkling2",
-// "tts", "image", "h3-image", or "video".
+// "tts", "image", "h3-image", "h3-video", or "video".
 const char* compiled_kind();
 
 // Stage-specific CLI hooks. Each *_stage.cpp implements both for its compiled
