@@ -747,6 +747,59 @@ void test_decode_helpers() {
   check(empty_mf.valid_frames == 0 && empty_mf.data.size() == 128u * 3000u,
         "mel empty input has valid_frames=0 and full shape");
   check(std::isfinite(empty_mf.data[0]), "mel empty input is finite");
+
+  // Hopper SM90 Split-KV FlashDecoding partition completeness (zero overlap,
+  // exact coverage of [0, seq_len) across diverse sequence lengths).
+  for (int seq : {1, 7, 8, 9, 64, 206, 254, 1024}) {
+    int covered = 0;
+    int prev_hi = 0;
+    bool ok = true;
+    for (int sp = 0; sp < kAsrDecodeAttnSplits; ++sp) {
+      const AsrAttnWindow w = asr_split_kv_bounds(seq, sp, kAsrDecodeAttnSplits);
+      if (w.lo < prev_hi || w.lo > w.hi || w.hi > seq) ok = false;
+      if (w.lo < w.hi) {
+        if (w.lo != prev_hi) ok = false;
+        covered += (w.hi - w.lo);
+        prev_hi = w.hi;
+      }
+    }
+    check(ok && covered == seq, "split_kv_bounds partitions [0, seq) exactly");
+  }
+  const AsrAttnWindow empty_sp = asr_split_kv_bounds(0, 0, kAsrDecodeAttnSplits);
+  check(empty_sp.lo == 0 && empty_sp.hi == 0, "split_kv_bounds handles seq=0");
+
+  // Hopper SM90 32x64 MMA, fused QKV MMA, fused SwiGLU MMA, and FP8 decode predicates.
+  check(asr_use_mma_32x64(196, 1024, 1024), "audio 196x1024 uses 32x64 MMA");
+  check(asr_use_mma_32x64(206, 2048, 6144), "prefill down_proj uses 32x64 MMA");
+  check(!asr_use_mma_32x64(1, 2048, 2048), "m=1 skips 32x64 MMA");
+  check(asr_use_qkv_mma_gemm(206, 2048, 1024, 1024, 2048),
+        "1.7B text QKV uses fused MMA");
+  check(asr_use_qkv_mma_gemm(196, 896, 896, 896, 896),
+        "0.6B audio QKV uses fused MMA");
+  check(!asr_use_qkv_mma_gemm(206, 100, 100, 100, 2048),
+        "non-mult-64 QKV skips fused MMA");
+  check(asr_use_swiglu_mma_gemm(206, 6144, 2048),
+        "1.7B prefill SwiGLU uses fused MMA");
+  check(!asr_use_swiglu_mma_gemm(1, 6144, 2048), "m=1 skips SwiGLU MMA");
+  check(asr_can_use_fp8_decode(2048, 6144, 16, 128),
+        "1.7B text decoder eligible for FP8 W8A16 decode");
+  check(asr_can_use_fp8_decode(1024, 3072, 16, 128),
+        "0.6B text decoder eligible for FP8 W8A16 decode");
+  check(!asr_can_use_fp8_decode(2048, 6144, 16, 64),
+        "non-128 head_dim skips FP8 decode");
+
+  // Fused Q/K/V MMA N-tile mapping (1.7B text: 2048/1024/1024 -> 32/16/16 tiles).
+  const AsrMultiGemvRowLoc tq0 = asr_qkv_mma_locate_tile(0, n_outs, 64);
+  check(tq0.proj == 0 && tq0.local_row == 0, "qkv_mma tile 0 -> Q[0]");
+  const AsrMultiGemvRowLoc tq_last = asr_qkv_mma_locate_tile(31, n_outs, 64);
+  check(tq_last.proj == 0 && tq_last.local_row == 31 * 64,
+        "qkv_mma tile 31 -> Q[1984]");
+  const AsrMultiGemvRowLoc tk0 = asr_qkv_mma_locate_tile(32, n_outs, 64);
+  check(tk0.proj == 1 && tk0.local_row == 0, "qkv_mma tile 32 -> K[0]");
+  const AsrMultiGemvRowLoc tv0 = asr_qkv_mma_locate_tile(48, n_outs, 64);
+  check(tv0.proj == 2 && tv0.local_row == 0, "qkv_mma tile 48 -> V[0]");
+  const AsrMultiGemvRowLoc t_oob = asr_qkv_mma_locate_tile(64, n_outs, 64);
+  check(t_oob.proj == -1 && t_oob.local_row == -1, "qkv_mma rejects oob tile");
 }
 
 }  // namespace

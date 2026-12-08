@@ -23,9 +23,48 @@ UMM_ASR_HD constexpr int asr_gemv_unroll_for(int m) { return m <= 2 ? 4 : 1; }
 // already keeps four 128-bit weight loads in flight at m = 1..2.
 UMM_ASR_HD constexpr int asr_swiglu_unroll_for(int m) { return m <= 2 ? 2 : 1; }
 
+// Default Split-KV degree for single-token (m==1) FlashDecoding on Hopper SM90.
+// With n_kv_heads=8 and 2:1 GQA head sharing, 8 splits x 8 warps/CTA yields
+// 64 CTAs (512 warps) across Hopper SMs while halving KV cache reads.
+inline constexpr int kAsrDecodeAttnSplits = 8;
+
+// Use SM90 32x64x64 3-stage MMA GEMM when m >= 16 and 64x64 grid leaves
+// Hopper SMs under-subscribed or suffers high M-padding waste.
+UMM_ASR_HD constexpr bool asr_use_mma_32x64(int m, int n, int k) {
+  if (!(m >= 16 && (k & 7) == 0 && (n & 1) == 0 && k > 0 && n > 0)) return false;
+  const int tiles_64 = ((m + 63) / 64) * ((n + 63) / 64);
+  return tiles_64 <= 160;
+}
+
+// Eligibility predicate for Hopper SM90 FP8 E4M3 row-wise weight-only (W8A16)
+// single-stream (m==1) decode: requires text_head_dim == 128 and all decoder
+// projection K dims divisible by 16 for 128-bit uint4 streaming FP8 loads.
+UMM_ASR_HD constexpr bool asr_can_use_fp8_decode(int text_h, int text_inter,
+                                                 int text_q_heads,
+                                                 int text_head_dim) {
+  const int q_dim = text_q_heads * text_head_dim;
+  return text_head_dim == 128 && text_h > 0 && text_inter > 0 && q_dim > 0 &&
+         (text_h & 15) == 0 && (text_inter & 15) == 0 && (q_dim & 15) == 0;
+}
+
 // Use SM90 64x64x64 BF16 Tensor Core MMA when m >= 16 and shapes allow 128-bit
 // cp.async K-staging plus bf162 stores. Smaller m stays on 1-warp/row GEMV.
 UMM_ASR_HD constexpr bool asr_use_mma_gemm(int m, int n, int k) {
+  return m >= 16 && (k & 7) == 0 && (n & 1) == 0 && k > 0 && n > 0;
+}
+
+// Use fused 3-way Q/K/V MMA GEMM when m >= 16 and each projection's N is a
+// positive multiple of tile_bn (64) so every CTA belongs cleanly to one proj.
+UMM_ASR_HD constexpr bool asr_use_qkv_mma_gemm(int m, int n0, int n1, int n2,
+                                               int k, int tile_bn = 64) {
+  return m >= 16 && k > 0 && (k & 7) == 0 && tile_bn > 0 && n0 > 0 && n1 > 0 &&
+         n2 > 0 && (n0 % tile_bn) == 0 && (n1 % tile_bn) == 0 &&
+         (n2 % tile_bn) == 0;
+}
+
+// Use fused dual-output SwiGLU MMA GEMM (64x32x64) when m >= 16 and shapes
+// satisfy 128-bit cp.async staging plus bf162 stores.
+UMM_ASR_HD constexpr bool asr_use_swiglu_mma_gemm(int m, int n, int k) {
   return m >= 16 && (k & 7) == 0 && (n & 1) == 0 && k > 0 && n > 0;
 }
 
@@ -90,6 +129,35 @@ UMM_ASR_HD AsrAttnWindow asr_audio_attn_window_bounds(int qi, int nkv,
   const int wstart = (qi / window_len) * window_len;
   const int wend = wstart + window_len;
   return AsrAttnWindow{wstart, wend < nkv ? wend : nkv};
+}
+
+// Contiguous Split-KV token range [lo, hi) for split `sp` out of `num_splits`
+// covering [0, seq_len). Guarantees partition completeness with zero overlap.
+UMM_ASR_HD AsrAttnWindow asr_split_kv_bounds(int seq_len, int sp,
+                                             int num_splits) {
+  if (seq_len <= 0 || num_splits <= 0 || sp < 0 || sp >= num_splits) {
+    return AsrAttnWindow{0, 0};
+  }
+  const int chunk = (seq_len + num_splits - 1) / num_splits;
+  const int lo = sp * chunk;
+  if (lo >= seq_len) return AsrAttnWindow{seq_len, seq_len};
+  const int hi = lo + chunk;
+  return AsrAttnWindow{lo, hi < seq_len ? hi : seq_len};
+}
+
+// Maps a flat N-tile index in [0, sum(n_outs)/tile_bn) across 3 fused Q/K/V
+// projections (each n_out[p] a multiple of tile_bn) to {proj, local_n0}.
+UMM_ASR_HD AsrMultiGemvRowLoc asr_qkv_mma_locate_tile(int tile_n,
+                                                      const int* n_outs,
+                                                      int tile_bn = 64) {
+  if (tile_n < 0 || tile_bn <= 0) return AsrMultiGemvRowLoc{-1, -1};
+  int t = tile_n;
+  for (int p = 0; p < 3; ++p) {
+    const int tiles_p = n_outs[p] / tile_bn;
+    if (t < tiles_p) return AsrMultiGemvRowLoc{p, t * tile_bn};
+    t -= tiles_p;
+  }
+  return AsrMultiGemvRowLoc{-1, -1};
 }
 
 // Number of leading STFT frames (out of k_chunk_frames) that can touch any
