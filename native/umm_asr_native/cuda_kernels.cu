@@ -3,15 +3,30 @@
 
 #include <cuda_fp8.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
+#include "asr_hotload.hpp"
 #include "decode_helpers.hpp"
 
 namespace umminfer::native {
 namespace {
+
+std::atomic<const AsrHotKernelTable*> g_asr_hot_table{nullptr};
+
+void launch_hot_or_throw(AsrCuFunctionHandle fn, const char* name,
+                         uint32_t grid_x, uint32_t grid_y, uint32_t block_x,
+                         cudaStream_t stream, void** params) {
+  std::string err;
+  if (!AsrHotCubinModule::launch(fn, grid_x, grid_y, 1, block_x, 1, 1, 0,
+                                 static_cast<void*>(stream), params, &err)) {
+    throw std::runtime_error(std::string("hot ") + name + " launch failed: " +
+                             err);
+  }
+}
 
 constexpr int kBlock = 256;
 
@@ -4168,11 +4183,29 @@ void launch_swiglu_tail(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
 
 // ---- Public API -------------------------------------------------------------
 
+void asr_set_hot_kernel_table(const AsrHotKernelTable* table) noexcept {
+  g_asr_hot_table.store(table, std::memory_order_release);
+}
+
+const AsrHotKernelTable* asr_get_hot_kernel_table() noexcept {
+  return g_asr_hot_table.load(std::memory_order_acquire);
+}
+
 void rms_norm(const Bf16* x, const Bf16* weight, Bf16* out, int rows, int dim,
               float eps, cudaStream_t stream) {
   if (rows <= 0 || dim <= 0) return;
   if ((dim & 7) == 0 && aligned16(x) && aligned16(weight) && aligned16(out)) {
     if (dim == 2048) {
+      const AsrHotKernelTable* ht =
+          g_asr_hot_table.load(std::memory_order_acquire);
+      if (ht != nullptr && ht->rms_norm_2048_bf16 != nullptr) {
+        void* params[] = {const_cast<Bf16**>(&x), const_cast<Bf16**>(&weight),
+                          &out, &eps};
+        launch_hot_or_throw(ht->rms_norm_2048_bf16, "rms_norm_2048_bf16",
+                            static_cast<uint32_t>(rows), 1, 256, stream,
+                            params);
+        return;
+      }
       rms_norm_2048_bf16_kernel<<<rows, 256, 0, stream>>>(x, weight, out, eps);
     } else if (dim <= 256) {
       rms_norm_warp_vec_bf16_kernel<<<rows, 32, 0, stream>>>(x, weight, out,
@@ -4493,19 +4526,63 @@ void gqa_attention_devpos_splitkv_bf16(const Bf16* q, const Bf16* k,
                               d_pos_ptr, stream);
     return;
   }
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
   if (n_q_heads == 2 * n_kv_heads) {
-    dim3 grid(n_kv_heads, num_splits);
-    gqa_decode_splitkv_gqa2_128_kernel<8><<<grid, 256, 0, stream>>>(
-        q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
-        d_pos_ptr);
+    if (ht != nullptr && ht->gqa_decode_splitkv_gqa2_128 != nullptr) {
+      void* params[] = {const_cast<Bf16**>(&q),
+                        const_cast<Bf16**>(&k),
+                        const_cast<Bf16**>(&v),
+                        &part_out,
+                        &part_lse,
+                        &num_splits,
+                        &n_q_heads,
+                        &n_kv_heads,
+                        const_cast<int**>(&d_pos_ptr)};
+      launch_hot_or_throw(ht->gqa_decode_splitkv_gqa2_128,
+                          "gqa_decode_splitkv_gqa2_128",
+                          static_cast<uint32_t>(n_kv_heads),
+                          static_cast<uint32_t>(num_splits), 256, stream,
+                          params);
+    } else {
+      dim3 grid(n_kv_heads, num_splits);
+      gqa_decode_splitkv_gqa2_128_kernel<8><<<grid, 256, 0, stream>>>(
+          q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
+          d_pos_ptr);
+    }
   } else {
-    dim3 grid(n_q_heads, num_splits);
-    gqa_decode_splitkv_1head_128_kernel<8><<<grid, 256, 0, stream>>>(
-        q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
-        d_pos_ptr);
+    if (ht != nullptr && ht->gqa_decode_splitkv_1head_128 != nullptr) {
+      void* params[] = {const_cast<Bf16**>(&q),
+                        const_cast<Bf16**>(&k),
+                        const_cast<Bf16**>(&v),
+                        &part_out,
+                        &part_lse,
+                        &num_splits,
+                        &n_q_heads,
+                        &n_kv_heads,
+                        const_cast<int**>(&d_pos_ptr)};
+      launch_hot_or_throw(ht->gqa_decode_splitkv_1head_128,
+                          "gqa_decode_splitkv_1head_128",
+                          static_cast<uint32_t>(n_q_heads),
+                          static_cast<uint32_t>(num_splits), 256, stream,
+                          params);
+    } else {
+      dim3 grid(n_q_heads, num_splits);
+      gqa_decode_splitkv_1head_128_kernel<8><<<grid, 256, 0, stream>>>(
+          q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
+          d_pos_ptr);
+    }
   }
-  gqa_decode_splitkv_reduce_128_kernel<<<n_q_heads, 32, 0, stream>>>(
-      part_out, part_lse, out, num_splits);
+  if (ht != nullptr && ht->gqa_decode_splitkv_reduce_128 != nullptr) {
+    void* rparams[] = {&part_out, &part_lse, &out, &num_splits};
+    launch_hot_or_throw(ht->gqa_decode_splitkv_reduce_128,
+                        "gqa_decode_splitkv_reduce_128",
+                        static_cast<uint32_t>(n_q_heads), 1, 32, stream,
+                        rparams);
+  } else {
+    gqa_decode_splitkv_reduce_128_kernel<<<n_q_heads, 32, 0, stream>>>(
+        part_out, part_lse, out, num_splits);
+  }
 }
 
 int argmax_f32(const float* logits, int n, int* scratch_idx,
@@ -4695,9 +4772,26 @@ void asr_rms_norm_to_f16_scaled(const Bf16* x, const Bf16* weight,
                                 Fp16* out_f16, int dim, float eps,
                                 cudaStream_t stream) {
   if (dim <= 0) return;
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
   if (dim == 2048) {
+    if (ht != nullptr && ht->rms_norm_2048_to_f16_scaled != nullptr) {
+      void* params[] = {const_cast<Bf16**>(&x), const_cast<Bf16**>(&weight),
+                        &out_f16, &eps};
+      launch_hot_or_throw(ht->rms_norm_2048_to_f16_scaled,
+                          "rms_norm_2048_to_f16_scaled", 1, 1, 256, stream,
+                          params);
+      return;
+    }
     rms_norm_2048_to_f16_scaled_kernel<<<1, 256, 0, stream>>>(x, weight,
                                                               out_f16, eps);
+    return;
+  }
+  if (ht != nullptr && ht->rms_norm_to_f16_scaled != nullptr) {
+    void* params[] = {const_cast<Bf16**>(&x), const_cast<Bf16**>(&weight),
+                      &out_f16, &dim, &eps};
+    launch_hot_or_throw(ht->rms_norm_to_f16_scaled, "rms_norm_to_f16_scaled", 1,
+                        1, 256, stream, params);
     return;
   }
   rms_norm_to_f16_scaled_kernel<<<1, 256, 0, stream>>>(x, weight, out_f16, dim,
@@ -4711,25 +4805,94 @@ void gqa_attention_devpos_splitkv_to_f16_scaled(
   if (head_dim != 128)
     throw std::runtime_error(
         "gqa_attention_devpos_splitkv_to_f16_scaled expects head_dim==128");
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
   if (n_q_heads == 2 * n_kv_heads) {
-    dim3 grid(n_kv_heads, num_splits);
-    gqa_decode_splitkv_gqa2_128_kernel<8><<<grid, 256, 0, stream>>>(
-        q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
-        d_pos_ptr);
+    if (ht != nullptr && ht->gqa_decode_splitkv_gqa2_128 != nullptr) {
+      void* params[] = {const_cast<Bf16**>(&q),
+                        const_cast<Bf16**>(&k),
+                        const_cast<Bf16**>(&v),
+                        &part_out,
+                        &part_lse,
+                        &num_splits,
+                        &n_q_heads,
+                        &n_kv_heads,
+                        const_cast<int**>(&d_pos_ptr)};
+      launch_hot_or_throw(ht->gqa_decode_splitkv_gqa2_128,
+                          "gqa_decode_splitkv_gqa2_128",
+                          static_cast<uint32_t>(n_kv_heads),
+                          static_cast<uint32_t>(num_splits), 256, stream,
+                          params);
+    } else {
+      dim3 grid(n_kv_heads, num_splits);
+      gqa_decode_splitkv_gqa2_128_kernel<8><<<grid, 256, 0, stream>>>(
+          q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
+          d_pos_ptr);
+    }
   } else {
-    dim3 grid(n_q_heads, num_splits);
-    gqa_decode_splitkv_1head_128_kernel<8><<<grid, 256, 0, stream>>>(
-        q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
-        d_pos_ptr);
+    if (ht != nullptr && ht->gqa_decode_splitkv_1head_128 != nullptr) {
+      void* params[] = {const_cast<Bf16**>(&q),
+                        const_cast<Bf16**>(&k),
+                        const_cast<Bf16**>(&v),
+                        &part_out,
+                        &part_lse,
+                        &num_splits,
+                        &n_q_heads,
+                        &n_kv_heads,
+                        const_cast<int**>(&d_pos_ptr)};
+      launch_hot_or_throw(ht->gqa_decode_splitkv_1head_128,
+                          "gqa_decode_splitkv_1head_128",
+                          static_cast<uint32_t>(n_q_heads),
+                          static_cast<uint32_t>(num_splits), 256, stream,
+                          params);
+    } else {
+      dim3 grid(n_q_heads, num_splits);
+      gqa_decode_splitkv_1head_128_kernel<8><<<grid, 256, 0, stream>>>(
+          q, k, v, part_out, part_lse, num_splits, n_q_heads, n_kv_heads,
+          d_pos_ptr);
+    }
   }
-  gqa_decode_splitkv_reduce_to_f16_scaled_128_kernel<<<n_q_heads, 32, 0, stream>>>(
-      part_out, part_lse, out_f16, num_splits);
+  if (ht != nullptr &&
+      ht->gqa_decode_splitkv_reduce_to_f16_scaled_128 != nullptr) {
+    void* rparams[] = {&part_out, &part_lse, &out_f16, &num_splits};
+    launch_hot_or_throw(ht->gqa_decode_splitkv_reduce_to_f16_scaled_128,
+                        "gqa_decode_splitkv_reduce_to_f16_scaled_128",
+                        static_cast<uint32_t>(n_q_heads), 1, 32, stream,
+                        rparams);
+  } else {
+    gqa_decode_splitkv_reduce_to_f16_scaled_128_kernel<<<n_q_heads, 32, 0,
+                                                        stream>>>(
+        part_out, part_lse, out_f16, num_splits);
+  }
 }
 
 void asr_gemv_fp8_qkv_m1(const QkvFp8Desc& desc, const Fp16* x_f16, int k,
                          cudaStream_t stream) {
   const int total_n = desc.n_out[0] + desc.n_out[1] + desc.n_out[2];
   if (total_n <= 0 || k <= 0) return;
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
+  if (ht != nullptr && ht->gemv_fp8_qkv_m1 != nullptr) {
+    const uint8_t* w0 = desc.w[0];
+    const uint8_t* w1 = desc.w[1];
+    const uint8_t* w2 = desc.w[2];
+    const float* s0 = desc.scales[0];
+    const float* s1 = desc.scales[1];
+    const float* s2 = desc.scales[2];
+    Bf16* out0 = desc.out[0];
+    Bf16* out1 = desc.out[1];
+    Bf16* out2 = desc.out[2];
+    int n0 = desc.n_out[0];
+    int n1 = desc.n_out[1];
+    int n2 = desc.n_out[2];
+    void* params[] = {&w0, &w1, &w2, &s0, &s1, &s2, &out0,
+                      &out1, &out2, &n0, &n1, &n2, const_cast<Fp16**>(&x_f16),
+                      &k};
+    launch_hot_or_throw(ht->gemv_fp8_qkv_m1, "gemv_fp8_qkv_m1",
+                        static_cast<uint32_t>((total_n + 7) / 8), 1, 128,
+                        stream, params);
+    return;
+  }
   gemv_fp8_qkv_m1_kernel<<<(total_n + 7) / 8, 128, 0, stream>>>(desc, x_f16, k);
 }
 
@@ -4737,6 +4900,18 @@ void asr_gemv_fp8_add_residual_m1(const uint8_t* w_fp8, const float* row_scales,
                                   const Fp16* x_f16, Bf16* y, int n_out, int k,
                                   cudaStream_t stream) {
   if (n_out <= 0 || k <= 0) return;
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
+  if (ht != nullptr && ht->gemv_fp8_add_residual_m1 != nullptr) {
+    void* params[] = {const_cast<uint8_t**>(&w_fp8),
+                      const_cast<float**>(&row_scales),
+                      const_cast<Fp16**>(&x_f16), &y, &n_out, &k};
+    launch_hot_or_throw(ht->gemv_fp8_add_residual_m1,
+                        "gemv_fp8_add_residual_m1",
+                        static_cast<uint32_t>((n_out + 3) / 4), 1, 128, stream,
+                        params);
+    return;
+  }
   gemv_fp8_add_residual_m1_kernel<<<(n_out + 3) / 4, 128, 0, stream>>>(
       w_fp8, row_scales, x_f16, y, n_out, k);
 }
@@ -4746,6 +4921,22 @@ void asr_gemv_fp8_swiglu_m1(const uint8_t* wg_fp8, const float* sg,
                             const Fp16* x_f16, Fp16* out_f16, int n_out, int k,
                             cudaStream_t stream) {
   if (n_out <= 0 || k <= 0) return;
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
+  if (ht != nullptr && ht->gemv_fp8_swiglu_m1 != nullptr) {
+    void* params[] = {const_cast<uint8_t**>(&wg_fp8),
+                      const_cast<float**>(&sg),
+                      const_cast<uint8_t**>(&wu_fp8),
+                      const_cast<float**>(&su),
+                      const_cast<Fp16**>(&x_f16),
+                      &out_f16,
+                      &n_out,
+                      &k};
+    launch_hot_or_throw(ht->gemv_fp8_swiglu_m1, "gemv_fp8_swiglu_m1",
+                        static_cast<uint32_t>((n_out + 3) / 4), 1, 128, stream,
+                        params);
+    return;
+  }
   gemv_fp8_swiglu_m1_kernel<<<(n_out + 3) / 4, 128, 0, stream>>>(
       wg_fp8, sg, wu_fp8, su, x_f16, out_f16, n_out, k);
 }
@@ -4758,8 +4949,23 @@ void asr_gemv_fp8_argmax_dev(const uint8_t* w_fp8, const float* row_scales,
   const int num_blocks = (n_out + 15) / 16;
   float* part_val = scratch_f32;
   int* part_idx = reinterpret_cast<int*>(scratch_f32 + num_blocks);
-  gemv_fp8_argmax_stage1_kernel<<<num_blocks, 128, 0, stream>>>(
-      w_fp8, row_scales, x_f16, part_val, part_idx, n_out, k);
+  const AsrHotKernelTable* ht =
+      g_asr_hot_table.load(std::memory_order_acquire);
+  if (ht != nullptr && ht->gemv_fp8_argmax_stage1 != nullptr) {
+    void* params[] = {const_cast<uint8_t**>(&w_fp8),
+                      const_cast<float**>(&row_scales),
+                      const_cast<Fp16**>(&x_f16),
+                      &part_val,
+                      &part_idx,
+                      &n_out,
+                      &k};
+    launch_hot_or_throw(ht->gemv_fp8_argmax_stage1, "gemv_fp8_argmax_stage1",
+                        static_cast<uint32_t>(num_blocks), 1, 128, stream,
+                        params);
+  } else {
+    gemv_fp8_argmax_stage1_kernel<<<num_blocks, 128, 0, stream>>>(
+        w_fp8, row_scales, x_f16, part_val, part_idx, n_out, k);
+  }
   const int threads =
       num_blocks < 1024 ? (((num_blocks + 31) / 32) * 32) : 1024;
   argmax_pairs_kernel<<<1, threads, 0, stream>>>(part_val, part_idx, num_blocks,

@@ -3,7 +3,9 @@
 // log-mel frontend shape, byte-level tokenizer decode, single-file and sharded
 // safetensors loading, and config.json parsing. No CUDA and no model weights:
 // every fixture is written to a temp directory at run time.
+#include "asr_hotload.hpp"
 #include "decode_helpers.hpp"
+#include "engine.hpp"
 #include "feature_frontend.hpp"
 #include "model_config.hpp"
 #include "safetensors.hpp"
@@ -16,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -802,6 +805,111 @@ void test_decode_helpers() {
   check(t_oob.proj == -1 && t_oob.local_row == -1, "qkv_mma rejects oob tile");
 }
 
+void test_hot_reload_abi_and_loader() {
+  using namespace umminfer::native;
+  using namespace umminfer::native_hot_reload;
+
+  // FIPS 180-4 SHA-256 test vectors.
+  check(asr_cubin_sha256_hex("") ==
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 empty vector");
+  check(asr_cubin_sha256_hex("abc") ==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256 abc vector");
+  check(asr_cubin_sha256_hex(
+            "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+            "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") ==
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        "sha256 multi-block 112-byte vector");
+
+  // Required hot kernel symbol contract (11 unique decode symbols).
+  const auto syms = asr_required_hot_kernel_symbols();
+  const std::set<std::string> uniq(syms.begin(), syms.end());
+  check(syms.size() == 11 && uniq.size() == 11,
+        "required hot kernel symbols has 11 unique entries");
+  check(uniq.count("asr_hot_rms_norm_2048_to_f16_scaled") == 1,
+        "hot symbols include rms_norm_2048_to_f16_scaled");
+  check(uniq.count("asr_hot_gemv_fp8_qkv_m1") == 1,
+        "hot symbols include gemv_fp8_qkv_m1");
+  check(uniq.count("asr_hot_gemv_fp8_add_residual_m1") == 1,
+        "hot symbols include gemv_fp8_add_residual_m1");
+  check(uniq.count("asr_hot_gemv_fp8_swiglu_m1") == 1,
+        "hot symbols include gemv_fp8_swiglu_m1");
+  check(uniq.count("asr_hot_gemv_fp8_argmax_stage1") == 1,
+        "hot symbols include gemv_fp8_argmax_stage1");
+  check(uniq.count("asr_hot_gqa_decode_splitkv_gqa2_128") == 1,
+        "hot symbols include gqa_decode_splitkv_gqa2_128");
+
+  // Unloaded module & fail-closed validation checks (no GPU needed).
+  AsrHotCubinModule mod;
+  check(!mod.loaded() && mod.symbol_count() == 0 && mod.sha256().empty(),
+        "default AsrHotCubinModule is unloaded");
+  const AsrHotKernelTable empty_tbl = asr_bind_hot_kernel_table(mod);
+  check(empty_tbl.gemv_fp8_qkv_m1 == nullptr &&
+            empty_tbl.rms_norm_2048_to_f16_scaled == nullptr &&
+            empty_tbl.gqa_decode_splitkv_gqa2_128 == nullptr,
+        "bind on unloaded module yields null function pointers");
+
+  std::string err;
+  check(!mod.load_from_file("", syms, "", err) && !err.empty(),
+        "empty cubin path rejected");
+  check(!mod.load_from_file("/nonexistent/path/asr_hot.cubin", syms, "", err) &&
+            !err.empty(),
+        "missing cubin file rejected");
+  check(!mod.load_from_bytes("", syms, "", err) && !err.empty(),
+        "empty cubin bytes rejected");
+  check(!mod.load_from_bytes("dummy", {}, "", err) && !err.empty(),
+        "empty required_symbols rejected");
+  const std::string bad_sha(64, '0');
+  check(!mod.load_from_bytes("not-a-cubin", syms, bad_sha, err) &&
+            err.find("sha256 mismatch") != std::string::npos,
+        "bad sha256 rejected fail-closed before driver call");
+  check(!mod.load_from_bytes("not-a-cubin", syms, "shorthex", err) &&
+            err.find("sha256 mismatch") != std::string::npos,
+        "malformed short sha256 rejected fail-closed");
+  check(!mod.loaded(), "module remains unloaded after failed loads");
+  check(!AsrHotCubinModule::launch(nullptr, 1, 1, 1, 32, 1, 1, 0, nullptr,
+                                   nullptr, &err) &&
+            !err.empty(),
+        "launch rejects null CUfunction");
+
+  // CudaGraphGuard + TwoPhaseCommitMachine + AsrKernelReloadResult ABI checks.
+  CudaGraphGuard guard;
+  check(!guard.is_valid(1, 1), "fresh CudaGraphGuard is invalid");
+  guard.mark_captured(1, 1);
+  check(guard.is_valid(1, 1), "CudaGraphGuard valid at matching gen/epoch");
+  check(!guard.is_valid(2, 1), "CudaGraphGuard invalid after logic_gen bump");
+  check(!guard.is_valid(1, 2), "CudaGraphGuard invalid after layout_epoch bump");
+  guard.reset();
+  check(!guard.is_valid(1, 1), "CudaGraphGuard invalid after reset");
+
+  TwoPhaseCommitMachine tpc;
+  check(tpc.active_logic_generation() == 1 && tpc.incarnation() == 1,
+        "2PC starts at gen=1 incarnation=1");
+  check(!tpc.prepare(1, 2, 1, HotReloadRung::kColdRestart, err),
+        "2PC rejects L4 cold restart");
+  check(!tpc.prepare(1, 1, 1, HotReloadRung::kNativeKernel, err),
+        "2PC rejects non-monotonic target gen");
+  check(!tpc.prepare(1, 2, 99, HotReloadRung::kNativeKernel, err),
+        "2PC rejects layout epoch mismatch");
+  check(tpc.prepare(1, 2, 1, HotReloadRung::kNativeKernel, err),
+        "2PC prepares valid L3 reload");
+  tpc.abort(1);
+  check(tpc.state() == TwoPhaseState::kIdle &&
+            tpc.last_outcome() == TwoPhaseState::kAborted &&
+            tpc.active_logic_generation() == 1,
+        "2PC abort leaves active generation unchanged");
+  check(tpc.prepare(2, 2, 1, HotReloadRung::kNativeKernel, err) &&
+            tpc.commit(2, err),
+        "2PC commits valid L3 reload after prior abort");
+  check(tpc.active_logic_generation() == 2 && tpc.incarnation() == 2,
+        "2PC commit bumps generation and incarnation");
+
+  AsrKernelReloadResult rr;
+  check(!rr.committed && rr.logic_generation == 1 && rr.incarnation == 1,
+        "AsrKernelReloadResult defaults are fail-closed");
+}
+
 }  // namespace
 
 int main() {
@@ -817,6 +925,7 @@ int main() {
   test_safetensors_sharded_dir();
   test_safetensors_shard_rejections();
   test_decode_helpers();
+  test_hot_reload_abi_and_loader();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

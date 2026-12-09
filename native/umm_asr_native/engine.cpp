@@ -2,16 +2,21 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "asr_hotload.hpp"
 #include "common/cuda_request_allocator.hpp"
 #include "cuda_kernels.hpp"
 #include "decode_helpers.hpp"
@@ -22,6 +27,12 @@
 
 namespace umminfer::native {
 namespace {
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
 
 bool env_flag_enabled(const char* name) {
   const char* v = std::getenv(name);
@@ -138,11 +149,62 @@ struct AsrEngine::Impl {
   int* h_step_pos_pinned = nullptr;
 
   // Captured CUDA Graph for the fixed-shape 28-layer decode step + LM head +
-  // argmax. Null when UMM_ASR_NO_GRAPH=1, head_dim != 128, or capture failed.
+  // argmax, guarded by O(1) CudaGraphGuard and P3b .cubin live hot-reload.
+  bool use_cuda_graph = false;
   cudaGraphExec_t decode_graph_exec = nullptr;
+  umminfer::native_hot_reload::CudaGraphGuard decode_graph_guard{};
+
+  mutable std::mutex reload_mu;
+  std::atomic<uint64_t> active_logic_gen{1};
+  std::atomic<uint64_t> active_layout_epoch{1};
+  std::atomic<uint64_t> guard_replays{0};
+  std::atomic<uint64_t> guard_captures{0};
+  std::atomic<uint64_t> guard_invalidations{0};
+  umminfer::native_hot_reload::TwoPhaseCommitMachine tpc_machine{};
+  uint64_t next_reload_tx_id = 1;
+  AsrHotCubinModule active_hot_mod{};
+  AsrHotKernelTable active_hot_table{};
+  std::string active_cubin_sha256;
+
+  void destroy_graph(bool count_invalidation = false) {
+    if (decode_graph_exec) {
+      cudaGraphExecDestroy(decode_graph_exec);
+      decode_graph_exec = nullptr;
+      if (count_invalidation) {
+        guard_invalidations.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    decode_graph_guard.reset();
+  }
+
+  umminfer::native_hot_reload::CudaGraphGuardStats get_graph_guard_stats()
+      const {
+    umminfer::native_hot_reload::CudaGraphGuardStats out;
+    out.replays = guard_replays.load(std::memory_order_relaxed);
+    out.captures = guard_captures.load(std::memory_order_relaxed);
+    out.guard_invalidations =
+        guard_invalidations.load(std::memory_order_relaxed);
+    out.active_logic_gen = active_logic_gen.load(std::memory_order_acquire);
+    out.active_layout_epoch =
+        active_layout_epoch.load(std::memory_order_acquire);
+    return out;
+  }
+
+  uint64_t bump_logic_gen() {
+    return active_logic_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+
+  uint64_t bump_layout_ep() {
+    return active_layout_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
 
   ~Impl() {
-    if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
+    if (stream) (void)cudaStreamSynchronize(stream);
+    destroy_graph(/*count_invalidation=*/false);
+    if (asr_get_hot_kernel_table() == &active_hot_table) {
+      asr_set_hot_kernel_table(nullptr);
+    }
+    active_hot_mod.unload();
     if (h_step_pos_pinned) cudaFreeHost(h_step_pos_pinned);
     if (h_argmax_pinned) cudaFreeHost(h_argmax_pinned);
     if (h_ids_pinned) cudaFreeHost(h_ids_pinned);
@@ -502,6 +564,172 @@ struct AsrEngine::Impl {
     if (err != cudaSuccess) return nullptr;
     return exec;
   }
+
+  // ---- P3b .cubin Live Hot-Reload + CudaGraphGuard + 2PC ------------------
+
+  AsrKernelReloadResult reload_kernels_cubin(
+      const std::string& cubin_path, const std::string& expected_sha256) {
+    const auto t_total0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu);
+    AsrKernelReloadResult res;
+    res.logic_generation = active_logic_gen.load(std::memory_order_acquire);
+    res.incarnation = tpc_machine.incarnation();
+    res.sha256 = active_cubin_sha256;
+
+    const cudaError_t dev_rc = cudaSetDevice(gpu_id);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const auto t_drain0 = std::chrono::steady_clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(stream);
+    res.drain_ms = ms_since(t_drain0);
+    if (sync_rc != cudaSuccess) {
+      res.error = std::string("cudaStreamSynchronize failed during drain: ") +
+                  cudaGetErrorString(sync_rc);
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const uint64_t tx_id = next_reload_tx_id++;
+    const uint64_t cur_gen = active_logic_gen.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (!tpc_machine.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      res.error = tpc_err;
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    AsrHotCubinModule candidate;
+    std::string load_err;
+    if (!candidate.load_from_file(cubin_path, asr_required_hot_kernel_symbols(),
+                                  expected_sha256, load_err)) {
+      tpc_machine.abort(tx_id);
+      res.load_ms = ms_since(t_load0);
+      res.error = load_err;
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+    res.load_ms = ms_since(t_load0);
+
+    // Safe commit window: stream is drained. Invalidate captured CUDA Graph,
+    // swap CUfunction table, advance logic_generation, commit 2PC, unload
+    // retired CUmodule — ZERO weight reload.
+    destroy_graph(/*count_invalidation=*/true);
+    const AsrHotKernelTable new_tbl = asr_bind_hot_kernel_table(candidate);
+    AsrHotCubinModule retired = std::move(active_hot_mod);
+    active_hot_mod = std::move(candidate);
+    active_hot_table = new_tbl;
+    active_cubin_sha256 = active_hot_mod.sha256();
+    asr_set_hot_kernel_table(&active_hot_table);
+
+    const uint64_t new_gen = bump_logic_gen();
+    (void)tpc_machine.commit(tx_id, tpc_err);
+    retired.unload();
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine.incarnation();
+    res.sha256 = active_cubin_sha256;
+    res.guard_stats = get_graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  AsrKernelReloadResult rollback_kernels_cubin() {
+    const auto t_total0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu);
+    AsrKernelReloadResult res;
+    res.logic_generation = active_logic_gen.load(std::memory_order_acquire);
+    res.incarnation = tpc_machine.incarnation();
+    res.sha256 = active_cubin_sha256;
+
+    const cudaError_t dev_rc = cudaSetDevice(gpu_id);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    const auto t_drain0 = std::chrono::steady_clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(stream);
+    res.drain_ms = ms_since(t_drain0);
+    if (sync_rc != cudaSuccess) {
+      res.error = std::string("cudaStreamSynchronize failed during rollback: ") +
+                  cudaGetErrorString(sync_rc);
+      res.guard_stats = get_graph_guard_stats();
+      res.total_ms = ms_since(t_total0);
+      return res;
+    }
+
+    destroy_graph(/*count_invalidation=*/true);
+    if (asr_get_hot_kernel_table() == &active_hot_table) {
+      asr_set_hot_kernel_table(nullptr);
+    }
+    active_hot_mod.unload();
+    active_hot_table = AsrHotKernelTable{};
+    active_cubin_sha256.clear();
+
+    const uint64_t tx_id = next_reload_tx_id++;
+    const uint64_t cur_gen = active_logic_gen.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (tpc_machine.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      (void)tpc_machine.commit(tx_id, tpc_err);
+    }
+    const uint64_t new_gen = bump_logic_gen();
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine.incarnation();
+    res.sha256.clear();
+    res.guard_stats = get_graph_guard_stats();
+    res.total_ms = ms_since(t_total0);
+    return res;
+  }
+
+  std::string hot_reload_status_json() const {
+    std::lock_guard<std::mutex> lock(reload_mu);
+    const auto st = get_graph_guard_stats();
+    std::ostringstream ss;
+    ss << "{"
+       << "\"abi_version\":"
+       << umminfer::native_hot_reload::kHotReloadAbiVersion << ","
+       << "\"logic_generation\":" << st.active_logic_gen << ","
+       << "\"layout_epoch\":" << st.active_layout_epoch << ","
+       << "\"incarnation\":" << tpc_machine.incarnation() << ","
+       << "\"hot_active\":" << (active_hot_mod.loaded() ? "true" : "false")
+       << ","
+       << "\"sha256\":\"" << active_cubin_sha256 << "\","
+       << "\"weights_preserved\":" << (!d_shards.empty() ? "true" : "false")
+       << ","
+       << "\"fp8_decode\":" << (use_fp8_decode ? "true" : "false") << ","
+       << "\"cuda_graph_enabled\":" << (use_cuda_graph ? "true" : "false")
+       << ","
+       << "\"guard_replays\":" << st.replays << ","
+       << "\"guard_captures\":" << st.captures << ","
+       << "\"guard_invalidations\":" << st.guard_invalidations << "}";
+    return ss.str();
+  }
 };
 
 int AsrEngine::audio_token_count(int valid_frames) {
@@ -761,17 +989,51 @@ AsrEngine::AsrEngine(const std::string& model_dir, int gpu_id) {
   }
 
   // Capture the fixed-shape 28-layer decode step into a single CUDA Graph.
-  if (c.text_head_dim == 128 && !env_flag_enabled("UMM_ASR_NO_GRAPH")) {
-    im.decode_graph_exec = im.try_capture_graph([&] { im.run_decode_step_body(); });
+  im.use_cuda_graph =
+      (c.text_head_dim == 128 && !env_flag_enabled("UMM_ASR_NO_GRAPH"));
+  if (im.use_cuda_graph) {
+    const uint64_t gen = im.active_logic_gen.load(std::memory_order_acquire);
+    const uint64_t ep = im.active_layout_epoch.load(std::memory_order_acquire);
+    im.decode_graph_exec =
+        im.try_capture_graph([&] { im.run_decode_step_body(); });
+    if (im.decode_graph_exec) {
+      im.decode_graph_guard.mark_captured(gen, ep);
+      im.guard_captures.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 }
 
 AsrEngine::~AsrEngine() = default;
 
+AsrKernelReloadResult AsrEngine::reload_kernels_cubin(
+    const std::string& cubin_path, const std::string& expected_sha256) {
+  return impl_->reload_kernels_cubin(cubin_path, expected_sha256);
+}
+
+AsrKernelReloadResult AsrEngine::rollback_kernels_cubin() {
+  return impl_->rollback_kernels_cubin();
+}
+
+std::string AsrEngine::hot_reload_status_json() const {
+  return impl_->hot_reload_status_json();
+}
+
+umminfer::native_hot_reload::CudaGraphGuardStats AsrEngine::graph_guard_stats()
+    const {
+  return impl_->get_graph_guard_stats();
+}
+
+uint64_t AsrEngine::bump_logic_generation() {
+  return impl_->bump_logic_gen();
+}
+
+uint64_t AsrEngine::bump_layout_epoch() { return impl_->bump_layout_ep(); }
+
 std::vector<int> AsrEngine::transcribe_tokens(const MelFeatures& mel, int max_new_tokens,
                                               const AbortCheck& abort) {
   Impl& im = *impl_;
   const AsrModelConfig& c = im.cfg;
+  UMM_CUDA_CHECK(cudaSetDevice(im.gpu_id));
   if (mel.data.size() > static_cast<size_t>(c.mel_elements())) {
     throw std::invalid_argument("mel feature buffer exceeds workspace capacity");
   }
@@ -841,8 +1103,27 @@ std::vector<int> AsrEngine::transcribe_tokens(const MelFeatures& mel, int max_ne
     UMM_CUDA_CHECK(cudaMemcpyAsync(im.d_step_pos, im.h_step_pos_pinned,
                                    sizeof(int), cudaMemcpyHostToDevice,
                                    im.stream));
-    if (im.decode_graph_exec) {
-      UMM_CUDA_CHECK(cudaGraphLaunch(im.decode_graph_exec, im.stream));
+    if (im.use_cuda_graph) {
+      const uint64_t gen = im.active_logic_gen.load(std::memory_order_acquire);
+      const uint64_t ep =
+          im.active_layout_epoch.load(std::memory_order_acquire);
+      if (!im.decode_graph_guard.is_valid(gen, ep) ||
+          im.decode_graph_exec == nullptr) {
+        im.destroy_graph(/*count_invalidation=*/true);
+        im.decode_graph_exec =
+            im.try_capture_graph([&] { im.run_decode_step_body(); });
+        if (im.decode_graph_exec) {
+          im.decode_graph_guard.mark_captured(gen, ep);
+          im.guard_captures.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        im.guard_replays.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (im.decode_graph_exec) {
+        UMM_CUDA_CHECK(cudaGraphLaunch(im.decode_graph_exec, im.stream));
+      } else {
+        im.run_decode_step_body();
+      }
     } else if (c.text_head_dim == 128) {
       im.run_decode_step_body();
     } else {

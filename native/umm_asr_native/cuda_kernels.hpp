@@ -250,4 +250,12 @@ void asr_gemv_fp8_argmax_dev(const uint8_t* w_fp8, const float* row_scales,
                              int* out_idx, int n_out, int k,
                              cudaStream_t stream);
 
+// ---- P3b .cubin Live Hot-Reload Dispatch Hooks ------------------------------
+struct AsrHotKernelTable;
+
+// Install or clear the active P3b hot-reloaded .cubin dispatch table.
+// Passing nullptr restores statically linked built-in CUDA kernels.
+void asr_set_hot_kernel_table(const AsrHotKernelTable* table) noexcept;
+const AsrHotKernelTable* asr_get_hot_kernel_table() noexcept;
+
 }  // namespace umminfer::native
