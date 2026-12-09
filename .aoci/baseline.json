@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-08T13:50:24Z",
+  "updated_at": "2026-12-09T03:04:41Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -2038,9 +2038,9 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "9b805d45526f65345b193a5b0687c110c0217b3b2144e1febb83426c547794c4",
-      "size": 211957,
-      "normalized_sha256": "9b805d45526f65345b193a5b0687c110c0217b3b2144e1febb83426c547794c4"
+      "sha256": "e08f64cfc0ad7c62cea8dcfcd98b3d4e8f672705ef0001158ef0f79f642a4ce6",
+      "size": 213445,
+      "normalized_sha256": "e08f64cfc0ad7c62cea8dcfcd98b3d4e8f672705ef0001158ef0f79f642a4ce6"
     },
     "docs/flux2-i2v-continuity.md": {
       "role": "index",
@@ -3348,15 +3348,15 @@
     },
     "native/inkling2/engine.cu": {
       "role": "index",
-      "sha256": "6cdd97db71072c689c92d6af4f6e744e34792bbd47d124f30a29c9e859d79c20",
-      "size": 136080,
-      "normalized_sha256": "6cdd97db71072c689c92d6af4f6e744e34792bbd47d124f30a29c9e859d79c20"
+      "sha256": "f16b5ca61c68ef6eef6990b79d0f8692542a4e3c963d4f4ae06125dfb6b09989",
+      "size": 138044,
+      "normalized_sha256": "f16b5ca61c68ef6eef6990b79d0f8692542a4e3c963d4f4ae06125dfb6b09989"
     },
     "native/inkling2/engine.hpp": {
       "role": "index",
-      "sha256": "a9bc17e225a9bc464f7f839cbbc7bbcba7e0d772ab9e3eaa86b102e2606b77d4",
-      "size": 7619,
-      "normalized_sha256": "a9bc17e225a9bc464f7f839cbbc7bbcba7e0d772ab9e3eaa86b102e2606b77d4"
+      "sha256": "91de0975fe950838631c2422b8b2a284ec0fb338d4a0dc596893f89f2a882a7a",
+      "size": 8248,
+      "normalized_sha256": "91de0975fe950838631c2422b8b2a284ec0fb338d4a0dc596893f89f2a882a7a"
     },
     "native/inkling2/inkling2_decode_hot.cu": {
       "role": "index",
@@ -3978,15 +3978,15 @@
     },
     "native/stage_cli/h3_image_stage.cpp": {
       "role": "index",
-      "sha256": "53a546a2a82cead6a728d7d9bc1f4e03f2d19446caf455446be264b6713cbb73",
-      "size": 4017,
-      "normalized_sha256": "53a546a2a82cead6a728d7d9bc1f4e03f2d19446caf455446be264b6713cbb73"
+      "sha256": "59974f78d01c7c3e21413f85d0e100ea5ae6128b2ae715ba0f6452d2af6daee6",
+      "size": 6171,
+      "normalized_sha256": "59974f78d01c7c3e21413f85d0e100ea5ae6128b2ae715ba0f6452d2af6daee6"
     },
     "native/stage_cli/h3_video_stage.cpp": {
       "role": "index",
-      "sha256": "643b5c356240c5d56b7d08812b73c19887ffee0e30cb5b6cba82fa00990d4d48",
-      "size": 6532,
-      "normalized_sha256": "643b5c356240c5d56b7d08812b73c19887ffee0e30cb5b6cba82fa00990d4d48"
+      "sha256": "8ffdf36da54d657e88941c77b9307faa1f6c4196a0e4123a7f01ee37c498e8b2",
+      "size": 6791,
+      "normalized_sha256": "8ffdf36da54d657e88941c77b9307faa1f6c4196a0e4123a7f01ee37c498e8b2"
     },
     "native/stage_cli/image2_request_allocator_test.cpp": {
       "role": "index",
@@ -4008,9 +4008,9 @@
     },
     "native/stage_cli/inkling2_stage.cpp": {
       "role": "index",
-      "sha256": "9af7c9bfa702aa10cef3dfdd7f098430eea3331d0c01b59367811c2f154a41bc",
-      "size": 14371,
-      "normalized_sha256": "9af7c9bfa702aa10cef3dfdd7f098430eea3331d0c01b59367811c2f154a41bc"
+      "sha256": "d763f7376daa6e37aa41e39cd2bced8ad957c27992ea7b1c390dfafb33c0d8b4",
+      "size": 23540,
+      "normalized_sha256": "d763f7376daa6e37aa41e39cd2bced8ad957c27992ea7b1c390dfafb33c0d8b4"
     },
     "native/stage_cli/main.cpp": {
       "role": "index",
@@ -4092,9 +4092,9 @@
     },
     "native/stage_cli/stage_kind.hpp": {
       "role": "index",
-      "sha256": "66bf507df4447b466d64699109edc8449e2f36f3c08fb488f5b52ec9ccf33293",
-      "size": 4953,
-      "normalized_sha256": "66bf507df4447b466d64699109edc8449e2f36f3c08fb488f5b52ec9ccf33293"
+      "sha256": "e3f8df3f2a4b139f57ce0e52b759d21f056c540076140843cc375fe332c00648",
+      "size": 5161,
+      "normalized_sha256": "e3f8df3f2a4b139f57ce0e52b759d21f056c540076140843cc375fe332c00648"
     },
     "native/stage_cli/tts_request_allocator_test.cpp": {
       "role": "index",
@@ -4861,9 +4861,9 @@
     },
     "service/hopper-flagship-service.json": {
       "role": "index",
-      "sha256": "a9d4b8aa8274c7820866e52d534ab04e61cad62a239e53010b2a75c0923aab4e",
-      "size": 2002,
-      "normalized_sha256": "a9d4b8aa8274c7820866e52d534ab04e61cad62a239e53010b2a75c0923aab4e"
+      "sha256": "60821a6d48c2214154cbb23ea65b1f317186625139dff758c092609d03793dff",
+      "size": 2065,
+      "normalized_sha256": "60821a6d48c2214154cbb23ea65b1f317186625139dff758c092609d03793dff"
     },
     "service/native-service.json": {
       "role": "index",
