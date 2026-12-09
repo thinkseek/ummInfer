@@ -2,9 +2,9 @@
 """P3b 2-second CUDA kernel hot-iteration driver for ummInfer native stages.
 
 Compiles a standalone CUDA kernel pack (.cu -> .cubin via nvcc --cubin),
-computes its SHA-256, and sends an L3 reload_cubin command to a live resident
-umm-native-stage-qwen38 process over its --kernel-reload-endpoint ZMQ REP
-socket without reloading 60+ GiB of GPU weights.
+computes its SHA-256, and sends an L3 reload_cubin command to any live resident
+flagship native stage (inkling2, h3-image, h3-video, asr, tts) over its
+--kernel-reload-endpoint ZMQ REP socket without reloading GPU weights.
 
 Optionally benchmarks a live /v1/chat/completions endpoint before and after
 the swap and automatically triggers rollback on output mismatch or latency
@@ -100,8 +100,12 @@ def main(argv=None) -> int:
     parser.add_argument("--source", type=Path, help="Path to standalone .cu kernel pack")
     parser.add_argument("--cubin", type=Path, help="Pre-compiled .cubin path (skips nvcc)")
     parser.add_argument("--out-dir", type=Path, default=Path(tempfile.gettempdir()))
-    parser.add_argument("--arch", default="sm_90")
+    parser.add_argument("--arch", default="sm_90a")
     parser.add_argument("--nvcc", default="nvcc")
+    parser.add_argument(
+        "-I", "--include-dir", action="append", default=[],
+        help="Extra include directory passed to nvcc (repeatable)",
+    )
     parser.add_argument("--reload-endpoint", help="ZMQ REP endpoint of running native stage")
     parser.add_argument("--http-url", help="Optional /v1/chat/completions URL for parity+perf gate")
     parser.add_argument("--model", default="qwen3-native")
@@ -135,8 +139,10 @@ def main(argv=None) -> int:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         tag = f"{args.source.stem}_{int(time.time() * 1000)}.cubin"
         cubin_path = args.out_dir / tag
+        extra_flags = [f"-I{inc}" for inc in args.include_dir]
         compile_ms, sha, size = compile_cubin(
-            args.source, cubin_path, arch=args.arch, nvcc=args.nvcc
+            args.source, cubin_path, arch=args.arch, nvcc=args.nvcc,
+            extra_flags=extra_flags,
         )
         result["compile_ms"] = round(compile_ms, 2)
         result["cubin_path"] = str(cubin_path)

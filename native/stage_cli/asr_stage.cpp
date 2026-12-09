@@ -10,9 +10,11 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
+#include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
 #include "umm_asr_native/engine.hpp"
@@ -28,12 +30,18 @@ constexpr int kDefaultMaxNewTokens = 256;
 
 const char* compiled_kind() { return "asr"; }
 
-const char* stage_usage_flags() { return "[--max-new-tokens N] "; }
+const char* stage_usage_flags() {
+  return "[--max-new-tokens N] [--kernel-reload-endpoint EP] ";
+}
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
                       StageOptions& options) {
   if (key == "max-new-tokens") {
     options.max_new_tokens = parse_stage_int(value, "--max-new-tokens");
+    return true;
+  }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
     return true;
   }
   return false;
@@ -43,13 +51,22 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   const int max_new_tokens =
       options.max_new_tokens > 0 ? options.max_new_tokens : kDefaultMaxNewTokens;
   auto engine = std::make_shared<native::AsrEngine>(options.model_dir, options.gpu);
+  auto engine_mu = std::make_shared<std::mutex>();
   auto tokenizer =
       std::make_shared<native::QwenTokenizer>(options.model_dir + "/vocab.json");
   auto frontend = std::make_shared<native::WhisperMel>();
 
   const int gpu = options.gpu;
-  return [engine, tokenizer, frontend, max_new_tokens, gpu](
-             const Value& work, const AbortCheck& aborted) {
+  std::shared_ptr<StageKernelReloadServer<native::AsrEngine>> reload_server;
+  if (!options.kernel_reload_endpoint.empty()) {
+    reload_server =
+        std::make_shared<StageKernelReloadServer<native::AsrEngine>>(
+            engine, engine_mu, "asr", options.kernel_reload_endpoint,
+            [gpu] { (void)cudaSetDevice(gpu); });
+  }
+
+  return [engine, engine_mu, reload_server, tokenizer, frontend, max_new_tokens,
+          gpu](const Value& work, const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     // The compute function runs on the Stage scheduler thread, whose CUDA
@@ -62,6 +79,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const native::MelFeatures mel = frontend->compute(input.samples);
     std::vector<int> ids;
     try {
+      std::lock_guard<std::mutex> lock(*engine_mu);
       ids = engine->transcribe_tokens(mel, max_new_tokens,
                                       [&tracker] { return tracker(); });
     } catch (const native::RequestAborted& error) {

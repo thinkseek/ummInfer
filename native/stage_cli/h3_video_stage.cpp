@@ -11,11 +11,13 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "h3_video/video_engine.hpp"
+#include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
 
@@ -54,7 +56,7 @@ const char* compiled_kind() { return "h3-video"; }
 
 const char* stage_usage_flags() {
   return "[--text-gpu N] [--dit-gpu2 N] [--steps N] [--fp8 0|1] [--teacache F] "
-         "[--size WxH] ";
+         "[--size WxH] [--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -84,6 +86,10 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
     options.image_size = value;
     return true;
   }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
+    return true;
+  }
   return false;
 }
 
@@ -99,9 +105,19 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 
   auto engine = std::make_shared<h3_video::H3VideoResidentEngine>(
       model_dir, gpu, text_gpu, fp8, /*prompt_cache_capacity=*/16, dit_gpu2);
+  auto engine_mu = std::make_shared<std::mutex>();
+  std::shared_ptr<StageKernelReloadServer<h3_video::H3VideoResidentEngine>>
+      reload_server;
+  if (!options.kernel_reload_endpoint.empty()) {
+    reload_server = std::make_shared<
+        StageKernelReloadServer<h3_video::H3VideoResidentEngine>>(
+        engine, engine_mu, "h3-video", options.kernel_reload_endpoint,
+        [gpu] { (void)cudaSetDevice(gpu); });
+  }
 
-  return [engine, model_dir, gpu, text_gpu, dit_gpu2, fp8, default_steps,
-          teacache_thresh](const Value& work, const AbortCheck& aborted) {
+  return [engine, engine_mu, reload_server, model_dir, gpu, text_gpu, dit_gpu2,
+          fp8, default_steps, teacache_thresh](const Value& work,
+                                               const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     if (cudaSetDevice(gpu) != cudaSuccess) {
@@ -141,7 +157,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     h3_video::H3VideoTimings timings{};
     std::string mp4_bytes;
     try {
-      engine->generate(params, &timings);
+      {
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        engine->generate(params, &timings);
+      }
       mp4_bytes = read_file_bytes(tmp_mp4);
     } catch (...) {
       std::error_code ec;

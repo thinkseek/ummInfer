@@ -43,7 +43,8 @@ struct StageOptions {
   std::string model_id;
   std::string model_revision;
   // Optional P3b L3 native CUDA kernel hot-reload control endpoint (ipc:// or
-  // tcp://127.0.0.1:PORT). Currently supported by the qwen38 executable.
+  // tcp://127.0.0.1:PORT), wired across all 5 flagship native stages
+  // (inkling2, h3-image, h3-video, asr, tts) and qwen38.
   std::string kernel_reload_endpoint;
   // Pure C++/CUDA flagship stages: MiniMax-H3-Image, H3-Video & Inkling-2-Mini.
   int text_gpu = -1;          // H3-Image/Video: optional text-encoder GPU (-1 -> same as gpu)

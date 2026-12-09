@@ -8,12 +8,14 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 
 #include "h3/engine.hpp"
+#include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
 
@@ -89,7 +91,8 @@ ImageWork parse_h3_image_work(const Value& work, int default_w, int default_h) {
 const char* compiled_kind() { return "h3-image"; }
 
 const char* stage_usage_flags() {
-  return "[--text-gpu N] [--dit-gpu2 N] [--fp8 0|1] [--size WxH] ";
+  return "[--text-gpu N] [--dit-gpu2 N] [--fp8 0|1] [--size WxH] "
+         "[--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -110,6 +113,10 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
     options.image_size = value;
     return true;
   }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
+    return true;
+  }
   return false;
 }
 
@@ -125,10 +132,18 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   }
   auto engine = std::make_shared<h3::H3ResidentEngine>(
       options.model_dir, gpu, text_gpu, options.h3_fp8, dit_gpu2);
+  auto engine_mu = std::make_shared<std::mutex>();
+  std::shared_ptr<StageKernelReloadServer<h3::H3ResidentEngine>> reload_server;
+  if (!options.kernel_reload_endpoint.empty()) {
+    reload_server =
+        std::make_shared<StageKernelReloadServer<h3::H3ResidentEngine>>(
+            engine, engine_mu, "h3-image", options.kernel_reload_endpoint,
+            [gpu] { (void)cudaSetDevice(gpu); });
+  }
   const bool fp8 = options.h3_fp8;
 
-  return [engine, gpu, fp8, default_w, default_h](const Value& work,
-                                                  const AbortCheck& aborted) {
+  return [engine, engine_mu, reload_server, gpu, fp8, default_w, default_h](
+             const Value& work, const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     if (cudaSetDevice(gpu) != cudaSuccess) {
@@ -144,8 +159,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const int width = input.width;
     const int height = input.height;
     h3::H3Timings timings{};
-    std::string png =
-        engine->generate_png(input.prompt, width, height, input.seed, &timings);
+    std::string png;
+    {
+      std::lock_guard<std::mutex> lock(*engine_mu);
+      png = engine->generate_png(input.prompt, width, height, input.seed,
+                                 &timings);
+    }
     if (tracker()) {
       log_stage_abort("h3-image", fp8 ? "fp8" : "bf16", req_id, "after_render",
                       tracker, started);

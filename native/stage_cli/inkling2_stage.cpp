@@ -33,6 +33,7 @@
 
 #include "inkling2/engine.hpp"
 #include "inkling2/inkling2_tokenizer.hpp"
+#include "kernel_reload_server.hpp"
 #include "kv_cache/tiered_kv_cache.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
@@ -47,10 +48,6 @@ bool parse_bool_flag(const std::string& value, const char* option) {
   if (value == "1" || value == "true" || value == "on") return true;
   if (value == "0" || value == "false" || value == "off") return false;
   throw std::runtime_error(std::string("invalid ") + option + ": " + value);
-}
-
-bool is_safe_local_reload_endpoint(const std::string& ep) {
-  return ep.rfind("ipc://", 0) == 0 || ep.rfind("tcp://127.0.0.1:", 0) == 0;
 }
 
 inkling2::ImageInput decode_inkling_image(const std::string& url) {
@@ -74,34 +71,6 @@ inkling2::ImageInput decode_inkling_image(const std::string& url) {
   img.rgb_hwc.assign(pixels, pixels + nbytes);
   stbi_image_free(pixels);
   return img;
-}
-
-nlohmann::json guard_stats_json(
-    const umminfer::native_hot_reload::CudaGraphGuardStats& st) {
-  return nlohmann::json{
-      {"replays", st.replays},
-      {"captures", st.captures},
-      {"guard_invalidations", st.guard_invalidations},
-      {"active_logic_gen", st.active_logic_gen},
-      {"active_layout_epoch", st.active_layout_epoch},
-  };
-}
-
-nlohmann::json reload_result_json(
-    const inkling2::Engine::KernelReloadResult& r) {
-  return nlohmann::json{
-      {"status", r.committed ? "committed" : "rejected"},
-      {"committed", r.committed},
-      {"logic_generation", r.logic_generation},
-      {"incarnation", r.incarnation},
-      {"drain_ms", r.drain_ms},
-      {"load_ms", r.load_ms},
-      {"total_ms", r.total_ms},
-      {"sha256", r.sha256},
-      {"error", r.error},
-      {"weights_preserved", true},
-      {"guard_stats", guard_stats_json(r.guard_stats)},
-  };
 }
 
 void require_inkling2_paths(const std::string& model_dir, bool enable_mtp) {
@@ -333,10 +302,13 @@ class InklingControlServer {
           const std::string path = req.value("cubin_path", "");
           const std::string sha = req.value("expected_sha256", "");
           std::lock_guard<std::mutex> lock(*engine_mu_);
-          reply = reload_result_json(engine_->reload_kernels_cubin(path, sha));
+          reply = hot_reload_result_json(
+              engine_->reload_kernels_cubin(path, sha));
+          reply["stage"] = "inkling2";
         } else if (op == "rollback") {
           std::lock_guard<std::mutex> lock(*engine_mu_);
-          reply = reload_result_json(engine_->rollback_kernels_cubin());
+          reply = hot_reload_result_json(engine_->rollback_kernels_cubin());
+          reply["stage"] = "inkling2";
         } else if (op == "preload_prefix") {
           const std::string prompt = req.value("prompt", "");
           inkling2::ChatMessage cm;
