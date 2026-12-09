@@ -10,6 +10,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 
 #include "h3/engine.hpp"
 #include "stage_common.hpp"
@@ -36,18 +38,68 @@ void require_h3_paths(const std::string& model_dir) {
   }
 }
 
+std::pair<int, int> parse_h3_size(const std::string& text) {
+  const size_t x = text.find('x');
+  if (x == std::string::npos || x == 0 || x + 1 == text.size() ||
+      text.find('x', x + 1) != std::string::npos) {
+    throw ProtocolError("h3-image size must be WIDTHxHEIGHT, got " + text);
+  }
+  const int w = parse_stage_int(text.substr(0, x), "image.size width");
+  const int h = parse_stage_int(text.substr(x + 1), "image.size height");
+  if (w < 256 || h < 256 || w > 2048 || h > 2048 || (w % 64) != 0 ||
+      (h % 64) != 0) {
+    throw ProtocolError(
+        "h3-image size must be 64-aligned in [256, 2048], got " + text);
+  }
+  return {w, h};
+}
+
+ImageWork parse_h3_image_work(const Value& work, int default_w, int default_h) {
+  const Value* inputs_ptr = work.find("inputs");
+  const Value& inputs =
+      (inputs_ptr != nullptr && inputs_ptr->is_map()) ? *inputs_ptr : work;
+  ImageWork out;
+  out.width = default_w;
+  out.height = default_h;
+  const Value* prompt = inputs.find("prompt");
+  if (prompt == nullptr || !prompt->is_str() || prompt->as_str().empty()) {
+    throw ProtocolError("h3-image inputs require a nonempty prompt");
+  }
+  out.prompt = prompt->as_str();
+  if (const Value* seed = inputs.find("seed"); seed != nullptr) {
+    if (!seed->is_int() || seed->as_int() < 0) {
+      throw ProtocolError("h3-image seed must be a non-negative integer");
+    }
+    out.seed = static_cast<uint64_t>(seed->as_int());
+  }
+  if (const Value* size = inputs.find("size");
+      size != nullptr && !size->is_nil()) {
+    if (!size->is_str()) {
+      throw ProtocolError("h3-image size must be a string");
+    }
+    const auto [w, h] = parse_h3_size(size->as_str());
+    out.width = w;
+    out.height = h;
+  }
+  return out;
+}
+
 }  // namespace
 
 const char* compiled_kind() { return "h3-image"; }
 
 const char* stage_usage_flags() {
-  return "[--text-gpu N] [--fp8 0|1] [--size WxH] ";
+  return "[--text-gpu N] [--dit-gpu2 N] [--fp8 0|1] [--size WxH] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
                       StageOptions& options) {
   if (key == "text-gpu") {
     options.text_gpu = parse_stage_int(value, "--text-gpu");
+    return true;
+  }
+  if (key == "dit-gpu2") {
+    options.dit_gpu2 = parse_stage_int(value, "--dit-gpu2");
     return true;
   }
   if (key == "fp8") {
@@ -65,11 +117,18 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   require_h3_paths(options.model_dir);
   const int gpu = options.gpu;
   const int text_gpu = options.text_gpu >= 0 ? options.text_gpu : gpu;
+  const int dit_gpu2 = options.dit_gpu2;
+  int default_w = 1024;
+  int default_h = 1024;
+  if (!options.image_size.empty()) {
+    std::tie(default_w, default_h) = parse_h3_size(options.image_size);
+  }
   auto engine = std::make_shared<h3::H3ResidentEngine>(
-      options.model_dir, gpu, text_gpu, options.h3_fp8);
+      options.model_dir, gpu, text_gpu, options.h3_fp8, dit_gpu2);
   const bool fp8 = options.h3_fp8;
 
-  return [engine, gpu, fp8](const Value& work, const AbortCheck& aborted) {
+  return [engine, gpu, fp8, default_w, default_h](const Value& work,
+                                                  const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     if (cudaSetDevice(gpu) != cudaSuccess) {
@@ -81,9 +140,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                       tracker, started);
       throw RequestAborted("aborted before h3-image render");
     }
-    const ImageWork input = parse_image_work(work);
-    const int width = input.width > 0 ? input.width : 1024;
-    const int height = input.height > 0 ? input.height : 1024;
+    const ImageWork input = parse_h3_image_work(work, default_w, default_h);
+    const int width = input.width;
+    const int height = input.height;
     h3::H3Timings timings{};
     std::string png =
         engine->generate_png(input.prompt, width, height, input.seed, &timings);

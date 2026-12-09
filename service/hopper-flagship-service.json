@@ -20,17 +20,18 @@
       "name": "tts",
       "kind": "tts",
       "model": "/opt/umminfer/models/qwen3-tts",
-      "gpu": 1
+      "gpu": 0
     },
     {
       "name": "inkling2",
       "kind": "inkling2",
       "model": "/opt/umminfer/models/Inkling-2-Mini",
-      "gpu": 2,
+      "gpu": 1,
       "args": [
         "--max-new-tokens", "256",
         "--max-seq", "4096",
         "--mtp", "1",
+        "--effort", "0",
         "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/inkling2-reload.ipc"
       ]
     },
@@ -38,15 +39,15 @@
       "name": "image",
       "kind": "h3-image",
       "model": "/opt/umminfer/models/MiniMax-H3-Image",
-      "gpu": 3,
-      "args": ["--text-gpu", "4", "--fp8", "1", "--size", "1024x1024"]
+      "gpu": 2,
+      "args": ["--dit-gpu2", "3", "--text-gpu", "3", "--fp8", "1", "--size", "1024x1024"]
     },
     {
       "name": "video",
       "kind": "h3-video",
       "model": "/opt/umminfer/models/MiniMax-H3",
-      "gpu": 5,
-      "args": ["--text-gpu", "6", "--fp8", "1", "--steps", "20", "--size", "512x288"]
+      "gpu": 4,
+      "args": ["--dit-gpu2", "5", "--text-gpu", "5", "--fp8", "1", "--steps", "20", "--size", "512x288"]
     }
   ],
   "optional_stages": [],

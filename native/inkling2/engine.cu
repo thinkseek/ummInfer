@@ -2884,13 +2884,20 @@ struct Engine::Impl {
   }
 
   void run_decode_loop(int first_tok, int max_new_tokens, bool use_mtp,
-                       GenResult& res) {
+                       GenResult& res, const TokenCallback& on_token,
+                       const AbortCallback& abort_cb) {
     if (max_new_tokens <= 0) {
       res.peak_bytes = peak_bytes_;
       return;
     }
+    if (abort_cb && abort_cb()) {
+      throw GenerationAborted("aborted before first decode token");
+    }
     int cur_tok = first_tok;
     res.ids.push_back(cur_tok);
+    if (cur_tok != kEosId && on_token && !on_token(cur_tok)) {
+      throw GenerationAborted("aborted by stream callback on first token");
+    }
     if (cur_tok == kEosId || static_cast<int>(res.ids.size()) >= max_new_tokens) {
       res.peak_bytes = peak_bytes_;
       return;
@@ -2899,13 +2906,23 @@ struct Engine::Impl {
     const auto t_dec = std::chrono::steady_clock::now();
     if (!use_mtp) {
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
+        if (abort_cb && abort_cb()) {
+          throw GenerationAborted("aborted during m=1 decode");
+        }
         cur_tok = step_decode_m1(cur_tok);
         res.ids.push_back(cur_tok);
         ++res.decode_steps;
         if (cur_tok == kEosId) break;
+        if (on_token && !on_token(cur_tok)) {
+          throw GenerationAborted("aborted by stream callback during m=1 decode");
+        }
       }
     } else {
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
+        if (abort_cb && abort_cb()) {
+          INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+          throw GenerationAborted("aborted during MTP decode");
+        }
         const int anchor = cur_tok;
         const int anchor_pos = cur_pos_;
         mtp_propose_7(anchor, anchor_pos, nullptr);
@@ -2984,12 +3001,23 @@ struct Engine::Impl {
               hit_eos = true;
               break;
             }
+            if (on_token && !on_token(tok)) {
+              INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+              throw GenerationAborted(
+                  "aborted by stream callback during MTP accept");
+            }
           }
         }
         if (!hit_eos && static_cast<int>(res.ids.size()) < max_new_tokens) {
           res.ids.push_back(bonus);
           ++res.decode_steps;
-          if (bonus == kEosId) hit_eos = true;
+          if (bonus == kEosId) {
+            hit_eos = true;
+          } else if (on_token && !on_token(bonus)) {
+            INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            throw GenerationAborted(
+                "aborted by stream callback during MTP bonus");
+          }
         }
         cur_tok = bonus;
         if (hit_eos) break;
@@ -3005,10 +3033,14 @@ struct Engine::Impl {
   }
 
   GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
-                     bool use_mtp) {
+                     bool use_mtp, const TokenCallback& on_token,
+                     const AbortCallback& abort_cb) {
     if (use_mtp && !mw_.loaded) {
       throw std::runtime_error(
           "MTP requested but Engine was created with enable_mtp=false");
+    }
+    if (abort_cb && abort_cb()) {
+      throw GenerationAborted("aborted before prefill");
     }
     const int m = static_cast<int>(prompt_ids.size());
     if (m <= 0) throw std::invalid_argument("empty prompt_ids");
@@ -3060,19 +3092,24 @@ struct Engine::Impl {
       }
     }
     res.prefill_ms = ms_since(t_pre);
-    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res);
+    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res, on_token, abort_cb);
     return res;
   }
 
   GenResult generate_with_images(const std::vector<int>& prompt_ids,
                                  const std::vector<ImageInput>& images,
-                                 int max_new_tokens, bool use_mtp) {
+                                 int max_new_tokens, bool use_mtp,
+                                 const TokenCallback& on_token,
+                                 const AbortCallback& abort_cb) {
     if (images.empty()) {
-      return generate(prompt_ids, max_new_tokens, use_mtp);
+      return generate(prompt_ids, max_new_tokens, use_mtp, on_token, abort_cb);
     }
     if (use_mtp && !mw_.loaded) {
       throw std::runtime_error(
           "MTP requested but Engine was created with enable_mtp=false");
+    }
+    if (abort_cb && abort_cb()) {
+      throw GenerationAborted("aborted before vision encode");
     }
     const PreparedVision pv = prepare_vision_inputs(prompt_ids, images);
     const int m = static_cast<int>(pv.expanded_ids.size());
@@ -3111,7 +3148,7 @@ struct Engine::Impl {
     const int cur_tok = *h_pinned_argmax_;
     res.prefill_ms = ms_since(t_pre);
 
-    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res);
+    run_decode_loop(cur_tok, max_new_tokens, use_mtp, res, on_token, abort_cb);
     return res;
   }
 };
@@ -3124,15 +3161,19 @@ Engine::Engine(const std::string& model_dir, int gpu, int max_seq,
 Engine::~Engine() = default;
 
 GenResult Engine::generate(const std::vector<int>& prompt_ids,
-                           int max_new_tokens, bool use_mtp) {
-  return impl_->generate(prompt_ids, max_new_tokens, use_mtp);
+                           int max_new_tokens, bool use_mtp,
+                           TokenCallback on_token, AbortCallback abort_cb) {
+  return impl_->generate(prompt_ids, max_new_tokens, use_mtp, on_token,
+                         abort_cb);
 }
 
 GenResult Engine::generate_with_images(const std::vector<int>& prompt_ids,
                                        const std::vector<ImageInput>& images,
-                                       int max_new_tokens, bool use_mtp) {
+                                       int max_new_tokens, bool use_mtp,
+                                       TokenCallback on_token,
+                                       AbortCallback abort_cb) {
   return impl_->generate_with_images(prompt_ids, images, max_new_tokens,
-                                     use_mtp);
+                                     use_mtp, on_token, abort_cb);
 }
 
 std::vector<float> Engine::forward_logits(const std::vector<int>& ids,
