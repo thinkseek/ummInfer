@@ -39,8 +39,11 @@ add_library(umm_tts_host STATIC
   bpe_tokenizer.cpp
   prompt.cpp
 )
-target_include_directories(umm_tts_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(umm_tts_host PUBLIC ICU::uc ICU::i18n)
+target_include_directories(umm_tts_host PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(umm_tts_host PUBLIC ICU::uc ICU::i18n ${CMAKE_DL_LIBS})
 if(nlohmann_json_FOUND)
   target_link_libraries(umm_tts_host PUBLIC nlohmann_json::nlohmann_json)
 else()
@@ -58,6 +61,11 @@ add_executable(tts_config_test tts_config_test.cpp speaker_encoder.cpp)
 target_link_libraries(tts_config_test PRIVATE umm_tts_host)
 add_test(NAME tts_config_test COMMAND tts_config_test)
 
+# P3b .cubin hot-reload loader, SHA-256, CudaGraphGuard & 2PC host checks.
+add_executable(tts_hotload_test tts_hotload_test.cpp)
+target_link_libraries(tts_hotload_test PRIVATE umm_tts_host)
+add_test(NAME tts_hotload_test COMMAND tts_hotload_test)
+
 if(UMM_TTS_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -71,7 +79,7 @@ if(UMM_TTS_CUDA)
   )
   target_include_directories(umm-tts-native PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(umm-tts-native PRIVATE umm_tts_host CUDA::cudart)
+  target_link_libraries(umm-tts-native PRIVATE umm_tts_host CUDA::cudart ${CMAKE_DL_LIBS})
   set_target_properties(umm-tts-native PROPERTIES CUDA_ARCHITECTURES 90)
 
   add_executable(tts_cuda_determinism_test
@@ -80,7 +88,7 @@ if(UMM_TTS_CUDA)
   )
   target_include_directories(tts_cuda_determinism_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(tts_cuda_determinism_test PRIVATE CUDA::cudart)
+  target_link_libraries(tts_cuda_determinism_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
   set_target_properties(tts_cuda_determinism_test PROPERTIES CUDA_ARCHITECTURES 90)
   add_test(NAME tts_cuda_determinism_test COMMAND tts_cuda_determinism_test)
 endif()

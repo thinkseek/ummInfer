@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cuda_kernels.hpp"
 
+#include <atomic>
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
@@ -10,6 +11,13 @@
 
 namespace umminfer::native {
 namespace {
+
+std::atomic<const TtsHotKernelTable*> g_tts_hot_table{nullptr};
+
+template <typename T>
+inline void* cu_arg(T& v) noexcept {
+  return const_cast<void*>(static_cast<const void*>(&v));
+}
 
 constexpr int kBlock = 256;
 constexpr int kReduceBlock = 1024;
@@ -2420,6 +2428,14 @@ void launch_f32_gemm_tail(const float* w, const float* x, const float* bias,
 
 // ---- Public API -------------------------------------------------------------
 
+void set_tts_hot_kernel_table(const TtsHotKernelTable* table) noexcept {
+  g_tts_hot_table.store(table, std::memory_order_release);
+}
+
+const TtsHotKernelTable* get_tts_hot_kernel_table() noexcept {
+  return g_tts_hot_table.load(std::memory_order_acquire);
+}
+
 template <typename T>
 void rms_norm_t(const T* x, const T* weight, T* out, int rows, int dim,
                 float eps, cudaStream_t st) {
@@ -2592,6 +2608,23 @@ void gemm_bf16_add_residual(Bf16* y, const Bf16* x, const Bf16* w, int m, int k,
                             int out, cudaStream_t st) {
   if (m <= 0 || k <= 0 || out <= 0) return;
   if ((k & 7) == 0 && aligned16(w) && aligned16(x)) {
+    if (m == 1) {
+      const TtsHotKernelTable* ht =
+          g_tts_hot_table.load(std::memory_order_acquire);
+      if (ht != nullptr && ht->gemv_bf16_m1_add_residual != nullptr) {
+        void* params[] = {cu_arg(w), cu_arg(x), cu_arg(y), cu_arg(out),
+                          cu_arg(k)};
+        std::string err;
+        if (!TtsHotCubinModule::launch(
+                ht->gemv_bf16_m1_add_residual,
+                static_cast<uint32_t>((out + 3) / 4), 1, 1, 128, 1, 1, 0,
+                static_cast<void*>(st), params, &err)) {
+          throw std::runtime_error(
+              "hot tts_gemv_bf16_m1_add_residual launch failed: " + err);
+        }
+        return;
+      }
+    }
     const int full = m / 8;
     const int rem = m % 8;
     if (full > 0) {
@@ -2641,6 +2674,32 @@ void gemv_rms_qkv_bf16(const QkvGemvDesc& desc, const Bf16* x,
   if (total_n <= 0) return;
   if (k <= 2048 && (k & 7) == 0 && aligned16(x) && aligned16(norm_w) &&
       aligned16(desc.w[0]) && aligned16(desc.w[1]) && aligned16(desc.w[2])) {
+    const TtsHotKernelTable* ht =
+        g_tts_hot_table.load(std::memory_order_acquire);
+    if (ht != nullptr && ht->gemv_rms_qkv_bf16 != nullptr) {
+      const Bf16* w0 = desc.w[0];
+      const Bf16* w1 = desc.w[1];
+      const Bf16* w2 = desc.w[2];
+      Bf16* out0 = desc.out[0];
+      Bf16* out1 = desc.out[1];
+      Bf16* out2 = desc.out[2];
+      int n0 = desc.n_out[0];
+      int n1 = desc.n_out[1];
+      int n2 = desc.n_out[2];
+      void* params[] = {cu_arg(w0),   cu_arg(w1),   cu_arg(w2),   cu_arg(out0),
+                        cu_arg(out1), cu_arg(out2), cu_arg(n0),   cu_arg(n1),
+                        cu_arg(n2),   cu_arg(x),    cu_arg(norm_w), cu_arg(k),
+                        cu_arg(eps)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->gemv_rms_qkv_bf16,
+              static_cast<uint32_t>((total_n + 3) / 4), 1, 1, 128, 1, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_gemv_rms_qkv_bf16 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((total_n + 3) / 4, 1);
     gemv_rms_qkv_bf16_kernel<<<grid, 128, 0, st>>>(desc, x, norm_w, k, eps);
     return;
@@ -2674,6 +2733,22 @@ void gemv_rms_swiglu_bf16(const Bf16* w_gate, const Bf16* w_up, const Bf16* x,
   if (n_out <= 0 || k <= 0) return;
   if (k <= 2048 && (k & 7) == 0 && aligned16(w_gate) && aligned16(w_up) &&
       aligned16(x) && aligned16(norm_w)) {
+    const TtsHotKernelTable* ht =
+        g_tts_hot_table.load(std::memory_order_acquire);
+    if (ht != nullptr && ht->gemv_rms_swiglu_bf16 != nullptr) {
+      void* params[] = {cu_arg(w_gate), cu_arg(w_up),  cu_arg(x),
+                        cu_arg(norm_w), cu_arg(out),   cu_arg(n_out),
+                        cu_arg(k),      cu_arg(eps)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->gemv_rms_swiglu_bf16,
+              static_cast<uint32_t>((n_out + 3) / 4), 1, 1, 128, 1, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_gemv_rms_swiglu_bf16 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((n_out + 3) / 4, 1);
     gemv_rms_swiglu_bf16_kernel<<<grid, 128, 0, st>>>(w_gate, w_up, x, norm_w,
                                                       out, n_out, k, eps);
@@ -2689,6 +2764,21 @@ void gemv_t(const T* w, const T* x, float* out, int n_out, int k,
   if (n_out <= 0 || k <= 0) return;
   if constexpr (sizeof(T) == 2) {
     if ((k & 7) == 0 && aligned16(w) && aligned16(x)) {
+      const TtsHotKernelTable* ht =
+          g_tts_hot_table.load(std::memory_order_acquire);
+      if (ht != nullptr && ht->gemv_bf16_m1_f32 != nullptr) {
+        void* params[] = {cu_arg(w), cu_arg(x), cu_arg(out), cu_arg(n_out),
+                          cu_arg(k)};
+        std::string err;
+        if (!TtsHotCubinModule::launch(
+                ht->gemv_bf16_m1_f32,
+                static_cast<uint32_t>((n_out + 3) / 4), 1, 1, 128, 1, 1, 0,
+                static_cast<void*>(st), params, &err)) {
+          throw std::runtime_error(
+              "hot tts_gemv_bf16_m1_f32 launch failed: " + err);
+        }
+        return;
+      }
       launch_bf16_gemv_exact<1, float, false>(w, x, nullptr, out, 1, n_out, k,
                                               st);
       return;
@@ -2703,6 +2793,21 @@ void gemv_rms_bf16_f32(const Bf16* w, const Bf16* x, const Bf16* norm_w,
   if (n_out <= 0 || k <= 0) return;
   if (k <= 2048 && (k & 7) == 0 && aligned16(w) && aligned16(x) &&
       aligned16(norm_w)) {
+    const TtsHotKernelTable* ht =
+        g_tts_hot_table.load(std::memory_order_acquire);
+    if (ht != nullptr && ht->gemv_rms_bf16_f32 != nullptr) {
+      void* params[] = {cu_arg(w),     cu_arg(x),   cu_arg(norm_w), cu_arg(out),
+                        cu_arg(n_out), cu_arg(k),   cu_arg(eps)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->gemv_rms_bf16_f32,
+              static_cast<uint32_t>((n_out + 3) / 4), 1, 1, 128, 1, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_gemv_rms_bf16_f32 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((n_out + 3) / 4, 1);
     gemv_rms_bf16_f32_kernel<<<grid, 128, 0, st>>>(w, x, norm_w, out, n_out, k,
                                                    eps);
@@ -2900,12 +3005,45 @@ void conv1d_causal_stateful_kco_f32(const float* in, const float* hist,
   if ((ci & 15) != 0 || !aligned16(w_kco) || co < 16)
     throw std::invalid_argument(
         "conv1d_causal_stateful_kco_f32 requires ci%16==0, co>=16, 16B aligned w");
+  const TtsHotKernelTable* ht = g_tts_hot_table.load(std::memory_order_acquire);
   if (L > 256 && co >= 64) {
+    if (ht != nullptr && ht->conv1d_dense_tiled_64x64_kco_f32 != nullptr) {
+      void* params[] = {cu_arg(in),   cu_arg(hist),   cu_arg(w_kco),
+                        cu_arg(bias), cu_arg(out),    cu_arg(ci),
+                        cu_arg(co),   cu_arg(L),      cu_arg(kernel),
+                        cu_arg(dilation)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->conv1d_dense_tiled_64x64_kco_f32,
+              static_cast<uint32_t>((L + 63) / 64),
+              static_cast<uint32_t>((co + 63) / 64), 1, 16, 16, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_conv1d_dense_tiled_64x64_kco_f32 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((L + 63) / 64, (co + 63) / 64);
     dim3 block(16, 16);
     conv1d_dense_tiled_64x64_kernel<true><<<grid, block, 0, st>>>(
         in, hist, w_kco, bias, out, ci, co, L, kernel, dilation);
   } else {
+    if (ht != nullptr && ht->conv1d_dense_small_l_kco_f32 != nullptr) {
+      void* params[] = {cu_arg(in),   cu_arg(hist),   cu_arg(w_kco),
+                        cu_arg(bias), cu_arg(out),    cu_arg(ci),
+                        cu_arg(co),   cu_arg(L),      cu_arg(kernel),
+                        cu_arg(dilation)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->conv1d_dense_small_l_kco_f32,
+              static_cast<uint32_t>((L + 31) / 32),
+              static_cast<uint32_t>((co + 15) / 16), 1, 32, 4, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_conv1d_dense_small_l_kco_f32 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((L + 31) / 32, (co + 15) / 16);
     dim3 block(32, 4);
     conv1d_dense_small_l_kco_kernel<<<grid, block, 0, st>>>(
@@ -2973,12 +3111,47 @@ void conv_transpose1d_stateful_kic_f32(const float* in, const float* hist,
   if ((co & 15) != 0 || !aligned16(w_kic) || co < 16 || stride < 1)
     throw std::invalid_argument(
         "conv_transpose1d_stateful_kic_f32 requires co%16==0, co>=16, 16B aligned w");
+  const TtsHotKernelTable* ht = g_tts_hot_table.load(std::memory_order_acquire);
   if (L > 256 && co >= 64) {
+    if (ht != nullptr && ht->transconv_tiled_64x64_kic_f32 != nullptr) {
+      void* params[] = {cu_arg(in),   cu_arg(hist),   cu_arg(w_kic),
+                        cu_arg(bias), cu_arg(out),    cu_arg(ci),
+                        cu_arg(co),   cu_arg(L),      cu_arg(kernel),
+                        cu_arg(stride)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->transconv_tiled_64x64_kic_f32,
+              static_cast<uint32_t>((L + 63) / 64),
+              static_cast<uint32_t>((co + 63) / 64),
+              static_cast<uint32_t>(stride), 16, 16, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_transconv_tiled_64x64_kic_f32 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((L + 63) / 64, (co + 63) / 64, stride);
     dim3 block(16, 16);
     transconv_tiled_64x64_kernel<true><<<grid, block, 0, st>>>(
         in, hist, w_kic, bias, out, ci, co, L, kernel, stride);
   } else {
+    if (ht != nullptr && ht->transconv_small_l_kic_f32 != nullptr) {
+      void* params[] = {cu_arg(in),   cu_arg(hist),   cu_arg(w_kic),
+                        cu_arg(bias), cu_arg(out),    cu_arg(ci),
+                        cu_arg(co),   cu_arg(L),      cu_arg(kernel),
+                        cu_arg(stride)};
+      std::string err;
+      if (!TtsHotCubinModule::launch(
+              ht->transconv_small_l_kic_f32,
+              static_cast<uint32_t>((L + 31) / 32),
+              static_cast<uint32_t>((co + 15) / 16),
+              static_cast<uint32_t>(stride), 32, 4, 1, 0,
+              static_cast<void*>(st), params, &err)) {
+        throw std::runtime_error(
+            "hot tts_transconv_small_l_kic_f32 launch failed: " + err);
+      }
+      return;
+    }
     dim3 grid((L + 31) / 32, (co + 15) / 16, stride);
     dim3 block(32, 4);
     transconv_small_l_kic_kernel<<<grid, block, 0, st>>>(
