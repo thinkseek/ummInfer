@@ -3,6 +3,7 @@
 
 #include "dit.hpp"
 #include "embeddings.hpp"
+#include "h3_hotload.hpp"
 #include "kernels.hpp"
 #include "layout.hpp"
 #include "npy.hpp"
@@ -14,13 +15,16 @@
 #include "weights.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <stdexcept>
 
 namespace umminfer::h3 {
@@ -396,6 +400,53 @@ struct H3ResidentEngine::Impl {
   DeviceBuf std_d;
   DitWorkspace dit_work;
   DitWorkspaceTp2 dit_work_tp2;
+
+  // Persistent layout tables on DiT GPU so repeated generate_png() calls with
+  // the same sequence length keep stable pointers for CUDA Graph replay.
+  int layout_cap_seq = 0;
+  DeviceBuf tags_d;
+  DeviceBuf cos_d;
+  DeviceBuf sin_d;
+
+  // P3b .cubin live hot-reload + CudaGraphGuard + 2PC state.
+  mutable std::mutex reload_mu;
+  std::atomic<uint64_t> active_logic_gen{1};
+  std::atomic<uint64_t> active_layout_epoch{1};
+  umminfer::native_hot_reload::TwoPhaseCommitMachine tpc_machine{};
+  uint64_t next_reload_tx_id = 1;
+  HotCubinModule active_hot_mod{};
+  HotDitTable active_hot_table{};
+  HotCubinModule active_hot_mod1{};
+  HotDitTable active_hot_table1{};
+  std::string active_cubin_sha256;
+
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const {
+    umminfer::native_hot_reload::CudaGraphGuardStats out =
+        use_tp2 ? dit_work_tp2.graph_stats : dit_work.graph_stats;
+    out.active_logic_gen = active_logic_gen.load(std::memory_order_acquire);
+    out.active_layout_epoch =
+        active_layout_epoch.load(std::memory_order_acquire);
+    return out;
+  }
+
+  ~Impl() {
+    clear_hot_dit_tables();
+    if (use_tp2) {
+      dit_work_tp2.reset_graphs(/*count_invalidation=*/false,
+                                /*keep_warmed=*/false);
+    } else {
+      dit_work.reset_graph(/*count_invalidation=*/false,
+                           /*keep_warmed=*/false);
+    }
+    if (active_hot_mod.loaded()) {
+      cudaSetDevice(gpu);
+      active_hot_mod.unload();
+    }
+    if (active_hot_mod1.loaded() && dit_gpu2 >= 0) {
+      cudaSetDevice(dit_gpu2);
+      active_hot_mod1.unload();
+    }
+  }
 };
 
 H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
@@ -454,6 +505,19 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
                            kLatentChannels * 4, cudaMemcpyHostToDevice));
   H3_CUDA_CHECK(cudaMemcpy(m.std_d.data, m.vae_std.data(),
                            kLatentChannels * 4, cudaMemcpyHostToDevice));
+  // Single-GPU resident path: when DiT (FP8 ~30 GiB) + VAE (~2 GiB) leave
+  // >= 53 GiB free (e.g. 96 GiB H20 / 141 GiB H200), keep the 50-layer
+  // Qwen3VL text tower (~47 GiB) resident on the same GPU so every request
+  // runs 100% resident with CUDA Graphs and P3b hot-reload (zero weight reload).
+  if (!m.dual_gpu) {
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
+        free_bytes >= 53ULL * 1024ULL * 1024ULL * 1024ULL) {
+      m.te_ws =
+          std::make_unique<WeightStore>(*m.rt, model_dir + "/text_encoder");
+      m.te = load_text_encoder(*m.te_ws);
+    }
+  }
   m.rt->sync();
 }
 
@@ -463,7 +527,7 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
                                            int height, uint64_t seed,
                                            H3Timings* t) {
   Impl& m = *impl_;
-  if (!m.dual_gpu) {
+  if (!m.dual_gpu && !m.te) {
     H3Params p;
     p.model_dir = m.model_dir;
     p.prompt = prompt;
@@ -496,40 +560,56 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
   const RotaryTable dit_rot = build_dit_rotary(pos_f, S, 16, 10000.0f);
 
   const auto t_enc = Clock::now();
-  H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
-  DeviceBuf text_hidden_te({Nt, kTeHidden}, DType::kBF16);
-  text_encode(*m.te_rt, *m.te, ids, text_hidden_te.bf16());
-  m.te_rt->sync();
+  DeviceBuf text_hidden;
+  if (m.dual_gpu) {
+    H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
+    DeviceBuf text_hidden_te({Nt, kTeHidden}, DType::kBF16);
+    text_encode(*m.te_rt, *m.te, ids, text_hidden_te.bf16());
+    m.te_rt->sync();
+
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+    text_hidden = DeviceBuf({Nt, kTeHidden}, DType::kBF16);
+    int can_access = 0;
+    cudaDeviceCanAccessPeer(&can_access, m.gpu, m.text_gpu);
+    if (can_access) {
+      cudaError_t pe = cudaDeviceEnablePeerAccess(m.text_gpu, 0);
+      if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+      H3_CUDA_CHECK(cudaMemcpyPeer(
+          text_hidden.data, m.gpu, text_hidden_te.data, m.text_gpu,
+          static_cast<size_t>(Nt) * kTeHidden * sizeof(Bf16)));
+    } else {
+      std::vector<uint16_t> host(static_cast<size_t>(Nt) * kTeHidden);
+      H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
+      H3_CUDA_CHECK(cudaMemcpy(host.data(), text_hidden_te.data,
+                               host.size() * 2, cudaMemcpyDeviceToHost));
+      H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+      H3_CUDA_CHECK(cudaMemcpy(text_hidden.data, host.data(), host.size() * 2,
+                               cudaMemcpyHostToDevice));
+    }
+  } else {
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+    text_hidden = DeviceBuf({Nt, kTeHidden}, DType::kBF16);
+    text_encode(*m.rt, *m.te, ids, text_hidden.bf16());
+    m.rt->sync();
+  }
   const long encode_ms_val = ms(t_enc);
 
   H3_CUDA_CHECK(cudaSetDevice(m.gpu));
-  DeviceBuf text_hidden({Nt, kTeHidden}, DType::kBF16);
-  int can_access = 0;
-  cudaDeviceCanAccessPeer(&can_access, m.gpu, m.text_gpu);
-  if (can_access) {
-    cudaError_t pe = cudaDeviceEnablePeerAccess(m.text_gpu, 0);
-    if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-    H3_CUDA_CHECK(cudaMemcpyPeer(text_hidden.data, m.gpu, text_hidden_te.data,
-                                 m.text_gpu,
-                                 static_cast<size_t>(Nt) * kTeHidden * sizeof(Bf16)));
-  } else {
-    std::vector<uint16_t> host(static_cast<size_t>(Nt) * kTeHidden);
-    H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
-    H3_CUDA_CHECK(cudaMemcpy(host.data(), text_hidden_te.data, host.size() * 2,
-                             cudaMemcpyDeviceToHost));
-    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
-    H3_CUDA_CHECK(cudaMemcpy(text_hidden.data, host.data(), host.size() * 2,
-                             cudaMemcpyHostToDevice));
+  if (m.layout_cap_seq != S) {
+    m.tags_d = DeviceBuf({S}, DType::kF32);
+    m.cos_d = DeviceBuf({S, 96}, DType::kF32);
+    m.sin_d = DeviceBuf({S, 96}, DType::kF32);
+    m.layout_cap_seq = S;
   }
-
-  DeviceBuf tags({S}, DType::kF32);
-  H3_CUDA_CHECK(cudaMemcpy(tags.data, layout.token_tags.data(), S * sizeof(int),
-                           cudaMemcpyHostToDevice));
-  DeviceBuf cos({S, 96}, DType::kF32), sin({S, 96}, DType::kF32);
-  H3_CUDA_CHECK(cudaMemcpy(cos.data, dit_rot.cos.data(), dit_rot.cos.size() * 4,
-                           cudaMemcpyHostToDevice));
-  H3_CUDA_CHECK(cudaMemcpy(sin.data, dit_rot.sin.data(), dit_rot.sin.size() * 4,
-                           cudaMemcpyHostToDevice));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.tags_d.data, layout.token_tags.data(),
+                                S * sizeof(int), cudaMemcpyHostToDevice,
+                                m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.cos_d.data, dit_rot.cos.data(),
+                                dit_rot.cos.size() * 4, cudaMemcpyHostToDevice,
+                                m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.sin_d.data, dit_rot.sin.data(),
+                                dit_rot.sin.size() * 4, cudaMemcpyHostToDevice,
+                                m.rt->stream));
 
   DeviceBuf latent({kLatentChannels, lh, lw}, DType::kF32);
   DeviceBuf rows({Ni, kPatchDim}, DType::kF32);
@@ -539,8 +619,11 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
   DeviceBuf temb({1, kDitTimeDim}, DType::kF32);
   if (m.use_tp2) {
     m.dit_work_tp2.ensure(m.gpu, m.dit_gpu2, Nt, Ni, m.use_fp8);
+    // Ensure GPU 1 receives updated layout tables when buffer contents change.
+    m.dit_work_tp2.src_tags = nullptr;
   } else {
     m.dit_work.ensure(m.gpu, Nt, Ni, m.use_fp8);
+    m.dit_work.checked_tags = nullptr;
   }
 
   randn_f32_philox(latent.f32(), seed,
@@ -548,6 +631,11 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
   patchify_2x2_f32(latent.f32(), rows.f32(), kLatentChannels, lh, lw,
                    m.rt->stream);
   m.rt->sync();
+
+  const uint64_t logic_gen =
+      m.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t layout_epoch =
+      m.active_layout_epoch.load(std::memory_order_acquire);
 
   const H3DiT& dit_ref = m.use_tp2 ? *m.dit_tp2->rank0 : *m.dit;
   const auto t_den = Clock::now();
@@ -566,15 +654,16 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
              kDitTimeHidden);
     if (m.use_tp2) {
       dit_forward_tp2(*m.rt, *m.dit_rt1, *m.dit_tp2, rows.f32(),
-                      text_hidden.bf16(), Nt, Ni, temb.f32(), cos.f32(),
-                      sin.f32(), static_cast<const int*>(tags.data), step,
-                      vel.f32(), &m.dit_work_tp2,
-                      /*reuse_refined_text=*/step > 0);
+                      text_hidden.bf16(), Nt, Ni, temb.f32(), m.cos_d.f32(),
+                      m.sin_d.f32(), static_cast<const int*>(m.tags_d.data),
+                      step, vel.f32(), &m.dit_work_tp2,
+                      /*reuse_refined_text=*/step > 0, logic_gen, layout_epoch);
     } else {
       dit_forward(*m.rt, *m.dit, rows.f32(), text_hidden.bf16(), Nt, Ni,
-                  temb.f32(), cos.f32(), sin.f32(),
-                  static_cast<const int*>(tags.data), step, vel.f32(),
-                  &m.dit_work, /*reuse_refined_text=*/step > 0);
+                  temb.f32(), m.cos_d.f32(), m.sin_d.f32(),
+                  static_cast<const int*>(m.tags_d.data), step, vel.f32(),
+                  &m.dit_work, /*reuse_refined_text=*/step > 0, logic_gen,
+                  layout_epoch);
     }
     const float delta = m.sched.sigmas[step] - m.sched.sigmas[step + 1];
     euler_velocity_step_f32(rows.f32(), vel.f32(), delta, Ni * kPatchDim,
@@ -601,6 +690,254 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
     t->total_ms = ms(t0);
   }
   return encode_png(imagenet_chw_to_rgba(rgb.data(), H, W));
+}
+
+umminfer::native_hot_reload::CudaGraphGuardStats
+H3ResidentEngine::graph_guard_stats() const {
+  std::lock_guard<std::mutex> lock(impl_->reload_mu);
+  return impl_->graph_guard_stats();
+}
+
+uint64_t H3ResidentEngine::bump_logic_generation() {
+  return impl_->active_logic_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t H3ResidentEngine::bump_layout_epoch() {
+  return impl_->active_layout_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+H3KernelReloadResult H3ResidentEngine::reload_kernels_cubin(
+    const std::string& cubin_path, const std::string& expected_sha256) {
+  const auto t_total0 = Clock::now();
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> lock(m.reload_mu);
+
+  H3KernelReloadResult res;
+  res.logic_generation = m.active_logic_gen.load(std::memory_order_acquire);
+  res.incarnation = m.tpc_machine.incarnation();
+  res.sha256 = m.active_cubin_sha256;
+
+  // 1. Drain active GPU stream(s).
+  const auto t_drain0 = Clock::now();
+  cudaError_t rc = cudaSetDevice(m.gpu);
+  if (rc != cudaSuccess) {
+    res.error = std::string("cudaSetDevice failed: ") + cudaGetErrorString(rc);
+    res.guard_stats = m.graph_guard_stats();
+    res.total_ms = ms_f(t_total0);
+    return res;
+  }
+  rc = cudaStreamSynchronize(m.rt->stream);
+  if (rc == cudaSuccess && m.use_tp2 && m.dit_rt1 != nullptr) {
+    rc = cudaSetDevice(m.dit_gpu2);
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(m.dit_rt1->stream);
+    if (rc == cudaSuccess) rc = cudaSetDevice(m.gpu);
+  }
+  res.drain_ms = ms_f(t_drain0);
+  if (rc != cudaSuccess) {
+    res.error = std::string("cudaStreamSynchronize failed during drain: ") +
+                cudaGetErrorString(rc);
+    res.guard_stats = m.graph_guard_stats();
+    res.total_ms = ms_f(t_total0);
+    return res;
+  }
+
+  // 2. 2PC prepare (fail-closed).
+  const uint64_t tx_id = m.next_reload_tx_id++;
+  const uint64_t cur_gen = m.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t cur_epoch =
+      m.active_layout_epoch.load(std::memory_order_acquire);
+  std::string tpc_err;
+  if (!m.tpc_machine.prepare(
+          tx_id, cur_gen + 1, cur_epoch,
+          umminfer::native_hot_reload::HotReloadRung::kNativeKernel, tpc_err)) {
+    res.error = tpc_err;
+    res.guard_stats = m.graph_guard_stats();
+    res.total_ms = ms_f(t_total0);
+    return res;
+  }
+
+  // 3. Load and verify .cubin + SHA-256 + all required extern "C" symbols
+  // BEFORE mutating live dispatch or invalidating CUDA Graphs.
+  const auto t_load0 = Clock::now();
+  const auto required = required_hot_dit_symbols();
+  HotCubinModule candidate0;
+  HotCubinModule candidate1;
+  std::string load_err;
+  if (!candidate0.load_from_file(cubin_path, required, expected_sha256,
+                                 load_err)) {
+    m.tpc_machine.abort(tx_id);
+    res.load_ms = ms_f(t_load0);
+    res.error = load_err;
+    res.guard_stats = m.graph_guard_stats();
+    res.total_ms = ms_f(t_total0);
+    return res;
+  }
+  if (m.use_tp2 && m.dit_gpu2 >= 0) {
+    cudaError_t d1 = cudaSetDevice(m.dit_gpu2);
+    if (d1 != cudaSuccess ||
+        !candidate1.load_from_file(cubin_path, required, candidate0.sha256(),
+                                   load_err)) {
+      cudaSetDevice(m.gpu);
+      candidate0.unload();
+      m.tpc_machine.abort(tx_id);
+      res.load_ms = ms_f(t_load0);
+      res.error = (d1 != cudaSuccess)
+                      ? (std::string("cudaSetDevice(dit_gpu2) failed: ") +
+                         cudaGetErrorString(d1))
+                      : load_err;
+      res.guard_stats = m.graph_guard_stats();
+      res.total_ms = ms_f(t_total0);
+      return res;
+    }
+    cudaSetDevice(m.gpu);
+  }
+  res.load_ms = ms_f(t_load0);
+
+  // 4. Safe commit window: streams drained, candidate verified.
+  // Invalidate captured DiT CUDA Graphs, swap CUfunction table(s), advance
+  // logic_generation, commit 2PC, and unload retired CUmodule(s).
+  if (m.use_tp2) {
+    m.dit_work_tp2.reset_graphs(/*count_invalidation=*/true,
+                                /*keep_warmed=*/true);
+  } else {
+    m.dit_work.reset_graph(/*count_invalidation=*/true, /*keep_warmed=*/true);
+  }
+
+  HotDitTable new_tbl0 = bind_hot_dit_table(candidate0);
+  HotCubinModule retired0 = std::move(m.active_hot_mod);
+  m.active_hot_mod = std::move(candidate0);
+  m.active_hot_table = new_tbl0;
+  m.active_cubin_sha256 = m.active_hot_mod.sha256();
+
+  HotCubinModule retired1;
+  if (m.use_tp2 && m.dit_gpu2 >= 0) {
+    HotDitTable new_tbl1 = bind_hot_dit_table(candidate1);
+    retired1 = std::move(m.active_hot_mod1);
+    m.active_hot_mod1 = std::move(candidate1);
+    m.active_hot_table1 = new_tbl1;
+    set_hot_dit_table_for_device(m.gpu, &m.active_hot_table);
+    set_hot_dit_table_for_device(m.dit_gpu2, &m.active_hot_table1);
+  } else {
+    set_hot_dit_table(&m.active_hot_table);
+  }
+
+  const uint64_t new_gen =
+      m.active_logic_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+  (void)m.tpc_machine.commit(tx_id, tpc_err);
+
+  if (retired0.loaded()) {
+    cudaSetDevice(m.gpu);
+    retired0.unload();
+  }
+  if (retired1.loaded() && m.dit_gpu2 >= 0) {
+    cudaSetDevice(m.dit_gpu2);
+    retired1.unload();
+    cudaSetDevice(m.gpu);
+  }
+
+  res.committed = true;
+  res.logic_generation = new_gen;
+  res.incarnation = m.tpc_machine.incarnation();
+  res.sha256 = m.active_cubin_sha256;
+  res.guard_stats = m.graph_guard_stats();
+  res.total_ms = ms_f(t_total0);
+  return res;
+}
+
+H3KernelReloadResult H3ResidentEngine::rollback_kernels_cubin() {
+  const auto t_total0 = Clock::now();
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> lock(m.reload_mu);
+
+  H3KernelReloadResult res;
+  const auto t_drain0 = Clock::now();
+  cudaError_t rc = cudaSetDevice(m.gpu);
+  if (rc == cudaSuccess) rc = cudaStreamSynchronize(m.rt->stream);
+  if (rc == cudaSuccess && m.use_tp2 && m.dit_rt1 != nullptr) {
+    rc = cudaSetDevice(m.dit_gpu2);
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(m.dit_rt1->stream);
+    if (rc == cudaSuccess) rc = cudaSetDevice(m.gpu);
+  }
+  res.drain_ms = ms_f(t_drain0);
+  if (rc != cudaSuccess) {
+    res.error = std::string("cudaStreamSynchronize failed during rollback: ") +
+                cudaGetErrorString(rc);
+    res.guard_stats = m.graph_guard_stats();
+    res.total_ms = ms_f(t_total0);
+    return res;
+  }
+
+  if (m.use_tp2) {
+    m.dit_work_tp2.reset_graphs(/*count_invalidation=*/true,
+                                /*keep_warmed=*/true);
+  } else {
+    m.dit_work.reset_graph(/*count_invalidation=*/true, /*keep_warmed=*/true);
+  }
+
+  clear_hot_dit_tables();
+  if (m.active_hot_mod.loaded()) {
+    cudaSetDevice(m.gpu);
+    m.active_hot_mod.unload();
+  }
+  if (m.active_hot_mod1.loaded() && m.dit_gpu2 >= 0) {
+    cudaSetDevice(m.dit_gpu2);
+    m.active_hot_mod1.unload();
+    cudaSetDevice(m.gpu);
+  }
+  m.active_hot_table = HotDitTable{};
+  m.active_hot_table1 = HotDitTable{};
+  m.active_cubin_sha256.clear();
+
+  const uint64_t tx_id = m.next_reload_tx_id++;
+  const uint64_t cur_gen = m.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t cur_epoch =
+      m.active_layout_epoch.load(std::memory_order_acquire);
+  std::string tpc_err;
+  if (m.tpc_machine.prepare(
+          tx_id, cur_gen + 1, cur_epoch,
+          umminfer::native_hot_reload::HotReloadRung::kNativeKernel, tpc_err)) {
+    (void)m.tpc_machine.commit(tx_id, tpc_err);
+  }
+  const uint64_t new_gen =
+      m.active_logic_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+  res.committed = true;
+  res.logic_generation = new_gen;
+  res.incarnation = m.tpc_machine.incarnation();
+  res.sha256.clear();
+  res.guard_stats = m.graph_guard_stats();
+  res.total_ms = ms_f(t_total0);
+  return res;
+}
+
+std::string H3ResidentEngine::hot_reload_status_json() const {
+  const Impl& m = *impl_;
+  std::lock_guard<std::mutex> lock(m.reload_mu);
+  const auto st = m.graph_guard_stats();
+  const bool weights_preserved =
+      ((m.dit != nullptr || m.dit_tp2 != nullptr) && m.vae != nullptr);
+  std::ostringstream ss;
+  ss << "{"
+     << "\"abi_version\":"
+     << umminfer::native_hot_reload::kHotReloadAbiVersion << ","
+     << "\"logic_generation\":" << st.active_logic_gen << ","
+     << "\"layout_epoch\":" << st.active_layout_epoch << ","
+     << "\"incarnation\":" << m.tpc_machine.incarnation() << ","
+     << "\"hot_active\":" << (m.active_hot_mod.loaded() ? "true" : "false")
+     << ","
+     << "\"sha256\":\"" << m.active_cubin_sha256 << "\","
+     << "\"weights_preserved\":" << (weights_preserved ? "true" : "false")
+     << ","
+     << "\"fp8\":" << (m.use_fp8 ? "true" : "false") << ","
+     << "\"tp2\":" << (m.use_tp2 ? "true" : "false") << ","
+     << "\"dual_gpu\":" << (m.dual_gpu ? "true" : "false") << ","
+     << "\"text_encoder_resident\":" << (m.te != nullptr ? "true" : "false")
+     << ","
+     << "\"guard_replays\":" << st.replays << ","
+     << "\"guard_captures\":" << st.captures << ","
+     << "\"guard_invalidations\":" << st.guard_invalidations
+     << "}";
+  return ss.str();
 }
 
 }  // namespace umminfer::h3
