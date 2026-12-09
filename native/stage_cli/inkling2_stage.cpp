@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // inkling2 kind: 100% pure C++/CUDA Inkling-2-Mini (3-pass Loop Transformer,
-// 128-expert Top-8 NVFP4/MXFP8 MoE, PagedAttention + SWA-1024 ring + FP8 KV +
-// PrefixCache, CUDA Graph, optional 3-layer Markov MTP, P3b .cubin live
-// hot-reload + live prefix preload control plane) behind the single
+// 128-expert Top-8 NVFP4/MXFP8 MoE, lazy 23-layer Vision Encoder, PagedAttention
+// + SWA-1024 ring + FP8 KV + PrefixCache + 3-tier L1/L2/L3 TieredPagedKvCache,
+// CUDA Graph, optional 3-layer Markov MTP, true per-token UTF-8 streaming,
+// per-step /abort, and P3b .cubin live hot-reload) behind the single
 // strongly-typed Stage protocol.
 #include <cuda_runtime.h>
 #include <zmq.h>
@@ -10,15 +11,25 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#define STBI_NO_THREAD_LOCALS
+#include "common/stb_image.h"
 
 #include "inkling2/engine.hpp"
 #include "inkling2/inkling2_tokenizer.hpp"
@@ -40,6 +51,29 @@ bool parse_bool_flag(const std::string& value, const char* option) {
 
 bool is_safe_local_reload_endpoint(const std::string& ep) {
   return ep.rfind("ipc://", 0) == 0 || ep.rfind("tcp://127.0.0.1:", 0) == 0;
+}
+
+inkling2::ImageInput decode_inkling_image(const std::string& url) {
+  const std::string bytes = load_image_bytes(url);
+  int width = 0;
+  int height = 0;
+  int channels = 0;
+  stbi_uc* pixels = stbi_load_from_memory(
+      reinterpret_cast<const stbi_uc*>(bytes.data()),
+      static_cast<int>(bytes.size()), &width, &height, &channels, 3);
+  if (pixels == nullptr || width <= 0 || height <= 0) {
+    throw ProtocolError(std::string("inkling2 image decode failed: ") +
+                        (stbi_failure_reason() ? stbi_failure_reason()
+                                               : "invalid dimensions"));
+  }
+  inkling2::ImageInput img;
+  img.width = width;
+  img.height = height;
+  const size_t nbytes =
+      static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+  img.rgb_hwc.assign(pixels, pixels + nbytes);
+  stbi_image_free(pixels);
+  return img;
 }
 
 nlohmann::json guard_stats_json(
@@ -89,42 +123,133 @@ void require_inkling2_paths(const std::string& model_dir, bool enable_mtp) {
   }
 }
 
-std::vector<inkling2::ChatMessage> to_inkling_messages(const OmniWork& input) {
+std::vector<inkling2::ChatMessage> to_inkling_messages(const OmniWork& input,
+                                                       bool has_image) {
   std::vector<inkling2::ChatMessage> out;
-  out.reserve(input.messages.size());
+  out.reserve(input.messages.size() + 1);
+  bool any_marked = false;
   for (const auto& msg : input.messages) {
+    if (msg.has_image) {
+      any_marked = true;
+      break;
+    }
+  }
+  for (size_t i = 0; i < input.messages.size(); ++i) {
+    const auto& msg = input.messages[i];
     inkling2::ChatMessage cm;
     cm.role = msg.role;
-    cm.parts.push_back(inkling2::ChatPart{"text", msg.text});
+    const bool attach_image =
+        has_image &&
+        (msg.has_image || (!any_marked && i + 1 == input.messages.size()));
+    if (attach_image) {
+      cm.parts.push_back(inkling2::ChatPart{"image", ""});
+    }
+    if (!msg.text.empty() || !attach_image) {
+      cm.parts.push_back(inkling2::ChatPart{"text", msg.text});
+    }
     out.push_back(std::move(cm));
   }
   if (out.empty()) {
     inkling2::ChatMessage cm;
     cm.role = "user";
+    if (has_image) {
+      cm.parts.push_back(inkling2::ChatPart{"image", ""});
+    }
     cm.parts.push_back(inkling2::ChatPart{"text", input.text});
     out.push_back(std::move(cm));
   }
   return out;
 }
 
+// Export full 16-token prefix pages from Engine's L1 paged pool into the
+// 3-tier TieredPagedKvCache (L1 HBM3 -> L2 Pinned RAM -> L3 NVMe Disk) so cold
+// prefixes spill cleanly and survive across requests and restarts.
+int export_prefix_pages_to_tiered_kv(const inkling2::Engine& engine,
+                                     kv_cache::TieredPagedKvCache& tiered_kv,
+                                     const std::vector<int>& prompt_ids) {
+  const auto geom = engine.kv_page_geometry();
+  const int full_blocks =
+      static_cast<int>(prompt_ids.size()) / geom.block_size;
+  if (full_blocks <= 0 || geom.total_slots <= 0) return 0;
+
+  const auto hashes = tiered_kv.compute_prefix_hashes(prompt_ids);
+  if (static_cast<int>(hashes.size()) < full_blocks) return 0;
+
+  // Check if any block is missing across L1/L2/L3 before allocating staging.
+  bool any_missing = false;
+  for (int lb = 0; lb < full_blocks; ++lb) {
+    if (tiered_kv.locate_block_tier(hashes[lb]) == 0) {
+      any_missing = true;
+      break;
+    }
+  }
+  if (!any_missing) return 0;
+
+  const size_t slot_kv_bytes = geom.page_k_bytes + geom.page_v_bytes;
+  const size_t slot_scale_bytes = 2u * geom.page_scale_bytes;
+  const size_t expected_data = tiered_kv.data_bytes_per_page();
+  const size_t expected_scale = tiered_kv.scale_bytes_per_page();
+  if (slot_kv_bytes * static_cast<size_t>(geom.total_slots) != expected_data ||
+      slot_scale_bytes * static_cast<size_t>(geom.total_slots) !=
+          expected_scale) {
+    return 0;
+  }
+
+  std::vector<uint8_t> slot_buf(geom.page_total_bytes);
+  std::vector<uint8_t> page_data(expected_data);
+  std::vector<float> page_scales(expected_scale / sizeof(float));
+  std::vector<int32_t> committed_blocks;
+  committed_blocks.reserve(static_cast<size_t>(full_blocks));
+  int exported = 0;
+
+  for (int lb = 0; lb < full_blocks; ++lb) {
+    if (tiered_kv.locate_block_tier(hashes[lb]) != 0) continue;
+    for (int slot = 0; slot < geom.total_slots; ++slot) {
+      engine.export_kv_page(slot, lb, slot_buf.data(), slot_buf.size());
+      std::memcpy(page_data.data() + static_cast<size_t>(slot) * slot_kv_bytes,
+                  slot_buf.data(), slot_kv_bytes);
+      if (slot_scale_bytes > 0) {
+        std::memcpy(reinterpret_cast<uint8_t*>(page_scales.data()) +
+                        static_cast<size_t>(slot) * slot_scale_bytes,
+                    slot_buf.data() + slot_kv_bytes, slot_scale_bytes);
+      }
+    }
+    const int32_t pb = tiered_kv.allocate_block();
+    if (pb < 0) break;
+    tiered_kv.write_l1_block_from_host(
+        pb, page_data.data(),
+        page_scales.empty() ? nullptr : page_scales.data());
+    const int32_t canonical = tiered_kv.commit_block(pb, hashes[lb]);
+    if (canonical >= 0) {
+      committed_blocks.push_back(canonical);
+      ++exported;
+    }
+  }
+  if (!committed_blocks.empty()) {
+    tiered_kv.release_sequence_blocks(committed_blocks);
+  }
+  return exported;
+}
+
 // Background ZMQ REP control listener for flagship Inkling-2-Mini:
 //   - reload_cubin / rollback / status (P3b L3 .cubin live hot-reload)
 //   - preload_prefix (proactive PrefixCache + 3-tier KV cache warmup)
-//   - kv_stats (inspect 3-tier L1/L2/L3 PagedKV cache telemetry)
 class InklingControlServer {
  public:
   InklingControlServer(std::shared_ptr<inkling2::Engine> engine,
                        std::shared_ptr<inkling2::InklingTokenizer> tokenizer,
                        std::shared_ptr<kv_cache::TieredPagedKvCache> tiered_kv,
                        std::shared_ptr<std::mutex> engine_mu,
-                       std::string endpoint, int gpu, bool use_mtp)
+                       std::string endpoint, int gpu, bool use_mtp,
+                       float effort)
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         tiered_kv_(std::move(tiered_kv)),
         engine_mu_(std::move(engine_mu)),
         endpoint_(std::move(endpoint)),
         gpu_(gpu),
-        use_mtp_(use_mtp) {
+        use_mtp_(use_mtp),
+        effort_(effort) {
     if (!is_safe_local_reload_endpoint(endpoint_)) {
       throw std::runtime_error(
           "--kernel-reload-endpoint must use ipc:// or tcp://127.0.0.1:PORT");
@@ -189,6 +314,7 @@ class InklingControlServer {
         if (op == "status") {
           std::lock_guard<std::mutex> lock(*engine_mu_);
           reply = nlohmann::json::parse(engine_->hot_reload_status_json());
+          reply["vision_loaded"] = engine_->vision_encoder_loaded();
           if (tiered_kv_) {
             const auto st = tiered_kv_->stats();
             reply["tiered_kv"] = {
@@ -198,6 +324,8 @@ class InklingControlServer {
                 {"l1_hits", st.l1_hits},
                 {"l2_hits", st.l2_hits},
                 {"l3_hits", st.l3_hits},
+                {"evictions_l1_to_l2", st.evictions_l1_to_l2},
+                {"evictions_l2_to_l3", st.evictions_l2_to_l3},
                 {"preloads_completed", st.preloads_completed},
             };
           }
@@ -214,11 +342,17 @@ class InklingControlServer {
           inkling2::ChatMessage cm;
           cm.role = req.value("role", "system");
           cm.parts.push_back(inkling2::ChatPart{"text", prompt});
-          const std::vector<int> ids = tokenizer_->render_chat({cm});
+          const std::vector<int> ids = tokenizer_->render_chat({cm}, effort_);
           std::lock_guard<std::mutex> lock(*engine_mu_);
           const int cached = engine_->preload_prefix(ids, use_mtp_);
+          int tiered_exported = 0;
+          if (tiered_kv_) {
+            tiered_exported =
+                export_prefix_pages_to_tiered_kv(*engine_, *tiered_kv_, ids);
+          }
           reply = {{"status", "ok"},
                    {"cached_tokens", cached},
+                   {"tiered_exported_pages", tiered_exported},
                    {"prompt_tokens", static_cast<int>(ids.size())}};
         } else {
           reply = {{"status", "rejected"},
@@ -243,6 +377,7 @@ class InklingControlServer {
   std::string endpoint_;
   int gpu_ = 0;
   bool use_mtp_ = false;
+  float effort_ = 0.0f;
   void* ctx_ = nullptr;
   void* sock_ = nullptr;
   std::atomic<bool> stop_{false};
@@ -254,7 +389,7 @@ class InklingControlServer {
 const char* compiled_kind() { return "inkling2"; }
 
 const char* stage_usage_flags() {
-  return "[--max-new-tokens M] [--max-seq N] [--mtp 0|1] "
+  return "[--max-new-tokens M] [--max-seq N] [--mtp 0|1] [--effort F] "
          "[--kernel-reload-endpoint EP] ";
 }
 
@@ -272,6 +407,11 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
     options.inkling_mtp = parse_bool_flag(value, "--mtp");
     return true;
   }
+  if (key == "effort") {
+    options.inkling_effort =
+        parse_stage_float_range(value, "--effort", 0.0f, 0.99f);
+    return true;
+  }
   if (key == "kernel-reload-endpoint") {
     options.kernel_reload_endpoint = value;
     return true;
@@ -286,6 +426,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   const int default_tokens =
       options.max_new_tokens > 0 ? options.max_new_tokens : kDefaultMaxNewTokens;
   const bool use_mtp = options.inkling_mtp;
+  const float effort = options.inkling_effort;
 
   auto tokenizer =
       std::make_shared<inkling2::InklingTokenizer>(options.model_dir);
@@ -308,12 +449,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   if (!options.kernel_reload_endpoint.empty()) {
     control_server = std::make_shared<InklingControlServer>(
         engine, tokenizer, tiered_kv, engine_mu, options.kernel_reload_endpoint,
-        gpu, use_mtp);
+        gpu, use_mtp, effort);
   }
 
   return [tokenizer, engine, tiered_kv, engine_mu, control_server, gpu, max_seq,
-          default_tokens, use_mtp](const Value& work,
-                                   const AbortCheck& aborted) {
+          default_tokens, use_mtp, effort](const Value& work,
+                                           const AbortCheck& aborted) {
     (void)control_server;
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
@@ -331,24 +472,99 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const Value::Map& params = bound_request_params();
     const int max_new_tokens =
         resolve_max_new_tokens(params, default_tokens, max_seq);
+
+    std::vector<inkling2::ImageInput> images;
+    if (!input.image_url.empty()) {
+      images.push_back(decode_inkling_image(input.image_url));
+    }
+    const bool has_image = !images.empty();
     const std::vector<inkling2::ChatMessage> messages =
-        to_inkling_messages(input);
-    const std::vector<int> prompt_ids = tokenizer->render_chat(messages);
+        to_inkling_messages(input, has_image);
+    std::vector<int> prompt_ids = tokenizer->render_chat(messages, effort);
+    const int tok_model = tokenizer->id_of("<|message_model|>");
+    const int tok_text = tokenizer->id_of("<|content_text|>");
+    const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
+    const int tok_end_msg = tokenizer->id_of("<|end_message|>");
+    // When effort == 0 (interactive low-latency serving), prime the model
+    // directly into <|message_model|><|content_text|> so it skips internal
+    // <|content_thinking|> traces and emits clean user-facing prose from token 1.
+    if (effort == 0.0f && tok_model >= 0 && tok_text >= 0) {
+      prompt_ids.push_back(tok_model);
+      prompt_ids.push_back(tok_text);
+    }
     if (static_cast<int>(prompt_ids.size()) >= max_seq) {
       throw ProtocolError("prompt tokens exceed inkling2 max_seq");
     }
 
-    // Proactively kick off L3(NVMe) -> L2(Pinned RAM) -> L1 async prefix
-    // preload whenever the 3-tier PagedKV pool is active.
-    if (tiered_kv && prompt_ids.size() >= static_cast<size_t>(inkling2::kKvBlockSize)) {
+    // Proactively warm L3(NVMe) -> L2(Pinned RAM) -> L1 prefix pages whenever
+    // the 3-tier PagedKV pool is active on text requests.
+    kv_cache::PreloadResult preload_res{};
+    if (tiered_kv && !has_image &&
+        prompt_ids.size() >= static_cast<size_t>(inkling2::kKvBlockSize)) {
       auto handle = tiered_kv->preload_prefix(prompt_ids);
-      (void)tiered_kv->await_preload(handle);
+      preload_res = tiered_kv->await_preload(handle);
+      if (!preload_res.block_table.empty()) {
+        tiered_kv->release_sequence_blocks(preload_res.block_table);
+      }
     }
 
+    // Per-token UTF-8 streaming callback (exact Stage vlm_delta wire contract).
+    // Filters internal <|content_thinking|>...<|end_message|> channel tokens so
+    // private chain-of-thought never leaks into public SSE deltas or TTS audio.
+    std::string pending_utf8;
+    std::vector<int> visible_ids;
+    bool in_thinking = false;
+    const StreamFn stream = bound_stream_fn();
+    auto emit_token = [&tokenizer, &pending_utf8, &visible_ids, &in_thinking,
+                       &tracker, stream, req_id, tok_thinking, tok_text,
+                       tok_end_msg](int id) -> bool {
+      if (tracker()) return false;
+      if (id == tok_thinking) {
+        in_thinking = true;
+        return true;
+      }
+      if (id == tok_text || id == tok_end_msg) {
+        in_thinking = false;
+        return true;
+      }
+      if (in_thinking) return true;
+      visible_ids.push_back(id);
+      pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
+      const size_t safe = utf8_complete_prefix(pending_utf8);
+      if (safe > 0) {
+        Value::Map chunk;
+        chunk["text"] = Value(pending_utf8.substr(0, safe));
+        Value value(std::move(chunk));
+        if (stream) {
+          stream(req_id, std::move(value));
+        } else {
+          emit_stage_stream(std::move(value));
+        }
+        pending_utf8.erase(0, safe);
+      }
+      return true;
+    };
+
     inkling2::GenResult gen;
-    {
+    int tiered_exported_pages = 0;
+    try {
       std::lock_guard<std::mutex> lock(*engine_mu);
-      gen = engine->generate(prompt_ids, max_new_tokens, use_mtp);
+      auto abort_cb = [&tracker]() { return tracker(); };
+      if (has_image) {
+        gen = engine->generate_with_images(prompt_ids, images, max_new_tokens,
+                                           use_mtp, emit_token, abort_cb);
+      } else {
+        gen = engine->generate(prompt_ids, max_new_tokens, use_mtp, emit_token,
+                               abort_cb);
+        if (tiered_kv) {
+          tiered_exported_pages =
+              export_prefix_pages_to_tiered_kv(*engine, *tiered_kv, prompt_ids);
+        }
+      }
+    } catch (const inkling2::GenerationAborted& err) {
+      log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
+                      err.what(), tracker, started);
+      throw RequestAborted(err.what());
     }
     if (tracker()) {
       log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
@@ -356,19 +572,30 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       throw RequestAborted("aborted during inkling2 generate");
     }
 
-    const std::string text = tokenizer->decode(gen.ids, /*skip_special=*/true);
+    const std::string text = tokenizer->decode(
+        visible_ids.empty() ? gen.ids : visible_ids, /*skip_special=*/true);
     const bool stopped_eos =
         !gen.ids.empty() && gen.ids.back() == tokenizer->eos_id();
     const std::string finish_reason = stopped_eos ? "stop" : "length";
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
+    const double tok_s = gen.decode_ms > 0.0
+                             ? gen.decode_steps * 1000.0 / gen.decode_ms
+                             : 0.0;
     std::cerr << "inkling2 request mode=" << (use_mtp ? "mtp" : "graph")
               << " request_id=" << req_id
               << " prompt_tokens=" << gen.prefill_tokens
+              << " vision_tokens=" << gen.vision_tokens
+              << " vision_ms=" << std::fixed << std::setprecision(2)
+              << gen.vision_ms
               << " prefix_hit_tokens=" << gen.prefix_cache_hit_tokens
+              << " tiered_hits=" << preload_res.l1_hits << "/"
+              << preload_res.l2_hits << "/" << preload_res.l3_hits
+              << " tiered_exported=" << tiered_exported_pages
               << " generated_tokens=" << gen.ids.size()
               << " prefill_ms=" << gen.prefill_ms
               << " decode_ms=" << gen.decode_ms
+              << " decode_tok_s=" << tok_s
               << " elapsed_ms=" << elapsed.count() << "\n";
     return omni_result(text, static_cast<int>(gen.ids.size()), gen.prefill_ms,
                        gen.decode_ms, finish_reason);

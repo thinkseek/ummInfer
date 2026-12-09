@@ -7,7 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -72,6 +74,13 @@ struct GenResult {
   int vision_tokens = 0;
 };
 
+struct GenerationAborted : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+using TokenCallback = std::function<bool(int token_id)>;
+using AbortCallback = std::function<bool()>;
+
 class Engine {
  public:
   // max_seq bounds prompt + generated tokens and sizes the KV cache.
@@ -81,9 +90,12 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  // Greedy generation. Stops at EOS or max_new_tokens.
+  // Greedy generation. Stops at EOS, max_new_tokens, or abort.
+  // Optional on_token(id) fires per newly committed non-EOS token (returning
+  // false aborts generation); optional abort_cb() is polled before each step.
   GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
-                     bool use_mtp = false);
+                     bool use_mtp = false, TokenCallback on_token = nullptr,
+                     AbortCallback abort_cb = nullptr);
 
   // Greedy multimodal generation with raw RGB images. Lazy-loads the pure
   // C++/CUDA Inkling2VisionEncoder on the first image request (0 extra startup
@@ -92,7 +104,9 @@ class Engine {
   // kImageTokenId placeholder per image (auto-expanded to each image's grid).
   GenResult generate_with_images(const std::vector<int>& prompt_ids,
                                  const std::vector<ImageInput>& images,
-                                 int max_new_tokens, bool use_mtp = false);
+                                 int max_new_tokens, bool use_mtp = false,
+                                 TokenCallback on_token = nullptr,
+                                 AbortCallback abort_cb = nullptr);
 
   // One forward used by parity tests; returns the last-position softcapped
   // logits (kVocabOut floats) and appends to the running cache.

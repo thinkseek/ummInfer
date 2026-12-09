@@ -53,13 +53,18 @@ std::string read_file_bytes(const std::filesystem::path& path) {
 const char* compiled_kind() { return "h3-video"; }
 
 const char* stage_usage_flags() {
-  return "[--text-gpu N] [--steps N] [--fp8 0|1] [--teacache F] [--size WxH] ";
+  return "[--text-gpu N] [--dit-gpu2 N] [--steps N] [--fp8 0|1] [--teacache F] "
+         "[--size WxH] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
                       StageOptions& options) {
   if (key == "text-gpu") {
     options.text_gpu = parse_stage_int(value, "--text-gpu");
+    return true;
+  }
+  if (key == "dit-gpu2") {
+    options.dit_gpu2 = parse_stage_int(value, "--dit-gpu2");
     return true;
   }
   if (key == "steps") {
@@ -87,14 +92,15 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   const std::string model_dir = options.model_dir;
   const int gpu = options.gpu;
   const int text_gpu = options.text_gpu >= 0 ? options.text_gpu : -1;
+  const int dit_gpu2 = options.dit_gpu2;
   const bool fp8 = options.h3_fp8;
   const int default_steps = options.steps > 0 ? options.steps : 20;
   const float teacache_thresh = options.video_teacache_thresh;
 
   auto engine = std::make_shared<h3_video::H3VideoResidentEngine>(
-      model_dir, gpu, text_gpu, fp8);
+      model_dir, gpu, text_gpu, fp8, /*prompt_cache_capacity=*/16, dit_gpu2);
 
-  return [engine, model_dir, gpu, text_gpu, fp8, default_steps,
+  return [engine, model_dir, gpu, text_gpu, dit_gpu2, fp8, default_steps,
           teacache_thresh](const Value& work, const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
@@ -129,6 +135,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.fp8 = fp8;
     params.gpu = gpu;
     params.text_gpu = text_gpu;
+    params.dit_gpu2 = dit_gpu2;
     params.teacache_thresh = teacache_thresh;
 
     h3_video::H3VideoTimings timings{};
