@@ -8,7 +8,14 @@
 #include <stdexcept>
 #include <string>
 
+#include "tts_hotload.hpp"
+
 namespace umminfer::native {
+
+// Installs or clears the active P3b hot-loaded .cubin kernel dispatch table.
+// Passing nullptr reverts all hot-swappable wrappers to built-in CUDA kernels.
+void set_tts_hot_kernel_table(const TtsHotKernelTable* table) noexcept;
+const TtsHotKernelTable* get_tts_hot_kernel_table() noexcept;
 
 using Bf16 = __nv_bfloat16;
 
