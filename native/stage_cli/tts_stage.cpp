@@ -8,11 +8,13 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "bpe_tokenizer.hpp"
 #include "engine.hpp"
+#include "kernel_reload_server.hpp"
 #include "prompt.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
@@ -29,7 +31,8 @@ constexpr int kSampleRate = 24000;
 const char* compiled_kind() { return "tts"; }
 
 const char* stage_usage_flags() {
-  return "[--max-frames N] [--default-ref-audio PATH] ";
+  return "[--max-frames N] [--default-ref-audio PATH] "
+         "[--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -45,6 +48,10 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
     options.default_ref_audio = value;
     return true;
   }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
+    return true;
+  }
   return false;
 }
 
@@ -53,6 +60,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       options.max_frames > 0 ? options.max_frames : kDefaultMaxFrames;
   auto tokenizer = std::make_shared<native::Qwen2BpeTokenizer>(options.model_dir);
   auto engine = std::make_shared<native::TtsEngine>(options.model_dir, options.gpu);
+  auto engine_mu = std::make_shared<std::mutex>();
   const bool is_base = engine->is_base();
   auto default_embedding = std::make_shared<std::vector<float>>();
   if (!options.default_ref_audio.empty()) {
@@ -66,8 +74,17 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   }
 
   const int gpu = options.gpu;
-  return [tokenizer, engine, is_base, default_embedding, max_frames, gpu](
-             const Value& work, const AbortCheck& aborted) {
+  std::shared_ptr<StageKernelReloadServer<native::TtsEngine>> reload_server;
+  if (!options.kernel_reload_endpoint.empty()) {
+    reload_server =
+        std::make_shared<StageKernelReloadServer<native::TtsEngine>>(
+            engine, engine_mu, "tts", options.kernel_reload_endpoint,
+            [gpu] { (void)cudaSetDevice(gpu); });
+  }
+
+  return [tokenizer, engine, engine_mu, reload_server, is_base,
+          default_embedding, max_frames, gpu](const Value& work,
+                                              const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     // The compute function runs on the Stage scheduler thread, whose CUDA
@@ -85,6 +102,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       if (!input.ref_audio_wav.empty()) {
         const std::vector<float> ref =
             native::read_wav_pcm16_mono_bytes(input.ref_audio_wav, kSampleRate);
+        std::lock_guard<std::mutex> lock(*engine_mu);
         request_embedding = engine->extract_speaker_embedding(ref);
         clone_embedding = &request_embedding;
       } else if (!default_embedding->empty()) {
@@ -151,6 +169,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const auto stream_sink = input.stream ? native::TtsEngine::StreamSink(sink)
                                           : native::TtsEngine::StreamSink();
     try {
+      std::lock_guard<std::mutex> lock(*engine_mu);
       samples = is_base
                     ? engine->synthesize_clone(text_ids, language, *clone_embedding,
                                                max_frames,
