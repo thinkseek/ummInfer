@@ -71,13 +71,14 @@ jobs:
 
       - name: Native flagship C++ host CTests
         run: |
-          for mod in h3 h3_video inkling2 inkling2_vision kv_cache; do
+          for mod in h3 h3_video inkling2 inkling2_vision kv_cache stage_cli; do
             echo "=== CTest native/${mod} ==="
             cmake -S "native/${mod}" -B "/tmp/ci-build-${mod}" \
               -DUMM_H3_CUDA=OFF \
               -DUMM_H3_VIDEO_CUDA=OFF \
               -DUMM_INKLING2_CUDA=OFF \
-              -DUMM_INKLING2_VISION_CUDA=OFF
+              -DUMM_INKLING2_VISION_CUDA=OFF \
+              -DUMM_STAGE_CUDA=OFF
             cmake --build "/tmp/ci-build-${mod}" -j"$(nproc)"
             ctest --test-dir "/tmp/ci-build-${mod}" --output-on-failure
             rm -rf "/tmp/ci-build-${mod}"
