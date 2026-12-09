@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "umminfer/native/hot_reload_abi.hpp"
+
 namespace umminfer::h3_video {
 
 struct H3VideoParams {
@@ -51,6 +53,19 @@ struct H3VideoTimings {
 void run_h3_video(const H3VideoParams& params,
                   H3VideoTimings* timings = nullptr);
 
+// P3b L3 native CUDA kernel hot-reload result (matches inkling2/qwen38 ABI).
+struct H3VideoKernelReloadResult {
+  bool committed = false;
+  uint64_t logic_generation = 1;
+  uint64_t incarnation = 1;
+  double drain_ms = 0.0;
+  double load_ms = 0.0;
+  double total_ms = 0.0;
+  std::string sha256;
+  std::string error;
+  umminfer::native_hot_reload::CudaGraphGuardStats guard_stats;
+};
+
 // Resident MiniMax-H3 Video+Audio engine for production serving.
 // Keeps H3VideoDiT + 3D Video VAE (FP8/BF16) + BigVGAN Audio VAE + CUDA Graph
 // workspaces 100% resident in GPU VRAM, plus an LRU prompt-embedding cache
@@ -71,6 +86,25 @@ class H3VideoResidentEngine {
 
   // Generates MP4+WAV reusing resident models, workspaces, and prompt cache.
   void generate(const H3VideoParams& params, H3VideoTimings* timings = nullptr);
+
+  // P3b L3 live .cubin hot-reload: drains active GPU stream(s), validates
+  // SHA-256 and required kernel symbols (fail-closed), invalidates captured
+  // VideoDitWorkspace & VideoVaeTileWorkspace CUDA Graphs via CudaGraphGuard,
+  // swaps CUfunction dispatch pointers, advances logic_generation via 2PC, and
+  // unloads retired CUmodule — ZERO weight reload.
+  H3VideoKernelReloadResult reload_kernels_cubin(
+      const std::string& cubin_path, const std::string& expected_sha256 = "");
+
+  // Reverts hot kernel dispatch back to statically linked built-in CUDA kernels.
+  H3VideoKernelReloadResult rollback_kernels_cubin();
+
+  // Structured JSON status of P3b hot-reload state, CudaGraphGuard stats, and
+  // weight residency.
+  std::string hot_reload_status_json() const;
+
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
+  uint64_t bump_logic_generation();
+  uint64_t bump_layout_epoch();
 
  private:
   struct Impl;

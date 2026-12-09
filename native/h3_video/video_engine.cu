@@ -9,6 +9,7 @@
 #include "h3/text_encoder.hpp"
 #include "h3/tokenizer.hpp"
 #include "h3/weights.hpp"
+#include "h3_video_hotload.hpp"
 #include "video_dit.hpp"
 #include "video_kernels.hpp"
 #include "video_layout.hpp"
@@ -17,6 +18,7 @@
 #include "wav_writer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +26,9 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -42,6 +46,10 @@ constexpr size_t kTextEncoderMinFreeBytes = 68ull * 1024ull * 1024ull * 1024ull;
 long elapsed_ms(Clock::time_point t0) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0)
       .count();
+}
+
+double elapsed_ms_f64(Clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
 bool env_flag_enabled(const char* name, bool default_val) {
@@ -161,7 +169,8 @@ int run_dit_denoise_loop(
     float teacache_thresh, H3Runtime* rt2 = nullptr,
     const H3VideoDiT* dit2 = nullptr, VideoDitWorkspace* dit_work2 = nullptr,
     const float* cos_d2 = nullptr, const float* sin_d2 = nullptr,
-    const int* adaln_idx_d2 = nullptr) {
+    const int* adaln_idx_d2 = nullptr, uint64_t active_logic_gen = 1,
+    uint64_t active_layout_epoch = 1) {
   constexpr int kNumT = 2;
   const int num_denoise_steps = static_cast<int>(
       std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
@@ -215,11 +224,13 @@ int run_dit_denoise_loop(
         video_dit_forward_tp2(
             rt, *rt2, dit, *dit2, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
             Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, cos_d2,
-            sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, dit_work, *dit_work2);
+            sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, dit_work, *dit_work2,
+            active_logic_gen, active_layout_epoch);
       } else {
         video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
                           Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d,
-                          ts_idx_d, v_vel_d, a_vel_d, &dit_work);
+                          ts_idx_d, v_vel_d, a_vel_d, &dit_work,
+                          active_logic_gen, active_layout_epoch);
       }
       ++dit_evals;
       accum_rel_delta = 0.0f;
@@ -638,7 +649,332 @@ struct H3VideoResidentEngine::Impl {
   // LRU prompt embedding cache
   PromptEmbedLruCache prompt_cache;
 
+  // P3b .cubin live hot-reload + CudaGraphGuard + 2PC state
+  mutable std::mutex reload_mu_;
+  std::atomic<uint64_t> active_logic_gen_{1};
+  std::atomic<uint64_t> active_layout_epoch_{1};
+  umminfer::native_hot_reload::TwoPhaseCommitMachine tpc_machine_{};
+  uint64_t next_reload_tx_id_ = 1;
+  HotCubinModule active_hot_mod_{};
+  HotCubinModule active_hot_mod_gpu2_{};
+  HotVideoKernelTable active_hot_table_{};
+  HotVideoKernelTable active_hot_table_gpu2_{};
+  std::string active_cubin_sha256_;
+  uint64_t retired_replays_ = 0;
+  uint64_t retired_captures_ = 0;
+  uint64_t retired_invalidations_ = 0;
+
   explicit Impl(size_t cache_cap) : prompt_cache(cache_cap) {}
+
+  ~Impl() {
+    set_hot_video_kernel_table(gpu, nullptr);
+    if (tp2 && dit_gpu2 >= 0) {
+      set_hot_video_kernel_table(dit_gpu2, nullptr);
+    }
+    // Destroy CUDA Graphs referencing hot CUfunctions before unloading CUmodule.
+    dit_work.reset();
+    dit_work2.reset();
+    vae_work.reset();
+    if (rt) {
+      (void)cudaSetDevice(gpu);
+      active_hot_mod_.unload();
+    }
+    if (tp2 && rt2 && dit_gpu2 >= 0) {
+      (void)cudaSetDevice(dit_gpu2);
+      active_hot_mod_gpu2_.unload();
+    }
+  }
+
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats_locked()
+      const {
+    umminfer::native_hot_reload::CudaGraphGuardStats out;
+    out.replays = retired_replays_;
+    out.captures = retired_captures_;
+    out.guard_invalidations = retired_invalidations_;
+    if (dit_work) {
+      out.replays += dit_work->graph_guard_stats.replays;
+      out.captures += dit_work->graph_guard_stats.captures;
+      out.guard_invalidations +=
+          dit_work->graph_guard_stats.guard_invalidations;
+    }
+    if (dit_work2) {
+      out.replays += dit_work2->graph_guard_stats.replays;
+      out.captures += dit_work2->graph_guard_stats.captures;
+      out.guard_invalidations +=
+          dit_work2->graph_guard_stats.guard_invalidations;
+    }
+    if (vae_work) {
+      out.replays += vae_work->graph_guard_stats.replays;
+      out.captures += vae_work->graph_guard_stats.captures;
+      out.guard_invalidations +=
+          vae_work->graph_guard_stats.guard_invalidations;
+    }
+    out.active_logic_gen = active_logic_gen_.load(std::memory_order_acquire);
+    out.active_layout_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    return out;
+  }
+
+  void invalidate_all_graphs_for_reload() {
+    if (dit_work) {
+      dit_work->reset_graph(/*count_invalidation=*/true,
+                            /*preserve_warmed=*/true);
+    }
+    if (dit_work2) {
+      dit_work2->reset_graph(/*count_invalidation=*/true,
+                             /*preserve_warmed=*/true);
+    }
+    if (vae_work) {
+      vae_work->reset_graph(/*count_invalidation=*/true,
+                            /*preserve_warmed=*/true);
+    }
+  }
+
+  H3VideoKernelReloadResult reload_kernels_cubin(
+      const std::string& cubin_path, const std::string& expected_sha256) {
+    const auto t_total0 = Clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    H3VideoKernelReloadResult res;
+    res.logic_generation = active_logic_gen_.load(std::memory_order_acquire);
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256 = active_cubin_sha256_;
+
+    const cudaError_t dev_rc = cudaSetDevice(gpu);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+
+    // 1. Drain active GPU stream(s).
+    const auto t_drain0 = Clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(rt->stream);
+    if (sync_rc != cudaSuccess) {
+      res.drain_ms = elapsed_ms_f64(t_drain0);
+      res.error = std::string("cudaStreamSynchronize failed during drain: ") +
+                  cudaGetErrorString(sync_rc);
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+    if (tp2 && rt2) {
+      const cudaError_t dev2_rc = cudaSetDevice(dit_gpu2);
+      const cudaError_t sync2_rc =
+          (dev2_rc == cudaSuccess) ? cudaStreamSynchronize(rt2->stream)
+                                   : dev2_rc;
+      if (sync2_rc != cudaSuccess) {
+        res.drain_ms = elapsed_ms_f64(t_drain0);
+        res.error =
+            std::string("cudaStreamSynchronize(gpu2) failed during drain: ") +
+            cudaGetErrorString(sync2_rc);
+        (void)cudaSetDevice(gpu);
+        res.guard_stats = graph_guard_stats_locked();
+        res.total_ms = elapsed_ms_f64(t_total0);
+        return res;
+      }
+      (void)cudaSetDevice(gpu);
+    }
+    res.drain_ms = elapsed_ms_f64(t_drain0);
+
+    // 2. 2PC prepare (fail-closed monotonicity & layout epoch check).
+    const uint64_t tx_id = next_reload_tx_id_++;
+    const uint64_t cur_gen = active_logic_gen_.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (!tpc_machine_.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      res.error = tpc_err;
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+
+    // 3. Fail-closed SHA-256 & symbol validation BEFORE mutating dispatch.
+    const auto t_load0 = Clock::now();
+    HotCubinModule candidate;
+    HotCubinModule candidate2;
+    std::string load_err;
+    const auto req_syms = required_hot_video_symbols();
+    if (!candidate.load_from_file(cubin_path, req_syms, expected_sha256,
+                                  load_err)) {
+      tpc_machine_.abort(tx_id);
+      res.load_ms = elapsed_ms_f64(t_load0);
+      res.error = load_err;
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+    if (tp2 && rt2) {
+      const cudaError_t d2 = cudaSetDevice(dit_gpu2);
+      if (d2 != cudaSuccess ||
+          !candidate2.load_from_file(cubin_path, req_syms, candidate.sha256(),
+                                     load_err)) {
+        (void)cudaSetDevice(gpu);
+        candidate.unload();
+        tpc_machine_.abort(tx_id);
+        res.load_ms = elapsed_ms_f64(t_load0);
+        res.error = (d2 != cudaSuccess)
+                        ? (std::string("cudaSetDevice(gpu2) failed: ") +
+                           cudaGetErrorString(d2))
+                        : load_err;
+        res.guard_stats = graph_guard_stats_locked();
+        res.total_ms = elapsed_ms_f64(t_total0);
+        return res;
+      }
+      (void)cudaSetDevice(gpu);
+    }
+    res.load_ms = elapsed_ms_f64(t_load0);
+
+    // 4. Safe commit window: invalidate stale CUDA Graphs, swap CUfunction
+    //    dispatch table, advance logic_generation, commit 2PC, unload retired
+    //    CUmodule — ZERO weight reload!
+    invalidate_all_graphs_for_reload();
+
+    HotVideoKernelTable new_tbl = bind_hot_video_table(candidate);
+    HotCubinModule retired = std::move(active_hot_mod_);
+    active_hot_mod_ = std::move(candidate);
+    active_hot_table_ = new_tbl;
+    active_cubin_sha256_ = active_hot_mod_.sha256();
+    set_hot_video_kernel_table(gpu, &active_hot_table_);
+
+    HotCubinModule retired2;
+    if (tp2 && rt2) {
+      HotVideoKernelTable new_tbl2 = bind_hot_video_table(candidate2);
+      retired2 = std::move(active_hot_mod_gpu2_);
+      active_hot_mod_gpu2_ = std::move(candidate2);
+      active_hot_table_gpu2_ = new_tbl2;
+      set_hot_video_kernel_table(dit_gpu2, &active_hot_table_gpu2_);
+    }
+
+    const uint64_t new_gen =
+        active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    (void)tpc_machine_.commit(tx_id, tpc_err);
+
+    (void)cudaSetDevice(gpu);
+    retired.unload();
+    if (tp2 && rt2 && retired2.loaded()) {
+      (void)cudaSetDevice(dit_gpu2);
+      retired2.unload();
+      (void)cudaSetDevice(gpu);
+    }
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256 = active_cubin_sha256_;
+    res.guard_stats = graph_guard_stats_locked();
+    res.total_ms = elapsed_ms_f64(t_total0);
+    return res;
+  }
+
+  H3VideoKernelReloadResult rollback_kernels_cubin() {
+    const auto t_total0 = Clock::now();
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    H3VideoKernelReloadResult res;
+    const cudaError_t dev_rc = cudaSetDevice(gpu);
+    if (dev_rc != cudaSuccess) {
+      res.error =
+          std::string("cudaSetDevice failed: ") + cudaGetErrorString(dev_rc);
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+
+    const auto t_drain0 = Clock::now();
+    const cudaError_t sync_rc = cudaStreamSynchronize(rt->stream);
+    if (sync_rc != cudaSuccess) {
+      res.drain_ms = elapsed_ms_f64(t_drain0);
+      res.error =
+          std::string("cudaStreamSynchronize failed during rollback: ") +
+          cudaGetErrorString(sync_rc);
+      res.guard_stats = graph_guard_stats_locked();
+      res.total_ms = elapsed_ms_f64(t_total0);
+      return res;
+    }
+    if (tp2 && rt2) {
+      (void)cudaSetDevice(dit_gpu2);
+      const cudaError_t sync2_rc = cudaStreamSynchronize(rt2->stream);
+      (void)cudaSetDevice(gpu);
+      if (sync2_rc != cudaSuccess) {
+        res.drain_ms = elapsed_ms_f64(t_drain0);
+        res.error =
+            std::string("cudaStreamSynchronize(gpu2) failed during rollback: ") +
+            cudaGetErrorString(sync2_rc);
+        res.guard_stats = graph_guard_stats_locked();
+        res.total_ms = elapsed_ms_f64(t_total0);
+        return res;
+      }
+    }
+    res.drain_ms = elapsed_ms_f64(t_drain0);
+
+    invalidate_all_graphs_for_reload();
+    set_hot_video_kernel_table(gpu, nullptr);
+    (void)cudaSetDevice(gpu);
+    active_hot_mod_.unload();
+    active_hot_table_ = HotVideoKernelTable{};
+    if (tp2 && rt2) {
+      set_hot_video_kernel_table(dit_gpu2, nullptr);
+      (void)cudaSetDevice(dit_gpu2);
+      active_hot_mod_gpu2_.unload();
+      active_hot_table_gpu2_ = HotVideoKernelTable{};
+      (void)cudaSetDevice(gpu);
+    }
+    active_cubin_sha256_.clear();
+
+    const uint64_t tx_id = next_reload_tx_id_++;
+    const uint64_t cur_gen = active_logic_gen_.load(std::memory_order_acquire);
+    const uint64_t cur_epoch =
+        active_layout_epoch_.load(std::memory_order_acquire);
+    std::string tpc_err;
+    if (tpc_machine_.prepare(
+            tx_id, cur_gen + 1, cur_epoch,
+            umminfer::native_hot_reload::HotReloadRung::kNativeKernel,
+            tpc_err)) {
+      (void)tpc_machine_.commit(tx_id, tpc_err);
+    }
+    const uint64_t new_gen =
+        active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    res.committed = true;
+    res.logic_generation = new_gen;
+    res.incarnation = tpc_machine_.incarnation();
+    res.sha256.clear();
+    res.guard_stats = graph_guard_stats_locked();
+    res.total_ms = elapsed_ms_f64(t_total0);
+    return res;
+  }
+
+  std::string hot_reload_status_json() const {
+    std::lock_guard<std::mutex> lock(reload_mu_);
+    const auto st = graph_guard_stats_locked();
+    const bool weights_ok = (dit != nullptr || vvae != nullptr);
+    std::ostringstream ss;
+    ss << "{"
+       << "\"abi_version\":"
+       << umminfer::native_hot_reload::kHotReloadAbiVersion << ","
+       << "\"logic_generation\":" << st.active_logic_gen << ","
+       << "\"layout_epoch\":" << st.active_layout_epoch << ","
+       << "\"incarnation\":" << tpc_machine_.incarnation() << ","
+       << "\"hot_active\":" << (active_hot_mod_.loaded() ? "true" : "false")
+       << ","
+       << "\"sha256\":\"" << active_cubin_sha256_ << "\","
+       << "\"weights_preserved\":" << (weights_ok ? "true" : "false") << ","
+       << "\"dit_loaded\":" << (dit != nullptr ? "true" : "false") << ","
+       << "\"video_vae_loaded\":" << (vvae != nullptr ? "true" : "false") << ","
+       << "\"audio_vae_loaded\":" << (avae != nullptr ? "true" : "false") << ","
+       << "\"fp8\":" << (use_fp8 ? "true" : "false") << ","
+       << "\"fp8_vae\":" << (use_fp8_vae ? "true" : "false") << ","
+       << "\"tp2\":" << (tp2 ? "true" : "false") << ","
+       << "\"guard_replays\":" << st.replays << ","
+       << "\"guard_captures\":" << st.captures << ","
+       << "\"guard_invalidations\":" << st.guard_invalidations << "}";
+    return ss.str();
+  }
 
   void ensure_dit_loaded(long* load_ms_out = nullptr) {
     if (dit && (!tp2 || dit2)) return;
@@ -769,6 +1105,12 @@ struct H3VideoResidentEngine::Impl {
     H3_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     if (free_b < kTextEncoderMinFreeBytes && dit) {
       // Temporarily release DiT + workspace so 63 GiB Qwen3VL fits cleanly.
+      if (dit_work) {
+        retired_replays_ += dit_work->graph_guard_stats.replays;
+        retired_captures_ += dit_work->graph_guard_stats.captures;
+        retired_invalidations_ +=
+            dit_work->graph_guard_stats.guard_invalidations;
+      }
       dit_work.reset();
       dit.reset();
       dit_ws.reset();
@@ -984,6 +1326,11 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   }
   sample_vram();
 
+  const uint64_t logic_gen =
+      m.active_logic_gen_.load(std::memory_order_acquire);
+  const uint64_t layout_epoch =
+      m.active_layout_epoch_.load(std::memory_order_acquire);
+
   long dit_ms = 0;
   int dit_evals = 0;
   const int total_runs = 1 + std::max(0, p.warmup_runs);
@@ -1026,7 +1373,7 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
         m.tp2 ? m.rt2.get() : nullptr, m.tp2 ? m.dit2.get() : nullptr,
         m.tp2 ? m.dit_work2.get() : nullptr,
         m.tp2 ? m.cos_d2.f32() : nullptr, m.tp2 ? m.sin_d2.f32() : nullptr,
-        m.tp2 ? m.adaln_idx_d2.i32() : nullptr);
+        m.tp2 ? m.adaln_idx_d2.i32() : nullptr, logic_gen, layout_epoch);
     m.rt->sync();
     if (m.tp2) m.rt2->sync();
     dit_ms = elapsed_ms(t_den);
@@ -1082,7 +1429,8 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
     auto t_vvae = Clock::now();
     decoded_video_cthw = video_vae_decode(
         *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
-        &decoded_frames, p.use_vae_tiling, m.vae_work.get());
+        &decoded_frames, p.use_vae_tiling, m.vae_work.get(), logic_gen,
+        layout_epoch);
     video_vae_ms = elapsed_ms(t_vvae);
     audio_thr.join();
     if (avae_err) std::rethrow_exception(avae_err);
@@ -1094,7 +1442,8 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
     auto t_vvae = Clock::now();
     decoded_video_cthw = video_vae_decode(
         *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
-        &decoded_frames, p.use_vae_tiling, m.vae_work.get());
+        &decoded_frames, p.use_vae_tiling, m.vae_work.get(), logic_gen,
+        layout_epoch);
     video_vae_ms = elapsed_ms(t_vvae);
     sample_vram();
 
@@ -1127,6 +1476,34 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
     tm->dit_evals = dit_evals;
     tm->prompt_cache_hit = cache_hit;
   }
+}
+
+H3VideoKernelReloadResult H3VideoResidentEngine::reload_kernels_cubin(
+    const std::string& cubin_path, const std::string& expected_sha256) {
+  return impl_->reload_kernels_cubin(cubin_path, expected_sha256);
+}
+
+H3VideoKernelReloadResult H3VideoResidentEngine::rollback_kernels_cubin() {
+  return impl_->rollback_kernels_cubin();
+}
+
+std::string H3VideoResidentEngine::hot_reload_status_json() const {
+  return impl_->hot_reload_status_json();
+}
+
+umminfer::native_hot_reload::CudaGraphGuardStats
+H3VideoResidentEngine::graph_guard_stats() const {
+  std::lock_guard<std::mutex> lock(impl_->reload_mu_);
+  return impl_->graph_guard_stats_locked();
+}
+
+uint64_t H3VideoResidentEngine::bump_logic_generation() {
+  return impl_->active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t H3VideoResidentEngine::bump_layout_epoch() {
+  return impl_->active_layout_epoch_.fetch_add(1, std::memory_order_acq_rel) +
+         1;
 }
 
 }  // namespace umminfer::h3_video

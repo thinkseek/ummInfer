@@ -8,7 +8,9 @@
 #include "h3/device.hpp"
 #include "h3/dit.hpp"
 #include "h3/weights.hpp"
+#include "umminfer/native/hot_reload_abi.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -56,9 +58,12 @@ struct VideoDitWorkspace {
   bool use_full_mha = false;
   bool fp8 = false;
 
-  // CUDA Graph cache for the 50-block DiT stack + indexed norm_out
+  // CUDA Graph cache for the 50-block DiT stack + indexed norm_out,
+  // guarded by O(1) CudaGraphGuard (logic_generation + layout_epoch).
   cudaGraphExec_t body_graph = nullptr;
   bool warmed = false;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats{};
   const struct H3VideoDiT* graph_model = nullptr;
   const float* graph_cos = nullptr;
   const float* graph_sin = nullptr;
@@ -99,7 +104,8 @@ struct VideoDitWorkspace {
   VideoDitWorkspace(const VideoDitWorkspace&) = delete;
   VideoDitWorkspace& operator=(const VideoDitWorkspace&) = delete;
 
-  void reset_graph();
+  void reset_graph(bool count_invalidation = false,
+                   bool preserve_warmed = false);
   void ensure(int dev, int num_txt, int num_aud, int num_vid, int num_t,
               bool fp8_mode, int tp_size = 1);
 };
@@ -165,7 +171,9 @@ void video_dit_forward(H3Runtime& rt, const H3VideoDiT& m,
                        const float* cos, const float* sin,
                        const int* adaln_indices, const int* ts_indices,
                        float* video_vel_out, float* audio_vel_out,
-                       VideoDitWorkspace* ws = nullptr);
+                       VideoDitWorkspace* ws = nullptr,
+                       uint64_t active_logic_gen = 1,
+                       uint64_t active_layout_epoch = 1);
 
 // Dual-GPU NVLink Tensor-Parallel (TP=2) 3-modality denoising forward pass.
 // Runs two synchronized CUDA Graphs concurrently on rt0 and rt1 with GPU-side
@@ -177,6 +185,7 @@ void video_dit_forward_tp2(
     const float* temb_0, int num_t, const float* cos0, const float* sin0,
     const int* adaln_indices0, const int* ts_indices0, const float* cos1,
     const float* sin1, const int* adaln_indices1, float* video_vel_out_0,
-    float* audio_vel_out_0, VideoDitWorkspace& ws0, VideoDitWorkspace& ws1);
+    float* audio_vel_out_0, VideoDitWorkspace& ws0, VideoDitWorkspace& ws1,
+    uint64_t active_logic_gen = 1, uint64_t active_layout_epoch = 1);
 
 }  // namespace umminfer::h3_video

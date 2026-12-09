@@ -9,10 +9,12 @@
 
 #include "h3/device.hpp"
 #include "h3/weights.hpp"
+#include "umminfer/native/hot_reload_abi.hpp"
 #include "video_dit.hpp"
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -71,6 +73,8 @@ struct VideoVaeTileWorkspace {
 
   cudaGraphExec_t body_graph = nullptr;
   bool warmed = false;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats{};
   const H3VideoVae* graph_model = nullptr;
 
   // Batched tile coordinates & GPU 3D stitching metadata
@@ -94,7 +98,8 @@ struct VideoVaeTileWorkspace {
   VideoVaeTileWorkspace(const VideoVaeTileWorkspace&) = delete;
   VideoVaeTileWorkspace& operator=(const VideoVaeTileWorkspace&) = delete;
 
-  void reset_graph();
+  void reset_graph(bool count_invalidation = false,
+                   bool preserve_warmed = false);
   void ensure(int dev, int num_tiles, int ny, int nx, int nt, int lh_t,
               int lw_t, int H, int W, bool fp8_mode);
   void ensure_z_dev(int dev, size_t elems);
@@ -113,6 +118,8 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     const float* latents_host, int nt, int lh,
                                     int lw, int* out_frames,
                                     bool use_tiling = true,
-                                    VideoVaeTileWorkspace* ws = nullptr);
+                                    VideoVaeTileWorkspace* ws = nullptr,
+                                    uint64_t active_logic_gen = 1,
+                                    uint64_t active_layout_epoch = 1);
 
 }  // namespace umminfer::h3_video

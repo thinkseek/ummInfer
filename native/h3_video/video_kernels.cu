@@ -10,6 +10,7 @@
 #include <math.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,22 @@
 
 namespace umminfer::h3_video {
 namespace {
+
+constexpr size_t kMaxHotDevices = 16;
+std::array<std::atomic<const HotVideoKernelTable*>, kMaxHotDevices>
+    g_hot_video_tables{};
+std::atomic<bool> g_any_hot_video_active{false};
+
+inline const HotVideoKernelTable* active_hot_table_for_current_device() noexcept {
+  if (!g_any_hot_video_active.load(std::memory_order_acquire)) return nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
+      static_cast<size_t>(dev) >= kMaxHotDevices) {
+    return nullptr;
+  }
+  return g_hot_video_tables[static_cast<size_t>(dev)].load(
+      std::memory_order_acquire);
+}
 
 constexpr float kFp8E4M3Max = 448.0f;
 
@@ -2564,6 +2581,28 @@ void flash_attn_sm90_d128_fp8_vec128(const Bf16* q, const Bf16* k,
       rows, rows_pad, heads);
 }
 
+void set_hot_video_kernel_table(int device,
+                                const HotVideoKernelTable* table) noexcept {
+  if (device >= 0 && static_cast<size_t>(device) < kMaxHotDevices) {
+    g_hot_video_tables[static_cast<size_t>(device)].store(
+        table, std::memory_order_release);
+  }
+  bool any = false;
+  for (size_t i = 0; i < kMaxHotDevices; ++i) {
+    if (g_hot_video_tables[i].load(std::memory_order_acquire) != nullptr) {
+      any = true;
+      break;
+    }
+  }
+  g_any_hot_video_active.store(any, std::memory_order_release);
+}
+
+bool hot_video_kernel_table_active(int device) noexcept {
+  if (device < 0 || static_cast<size_t>(device) >= kMaxHotDevices) return false;
+  return g_hot_video_tables[static_cast<size_t>(device)].load(
+             std::memory_order_acquire) != nullptr;
+}
+
 void adaln_gemv_fp8_w8a16_multi_t_bias(const Fp8* w_fp8,
                                        const float* row_scales,
                                        const Bf16* bias, const Bf16* x,
@@ -2571,15 +2610,52 @@ void adaln_gemv_fp8_w8a16_multi_t_bias(const Fp8* w_fp8,
                                        int sm_count, cudaStream_t s) {
   (void)k;
   const int num_ctas = std::max(1, sm_count * 4);
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
   for (int t = 0; t < num_t; t += 2) {
     const Bf16* xt = x + static_cast<size_t>(t) * 2688;
     Bf16* ot = out + static_cast<size_t>(t) * n_out;
     if (t + 1 < num_t) {
-      adaln_gemv_fp8_w8a16_2688_mt_k<2><<<num_ctas, 256, 0, s>>>(
-          w_fp8, row_scales, bias, xt, ot, n_out);
+      if (ht != nullptr && ht->adaln_gemv_fp8_w8a16_t2 != nullptr) {
+        const Fp8* a_w = w_fp8;
+        const float* a_sc = row_scales;
+        const Bf16* a_b = bias;
+        const Bf16* a_x = xt;
+        Bf16* a_o = ot;
+        int a_nout = n_out;
+        void* params[] = {&a_w, &a_sc, &a_b, &a_x, &a_o, &a_nout};
+        std::string err;
+        if (!HotCubinModule::launch(ht->adaln_gemv_fp8_w8a16_t2,
+                                    static_cast<uint32_t>(num_ctas), 1, 1, 256,
+                                    1, 1, 0, static_cast<void*>(s), params,
+                                    &err)) {
+          throw std::runtime_error(
+              "hot h3v_hot_adaln_gemv_fp8_w8a16 launch failed: " + err);
+        }
+      } else {
+        adaln_gemv_fp8_w8a16_2688_mt_k<2><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, ot, n_out);
+      }
     } else {
-      adaln_gemv_fp8_w8a16_2688_mt_k<1><<<num_ctas, 256, 0, s>>>(
-          w_fp8, row_scales, bias, xt, ot, n_out);
+      if (ht != nullptr && ht->adaln_gemv_fp8_w8a16_t1 != nullptr) {
+        const Fp8* a_w = w_fp8;
+        const float* a_sc = row_scales;
+        const Bf16* a_b = bias;
+        const Bf16* a_x = xt;
+        Bf16* a_o = ot;
+        int a_nout = n_out;
+        void* params[] = {&a_w, &a_sc, &a_b, &a_x, &a_o, &a_nout};
+        std::string err;
+        if (!HotCubinModule::launch(ht->adaln_gemv_fp8_w8a16_t1,
+                                    static_cast<uint32_t>(num_ctas), 1, 1, 256,
+                                    1, 1, 0, static_cast<void*>(s), params,
+                                    &err)) {
+          throw std::runtime_error(
+              "hot h3v_hot_adaln_gemv_fp8_w8a16_t1 launch failed: " + err);
+        }
+      } else {
+        adaln_gemv_fp8_w8a16_2688_mt_k<1><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, ot, n_out);
+      }
     }
   }
 }
@@ -2589,6 +2665,38 @@ void gated_residual_next_rms_norm_adaln_fp8_vec128(
     const Bf16* next_w, const Bf16* next_table, int shift_chunk,
     int scale_chunk, const int* indices, Fp8* dst, float* scales_out, int rows,
     int rows_pad, int dim, float eps, cudaStream_t s) {
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+  if (ht != nullptr &&
+      ht->gated_res_rms_norm_adaln_quant_fp8_vec128 != nullptr) {
+    uint2* a_x = reinterpret_cast<uint2*>(x);
+    const uint2* a_br = reinterpret_cast<const uint2*>(branch);
+    const uint2* a_pt = reinterpret_cast<const uint2*>(prev_table);
+    int a_gc = gate_chunk;
+    const uint2* a_nw = reinterpret_cast<const uint2*>(next_w);
+    const uint2* a_nt = reinterpret_cast<const uint2*>(next_table);
+    int a_shc = shift_chunk;
+    int a_scc = scale_chunk;
+    const int* a_idx = indices;
+    uint32_t* a_dst = reinterpret_cast<uint32_t*>(dst);
+    float* a_sc = scales_out;
+    int a_rows = rows;
+    int a_rpad = rows_pad;
+    int a_dim = dim;
+    float a_eps = eps;
+    void* params[] = {&a_x,   &a_br,  &a_pt,  &a_gc,   &a_nw,
+                      &a_nt,  &a_shc, &a_scc, &a_idx,  &a_dst,
+                      &a_sc,  &a_rows, &a_rpad, &a_dim, &a_eps};
+    std::string err;
+    if (!HotCubinModule::launch(ht->gated_res_rms_norm_adaln_quant_fp8_vec128,
+                                static_cast<uint32_t>(rows_pad), 1, 1, 256, 1,
+                                1, 0, static_cast<void*>(s), params, &err)) {
+      throw std::runtime_error(
+          "hot h3v_hot_gated_res_rms_norm_adaln_quant_fp8_vec128 launch "
+          "failed: " +
+          err);
+    }
+    return;
+  }
   gated_residual_next_rms_norm_adaln_fp8_k<<<rows_pad, 256, 0, s>>>(
       reinterpret_cast<uint2*>(x), reinterpret_cast<const uint2*>(branch),
       reinterpret_cast<const uint2*>(prev_table), gate_chunk,
@@ -2663,6 +2771,30 @@ void split_qkv_norm_rope_vec_bf16(const Bf16* qkv, Bf16* q, Bf16* k, Bf16* v,
   (void)rotary_dim;
   const int total_warps = 3 * rows * heads;
   const int blocks = (total_warps + 3) / 4;
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+  if (ht != nullptr && ht->split_qkv_norm_rope_vec_bf16 != nullptr) {
+    const uint2* a_qkv = reinterpret_cast<const uint2*>(qkv);
+    uint2* a_q = reinterpret_cast<uint2*>(q);
+    uint2* a_k = reinterpret_cast<uint2*>(k);
+    uint2* a_v = reinterpret_cast<uint2*>(v);
+    const uint2* a_nq = reinterpret_cast<const uint2*>(norm_q);
+    const uint2* a_nk = reinterpret_cast<const uint2*>(norm_k);
+    const float4* a_cos = reinterpret_cast<const float4*>(cos);
+    const float4* a_sin = reinterpret_cast<const float4*>(sin);
+    int a_rows = rows;
+    int a_heads = heads;
+    float a_eps = eps;
+    void* params[] = {&a_qkv, &a_q,   &a_k,    &a_v,     &a_nq, &a_nk,
+                      &a_cos, &a_sin, &a_rows, &a_heads, &a_eps};
+    std::string err;
+    if (!HotCubinModule::launch(ht->split_qkv_norm_rope_vec_bf16,
+                                static_cast<uint32_t>(blocks), 1, 1, 128, 1, 1,
+                                0, static_cast<void*>(s), params, &err)) {
+      throw std::runtime_error(
+          "hot h3v_hot_split_qkv_norm_rope_vec_bf16 launch failed: " + err);
+    }
+    return;
+  }
   split_qkv_norm_rope_vec_k<<<blocks, 128, 0, s>>>(
       reinterpret_cast<const uint2*>(qkv), reinterpret_cast<uint2*>(q),
       reinterpret_cast<uint2*>(k), reinterpret_cast<uint2*>(v),
@@ -2678,6 +2810,32 @@ void rms_norm_adaln_quant_fp8_vec128(const Bf16* x, const Bf16* w,
                                      int rows_pad, int dim, int shift_chunk,
                                      int scale_chunk, float eps,
                                      cudaStream_t s) {
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+  if (ht != nullptr && ht->rms_norm_adaln_quant_fp8_vec128 != nullptr) {
+    const __nv_bfloat162* a_x = reinterpret_cast<const __nv_bfloat162*>(x);
+    const __nv_bfloat162* a_w = reinterpret_cast<const __nv_bfloat162*>(w);
+    const __nv_bfloat162* a_tbl =
+        reinterpret_cast<const __nv_bfloat162*>(table);
+    const int* a_idx = indices;
+    __nv_fp8x2_e4m3* a_dst = reinterpret_cast<__nv_fp8x2_e4m3*>(dst);
+    float* a_sc = scales_out;
+    int a_rows = rows;
+    int a_rpad = rows_pad;
+    int a_dim2 = dim / 2;
+    int a_shc = shift_chunk;
+    int a_scc = scale_chunk;
+    float a_eps = eps;
+    void* params[] = {&a_x,    &a_w,    &a_tbl,  &a_idx, &a_dst, &a_sc,
+                      &a_rows, &a_rpad, &a_dim2, &a_shc, &a_scc, &a_eps};
+    std::string err;
+    if (!HotCubinModule::launch(ht->rms_norm_adaln_quant_fp8_vec128,
+                                static_cast<uint32_t>(rows_pad), 1, 1, 256, 1,
+                                1, 0, static_cast<void*>(s), params, &err)) {
+      throw std::runtime_error(
+          "hot h3v_hot_rms_norm_adaln_quant_fp8_vec128 launch failed: " + err);
+    }
+    return;
+  }
   rms_norm_adaln_quant_fp8_vec128_k<<<rows_pad, 256, 0, s>>>(
       reinterpret_cast<const __nv_bfloat162*>(x),
       reinterpret_cast<const __nv_bfloat162*>(w),
@@ -2692,6 +2850,24 @@ void swiglu_quant_fp8_vec128_bf16(const Bf16* fused, Fp8* dst,
   const int num_groups = ffn_dim / 128;
   const int total_warps = rows_pad * num_groups;
   const int blocks = (total_warps + 3) / 4;
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+  if (ht != nullptr && ht->swiglu_quant_fp8_vec128_bf16 != nullptr) {
+    const uint2* a_fused = reinterpret_cast<const uint2*>(fused);
+    uint32_t* a_dst = reinterpret_cast<uint32_t*>(dst);
+    float* a_sc = scales_out;
+    int a_rows = rows;
+    int a_rpad = rows_pad;
+    int a_dim4 = ffn_dim / 4;
+    void* params[] = {&a_fused, &a_dst, &a_sc, &a_rows, &a_rpad, &a_dim4};
+    std::string err;
+    if (!HotCubinModule::launch(ht->swiglu_quant_fp8_vec128_bf16,
+                                static_cast<uint32_t>(blocks), 1, 1, 128, 1, 1,
+                                0, static_cast<void*>(s), params, &err)) {
+      throw std::runtime_error(
+          "hot h3v_hot_swiglu_quant_fp8_vec128_bf16 launch failed: " + err);
+    }
+    return;
+  }
   swiglu_quant_fp8_vec128_k<false><<<blocks, 128, 0, s>>>(
       reinterpret_cast<const uint2*>(fused), nullptr,
       reinterpret_cast<uint32_t*>(dst), scales_out, rows, rows_pad,
@@ -2712,6 +2888,33 @@ void vae_bias_scale_res_rms_norm_to_fp8_vec128(
     const float* norm_w, Fp8* dst, float* scales_out, int rows, int rows_pad,
     int dim, float eps, cudaStream_t s) {
   if (dim == 2048) {
+    const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+    if (ht != nullptr &&
+        ht->vae_bias_scale_res_rms_norm_to_fp8_vec128 != nullptr) {
+      float4* a_res = reinterpret_cast<float4*>(residual);
+      const uint2* a_br = reinterpret_cast<const uint2*>(branch);
+      const uint2* a_bi = reinterpret_cast<const uint2*>(bias);
+      const float4* a_sc = reinterpret_cast<const float4*>(scale);
+      const float4* a_nw = reinterpret_cast<const float4*>(norm_w);
+      uint32_t* a_dst = reinterpret_cast<uint32_t*>(dst);
+      float* a_so = scales_out;
+      int a_rows = rows;
+      int a_rpad = rows_pad;
+      float a_eps = eps;
+      void* params[] = {&a_res, &a_br, &a_bi,   &a_sc,   &a_nw,
+                        &a_dst, &a_so, &a_rows, &a_rpad, &a_eps};
+      std::string err;
+      if (!HotCubinModule::launch(
+              ht->vae_bias_scale_res_rms_norm_to_fp8_vec128,
+              static_cast<uint32_t>(rows_pad), 1, 1, 256, 1, 1, 0,
+              static_cast<void*>(s), params, &err)) {
+        throw std::runtime_error(
+            "hot h3v_hot_vae_bias_scale_res_rms_norm_to_fp8_vec128 launch "
+            "failed: " +
+            err);
+      }
+      return;
+    }
     vae_bias_scale_res_rms_norm_2048_k<true><<<rows_pad, 256, 0, s>>>(
         reinterpret_cast<float4*>(residual),
         reinterpret_cast<const uint2*>(branch),
@@ -2843,6 +3046,27 @@ void bias_swiglu_quant_fp8_vec128_bf16(const Bf16* fused, const Bf16* bias,
   const int num_groups = ffn_dim / 128;
   const int total_warps = rows_pad * num_groups;
   const int blocks = (total_warps + 3) / 4;
+  const HotVideoKernelTable* ht = active_hot_table_for_current_device();
+  if (ht != nullptr && ht->bias_swiglu_quant_fp8_vec128_bf16 != nullptr) {
+    const uint2* a_fused = reinterpret_cast<const uint2*>(fused);
+    const uint2* a_bias = reinterpret_cast<const uint2*>(bias);
+    uint32_t* a_dst = reinterpret_cast<uint32_t*>(dst);
+    float* a_sc = scales_out;
+    int a_rows = rows;
+    int a_rpad = rows_pad;
+    int a_dim4 = ffn_dim / 4;
+    void* params[] = {&a_fused, &a_bias, &a_dst, &a_sc,
+                      &a_rows,  &a_rpad, &a_dim4};
+    std::string err;
+    if (!HotCubinModule::launch(ht->bias_swiglu_quant_fp8_vec128_bf16,
+                                static_cast<uint32_t>(blocks), 1, 1, 128, 1, 1,
+                                0, static_cast<void*>(s), params, &err)) {
+      throw std::runtime_error(
+          "hot h3v_hot_bias_swiglu_quant_fp8_vec128_bf16 launch failed: " +
+          err);
+    }
+    return;
+  }
   swiglu_quant_fp8_vec128_k<true><<<blocks, 128, 0, s>>>(
       reinterpret_cast<const uint2*>(fused),
       reinterpret_cast<const uint2*>(bias), reinterpret_cast<uint32_t*>(dst),

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "h3/device.hpp"
+#include "h3_video_hotload.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,6 +18,14 @@ namespace umminfer::h3_video {
 using h3::Bf16;
 using h3::Fp8;
 using h3::H3Runtime;
+
+// ---- P3b .cubin Live Hot-Reload Dispatch Control ---------------------------
+
+// Installs or clears (table == nullptr) the active CUfunction dispatch table
+// for `device`. Call only after draining streams on `device`.
+void set_hot_video_kernel_table(int device,
+                                const HotVideoKernelTable* table) noexcept;
+bool hot_video_kernel_table_active(int device) noexcept;
 
 // ---- Hopper SM90 1x128 fine-grained groupwise FP8 kernels ------------------
 
