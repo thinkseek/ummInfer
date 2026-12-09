@@ -64,10 +64,9 @@ void run_video_dit_body(H3Runtime& rt, const H3VideoDiT& m,
         b0.adaln_fp8_row.w.fp8(), b0.adaln_fp8_row.scales.f32(),
         b0.adaln_b.bf16(), w.temb_bf16.bf16(), adaln_bufs[0], num_t,
         adaln_out_dim, kDitTimeDim, rt.sm_count, s);
-    rms_norm_adaln_to_fp8_blk128(w.packed.bf16(), b0.norm1.bf16(),
-                                 adaln_bufs[0], adaln_indices, w.act_fp8.fp8(),
-                                 w.act_scales.f32(), S, S_pad, H, 0, 1,
-                                 kDitEps, s);
+    rms_norm_adaln_quant_fp8_vec128(
+        w.packed.bf16(), b0.norm1.bf16(), adaln_bufs[0], adaln_indices,
+        w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad, H, 0, 1, kDitEps, s);
 
     for (int li = 0; li < kDitBlocks; ++li) {
       const VideoDitBlockW& b = m.blocks[li];
@@ -90,17 +89,17 @@ void run_video_dit_body(H3Runtime& rt, const H3VideoDiT& m,
                       w.attn.bf16(), S_pad, H, kDitInner);
 
       // Fused Attn gated residual + FFN RMSNorm + AdaLN + 1x128 FP8 quant!
-      gated_residual_rms_norm_adaln_to_fp8_blk128(
-          w.packed.bf16(), w.attn.bf16(), b.norm2.bf16(), adaln_t,
-          adaln_indices, w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad, H, 2,
-          3, 4, kDitEps, s);
+      gated_residual_next_rms_norm_adaln_fp8_vec128(
+          w.packed.bf16(), w.attn.bf16(), adaln_t, 2, b.norm2.bf16(), adaln_t,
+          3, 4, adaln_indices, w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad, H,
+          kDitEps, s);
 
       // FFN branch: ff_proj FP8 -> coalesced SwiGLU+FP8 -> ff_down FP8
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
                       w.fused.bf16(), S_pad, kDitFfnFused, H);
-      swiglu_fused_to_fp8_blk128(w.fused.bf16(), w.act_fp8.fp8(),
-                                 w.act_scales.f32(), S, S_pad, kDitFfn, s);
+      swiglu_quant_fp8_vec128_bf16(w.fused.bf16(), w.act_fp8.fp8(),
+                                   w.act_scales.f32(), S, S_pad, kDitFfn, s);
       gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
                       w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
                       w.attn.bf16(), S_pad, H, kDitFfn);
@@ -229,10 +228,10 @@ void run_video_dit_body_tp2_rank(
       b0.adaln_b.bf16(), w.temb_bf16.bf16(), local_adaln[0], peer_adaln[0],
       num_t, adaln_tp, adaln_off, adaln_full, rt.sm_count, s);
   p2p_signal_and_wait(local_flags + 0, peer_flags + 0, s);
-  rms_norm_adaln_to_fp8_blk128(w.packed.bf16(), b0.norm1.bf16(), local_adaln[0],
-                               adaln_indices, w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, H, 0, 1, kDitEps,
-                               s);
+  rms_norm_adaln_quant_fp8_vec128(w.packed.bf16(), b0.norm1.bf16(),
+                                  local_adaln[0], adaln_indices,
+                                  w.act_fp8.fp8(), w.act_scales.f32(), S, S_pad,
+                                  H, 0, 1, kDitEps, s);
 
   for (int li = 0; li < kDitBlocks; ++li) {
     const VideoDitBlockW& b = m.blocks[li];
@@ -266,8 +265,8 @@ void run_video_dit_body_tp2_rank(
     gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
                     w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
                     w.fused.bf16(), S_pad, 2 * ffn_tp, H);
-    swiglu_fused_to_fp8_blk128(w.fused.bf16(), w.act_fp8.fp8(),
-                               w.act_scales.f32(), S, S_pad, ffn_tp, s);
+    swiglu_quant_fp8_vec128_bf16(w.fused.bf16(), w.act_fp8.fp8(),
+                                 w.act_scales.f32(), S, S_pad, ffn_tp, s);
     gemm_fp8_vec128(rt, w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
                     w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
                     local_attn[1], S_pad, H, ffn_tp);
@@ -324,13 +323,19 @@ VideoDitWorkspace::~VideoDitWorkspace() {
   }
 }
 
-void VideoDitWorkspace::reset_graph() {
+void VideoDitWorkspace::reset_graph(bool count_invalidation,
+                                    bool preserve_warmed) {
+  const bool had_graph = (body_graph != nullptr) || graph_guard.captured;
   if (body_graph) {
     if (device >= 0) cudaSetDevice(device);
     cudaGraphExecDestroy(body_graph);
     body_graph = nullptr;
   }
-  warmed = false;
+  if (count_invalidation && had_graph) {
+    ++graph_guard_stats.guard_invalidations;
+  }
+  graph_guard.reset();
+  if (!preserve_warmed) warmed = false;
   graph_model = nullptr;
   graph_cos = nullptr;
   graph_sin = nullptr;
@@ -682,7 +687,8 @@ void video_dit_forward(H3Runtime& rt, const H3VideoDiT& m,
                        const float* cos, const float* sin,
                        const int* adaln_indices, const int* ts_indices,
                        float* video_vel_out, float* audio_vel_out,
-                       VideoDitWorkspace* ws_ptr) {
+                       VideoDitWorkspace* ws_ptr, uint64_t active_logic_gen,
+                       uint64_t active_layout_epoch) {
   cudaStream_t s = rt.stream;
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   const int H = kDitHidden;
@@ -710,15 +716,19 @@ void video_dit_forward(H3Runtime& rt, const H3VideoDiT& m,
   silu_inplace_f32(w.temb_silu.f32(), num_t * kDitTimeDim, s);
   f32_to_bf16(w.temb_silu.f32(), w.temb_bf16.bf16(), num_t * kDitTimeDim, s);
 
-  // 3. 50-block DiT stack + indexed norm_out (with CUDA Graph caching)
+  // 3. 50-block DiT stack + indexed norm_out (O(1) CudaGraphGuard)
   const bool can_graph = (ws_ptr != nullptr);
-  if (can_graph && w.body_graph && w.graph_model == &m && w.graph_cos == cos &&
-      w.graph_sin == sin && w.graph_adaln_idx == adaln_indices &&
-      w.graph_ts_idx == ts_indices) {
+  const bool guard_ok =
+      w.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
+  if (can_graph && w.body_graph && guard_ok && w.graph_model == &m &&
+      w.graph_cos == cos && w.graph_sin == sin &&
+      w.graph_adaln_idx == adaln_indices && w.graph_ts_idx == ts_indices) {
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
+    ++w.graph_guard_stats.replays;
   } else if (can_graph && w.warmed) {
-    w.reset_graph();
-    w.warmed = true;
+    const bool stale_capture = w.graph_guard.captured && !guard_ok;
+    w.reset_graph(/*count_invalidation=*/stale_capture,
+                  /*preserve_warmed=*/true);
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     cudaGraph_t graph = nullptr;
     H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
@@ -732,8 +742,13 @@ void video_dit_forward(H3Runtime& rt, const H3VideoDiT& m,
     w.graph_sin = sin;
     w.graph_adaln_idx = adaln_indices;
     w.graph_ts_idx = ts_indices;
+    w.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w.graph_guard_stats.captures;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else {
+    if (can_graph && w.graph_guard.captured && !guard_ok) {
+      w.reset_graph(/*count_invalidation=*/true, /*preserve_warmed=*/false);
+    }
     run_video_dit_body(rt, m, w, num_txt, num_aud, num_vid, num_t, cos, sin,
                        adaln_indices, ts_indices);
     if (can_graph) w.warmed = true;
@@ -754,7 +769,8 @@ void video_dit_forward_tp2(
     const float* temb_0, int num_t, const float* cos0, const float* sin0,
     const int* adaln_indices0, const int* ts_indices0, const float* cos1,
     const float* sin1, const int* adaln_indices1, float* video_vel_out_0,
-    float* audio_vel_out_0, VideoDitWorkspace& w0, VideoDitWorkspace& w1) {
+    float* audio_vel_out_0, VideoDitWorkspace& w0, VideoDitWorkspace& w1,
+    uint64_t active_logic_gen, uint64_t active_layout_epoch) {
   enable_nvlink_p2p(rt0.device, rt1.device);
 
   const int H = kDitHidden;
@@ -808,23 +824,30 @@ void video_dit_forward_tp2(
   H3_CUDA_CHECK(cudaStreamWaitEvent(s0, w1.sync_ev, 0));
 
   // 3. Synchronized dual-GPU 50-block TP=2 DiT body (two CUDA Graphs!)
+  const bool guard0_ok =
+      w0.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
+  const bool guard1_ok =
+      w1.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
   const bool graph_match =
-      w0.body_graph && w1.body_graph && w0.graph_model == &m0 &&
-      w1.graph_model == &m1 && w0.graph_cos == cos0 && w0.graph_sin == sin0 &&
-      w0.graph_adaln_idx == adaln_indices0 && w0.graph_ts_idx == ts_indices0 &&
-      w0.graph_peer_ws == &w1 && w1.graph_cos == cos1 && w1.graph_sin == sin1 &&
+      w0.body_graph && w1.body_graph && guard0_ok && guard1_ok &&
+      w0.graph_model == &m0 && w1.graph_model == &m1 && w0.graph_cos == cos0 &&
+      w0.graph_sin == sin0 && w0.graph_adaln_idx == adaln_indices0 &&
+      w0.graph_ts_idx == ts_indices0 && w0.graph_peer_ws == &w1 &&
+      w1.graph_cos == cos1 && w1.graph_sin == sin1 &&
       w1.graph_adaln_idx == adaln_indices1 && w1.graph_peer_ws == &w0;
 
   if (graph_match) {
     H3_CUDA_CHECK(cudaSetDevice(rt0.device));
     H3_CUDA_CHECK(cudaGraphLaunch(w0.body_graph, s0));
+    ++w0.graph_guard_stats.replays;
     H3_CUDA_CHECK(cudaSetDevice(rt1.device));
     H3_CUDA_CHECK(cudaGraphLaunch(w1.body_graph, s1));
+    ++w1.graph_guard_stats.replays;
   } else if (w0.warmed && w1.warmed) {
-    w0.reset_graph();
-    w1.reset_graph();
-    w0.warmed = true;
-    w1.warmed = true;
+    w0.reset_graph(/*count_invalidation=*/w0.graph_guard.captured && !guard0_ok,
+                   /*preserve_warmed=*/true);
+    w1.reset_graph(/*count_invalidation=*/w1.graph_guard.captured && !guard1_ok,
+                   /*preserve_warmed=*/true);
     H3_CUDA_CHECK(cudaSetDevice(rt0.device));
     H3_CUDA_CHECK(cudaStreamSynchronize(s0));
     H3_CUDA_CHECK(cudaSetDevice(rt1.device));
@@ -845,6 +868,8 @@ void video_dit_forward_tp2(
     w0.graph_adaln_idx = adaln_indices0;
     w0.graph_ts_idx = ts_indices0;
     w0.graph_peer_ws = &w1;
+    w0.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w0.graph_guard_stats.captures;
 
     // Capture graph1 on GPU 1
     H3_CUDA_CHECK(cudaSetDevice(rt1.device));
@@ -860,6 +885,8 @@ void video_dit_forward_tp2(
     w1.graph_sin = sin1;
     w1.graph_adaln_idx = adaln_indices1;
     w1.graph_peer_ws = &w0;
+    w1.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w1.graph_guard_stats.captures;
 
     // Launch both graphs concurrently!
     H3_CUDA_CHECK(cudaSetDevice(rt0.device));

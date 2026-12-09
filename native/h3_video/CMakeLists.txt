@@ -23,7 +23,8 @@ add_library(umm_h3_video_host STATIC
 )
 target_include_directories(umm_h3_video_host PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  ${CMAKE_CURRENT_SOURCE_DIR}/..
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 
 find_package(nlohmann_json QUIET)
 if(nlohmann_json_FOUND)
@@ -62,9 +63,10 @@ if(UMM_H3_VIDEO_CUDA)
   target_include_directories(umm_h3_video_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
-    ${CMAKE_CURRENT_SOURCE_DIR}/../h3)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../h3
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
   target_link_libraries(umm_h3_video_cuda PUBLIC umm_h3_video_host
-    CUDA::cudart CUDA::cublas CUDA::cublasLt curand)
+    CUDA::cudart CUDA::cublas CUDA::cublasLt curand ${CMAKE_DL_LIBS})
   set_target_properties(umm_h3_video_cuda PROPERTIES
     CUDA_ARCHITECTURES 90a
     CUDA_STANDARD 20)

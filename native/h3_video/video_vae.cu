@@ -225,7 +225,8 @@ void run_video_vae_vit_body_batched(H3Runtime& rt, const H3VideoVae& m,
 const float* decode_clip_spatially_tiled_pinned(
     H3Runtime& rt, const H3VideoVae& m, VideoVaeTileWorkspace& w,
     const float* latents_dev, int nt_full, int lh_full, int lw_full, int t0,
-    int nt, bool use_tiling, int* out_t_out, int* out_h_out, int* out_w_out) {
+    int nt, bool use_tiling, int* out_t_out, int* out_h_out, int* out_w_out,
+    uint64_t active_logic_gen, uint64_t active_layout_epoch) {
   cudaStream_t s = rt.stream;
   const int ratio = kVaeSpatialCompression;
   const int H = lh_full * ratio;
@@ -301,12 +302,16 @@ const float* decode_clip_spatially_tiled_pinned(
                                  kVideoLatentChannels, nt_full, lh_full,
                                  lw_full, t0, nt, lh_t, lw_t, s);
 
-  // Execute all 36 layers + GPU 3D stitch as ONE CUDA Graph!
-  if (w.body_graph && w.graph_model == &m) {
+  // Execute all 36 layers + GPU 3D stitch as ONE CUDA Graph (O(1) CudaGraphGuard)!
+  const bool guard_ok =
+      w.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
+  if (w.body_graph && guard_ok && w.graph_model == &m) {
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
+    ++w.graph_guard_stats.replays;
   } else if (w.warmed) {
-    w.reset_graph();
-    w.warmed = true;
+    const bool stale_capture = w.graph_guard.captured && !guard_ok;
+    w.reset_graph(/*count_invalidation=*/stale_capture,
+                  /*preserve_warmed=*/true);
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     cudaGraph_t graph = nullptr;
     H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
@@ -316,8 +321,13 @@ const float* decode_clip_spatially_tiled_pinned(
     H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
     H3_CUDA_CHECK(cudaGraphDestroy(graph));
     w.graph_model = &m;
+    w.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w.graph_guard_stats.captures;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else {
+    if (w.graph_guard.captured && !guard_ok) {
+      w.reset_graph(/*count_invalidation=*/true, /*preserve_warmed=*/false);
+    }
     run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
                                    H, W);
     w.warmed = true;
@@ -353,13 +363,19 @@ void VideoVaeTileWorkspace::ensure_z_dev(int dev, size_t elems) {
   z_dev_cap = elems;
 }
 
-void VideoVaeTileWorkspace::reset_graph() {
+void VideoVaeTileWorkspace::reset_graph(bool count_invalidation,
+                                        bool preserve_warmed) {
+  const bool had_graph = (body_graph != nullptr) || graph_guard.captured;
   if (body_graph) {
     if (device >= 0) cudaSetDevice(device);
     cudaGraphExecDestroy(body_graph);
     body_graph = nullptr;
   }
-  warmed = false;
+  if (count_invalidation && had_graph) {
+    ++graph_guard_stats.guard_invalidations;
+  }
+  graph_guard.reset();
+  if (!preserve_warmed) warmed = false;
   graph_model = nullptr;
 }
 
@@ -546,7 +562,9 @@ std::unique_ptr<H3VideoVae> load_video_vae(WeightStore& ws, bool fp8) {
 std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     const float* latents_host, int nt, int lh,
                                     int lw, int* out_frames, bool use_tiling,
-                                    VideoVaeTileWorkspace* ws_ptr) {
+                                    VideoVaeTileWorkspace* ws_ptr,
+                                    uint64_t active_logic_gen,
+                                    uint64_t active_layout_epoch) {
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
 
   // Exact AutoencoderKLMiniMaxH3._decode temporal chunking + cross-fade.
@@ -597,7 +615,7 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
     int out_t = 0, out_h = 0, out_w = 0;
     const float* clip_ptr = decode_clip_spatially_tiled_pinned(
         rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, 0, clip_nt, use_tiling,
-        &out_t, &out_h, &out_w);
+        &out_t, &out_h, &out_w, active_logic_gen, active_layout_epoch);
     const int sub0_start = kVaeFramePrePadding;
     const int sub0_len =
         std::max(0, std::min(chunk_num_frames, out_t) - kVaeFramePrePadding);
@@ -646,7 +664,8 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
     int out_t = 0, out_h = 0, out_w = 0;
     const float* clip_ptr = decode_clip_spatially_tiled_pinned(
         rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, start, clip_nt,
-        use_tiling, &out_t, &out_h, &out_w);
+        use_tiling, &out_t, &out_h, &out_w, active_logic_gen,
+        active_layout_epoch);
     VideoClip clip{out_t, out_h, out_w, {}};
     clip.cthw.assign(clip_ptr,
                      clip_ptr + static_cast<size_t>(3) * out_t * out_h * out_w);
