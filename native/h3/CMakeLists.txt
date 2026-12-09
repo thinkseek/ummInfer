@@ -24,7 +24,8 @@ add_library(umm_h3_host STATIC
 )
 target_include_directories(umm_h3_host PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  ${CMAKE_CURRENT_SOURCE_DIR}/..
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 target_link_libraries(umm_h3_host PUBLIC ZLIB::ZLIB)
 find_package(nlohmann_json QUIET)
 if(nlohmann_json_FOUND)
@@ -64,9 +65,10 @@ if(UMM_H3_CUDA)
   )
   target_include_directories(umm_h3_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/..)
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
   target_link_libraries(umm_h3_cuda PUBLIC umm_h3_host
-    CUDA::cudart CUDA::cublas CUDA::cublasLt curand)
+    CUDA::cudart CUDA::cublas CUDA::cublasLt curand ${CMAKE_DL_LIBS})
   set_target_properties(umm_h3_cuda PROPERTIES
     CUDA_ARCHITECTURES 90a
     CUDA_STANDARD 20)
@@ -75,6 +77,13 @@ if(UMM_H3_CUDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/../h3_cli/main.cpp)
   target_link_libraries(umm-h3-image-native PRIVATE umm_h3_cuda)
   set_target_properties(umm-h3-image-native PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20)
+
+  add_executable(h3_hotreload_verify
+    ${CMAKE_CURRENT_SOURCE_DIR}/h3_hotreload_verify.cpp)
+  target_link_libraries(h3_hotreload_verify PRIVATE umm_h3_cuda)
+  set_target_properties(h3_hotreload_verify PROPERTIES
     CUDA_ARCHITECTURES 90a
     CUDA_STANDARD 20)
 

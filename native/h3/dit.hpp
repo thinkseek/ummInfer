@@ -8,6 +8,17 @@
 #include "device.hpp"
 #include "weights.hpp"
 
+#if defined(__has_include)
+#if __has_include("umminfer/native/hot_reload_abi.hpp")
+#include "umminfer/native/hot_reload_abi.hpp"
+#else
+#include "../../include/umminfer/native/hot_reload_abi.hpp"
+#endif
+#else
+#include "umminfer/native/hot_reload_abi.hpp"
+#endif
+
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -59,6 +70,8 @@ struct DitWorkspace {
 
   // CUDA Graph cache for the 50-block transformer body + norm_out
   cudaGraphExec_t body_graph = nullptr;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_stats{};
   bool warmed = false;
   const H3DiT* graph_model = nullptr;
   const float* graph_cos = nullptr;
@@ -81,7 +94,7 @@ struct DitWorkspace {
   DitWorkspace(const DitWorkspace&) = delete;
   DitWorkspace& operator=(const DitWorkspace&) = delete;
 
-  void reset_graph();
+  void reset_graph(bool count_invalidation = false, bool keep_warmed = false);
   void ensure(int dev, int num_txt, int num_img, bool fp8_mode);
 };
 
@@ -113,7 +126,8 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                  const Bf16* text_rows, int num_txt, int num_img,
                  const float* temb, const float* cos, const float* sin,
                  const int* tags, int pdd_step, float* velocity,
-                 DitWorkspace* ws = nullptr, bool reuse_refined_text = false);
+                 DitWorkspace* ws = nullptr, bool reuse_refined_text = false,
+                 uint64_t logic_gen = 1, uint64_t layout_epoch = 1);
 
 // ---- Dual-GPU NVLink Tensor-Parallel (TP=2) DiT ---------------------------
 struct H3DiTTp2 {
@@ -147,6 +161,8 @@ struct DitWorkspaceTp2 {
   // Dual-GPU CUDA Graph cache for the entire 50-block TP=2 body.
   cudaGraphExec_t graph0 = nullptr;
   cudaGraphExec_t graph1 = nullptr;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_stats{};
   bool warmed = false;
   const H3DiTTp2* graph_model = nullptr;
   const float* graph_cos = nullptr;
@@ -158,7 +174,7 @@ struct DitWorkspaceTp2 {
   DitWorkspaceTp2(const DitWorkspaceTp2&) = delete;
   DitWorkspaceTp2& operator=(const DitWorkspaceTp2&) = delete;
 
-  void reset_graphs();
+  void reset_graphs(bool count_invalidation = false, bool keep_warmed = false);
   void ensure(int dev0, int dev1, int num_txt, int num_img, bool fp8_mode);
 };
 
@@ -173,6 +189,7 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
                      int num_txt, int num_img, const float* temb,
                      const float* cos, const float* sin, const int* tags,
                      int pdd_step, float* velocity, DitWorkspaceTp2* ws = nullptr,
-                     bool reuse_refined_text = false);
+                     bool reuse_refined_text = false, uint64_t logic_gen = 1,
+                     uint64_t layout_epoch = 1);
 
 }  // namespace umminfer::h3

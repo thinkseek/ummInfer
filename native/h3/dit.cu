@@ -168,13 +168,15 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
 
 DitWorkspace::~DitWorkspace() { reset_graph(); }
 
-void DitWorkspace::reset_graph() {
+void DitWorkspace::reset_graph(bool count_invalidation, bool keep_warmed) {
   if (body_graph) {
     if (device >= 0) cudaSetDevice(device);
     cudaGraphExecDestroy(body_graph);
     body_graph = nullptr;
+    if (count_invalidation) ++graph_stats.guard_invalidations;
   }
-  warmed = false;
+  graph_guard.reset();
+  if (!keep_warmed) warmed = false;
   graph_model = nullptr;
   graph_cos = nullptr;
   graph_sin = nullptr;
@@ -338,7 +340,8 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                  const Bf16* text_rows, int num_txt, int num_img,
                  const float* temb, const float* cos, const float* sin,
                  const int* tags, int pdd_step, float* velocity,
-                 DitWorkspace* ws_ptr, bool reuse_refined_text) {
+                 DitWorkspace* ws_ptr, bool reuse_refined_text,
+                 uint64_t logic_gen, uint64_t layout_epoch) {
   cudaStream_t s = rt.stream;
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   const int H = kDitHidden, S = num_txt + num_img, Ni = num_img, Nt = num_txt;
@@ -385,15 +388,17 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
     w.checked_tags = tags;
   }
 
-  // ---- 50-block DiT stack + norm_out (with CUDA Graph caching) -----------
+  // ---- 50-block DiT stack + norm_out (with O(1) CudaGraphGuard) ----------
   const bool can_graph = (ws_ptr != nullptr);
-  if (can_graph && w.body_graph && w.graph_model == &m && w.graph_cos == cos &&
-      w.graph_sin == sin && w.graph_tags == tags) {
+  const bool guard_valid = w.graph_guard.is_valid(logic_gen, layout_epoch);
+  if (can_graph && w.body_graph && guard_valid && w.graph_model == &m &&
+      w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == tags) {
+    ++w.graph_stats.replays;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else if (can_graph && w.warmed) {
     // All cuBLASLt heuristics are cached from the warmup pass -> capture graph
-    w.reset_graph();
-    w.warmed = true;
+    const bool stale_gen = (w.body_graph != nullptr && !guard_valid);
+    w.reset_graph(/*count_invalidation=*/stale_gen, /*keep_warmed=*/true);
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     cudaGraph_t graph = nullptr;
     H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
@@ -401,6 +406,8 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
     H3_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
     H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
     H3_CUDA_CHECK(cudaGraphDestroy(graph));
+    w.graph_guard.mark_captured(logic_gen, layout_epoch);
+    ++w.graph_stats.captures;
     w.graph_model = &m;
     w.graph_cos = cos;
     w.graph_sin = sin;
@@ -654,7 +661,8 @@ DitWorkspaceTp2::~DitWorkspaceTp2() {
   }
 }
 
-void DitWorkspaceTp2::reset_graphs() {
+void DitWorkspaceTp2::reset_graphs(bool count_invalidation, bool keep_warmed) {
+  const bool had_graph = (graph0 != nullptr || graph1 != nullptr);
   if (graph0) {
     if (gpu0 >= 0) cudaSetDevice(gpu0);
     cudaGraphExecDestroy(graph0);
@@ -665,7 +673,9 @@ void DitWorkspaceTp2::reset_graphs() {
     cudaGraphExecDestroy(graph1);
     graph1 = nullptr;
   }
-  warmed = false;
+  if (had_graph && count_invalidation) ++graph_stats.guard_invalidations;
+  graph_guard.reset();
+  if (!keep_warmed) warmed = false;
   graph_model = nullptr;
   graph_cos = nullptr;
   graph_sin = nullptr;
@@ -752,7 +762,8 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
                      int num_txt, int num_img, const float* temb,
                      const float* cos, const float* sin, const int* tags,
                      int pdd_step, float* velocity, DitWorkspaceTp2* ws_ptr,
-                     bool reuse_refined_text) {
+                     bool reuse_refined_text, uint64_t logic_gen,
+                     uint64_t layout_epoch) {
   H3_CUDA_CHECK(cudaSetDevice(rt0.device));
   cudaStream_t s0 = rt0.stream;
   const int H = kDitHidden, S = num_txt + num_img, Ni = num_img, Nt = num_txt;
@@ -816,17 +827,20 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
   H3_CUDA_CHECK(cudaSetDevice(rt1.device));
   H3_CUDA_CHECK(cudaStreamWaitEvent(rt1.stream, w.copy_done, 0));
 
-  // ---- 50-block TP=2 DiT body (dual-GPU CUDA Graph replay!) ----------------
+  // ---- 50-block TP=2 DiT body (dual-GPU CUDA Graph + CudaGraphGuard!) ------
   const bool can_graph = (ws_ptr != nullptr);
-  if (can_graph && w.graph0 && w.graph1 && w.graph_model == &m &&
+  const bool guard_valid = w.graph_guard.is_valid(logic_gen, layout_epoch);
+  if (can_graph && w.graph0 && w.graph1 && guard_valid && w.graph_model == &m &&
       w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == tags) {
+    ++w.graph_stats.replays;
     H3_CUDA_CHECK(cudaSetDevice(rt0.device));
     H3_CUDA_CHECK(cudaGraphLaunch(w.graph0, rt0.stream));
     H3_CUDA_CHECK(cudaSetDevice(rt1.device));
     H3_CUDA_CHECK(cudaGraphLaunch(w.graph1, rt1.stream));
   } else if (can_graph && w.warmed) {
-    w.reset_graphs();
-    w.warmed = true;
+    const bool stale_gen =
+        ((w.graph0 != nullptr || w.graph1 != nullptr) && !guard_valid);
+    w.reset_graphs(/*count_invalidation=*/stale_gen, /*keep_warmed=*/true);
     rt0.sync();
     rt1.sync();
 
@@ -849,6 +863,8 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
     H3_CUDA_CHECK(cudaGraphInstantiate(&w.graph1, g1, 0));
     H3_CUDA_CHECK(cudaGraphDestroy(g1));
 
+    w.graph_guard.mark_captured(logic_gen, layout_epoch);
+    ++w.graph_stats.captures;
     w.graph_model = &m;
     w.graph_cos = cos;
     w.graph_sin = sin;

@@ -7,11 +7,41 @@
 #include <math.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <stdexcept>
 #include <type_traits>
 
 namespace umminfer::h3 {
 namespace {
+
+constexpr int kMaxHotDevices = 16;
+std::atomic<const HotDitTable*> g_hot_dit_single{nullptr};
+std::atomic<bool> g_hot_dit_multi{false};
+std::array<std::atomic<const HotDitTable*>, kMaxHotDevices> g_hot_dit_per_dev{};
+
+inline const HotDitTable* current_hot_dit_table() noexcept {
+  const HotDitTable* single = g_hot_dit_single.load(std::memory_order_acquire);
+  if (single != nullptr) return single;
+  if (!g_hot_dit_multi.load(std::memory_order_acquire)) return nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < kMaxHotDevices) {
+    return g_hot_dit_per_dev[static_cast<size_t>(dev)].load(
+        std::memory_order_acquire);
+  }
+  return nullptr;
+}
+
+inline void launch_hot_or_throw(CuFunctionHandle fn, uint32_t grid_x,
+                                uint32_t block_x, cudaStream_t s,
+                                void** params, const char* name) {
+  std::string err;
+  if (!HotCubinModule::launch(fn, grid_x, 1, 1, block_x, 1, 1, 0, s, params,
+                              &err)) {
+    throw std::runtime_error(std::string("P3b hot kernel launch failed (") +
+                             name + "): " + err);
+  }
+}
 
 __device__ float block_sum(float v) {
   __shared__ float warp_sums[8];
@@ -54,6 +84,40 @@ __device__ float block_max(float v) {
 }
 
 }  // namespace
+
+void set_hot_dit_table(const HotDitTable* table) {
+  g_hot_dit_multi.store(false, std::memory_order_release);
+  for (auto& slot : g_hot_dit_per_dev) {
+    slot.store(nullptr, std::memory_order_release);
+  }
+  g_hot_dit_single.store(table, std::memory_order_release);
+}
+
+void set_hot_dit_table_for_device(int device, const HotDitTable* table) {
+  g_hot_dit_single.store(nullptr, std::memory_order_release);
+  if (device >= 0 && device < kMaxHotDevices) {
+    g_hot_dit_per_dev[static_cast<size_t>(device)].store(
+        table, std::memory_order_release);
+  }
+  bool any = false;
+  for (const auto& slot : g_hot_dit_per_dev) {
+    if (slot.load(std::memory_order_acquire) != nullptr) {
+      any = true;
+      break;
+    }
+  }
+  g_hot_dit_multi.store(any, std::memory_order_release);
+}
+
+void clear_hot_dit_tables() {
+  g_hot_dit_single.store(nullptr, std::memory_order_release);
+  g_hot_dit_multi.store(false, std::memory_order_release);
+  for (auto& slot : g_hot_dit_per_dev) {
+    slot.store(nullptr, std::memory_order_release);
+  }
+}
+
+const HotDitTable* get_hot_dit_table() { return current_hot_dit_table(); }
 
 // ---- bias / residual / casts --------------------------------------------
 __global__ void bias_add_k(Bf16* y, const Bf16* bias, int rows, int dim) {
@@ -389,6 +453,17 @@ void swiglu_fused_to_fp8_blk128(const Bf16* fused, Fp8* fp8_out,
                                 int ffn_dim, cudaStream_t s) {
   const int total_groups = rows_pad * (ffn_dim >> 7);
   const int blocks = (total_groups + 3) / 4;
+  const HotDitTable* ht = current_hot_dit_table();
+  if (ht != nullptr && ht->swiglu_fused_to_fp8_blk128 != nullptr) {
+    const uint2* f_p = reinterpret_cast<const uint2*>(fused);
+    uint32_t* out_p = reinterpret_cast<uint32_t*>(fp8_out);
+    float* sc_p = scales_km;
+    void* params[] = {&f_p, &out_p, &sc_p, &rows, &rows_pad, &ffn_dim};
+    launch_hot_or_throw(ht->swiglu_fused_to_fp8_blk128,
+                        static_cast<uint32_t>(blocks), 128u, s, params,
+                        "h3_hot_swiglu_fused_to_fp8_blk128");
+    return;
+  }
   swiglu_fused_to_fp8_blk128_k<<<blocks, 128, 0, s>>>(
       reinterpret_cast<const uint2*>(fused),
       reinterpret_cast<uint32_t*>(fp8_out), scales_km, rows, rows_pad, ffn_dim);
@@ -605,6 +680,20 @@ void adaln_gemv_fp8_w8a16_bias(const Fp8* w_fp8, const float* row_scales,
                                cudaStream_t s) {
   (void)k;
   const int num_ctas = std::max(1, sm_count * 4);
+  const HotDitTable* ht = current_hot_dit_table();
+  if (ht != nullptr && ht->adaln_gemv_fp8_w8a16_2688 != nullptr) {
+    const Fp8* w_p = w_fp8;
+    const float* rs_p = row_scales;
+    const Bf16* b_p = bias;
+    const Bf16* x_p = x;
+    const int* mt_p = max_tag_dev;
+    Bf16* o_p = out;
+    void* params[] = {&w_p, &rs_p, &b_p, &x_p, &mt_p, &o_p, &rows_per_modality};
+    launch_hot_or_throw(ht->adaln_gemv_fp8_w8a16_2688,
+                        static_cast<uint32_t>(num_ctas), 256u, s, params,
+                        "h3_hot_adaln_gemv_fp8_w8a16_2688");
+    return;
+  }
   adaln_gemv_fp8_w8a16_2688_k<<<num_ctas, 256, 0, s>>>(
       w_fp8, row_scales, bias, x, max_tag_dev, out, rows_per_modality);
 }
@@ -1019,6 +1108,21 @@ void rms_norm_adaln_to_fp8_blk128(const Bf16* x, const Bf16* w,
                                   Fp8* fp8_out, float* scales_km, int rows,
                                   int rows_pad, int dim, int shift_chunk,
                                   int scale_chunk, float eps, cudaStream_t s) {
+  const HotDitTable* ht = current_hot_dit_table();
+  if (ht != nullptr && ht->rms_norm_adaln_to_fp8_blk128 != nullptr) {
+    uint2* x_p = reinterpret_cast<uint2*>(const_cast<Bf16*>(x));
+    const uint2* w_p = reinterpret_cast<const uint2*>(w);
+    const uint2* t_p = reinterpret_cast<const uint2*>(table);
+    const int* idx_p = indices;
+    uint32_t* out_p = reinterpret_cast<uint32_t*>(fp8_out);
+    float* sc_p = scales_km;
+    void* params[] = {&x_p, &w_p, &t_p, &idx_p, &out_p, &sc_p,
+                      &rows, &rows_pad, &dim, &shift_chunk, &scale_chunk, &eps};
+    launch_hot_or_throw(ht->rms_norm_adaln_to_fp8_blk128,
+                        static_cast<uint32_t>(rows_pad), 256u, s, params,
+                        "h3_hot_rms_norm_adaln_to_fp8_blk128");
+    return;
+  }
   rms_norm_adaln_to_fp8_blk128_k<false><<<rows_pad, 256, 0, s>>>(
       reinterpret_cast<uint2*>(const_cast<Bf16*>(x)), nullptr,
       reinterpret_cast<const uint2*>(w), nullptr,
@@ -1033,6 +1137,25 @@ void gated_residual_rms_norm_adaln_to_fp8_blk128(
     int dim, int gate_chunk, int shift_chunk, int scale_chunk, float eps,
     cudaStream_t s, const Bf16* gate_table) {
   const Bf16* gt = gate_table ? gate_table : table;
+  const HotDitTable* ht = current_hot_dit_table();
+  if (ht != nullptr &&
+      ht->gated_residual_rms_norm_adaln_to_fp8_blk128 != nullptr) {
+    uint2* x_p = reinterpret_cast<uint2*>(x);
+    const uint2* br_p = reinterpret_cast<const uint2*>(branch);
+    const uint2* w_p = reinterpret_cast<const uint2*>(w);
+    const uint2* gt_p = reinterpret_cast<const uint2*>(gt);
+    const uint2* t_p = reinterpret_cast<const uint2*>(table);
+    const int* idx_p = indices;
+    uint32_t* out_p = reinterpret_cast<uint32_t*>(fp8_out);
+    float* sc_p = scales_km;
+    void* params[] = {&x_p, &br_p, &w_p, &gt_p, &t_p, &idx_p, &out_p, &sc_p,
+                      &rows, &rows_pad, &dim, &gate_chunk, &shift_chunk,
+                      &scale_chunk, &eps};
+    launch_hot_or_throw(ht->gated_residual_rms_norm_adaln_to_fp8_blk128,
+                        static_cast<uint32_t>(rows_pad), 256u, s, params,
+                        "h3_hot_gated_residual_rms_norm_adaln_to_fp8_blk128");
+    return;
+  }
   rms_norm_adaln_to_fp8_blk128_k<true><<<rows_pad, 256, 0, s>>>(
       reinterpret_cast<uint2*>(x), reinterpret_cast<const uint2*>(branch),
       reinterpret_cast<const uint2*>(w), reinterpret_cast<const uint2*>(gt),

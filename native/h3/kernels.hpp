@@ -3,10 +3,18 @@
 #pragma once
 
 #include "device.hpp"
+#include "h3_hotload.hpp"
 
 #include <cuda_runtime.h>
 
 namespace umminfer::h3 {
+
+// ---- P3b .cubin live hot-reload dispatch hooks ----------------------------
+// Single-GPU fast path (zero cudaGetDevice overhead) and multi-GPU TP=2 slot.
+void set_hot_dit_table(const HotDitTable* table);
+void set_hot_dit_table_for_device(int device, const HotDitTable* table);
+void clear_hot_dit_tables();
+const HotDitTable* get_hot_dit_table();
 
 // ---- bias / residual / casts --------------------------------------------
 void bias_add_bf16(Bf16* y, const Bf16* bias, int rows, int dim,
