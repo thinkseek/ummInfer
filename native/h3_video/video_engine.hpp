@@ -10,6 +10,10 @@
 
 #include "umminfer/native/hot_reload_abi.hpp"
 
+namespace umminfer::h3 {
+class SharedH3TextEncoder;
+}
+
 namespace umminfer::h3_video {
 
 struct H3VideoParams {
@@ -76,7 +80,9 @@ class H3VideoResidentEngine {
   H3VideoResidentEngine(const std::string& model_dir, int gpu = 0,
                         int text_gpu = -1, bool fp8 = true,
                         size_t prompt_cache_capacity = 16,
-                        int dit_gpu2 = -1);
+                        int dit_gpu2 = -1,
+                        std::shared_ptr<h3::SharedH3TextEncoder> shared_text =
+                            nullptr);
   ~H3VideoResidentEngine();
   H3VideoResidentEngine(const H3VideoResidentEngine&) = delete;
   H3VideoResidentEngine& operator=(const H3VideoResidentEngine&) = delete;

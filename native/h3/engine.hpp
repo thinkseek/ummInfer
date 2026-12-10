@@ -14,11 +14,48 @@
 #include "umminfer/native/hot_reload_abi.hpp"
 #endif
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
+
+// The CUDA method bodies are inline below and visible only to nvcc TUs. Plain
+// host compilers that include this header (hot-reload verify, stage CLI) see
+// the declaration-only pimpl; they never instantiate SharedH3TextEncoder.
+#ifdef __CUDACC__
+#include "text_encoder.hpp"
+#endif
 
 namespace umminfer::h3 {
+
+// Thread-safe shared resident Qwen3VL-32B text tower. H3ResidentEngine and
+// H3VideoResidentEngine accept the same instance so co-deployed image and video
+// pipelines load the language-model weights once instead of twice. Every
+// encode call is serialized by an internal mutex; the returned BF16 hidden
+// states are copied to the host and are bit-identical to the private path.
+class SharedH3TextEncoder {
+ public:
+  SharedH3TextEncoder(const std::string& model_dir, int text_gpu, bool fp8);
+  ~SharedH3TextEncoder();
+  SharedH3TextEncoder(const SharedH3TextEncoder&) = delete;
+  SharedH3TextEncoder& operator=(const SharedH3TextEncoder&) = delete;
+
+  int device() const;
+  bool fp8() const;
+
+  // Runs layers 0..49 and returns Nt*kTeHidden BF16 values as host uint16.
+  std::vector<uint16_t> encode_bf16_host(const std::vector<int>& token_ids,
+                                        long* encode_ms = nullptr);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+std::shared_ptr<SharedH3TextEncoder> create_shared_h3_text_encoder(
+    const std::string& model_dir, int text_gpu, bool fp8);
 
 // P3b L3 native CUDA kernel hot-reload result (matches inkling2 ABI).
 struct H3KernelReloadResult {
@@ -66,7 +103,8 @@ int run_h3_png(const H3Params& p, std::string* png_out, H3Timings* t);
 class H3ResidentEngine {
  public:
   H3ResidentEngine(const std::string& model_dir, int gpu, int text_gpu,
-                   bool fp8, int dit_gpu2 = -1);
+                   bool fp8, int dit_gpu2 = -1,
+                   std::shared_ptr<SharedH3TextEncoder> shared_text = nullptr);
   ~H3ResidentEngine();
   H3ResidentEngine(const H3ResidentEngine&) = delete;
   H3ResidentEngine& operator=(const H3ResidentEngine&) = delete;
@@ -98,5 +136,64 @@ class H3ResidentEngine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+#ifdef __CUDACC__
+// Inline so every CUDA target that consumes the shared handle (including the
+// standalone h3_video target and the h3-video stage binary, which do not
+// compile engine.cu) gets the definitions without linking the image-only
+// DiT/VAE closure. Only the text-encoder subset is referenced here.
+struct SharedH3TextEncoder::Impl {
+  int text_gpu = 0;
+  bool use_fp8 = false;
+  std::unique_ptr<H3Runtime> rt;
+  std::unique_ptr<WeightStore> ws;
+  std::unique_ptr<H3TextEncoder> te;
+  std::mutex encode_mu;
+};
+
+inline SharedH3TextEncoder::SharedH3TextEncoder(const std::string& model_dir,
+                                                 int text_gpu, bool fp8)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->text_gpu = text_gpu;
+  impl_->use_fp8 = fp8;  // Qwen3VL text tower runs BF16; flag kept for ABI.
+  impl_->rt = std::make_unique<H3Runtime>(text_gpu);
+  impl_->ws =
+      std::make_unique<WeightStore>(*impl_->rt, model_dir + "/text_encoder");
+  impl_->te = load_text_encoder(*impl_->ws);
+  impl_->rt->sync();
+}
+
+inline SharedH3TextEncoder::~SharedH3TextEncoder() = default;
+
+inline int SharedH3TextEncoder::device() const { return impl_->text_gpu; }
+
+inline bool SharedH3TextEncoder::fp8() const { return impl_->use_fp8; }
+
+inline std::vector<uint16_t> SharedH3TextEncoder::encode_bf16_host(
+    const std::vector<int>& token_ids, long* encode_ms) {
+  std::lock_guard<std::mutex> lock(impl_->encode_mu);
+  const auto t0 = std::chrono::steady_clock::now();
+  const int nt = static_cast<int>(token_ids.size());
+  H3_CUDA_CHECK(cudaSetDevice(impl_->text_gpu));
+  DeviceBuf hidden({nt, kTeHidden}, DType::kBF16);
+  text_encode(*impl_->rt, *impl_->te, token_ids, hidden.bf16());
+  impl_->rt->sync();
+  std::vector<uint16_t> host(static_cast<size_t>(nt) * kTeHidden);
+  H3_CUDA_CHECK(cudaMemcpy(host.data(), hidden.data,
+                          host.size() * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost));
+  if (encode_ms) {
+    *encode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+  }
+  return host;
+}
+
+inline std::shared_ptr<SharedH3TextEncoder> create_shared_h3_text_encoder(
+    const std::string& model_dir, int text_gpu, bool fp8) {
+  return std::make_shared<SharedH3TextEncoder>(model_dir, text_gpu, fp8);
+}
+#endif  // __CUDACC__
 
 }  // namespace umminfer::h3
