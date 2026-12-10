@@ -46,6 +46,15 @@ add_executable(inkling2_opt1_host_tests test_opt1_host.cpp)
 target_link_libraries(inkling2_opt1_host_tests PRIVATE inkling2_host)
 add_test(NAME inkling2_opt1_host_tests COMMAND inkling2_opt1_host_tests)
 
+add_executable(inkling2_logic_plugin_test
+  test_logic_plugin_hotreload.cpp
+  inkling2_logic_plugin.cpp
+)
+target_link_libraries(inkling2_logic_plugin_test PRIVATE ${CMAKE_DL_LIBS})
+target_compile_definitions(inkling2_logic_plugin_test PRIVATE
+  UMM_INKLING2_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME inkling2_logic_plugin_test COMMAND inkling2_logic_plugin_test)
+
 if(UMM_INKLING2_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
