@@ -3094,7 +3094,6 @@ struct Engine::Impl {
         const int commit_len = h_pinned_mtp_out_[kMtpBlockSize];
         const int n_acc = commit_len - 1;
         const int bonus = h_pinned_mtp_out_[commit_len - 1];
-        mtp_ctx_len_ = anchor_pos + commit_len;
         cur_pos_ = anchor_pos + commit_len;
 
         ++res.mtp_rounds;
