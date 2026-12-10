@@ -32,6 +32,7 @@
 #include "bf16.hpp"
 #include "inkling2_hotload.hpp"
 #include "inkling2_kv_layout.hpp"
+#include "inkling2_m8_attn_chain.cuh"
 #include "inkling2_ops.cuh"
 #include "inkling2_weights.hpp"
 #include "inkling2_weights_dev.cuh"
@@ -255,6 +256,7 @@ struct Engine::Impl {
   bool use_fp8_dense_ = true;
   bool use_fp8_lmhead_ = true;
   bool prefix_cache_enabled_ = true;
+  bool use_si6_chain_ = true;
   double load_ms_ = 0.0;
   size_t peak_bytes_ = 0;
 
@@ -339,6 +341,12 @@ struct Engine::Impl {
   int* h_pinned_id_ = nullptr;
   int* h_pinned_pos_ = nullptr;
   int* h_pinned_argmax_ = nullptr;
+  // Device-resident MTP round scalars make propose/accept/inject graph-safe.
+  int* d_anchor_pos_ = nullptr;
+  int* d_mtp_ctx_len_ = nullptr;
+  int* d_commit_len_ = nullptr;
+  int* d_out_tokens_ = nullptr;  // kMtpBlockSize accepted/bonus tokens
+  int* h_pinned_mtp_out_ = nullptr;  // 8 tokens + commit_len
 
   dev_bf16* h_cur_ = nullptr;
   dev_bf16* h_pre_ = nullptr;
@@ -394,8 +402,8 @@ struct Engine::Impl {
   cudaGraph_t decode_graph_ = nullptr;
   cudaGraphExec_t decode_graph_exec_ = nullptr;
   umminfer::native_hot_reload::CudaGraphGuard decode_graph_guard_{};
-  cudaGraph_t mtp_verify_graph_ = nullptr;
-  cudaGraphExec_t mtp_verify_graph_exec_ = nullptr;
+  cudaGraph_t mtp_round_graph_ = nullptr;
+  cudaGraphExec_t mtp_round_graph_exec_ = nullptr;
   umminfer::native_hot_reload::CudaGraphGuard mtp_graph_guard_{};
 
   mutable std::mutex reload_mu_;
@@ -428,6 +436,7 @@ struct Engine::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     fp8_kv_ = env_flag("UMM_INKLING2_FP8_KV", false);
     prefix_cache_enabled_ = env_flag("UMM_INKLING2_PREFIX_CACHE", true);
+    use_si6_chain_ = env_flag("UMM_INKLING2_SI6_CHAIN", true);
     // Precision policy (RSI Gen 1 promoted safe default):
     // - Row-wise FP8 E4M3 lm_head is ON by default (min_cos >= 0.9994, -440 MiB VRAM).
     // - Row-wise Biased-INT8 W8A16 Attention Dense (wq/wk/wv/wo/wgate/wrel) is ON
@@ -453,6 +462,11 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_pos_, sizeof(int)));
     INK_CUDA_CHECK(cudaMallocHost(&h_pinned_argmax_, sizeof(int) * 8));
     INK_CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int) * 8));
+    INK_CUDA_CHECK(cudaMalloc(&d_anchor_pos_, sizeof(int)));
+    INK_CUDA_CHECK(cudaMalloc(&d_mtp_ctx_len_, sizeof(int)));
+    INK_CUDA_CHECK(cudaMalloc(&d_commit_len_, sizeof(int)));
+    INK_CUDA_CHECK(cudaMalloc(&d_out_tokens_, sizeof(int) * kMtpBlockSize));
+    INK_CUDA_CHECK(cudaMallocHost(&h_pinned_mtp_out_, sizeof(int) * 9));
     const int arg_cap = std::max(num_sms_ * 16, kMtpBlockSize * 256);
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_val_, sizeof(float) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_idx_, sizeof(int) * arg_cap));
@@ -534,6 +548,10 @@ struct Engine::Impl {
     cf(fp8_weight_arena_);
     cf(weight_arena_);
     cf(d_argmax_);
+    cf(d_anchor_pos_);
+    cf(d_mtp_ctx_len_);
+    cf(d_commit_len_);
+    cf(d_out_tokens_);
     cf(argmax_part_val_);
     cf(argmax_part_idx_);
     cf(attn_split_acc_);
@@ -552,6 +570,7 @@ struct Engine::Impl {
     if (h_pinned_id_) cudaFreeHost(h_pinned_id_);
     if (h_pinned_pos_) cudaFreeHost(h_pinned_pos_);
     if (h_pinned_argmax_) cudaFreeHost(h_pinned_argmax_);
+    if (h_pinned_mtp_out_) cudaFreeHost(h_pinned_mtp_out_);
     if (cublas_) cublasDestroy(cublas_);
     if (stream_) cudaStreamDestroy(stream_);
   }
@@ -567,14 +586,14 @@ struct Engine::Impl {
       decode_graph_ = nullptr;
     }
     decode_graph_guard_.reset();
-    if (mtp_verify_graph_exec_) {
-      cudaGraphExecDestroy(mtp_verify_graph_exec_);
-      mtp_verify_graph_exec_ = nullptr;
+    if (mtp_round_graph_exec_) {
+      cudaGraphExecDestroy(mtp_round_graph_exec_);
+      mtp_round_graph_exec_ = nullptr;
       if (count_invalidation) ++graph_guard_stats_.guard_invalidations;
     }
-    if (mtp_verify_graph_) {
-      cudaGraphDestroy(mtp_verify_graph_);
-      mtp_verify_graph_ = nullptr;
+    if (mtp_round_graph_) {
+      cudaGraphDestroy(mtp_round_graph_);
+      mtp_round_graph_ = nullptr;
     }
     mtp_graph_guard_.reset();
   }
@@ -1153,6 +1172,9 @@ struct Engine::Impl {
   void reset_cache() {
     cur_pos_ = 0;
     mtp_ctx_len_ = 0;
+    if (d_mtp_ctx_len_ != nullptr) {
+      INK_CUDA_CHECK(cudaMemsetAsync(d_mtp_ctx_len_, 0, sizeof(int), stream_));
+    }
     INK_CUDA_CHECK(cudaMemsetAsync(
         conv_k_, 0,
         static_cast<size_t>(kTotalCacheSlots) * kKVWidth * kConvK *
@@ -1408,14 +1430,52 @@ struct Engine::Impl {
       }
       if (is_boundary) K_mlp = K_bs + 1;
     } else {
+      // SI-6: one folded 3-launch chain for 2<=m<=8 FP8-dense verify/prefill.
+      // F1 does the five W8A16 projections + sink + full sconv proj; F2 does the
+      // Q/K/V/Rel post-ops, sconv recurrence and snapshots. dyn_wk/dyn_wv are
+      // disjoint halves of dyn_w_buf_ (each cap_m_ rows * kKVHeads*kConvK).
+      const bool si6_m8 =
+          (lw.wq_fp8 != nullptr) && (lw.wo_fp8 != nullptr) && (m >= 2) &&
+          (m <= kMtpBlockSize) && use_si6_chain_;
       const bool fused_fp8_m8 =
-          (lw.wq_fp8 != nullptr) && (m >= 2) && (m <= kMtpBlockSize);
+          !si6_m8 && (lw.wq_fp8 != nullptr) && (m >= 2) &&
+          (m <= kMtpBlockSize);
+      if (si6_m8) {
+        dev_bf16* dyn_wk = dyn_w_buf_;
+        dev_bf16* dyn_wv =
+            dyn_w_buf_ + static_cast<size_t>(cap_m_) * kKVHeads * kConvK;
+        const int* pos_dev =
+            (d_pos_scalar != nullptr) ? d_pos_scalar : d_pos_;
+        si6m8::launch_fused_qkv_gate_rel_sink_sconvproj_fp8_m8(
+            q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8,
+            lw.wk_scale, lw.wv_fp8, lw.wv_scale, lw.wgate_fp8,
+            lw.wgate_scale, lw.wrel_fp8, lw.wrel_scale, lw.wsink,
+            lw.k_sconv_proj, lw.v_sconv_proj, q_buf_, k_buf_, v_buf_,
+            gate_raw_, rel_s_buf_, sink_buf_, dyn_wk, dyn_wv, m, lw.is_full,
+            kQHeads, kKVHeads * kConvK, stream_);
+        auto run_f2 = [&]<int kM>() {
+          si6m8::launch_fused_qkv_rel_post_sconv_m8<kM>(
+              q_buf_, lw.q_clip_scale, k_buf_, lw.k_sconv, dyn_wk, ck, ck_snap,
+              k_conv_, v_buf_, lw.v_sconv, dyn_wv, cv, cv_snap, v_conv_,
+              rel_s_buf_, lw.rel_clip_scale, pos_dev,
+              d_pos_scalar != nullptr, kKVHeads * kConvK, lw.is_full, stream_);
+        };
+        switch (m) {
+          case 2: run_f2.operator()<2>(); break;
+          case 3: run_f2.operator()<3>(); break;
+          case 4: run_f2.operator()<4>(); break;
+          case 5: run_f2.operator()<5>(); break;
+          case 6: run_f2.operator()<6>(); break;
+          case 7: run_f2.operator()<7>(); break;
+          default: run_f2.operator()<8>(); break;
+        }
+      } else {
       if (fused_fp8_m8) {
         launch_fused_qkv_gate_rel_fp8_m8(
-            q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8, lw.wk_scale,
-            lw.wv_fp8, lw.wv_scale, lw.wgate_fp8, lw.wgate_scale, lw.wrel_fp8,
-            lw.wrel_scale, q_buf_, k_buf_, v_buf_, gate_raw_, rel_s_buf_, m,
-            stream_);
+            q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8,
+            lw.wk_scale, lw.wv_fp8, lw.wv_scale, lw.wgate_fp8,
+            lw.wgate_scale, lw.wrel_fp8, lw.wrel_scale, q_buf_, k_buf_, v_buf_,
+            gate_raw_, rel_s_buf_, m, stream_);
       }
 
       // Q
@@ -1468,6 +1528,7 @@ struct Engine::Impl {
                               kKVHeads, kHeadDim, stream_, cv_snap);
       }
       launch_head_rmsnorm(v_conv_, v_conv_, m * kKVHeads, kHeadDim, stream_);
+      }  // !si6_m8 (unfused Q/K/V projection + post-ops)
 
       // Determine whether writing KV before attention could clobber live SWA
       // ring entries needed by earlier queries in this batch (or MTP rollback).
@@ -1535,6 +1596,7 @@ struct Engine::Impl {
 
       if (!defer_kv_write) do_kv_write();
 
+      if (!si6_m8) {
       // Relative position bias states & sinks.
       if (!fused_fp8_m8) {
         linear_dense(q_ptr, lw.wrel, lw.wrel_fp8, lw.wrel_scale, rel_s_buf_, m,
@@ -1560,6 +1622,7 @@ struct Engine::Impl {
         linear_dense(q_ptr, lw.wgate, lw.wgate_fp8, lw.wgate_scale, gate_raw_,
                      m, kHidden, kQWidth);
       }
+      }  // !si6_m8 (Rel/Sink/Gate already in F1+F2)
       const dev_bf16* kn = defer_kv_write ? k_conv_ : nullptr;
       const dev_bf16* vn = defer_kv_write ? v_conv_ : nullptr;
       if (!fp8_kv_) {
@@ -1576,24 +1639,35 @@ struct Engine::Impl {
       }
       if (defer_kv_write) do_kv_write();
 
-      linear_dense(attn_out_, lw.wo, lw.wo_fp8, lw.wo_scale, o_buf_, m, kQWidth,
-                   kHidden);
-
-      // 3. Post-attention short conv.
-      launch_static_sconv4(o_buf_, lw.attn_sconv, ca, sconv_out_, m, kHidden,
-                           stream_, ca_snap);
-
-      // 4. Residual & block boundary update.
-      if (is_boundary) {
-        launch_bf16_to_f32(sconv_out_, residual_f32_, m * kHidden, stream_);
-        INK_CUDA_CHECK(cudaMemcpyAsync(
-            bs_buf_ + static_cast<size_t>(K_bs) * bs_stride, h_cur_,
-            static_cast<size_t>(m) * kHidden * sizeof(dev_bf16),
-            cudaMemcpyDeviceToDevice, stream_));
-        K_mlp = K_bs + 1;
+      if (si6_m8) {
+        // F3: Wo W8A16 + attn sconv(+snap) + FP32 residual + boundary copy.
+        dev_bf16* bs_dst =
+            is_boundary ? (bs_buf_ + static_cast<size_t>(K_bs) * bs_stride)
+                        : nullptr;
+        si6m8::launch_fused_wo_sconv_res_fp8_m8(
+            attn_out_, lw.wo_fp8, lw.wo_scale, lw.attn_sconv, ca, ca_snap,
+            h_cur_, residual_f32_, sconv_out_, bs_dst, o_buf_, m, stream_);
+        if (is_boundary) K_mlp = K_bs + 1;
       } else {
-        launch_add_bf16_to_f32(h_cur_, sconv_out_, residual_f32_, m * kHidden,
-                               stream_);
+        linear_dense(attn_out_, lw.wo, lw.wo_fp8, lw.wo_scale, o_buf_, m,
+                     kQWidth, kHidden);
+
+        // 3. Post-attention short conv.
+        launch_static_sconv4(o_buf_, lw.attn_sconv, ca, sconv_out_, m, kHidden,
+                             stream_, ca_snap);
+
+        // 4. Residual & block boundary update.
+        if (is_boundary) {
+          launch_bf16_to_f32(sconv_out_, residual_f32_, m * kHidden, stream_);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              bs_buf_ + static_cast<size_t>(K_bs) * bs_stride, h_cur_,
+              static_cast<size_t>(m) * kHidden * sizeof(dev_bf16),
+              cudaMemcpyDeviceToDevice, stream_));
+          K_mlp = K_bs + 1;
+        } else {
+          launch_add_bf16_to_f32(h_cur_, sconv_out_, residual_f32_, m * kHidden,
+                                 stream_);
+        }
       }
     }
 
@@ -1932,19 +2006,18 @@ struct Engine::Impl {
         mw_.fuse_alpha + 3 * 4, mw_.markov_dflare_norm, mtp_f_rnn_, 1, kHidden,
         stream_);
     mtp_ctx_len_ = start_pos + n_commit;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_, sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
   }
 
-  void mtp_propose_7(int anchor_id, int anchor_pos, int out_drafts[7]) {
-    *h_pinned_id_ = anchor_id;
-    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, h_pinned_id_, sizeof(int),
-                                   cudaMemcpyHostToDevice, stream_));
+  // Graph-safe proposal: anchor id must already be in d_ids_[0] and the round
+  // scalars in d_anchor_pos_ / d_mtp_ctx_len_. No host reads or syncs.
+  void mtp_propose_dev() {
     launch_embed_norm(d_ids_, gw_.embed, gw_.embed_norm, mtp_x_, 1, kHidden,
                       stream_);
-    for (int j = 1; j < kMtpBlockSize; ++j) {
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          mtp_x_ + static_cast<size_t>(j) * kHidden, mw_.mask_embed,
-          kHidden * sizeof(dev_bf16), cudaMemcpyDeviceToDevice, stream_));
-    }
+    // One fused kernel replicates mask_embed into rows 1..7 (was 7 D2D copies).
+    launch_mtp_fill_mask_rows(mtp_x_ + kHidden, mw_.mask_embed, kHidden,
+                              kMtpDraftTokens, stream_);
 
     constexpr int B = kMtpBlockSize;
     for (int i = 0; i < kMtpLayers; ++i) {
@@ -1960,15 +2033,15 @@ struct Engine::Impl {
                                    kHeadDim, stream_);
       launch_head_rmsnorm_weighted(mtp_k_, ml.k_norm, mtp_k_, B * kKVHeads,
                                    kHeadDim, stream_);
-      launch_rope_neox(mtp_q_, B, kQHeads, kHeadDim, anchor_pos, kMtpRopeTheta,
-                       stream_);
-      launch_rope_neox(mtp_k_, B, kKVHeads, kHeadDim, anchor_pos, kMtpRopeTheta,
-                       stream_);
+      launch_rope_neox_devpos(mtp_q_, B, kQHeads, kHeadDim, d_anchor_pos_,
+                              kMtpRopeTheta, stream_);
+      launch_rope_neox_devpos(mtp_k_, B, kKVHeads, kHeadDim, d_anchor_pos_,
+                              kMtpRopeTheta, stream_);
 
       const dev_bf16* ck = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
       const dev_bf16* cv = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
       launch_mtp_block_attention(mtp_q_, ck, cv, mtp_k_, mtp_v_, mtp_a_,
-                                 mtp_ctx_len_, B, ml.is_sliding, kSwaWindow,
+                                 d_mtp_ctx_len_, B, ml.is_sliding, kSwaWindow,
                                  stream_, mtp_kv_mask_[i]);
       launch_linear_bf16(cublas_, mtp_a_, ml.wo, mtp_o_, B, kQWidth, kHidden,
                          stream_);
@@ -2014,38 +2087,40 @@ struct Engine::Impl {
           logits_f32_, argmax_part_val_, argmax_part_idx_, d_ids_ + (j + 1),
           kMtpMarkovRank, kVocabOut, kLogitSoftcap, stream_);
     }
-    if (out_drafts != nullptr) {
-      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_id_, d_ids_,
-                                     kMtpBlockSize * sizeof(int),
-                                     cudaMemcpyDeviceToHost, stream_));
-      INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-      for (int j = 0; j < kMtpDraftTokens; ++j) {
-        out_drafts[j] = h_pinned_id_[j + 1];
-      }
-    }
   }
 
-  void restore_conv_and_swa_snaps(int anchor_pos, int commit_len) {
-    launch_restore_conv_snaps(conv_k_, conv_k_snap_, conv_v_, conv_v_snap_,
-                              conv_attn_, conv_attn_snap_, conv_mlp_,
-                              conv_mlp_snap_, kTotalCacheSlots, kMtpBlockSize,
-                              commit_len - 1, kKVWidth, kHidden, stream_);
-    if (max_seq_ > kSwaWindow && commit_len < kMtpBlockSize) {
-      if (!fp8_kv_) {
-        launch_restore_swa_kv_backup(
-            k_pool_, v_pool_, swa_k_backup_, swa_v_backup_, d_block_table_,
-            kv_layout_.block_table_stride, d_swa_slots_,
-            kv_layout_.swa_slot_count, anchor_pos, commit_len, kMtpBlockSize,
-            kKVWidth, kSwaWindow - 1, stream_);
-      } else {
-        launch_restore_swa_kv_backup_fp8(
-            k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_,
-            swa_k_backup_fp8_, swa_k_scale_backup_, swa_v_backup_fp8_,
-            swa_v_scale_backup_, d_block_table_, kv_layout_.block_table_stride,
-            d_swa_slots_, kv_layout_.swa_slot_count, anchor_pos, commit_len,
-            kMtpBlockSize, kKVHeads, kHeadDim, kSwaWindow - 1, stream_);
-      }
+  // Graph-capturable context injection for one decode round (commit <= 8).
+  // Fixed 8-row grids; rows >= *d_commit are masked by the devlen kernels.
+  void mtp_inject_round_dev() {
+    for (int i = 0; i < kMtpLayers; ++i) {
+      const auto& ml = mw_.layers[i];
+      launch_mtp_mix_rmsnorm_devlen(
+          mtp_taps_, mw_.fuse_alpha + i * 4, ml.dflare_norm, mtp_mix_tmp_,
+          kHidden, d_commit_len_, stream_);
+      dev_bf16* ck_base = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
+      dev_bf16* cv_base = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
+      const int mask = mtp_kv_mask_[i];
+      // Stage both K and V through mtp_kv_tmp_ at fixed 8 rows, then write only
+      // the committed rows at the device base position (ring or flat cache).
+      launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wk_ctx, mtp_kv_tmp_,
+                         kMtpBlockSize, kHidden, kKVWidth, stream_);
+      launch_head_rmsnorm_weighted_devlen(
+          mtp_kv_tmp_, ml.k_norm_ctx, mtp_kv_tmp_, kKVHeads, kHeadDim,
+          d_commit_len_, stream_);
+      launch_rope_neox_devpos(mtp_kv_tmp_, kMtpBlockSize, kKVHeads, kHeadDim,
+                              d_anchor_pos_, kMtpRopeTheta, stream_);
+      launch_mtp_ctx_write_devlen(mtp_kv_tmp_, ck_base, d_anchor_pos_,
+                                  d_commit_len_, kKVWidth, mask, stream_);
+      launch_linear_bf16(cublas_, mtp_mix_tmp_, ml.wv_ctx, mtp_kv_tmp_,
+                         kMtpBlockSize, kHidden, kKVWidth, stream_);
+      // V uses the same k_norm? No: original V path has NO rmsnorm/rope for the
+      // mask>0 branch (only K gets head_rmsnorm + rope). Replicate exactly.
+      launch_mtp_ctx_write_devlen(mtp_kv_tmp_, cv_base, d_anchor_pos_,
+                                  d_commit_len_, kKVWidth, mask, stream_);
     }
+    launch_mtp_mix_last_tap_devlen(
+        mtp_taps_, mw_.fuse_alpha + 3 * 4, mw_.markov_dflare_norm, mtp_f_rnn_,
+        kHidden, d_commit_len_, stream_);
   }
 
   // ---- Cross-Request PrefixCache (Paged KV + Conv4 + Optional MTP) --------
@@ -2316,6 +2391,10 @@ struct Engine::Impl {
       mtp_ctx_len_ = e.len;
     } else {
       mtp_ctx_len_ = 0;
+    }
+    if (d_mtp_ctx_len_ != nullptr) {
+      INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_, sizeof(int),
+                                     cudaMemcpyHostToDevice, stream_));
     }
   }
 
@@ -2925,76 +3004,106 @@ struct Engine::Impl {
         }
         const int anchor = cur_tok;
         const int anchor_pos = cur_pos_;
-        mtp_propose_7(anchor, anchor_pos, nullptr);
-        INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_id_, d_ids_,
-                                       kMtpBlockSize * sizeof(int),
-                                       cudaMemcpyDeviceToHost, stream_));
 
-        *h_pinned_pos_ = anchor_pos;
-        INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_pinned_pos_, sizeof(int),
+        // Upload this round's scalar inputs (outside the graph). The graph reads
+        // them through device pointers and replays with fresh values.
+        *h_pinned_id_ = anchor;
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, h_pinned_id_, sizeof(int),
                                        cudaMemcpyHostToDevice, stream_));
+        *h_pinned_pos_ = anchor_pos;
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos_, h_pinned_pos_,
+                                       sizeof(int), cudaMemcpyHostToDevice,
+                                       stream_));
+
+        // One captured round: propose -> m=8 verify -> device accept -> rollback
+        // -> context inject. All variable lengths are device scalars.
+        auto run_mtp_round = [&]() {
+          mtp_propose_dev();
+          forward_body(kMtpBlockSize, /*start_pos=*/0,
+                       /*d_pos_scalar=*/d_anchor_pos_,
+                       /*keep_all_logits=*/true, /*capture_taps=*/true,
+                       /*save_snaps=*/true, /*write_logits=*/false);
+          launch_dflash_verify_accept_update(
+              d_argmax_, d_ids_, d_commit_len_, d_out_tokens_, d_mtp_ctx_len_,
+              d_anchor_pos_, stream_);
+          launch_restore_conv_snaps_devlen(
+              conv_k_, conv_k_snap_, conv_v_, conv_v_snap_, conv_attn_,
+              conv_attn_snap_, conv_mlp_, conv_mlp_snap_, kTotalCacheSlots,
+              kMtpBlockSize, kKVWidth, kHidden, d_commit_len_, stream_);
+          if (max_seq_ > kSwaWindow) {
+            if (!fp8_kv_) {
+              launch_restore_swa_kv_backup_devlen(
+                  k_pool_, v_pool_, swa_k_backup_, swa_v_backup_,
+                  d_block_table_, kv_layout_.block_table_stride, d_swa_slots_,
+                  kv_layout_.swa_slot_count, kMtpBlockSize, kKVWidth,
+                  kSwaWindow - 1, d_anchor_pos_, d_commit_len_, stream_);
+            } else {
+              launch_restore_swa_kv_backup_fp8_devlen(
+                  k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_,
+                  swa_k_backup_fp8_, swa_k_scale_backup_, swa_v_backup_fp8_,
+                  swa_v_scale_backup_, d_block_table_,
+                  kv_layout_.block_table_stride, d_swa_slots_,
+                  kv_layout_.swa_slot_count, kMtpBlockSize, kKVHeads,
+                  kHeadDim, kSwaWindow - 1, d_anchor_pos_, d_commit_len_,
+                  stream_);
+            }
+          }
+          mtp_inject_round_dev();
+        };
+
         if (use_cuda_graph_) {
           const uint64_t gen =
               active_logic_gen_.load(std::memory_order_acquire);
           const uint64_t ep =
               active_layout_epoch_.load(std::memory_order_acquire);
           if (!mtp_graph_guard_.is_valid(gen, ep)) {
-            if (mtp_verify_graph_exec_) {
-              INK_CUDA_CHECK(cudaGraphExecDestroy(mtp_verify_graph_exec_));
-              mtp_verify_graph_exec_ = nullptr;
+            if (mtp_round_graph_exec_) {
+              INK_CUDA_CHECK(cudaGraphExecDestroy(mtp_round_graph_exec_));
+              mtp_round_graph_exec_ = nullptr;
               ++graph_guard_stats_.guard_invalidations;
             }
-            if (mtp_verify_graph_) {
-              INK_CUDA_CHECK(cudaGraphDestroy(mtp_verify_graph_));
-              mtp_verify_graph_ = nullptr;
+            if (mtp_round_graph_) {
+              INK_CUDA_CHECK(cudaGraphDestroy(mtp_round_graph_));
+              mtp_round_graph_ = nullptr;
             }
             INK_CUDA_CHECK(
                 cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-            forward_body(kMtpBlockSize, /*start_pos=*/0,
-                         /*d_pos_scalar=*/d_pos_, /*keep_all_logits=*/true,
-                         /*capture_taps=*/true, /*save_snaps=*/true,
-                         /*write_logits=*/false);
-            INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_verify_graph_));
-            INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_verify_graph_exec_,
-                                                mtp_verify_graph_, nullptr,
+            run_mtp_round();
+            INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_round_graph_));
+            INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_round_graph_exec_,
+                                                mtp_round_graph_, nullptr,
                                                 nullptr, 0));
             mtp_graph_guard_.mark_captured(gen, ep);
             ++graph_guard_stats_.captures;
           } else {
             ++graph_guard_stats_.replays;
           }
-          INK_CUDA_CHECK(cudaGraphLaunch(mtp_verify_graph_exec_, stream_));
+          INK_CUDA_CHECK(cudaGraphLaunch(mtp_round_graph_exec_, stream_));
         } else {
-          forward_body(kMtpBlockSize, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
-                       /*keep_all_logits=*/true, /*capture_taps=*/true,
-                       /*save_snaps=*/true, /*write_logits=*/false);
+          run_mtp_round();
         }
-        INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_,
+
+        INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_mtp_out_, d_out_tokens_,
                                        kMtpBlockSize * sizeof(int),
                                        cudaMemcpyDeviceToHost, stream_));
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            h_pinned_mtp_out_ + kMtpBlockSize, d_commit_len_, sizeof(int),
+            cudaMemcpyDeviceToHost, stream_));
         INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        int n_acc = 0;
-        while (n_acc < kMtpDraftTokens &&
-               h_pinned_id_[n_acc + 1] == h_pinned_argmax_[n_acc]) {
-          ++n_acc;
-        }
-        const int bonus = h_pinned_argmax_[n_acc];
-        const int commit_len = n_acc + 1;
-
-        if (commit_len < kMtpBlockSize) {
-          restore_conv_and_swa_snaps(anchor_pos, commit_len);
-        }
-        mtp_inject_ctx(anchor_pos, commit_len);
+        const int commit_len = h_pinned_mtp_out_[kMtpBlockSize];
+        const int n_acc = commit_len - 1;
+        const int bonus = h_pinned_mtp_out_[commit_len - 1];
+        mtp_ctx_len_ = anchor_pos + commit_len;
         cur_pos_ = anchor_pos + commit_len;
 
         ++res.mtp_rounds;
         res.mtp_accepted += n_acc;
 
         bool hit_eos = false;
-        for (int k = 0; k < n_acc; ++k) {
+        for (int k = 0; k < commit_len; ++k) {
           if (static_cast<int>(res.ids.size()) < max_new_tokens) {
-            const int tok = h_pinned_id_[k + 1];
+            const int tok = h_pinned_mtp_out_[k];
             res.ids.push_back(tok);
             ++res.decode_steps;
             if (tok == kEosId) {
@@ -3006,17 +3115,6 @@ struct Engine::Impl {
               throw GenerationAborted(
                   "aborted by stream callback during MTP accept");
             }
-          }
-        }
-        if (!hit_eos && static_cast<int>(res.ids.size()) < max_new_tokens) {
-          res.ids.push_back(bonus);
-          ++res.decode_steps;
-          if (bonus == kEosId) {
-            hit_eos = true;
-          } else if (on_token && !on_token(bonus)) {
-            INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-            throw GenerationAborted(
-                "aborted by stream callback during MTP bonus");
           }
         }
         cur_tok = bonus;

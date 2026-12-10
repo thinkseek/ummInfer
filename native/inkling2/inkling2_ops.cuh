@@ -425,24 +425,6 @@ void launch_kv_write_devpos_fp8(
     uint8_t* k_backup_fp8 = nullptr, float* k_scale_backup = nullptr,
     uint8_t* v_backup_fp8 = nullptr, float* v_scale_backup = nullptr);
 
-// Single-launch paged restore of SWA ring slots [anchor_pos+commit_len..anchor_pos+block_size-1]
-// from MTP verify rollback backup (BF16 and FP8 variants).
-void launch_restore_swa_kv_backup(
-    dev_bf16* k_pool, dev_bf16* v_pool, const dev_bf16* k_backup,
-    const dev_bf16* v_backup, const int32_t* d_block_table,
-    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
-    int anchor_pos, int commit_len, int block_size, int kv_width,
-    int kv_ring_mask, cudaStream_t st);
-
-void launch_restore_swa_kv_backup_fp8(
-    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
-    float* v_scale_pool, const uint8_t* k_backup_fp8,
-    const float* k_scale_backup, const uint8_t* v_backup_fp8,
-    const float* v_scale_backup, const int32_t* d_block_table,
-    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
-    int anchor_pos, int commit_len, int block_size, int kv_heads, int head_dim,
-    int kv_ring_mask, cudaStream_t st);
-
 // PagedAttention (16 tokens/page via block_table) with SWA circular ring,
 // on-the-fly relative position bias, attention sinks, fused sigmoid gate, and
 // optional k_new/v_new for wrapping prefill / MTP verify before overwrite.
@@ -575,14 +557,72 @@ void launch_mtp_mix_rmsnorm(const dev_bf16* taps, const dev_bf16* alpha_row,
 void launch_rope_neox(dev_bf16* x, int m, int heads, int head_dim,
                       int start_pos, float theta, cudaStream_t st);
 
-// Bidirectional block attention over [ctx_k[0..ctx_len-1], self_k[0..m-1]]
+// Device-scalar RoPE: base position read from *d_base_pos (graph capturable).
+void launch_rope_neox_devpos(dev_bf16* x, int m, int heads, int head_dim,
+                             const int* d_base_pos, float theta,
+                             cudaStream_t st);
+
+// Replicate one mask row into `rows` token rows (replaces rows D2D copies).
+void launch_mtp_fill_mask_rows(dev_bf16* dst, const dev_bf16* mask, int H,
+                               int rows, cudaStream_t st);
+
+// Graph-capturable MTP context mix/norm/write/accept helpers. All variable
+// lengths and positions are device scalars (*d_commit / *d_anchor_pos /
+// *d_ctx_len) so fixed grids replay correctly inside a CUDA graph.
+void launch_mtp_mix_rmsnorm_devlen(const dev_bf16* taps,
+                                   const dev_bf16* alpha_row,
+                                   const dev_bf16* gamma, dev_bf16* out,
+                                   int H, const int* d_commit,
+                                   cudaStream_t st, float eps = 1e-6f);
+void launch_mtp_mix_last_tap_devlen(const dev_bf16* taps,
+                                    const dev_bf16* alpha_row,
+                                    const dev_bf16* gamma, dev_bf16* out,
+                                    int H, const int* d_commit,
+                                    cudaStream_t st, float eps = 1e-6f);
+void launch_head_rmsnorm_weighted_devlen(const dev_bf16* x,
+                                          const dev_bf16* gamma,
+                                          dev_bf16* out, int heads, int d,
+                                          const int* d_commit,
+                                          cudaStream_t st, float eps = 1e-6f);
+void launch_mtp_ctx_write_devlen(const dev_bf16* src, dev_bf16* cache,
+                                 const int* d_anchor_pos,
+                                 const int* d_commit, int width,
+                                 int ring_mask, cudaStream_t st);
+void launch_dflash_verify_accept_update(
+    const int* d_argmax, const int* d_ids, int* d_commit_len,
+    int* d_out_tokens, int* d_mtp_ctx_len, const int* d_anchor_pos,
+    cudaStream_t st);
+
+// Device-length rollback restores (graph capturable; no-op at full commit).
+void launch_restore_conv_snaps_devlen(
+    float* conv_k, const float* conv_k_snap, float* conv_v,
+    const float* conv_v_snap, float* conv_attn, const float* conv_attn_snap,
+    float* conv_mlp, const float* conv_mlp_snap, int total_slots,
+    int block_size, int kv_width, int hidden, const int* d_commit_len,
+    cudaStream_t st);
+void launch_restore_swa_kv_backup_devlen(
+    dev_bf16* k_pool, dev_bf16* v_pool, const dev_bf16* k_backup,
+    const dev_bf16* v_backup, const int32_t* d_block_table,
+    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
+    int block_size, int kv_width, int kv_ring_mask,
+    const int* d_anchor_pos, const int* d_commit_len, cudaStream_t st);
+void launch_restore_swa_kv_backup_fp8_devlen(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const uint8_t* k_backup_fp8,
+    const float* k_scale_backup, const uint8_t* v_backup_fp8,
+    const float* v_scale_backup, const int32_t* d_block_table,
+    int block_table_stride, const int* d_swa_slots, int num_swa_slots,
+    int block_size, int kv_heads, int head_dim, int kv_ring_mask,
+    const int* d_anchor_pos, const int* d_commit_len, cudaStream_t st);
+
+// Bidirectional block attention over [ctx_k[0..*d_ctx_len-1], self_k[0..m-1]]
 // (m=8) with GQA 24/8, scale=1/sqrt(128), optional SWA window 1024 + ring mask.
 void launch_mtp_block_attention(const dev_bf16* q, const dev_bf16* ctx_k,
                                 const dev_bf16* ctx_v, const dev_bf16* self_k,
                                 const dev_bf16* self_v, dev_bf16* out,
-                                int ctx_len, int m, bool is_sliding,
-                                int swa_window, cudaStream_t st,
-                                int kv_ring_mask = 0);
+                                const int* d_ctx_len, int m,
+                                bool is_sliding, int swa_window,
+                                cudaStream_t st, int kv_ring_mask = 0);
 
 // Markov RNN single step (b=1):
 // x = cat([state_in(256), markov_w1[prev_id](256), hstep(2304), f_rnn(2304)])
@@ -606,14 +646,6 @@ void launch_markov_wfold_combine_softcap_argmax(
     const dev_bf16* latent, const dev_bf16* w_fold, const dev_bf16* z_base,
     const dev_bf16* bfold, float* logits_out, float* part_val, int* part_idx,
     int* d_out_id, int R, int V, float cap, cudaStream_t st);
-
-// Single-launch restore of all 48 slots' conv states from MTP rollback snapshot snap_idx.
-void launch_restore_conv_snaps(float* conv_k, const float* conv_k_snap,
-                               float* conv_v, const float* conv_v_snap,
-                               float* conv_attn, const float* conv_attn_snap,
-                               float* conv_mlp, const float* conv_mlp_snap,
-                               int total_slots, int block_size, int snap_idx,
-                               int kv_width, int hidden, cudaStream_t st);
 
 // Final Markov draft logits + greedy argmax:
 // l = softcap30(bf16(z_base + bf16(bfold + latent @ Wfold^T))) over V=200058.
