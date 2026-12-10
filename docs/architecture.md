@@ -8,11 +8,11 @@
 ## 0. 工程天条与演进共识（Non-Negotiable Architecture Laws）
 
 1. **100% 纯 C++/CUDA 模型接入（零 Python 推理）**：所有进入默认主线的推理模型必须 100% 纯 C++/CUDA 原生实现（`native/*` + `native/stage_cli/*`），严禁用 Python（PyTorch / Diffusers / Transformers / vLLM / SGLang）接入推理模型，否则不接。既有 `python/` 推理 Stage 仅作历史契约留存与逐步退场，不再作为默认推理路径。
-2. **单流极致速度是一切（Hopper SM90 极限算子）**：以单流时延（TTFT / TTFA / tok/s / 首图 / 首视频）为唯一最高目标；算子层系统化落位 **Split-K**、**Stream-K**、**W4A8（INT4 / NVFP4 权重 + FP8 E4M3 激活）**、**FP8 WGMMA** 与 **P3b `.cubin` 实时热迭代**，选择最快且保真的 Hopper 原生低精度。
+2. **单流极致速度是一切（Hopper SM90 极限算子）**：以单流时延（TTFT / TTFA / tok/s / 首图 / 首视频）为唯一最高目标；算子层系统化落位 **Split-K**、**Stream-K**、**W4A8（INT4 / NVFP4 权重 + FP8 E4M3 激活）**、**FP8 WGMMA**、**m=8 注意力链折叠与设备侧 CUDA-Graphed MTP**、**零 NCCL NVSwitch P2P TP=2/4**、**单遍 FP8 稀疏 Indexer** 与 **四层热重载（P1 网关 `361 ms` · P3b `.cubin` `0.79–1.98 ms` · P3c C++ 逻辑 `.so` `0.12 ms`）**。
 3. **默认纯原生旗舰模型目标栈**：
-   - **默认 VLM 主脑**：纯 C++/CUDA **`Inkling-2-Mini`**（`native/inkling2`：3-pass Loop Transformer + 128-expert Top-8 MoE + 原生 NVFP4/MXFP8 + 3-layer Markov MTP `block_size=8` 投机解码 + Vision Encoder）。
-   - **默认图像与视频生成**：纯 C++/CUDA **`MiniMax-H3`**（`native/h3`：共享 `Qwen3VL` 文本编码器 + 50 层 `H3DiT` + Transformer VAE，统一支撑 `MiniMax-H3-Image` 与 `MiniMax-H3` Video+Audio）。
-   - **默认语音**：纯 C++/CUDA `Qwen3-ASR-1.7B`（`native/umm_asr_native`）+ `Qwen3-TTS-12Hz-1.7B`（`native/tts`）。
+   - **默认 VLM 主脑**：纯 C++/CUDA **`Inkling-2-Mini`**（`native/inkling2` + `native/inkling2_vision` + `native/kv_cache` + `native/spec_decode`：3-pass Loop Transformer + 128-expert Top-8 NVFP4/MXFP8 MoE + 3-layer Markov MTP `block_size=8` 投机解码 + NVSwitch `TP=2/4` + 三级 KV Cache 与单遍 FP8 Indexer + 23 层 Vision Encoder + P3b/P3c 热重载）。
+   - **默认图像与视频生成**：纯 C++/CUDA **`MiniMax-H3`**（`native/h3` + `native/h3_video`：支持 `SharedH3TextEncoder` 进程内共享 `Qwen3VL-32B` 省 `46.9 GiB` 显存 + 50 层 `H3DiT` / `H3VideoDiT` + Transformer/3D ViT VAE + BigVGAN 立体声 + P3b 热重载）。
+   - **默认语音**：纯 C++/CUDA `Qwen3-ASR-1.7B`（`native/umm_asr_native`）+ `Qwen3-TTS-12Hz-1.7B`（`native/tts`），均已接入 P3b `.cubin` 实时热重载。
 4. **语义完全连续与单一强类型接线**：从对外 Wire Schema → `UnifiedEngine` → Stage 协议 → Native ABI / `CudaGraphGuard` → CUDA Kernel ABI 严守**唯一强类型接线**（零双轨、零静默降级、零语义断层），每次收口同步闭合 [docs/feature-map.md](feature-map.md) 与 AOCI（`aoci.txt` / `aoci.code.txt` / `.aoci/baseline.json`）。
 
 ---
@@ -41,13 +41,13 @@ flowchart TB
     RELAY["CommRouter + Relay (src/comm/comm.cpp, src/relay/relay.cpp)<br/>POSIX SHM (CreditAllocator + shm_open/mmap)<br/>可选 CUDA IPC (仅 C++ Stage 间, 传 host-serialized bytes)"]
   end
 
-  subgraph NativeStages["线上服务后端: C++ Stage Host / 原生 CUDA Stage"]
-    STAGE["C++ Stage + SimpleScheduler<br/>(src/pipeline/pipeline.cpp, src/scheduling/simple_scheduler.cpp)<br/>inbox/outbox · abort 墓碑 · kSerial / kThreadSafe<br/>thread-local emit_stage_stream / bound_request_params"]
-    BIN_ASR["umm-native-stage-asr (native/umm_asr_native)"]
-    BIN_VLM["umm-native-stage-qwen38 / omni (native/qwen38, native/omni)"]
-    BIN_IMG["umm-native-stage-image (native/image 2512 / native/image2 2.1)"]
-    BIN_TTS["umm-native-stage-tts (native/tts)"]
-    BIN_VID["umm-native-stage-video (native/video Wan2.2 CUDA) / 可替换 Python Stage (flux2 · video)"]
+  subgraph NativeStages["线上服务后端: 100% 纯 C++/CUDA 旗舰 Stage + P3b/P3c 热重载"]
+    STAGE["C++ Stage + SimpleScheduler + StageKernelReloadServer<br/>(src/pipeline/pipeline.cpp, native/stage_cli/kernel_reload_server.hpp)<br/>inbox/outbox · abort 墓碑 · kSerial / kThreadSafe · P3b .cubin 热重载"]
+    BIN_ASR["umm-native-stage-asr (native/umm_asr_native · Qwen3-ASR-1.7B)"]
+    BIN_VLM["umm-native-stage-inkling2 (native/inkling2 · Vision · kv_cache · spec_decode · P3c .so)<br/>兼容备选: qwen38 / omni"]
+    BIN_IMG["umm-native-stage-h3-image (native/h3 · MiniMax-H3-Image · SharedH3TextEncoder)<br/>兼容备选: image / image2"]
+    BIN_TTS["umm-native-stage-tts (native/tts · Qwen3-TTS-12Hz-1.7B)"]
+    BIN_VID["umm-native-stage-h3-video (native/h3_video · MiniMax-H3 Video+Audio)<br/>兼容备选: video (Wan2.2)"]
     DEMO["serve --demo / umm-infer stage (echo_compute)"]
   end
 
