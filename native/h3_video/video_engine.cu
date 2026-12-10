@@ -4,6 +4,7 @@
 #include "audio_vae.hpp"
 #include "h3/device.hpp"
 #include "h3/embeddings.hpp"
+#include "h3/engine.hpp"
 #include "h3/kernels.hpp"
 #include "h3/npy.hpp"
 #include "h3/text_encoder.hpp"
@@ -619,6 +620,7 @@ struct H3VideoResidentEngine::Impl {
   std::unique_ptr<H3Runtime> rt;
   std::unique_ptr<H3Runtime> rt2;
   std::unique_ptr<H3Runtime> te_rt;
+  std::shared_ptr<h3::SharedH3TextEncoder> shared_text;
 
   // Resident models
   std::unique_ptr<WeightStore> te_ws;
@@ -970,6 +972,7 @@ struct H3VideoResidentEngine::Impl {
        << "\"fp8\":" << (use_fp8 ? "true" : "false") << ","
        << "\"fp8_vae\":" << (use_fp8_vae ? "true" : "false") << ","
        << "\"tp2\":" << (tp2 ? "true" : "false") << ","
+       << "\"text_encoder_shared\":" << (shared_text ? "true" : "false") << ","
        << "\"guard_replays\":" << st.replays << ","
        << "\"guard_captures\":" << st.captures << ","
        << "\"guard_invalidations\":" << st.guard_invalidations << "}";
@@ -1077,6 +1080,19 @@ struct H3VideoResidentEngine::Impl {
                                long* load_ms_out, long* encode_ms_out) {
     if (prompts.empty()) return;
 
+    if (shared_text) {
+      auto t1 = Clock::now();
+      for (const std::string& prompt : prompts) {
+        const std::vector<int> ids = tokenizer->encode_prompt(prompt);
+        CachedPromptEmbed entry;
+        entry.num_tokens = static_cast<int>(ids.size());
+        entry.hidden_bf16 = shared_text->encode_bf16_host(ids);
+        prompt_cache.put(prompt, std::move(entry));
+      }
+      if (encode_ms_out) *encode_ms_out += elapsed_ms(t1);
+      return;
+    }
+
     if (te) {
       H3Runtime& trt = dual_gpu ? *te_rt : *rt;
       H3_CUDA_CHECK(cudaSetDevice(trt.device));
@@ -1152,12 +1168,16 @@ struct H3VideoResidentEngine::Impl {
 H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
                                              int gpu, int text_gpu, bool fp8,
                                              size_t prompt_cache_capacity,
-                                             int dit_gpu2)
+                                             int dit_gpu2,
+                                             std::shared_ptr<h3::SharedH3TextEncoder>
+                                                 shared_text)
     : impl_(std::make_unique<Impl>(prompt_cache_capacity)) {
   Impl& m = *impl_;
   m.model_dir = model_dir;
   m.gpu = gpu;
-  m.text_gpu = (text_gpu >= 0) ? text_gpu : gpu;
+  m.shared_text = std::move(shared_text);
+  m.text_gpu = m.shared_text ? m.shared_text->device()
+                             : ((text_gpu >= 0) ? text_gpu : gpu);
   m.dual_gpu = (m.text_gpu != m.gpu);
   m.use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", fp8);
   m.use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", m.use_fp8);
@@ -1170,7 +1190,7 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
   read_norm_stats(model_dir + "/vae/config.json", vae_mean, vae_std);
   read_norm_stats(model_dir + "/audio_vae/config.json", audio_mean, audio_std);
 
-  if (m.dual_gpu) {
+  if (m.dual_gpu && !m.shared_text) {
     m.te_rt = std::make_unique<H3Runtime>(m.text_gpu);
     m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
     m.te = load_text_encoder(*m.te_ws);

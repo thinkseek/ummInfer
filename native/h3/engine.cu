@@ -372,6 +372,10 @@ int run_h3(const H3Params& p, H3Timings* t) {
   return run_h3_png(p, nullptr, t);
 }
 
+// SharedH3TextEncoder method bodies are inline in engine.hpp under
+// __CUDACC__ so video-only CUDA targets that do not compile engine.cu still
+// link the shared handle.
+
 struct H3ResidentEngine::Impl {
   std::string model_dir;
   int gpu = 0;
@@ -380,6 +384,7 @@ struct H3ResidentEngine::Impl {
   bool use_fp8 = false;
   bool dual_gpu = false;
   bool use_tp2 = false;
+  std::shared_ptr<SharedH3TextEncoder> shared_text;
   std::unique_ptr<H3Tokenizer> tokenizer;
   H3Schedule sched;
   std::vector<float> vae_mean;
@@ -450,19 +455,21 @@ struct H3ResidentEngine::Impl {
 };
 
 H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
-                                   int text_gpu, bool fp8, int dit_gpu2)
+                                   int text_gpu, bool fp8, int dit_gpu2,
+                                   std::shared_ptr<SharedH3TextEncoder> shared_text)
     : impl_(std::make_unique<Impl>()) {
   Impl& m = *impl_;
   m.model_dir = model_dir;
   m.gpu = gpu;
-  m.text_gpu = text_gpu;
+  m.shared_text = std::move(shared_text);
+  m.text_gpu = m.shared_text ? m.shared_text->device() : text_gpu;
   m.use_fp8 = fp8;
   if (const char* env_fp8 = std::getenv("UMM_H3_FP8")) {
     if (std::strcmp(env_fp8, "1") == 0 || std::strcmp(env_fp8, "true") == 0)
       m.use_fp8 = true;
   }
-  m.dual_gpu = (gpu != text_gpu);
-  m.dit_gpu2 = resolve_dit_gpu2(gpu, text_gpu, dit_gpu2, m.use_fp8);
+  m.dual_gpu = (gpu != m.text_gpu);
+  m.dit_gpu2 = resolve_dit_gpu2(gpu, m.text_gpu, dit_gpu2, m.use_fp8);
   m.use_tp2 = (m.dit_gpu2 >= 0);
   m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
   m.sched = build_h3_schedule();
@@ -473,7 +480,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
     m.vae_mean = j.at("latents_mean").get<std::vector<float>>();
     m.vae_std = j.at("latents_std").get<std::vector<float>>();
   }
-  if (m.dual_gpu) {
+  if (m.dual_gpu && !m.shared_text) {
     m.te_rt = std::make_unique<H3Runtime>(text_gpu);
     m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
     m.te = load_text_encoder(*m.te_ws);
@@ -483,7 +490,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
   m.rt = std::make_unique<H3Runtime>(gpu);
   m.dit_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/transformer_diffusers");
   if (m.use_tp2) {
-    if (m.dual_gpu && m.dit_gpu2 == text_gpu) {
+    if (!m.shared_text && m.dual_gpu && m.dit_gpu2 == m.text_gpu) {
       m.dit_rt1 = m.te_rt.get();
     } else {
       m.dit_rt1_owned = std::make_unique<H3Runtime>(m.dit_gpu2);
@@ -509,7 +516,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
   // >= 53 GiB free (e.g. 96 GiB H20 / 141 GiB H200), keep the 50-layer
   // Qwen3VL text tower (~47 GiB) resident on the same GPU so every request
   // runs 100% resident with CUDA Graphs and P3b hot-reload (zero weight reload).
-  if (!m.dual_gpu) {
+  if (!m.dual_gpu && !m.shared_text) {
     size_t free_bytes = 0, total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
         free_bytes >= 53ULL * 1024ULL * 1024ULL * 1024ULL) {
@@ -527,7 +534,7 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
                                            int height, uint64_t seed,
                                            H3Timings* t) {
   Impl& m = *impl_;
-  if (!m.dual_gpu && !m.te) {
+  if (!m.shared_text && !m.dual_gpu && !m.te) {
     H3Params p;
     p.model_dir = m.model_dir;
     p.prompt = prompt;
@@ -561,7 +568,14 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
 
   const auto t_enc = Clock::now();
   DeviceBuf text_hidden;
-  if (m.dual_gpu) {
+  if (m.shared_text) {
+    std::vector<uint16_t> hidden_host = m.shared_text->encode_bf16_host(ids);
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+    text_hidden = DeviceBuf({Nt, kTeHidden}, DType::kBF16);
+    H3_CUDA_CHECK(cudaMemcpy(text_hidden.data, hidden_host.data(),
+                              hidden_host.size() * sizeof(uint16_t),
+                              cudaMemcpyHostToDevice));
+  } else if (m.dual_gpu) {
     H3_CUDA_CHECK(cudaSetDevice(m.text_gpu));
     DeviceBuf text_hidden_te({Nt, kTeHidden}, DType::kBF16);
     text_encode(*m.te_rt, *m.te, ids, text_hidden_te.bf16());
@@ -931,7 +945,9 @@ std::string H3ResidentEngine::hot_reload_status_json() const {
      << "\"fp8\":" << (m.use_fp8 ? "true" : "false") << ","
      << "\"tp2\":" << (m.use_tp2 ? "true" : "false") << ","
      << "\"dual_gpu\":" << (m.dual_gpu ? "true" : "false") << ","
-     << "\"text_encoder_resident\":" << (m.te != nullptr ? "true" : "false")
+     << "\"text_encoder_resident\":"
+     << ((m.te != nullptr || m.shared_text) ? "true" : "false") << ","
+     << "\"text_encoder_shared\":" << (m.shared_text ? "true" : "false")
      << ","
      << "\"guard_replays\":" << st.replays << ","
      << "\"guard_captures\":" << st.captures << ","
