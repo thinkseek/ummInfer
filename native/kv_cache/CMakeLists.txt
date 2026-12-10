@@ -31,6 +31,11 @@ add_executable(kv_cache_host_tests
   kv_cache_host_test.cpp
 )
 target_link_libraries(kv_cache_host_tests PRIVATE umm_kv_cache_host)
+# Lock IEEE rounding for the host oracle TU: the dot uses explicit std::fmaf
+# matching __fmaf_rn in the kernel, and plain mul/add must not be contracted.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(kv_cache_host_tests PRIVATE -ffp-contract=off)
+endif()
 add_test(NAME kv_cache_host_tests COMMAND kv_cache_host_tests)
 
 # ---- Optional Hopper SM90 CUDA Library & Benchmarks -------------------------
@@ -73,6 +78,41 @@ if(UMM_KV_CACHE_CUDA)
     )
     target_link_libraries(test_paged_kv_sm90 PRIVATE umm_kv_cache)
     add_test(NAME test_paged_kv_sm90 COMMAND test_paged_kv_sm90)
+
+    # ---- SI-4 fused sparse indexer ---------------------------------------
+    add_library(umm_fused_indexer STATIC
+      fused_indexer.cu
+    )
+    set_target_properties(umm_fused_indexer PROPERTIES
+      CUDA_ARCHITECTURES 90
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED ON
+    )
+    target_include_directories(umm_fused_indexer PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/..
+      ${CUDAToolkit_INCLUDE_DIRS}
+      ${CUDAToolkit_INCLUDE_DIRS}/cccl
+    )
+    target_link_libraries(umm_fused_indexer PUBLIC CUDA::cudart)
+    target_compile_options(umm_fused_indexer PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+    )
+
+    add_executable(test_fused_indexer_sm90
+      test_fused_indexer_sm90.cu
+    )
+    set_target_properties(test_fused_indexer_sm90 PROPERTIES
+      CUDA_ARCHITECTURES 90
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED ON
+    )
+    target_link_libraries(test_fused_indexer_sm90 PRIVATE umm_fused_indexer)
+    # Host oracle must not contract mul+add into FMA.
+    target_compile_options(test_fused_indexer_sm90 PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>
+    )
+    add_test(NAME test_fused_indexer_sm90 COMMAND test_fused_indexer_sm90)
   else()
     message(STATUS "umm_kv_cache: CUDA compiler not found; building host-only targets.")
   endif()

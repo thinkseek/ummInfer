@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure-C++ host test suite for 3-Tier Hierarchical PagedAttention KV Cache.
 #include "tiered_kv_cache.hpp"
+#include "fused_indexer.cuh"
 
 #include <atomic>
 #include <cassert>
@@ -522,6 +523,234 @@ void test_swa_expiration_and_concurrent_stress() {
   std::cout << "[PASS] test_swa_expiration_and_concurrent_stress\n";
 }
 
+// ===========================================================================
+// SI-4 Single-Pass Streaming Fused Sparse Indexer: zero-CUDA host checks.
+// ===========================================================================
+using si4::CpuIndexerInput;
+using si4::FusedIndexerConfig;
+
+static uint64_t si4_xorshift64(uint64_t& s) {
+  s ^= s << 13;
+  s ^= s >> 7;
+  s ^= s << 17;
+  return s;
+}
+
+// Independent brute-force total-order top-K used as the host oracle-of-record
+// for the streaming heap simulation.
+static std::vector<int32_t> si4_bruteforce_topk(const std::vector<float>& s,
+                                               int K) {
+  std::vector<std::pair<float, int32_t>> v;
+  v.reserve(s.size());
+  for (int i = 0; i < (int)s.size(); ++i) v.emplace_back(s[i], i);
+  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+    return si4::si4_better(a.first, a.second, b.first, b.second);
+  });
+  std::vector<int32_t> out(K, -1);
+  int n = std::min(K, (int)v.size());
+  for (int i = 0; i < n; ++i) out[i] = v[i].second;
+  return out;
+}
+
+void test_si4_e4m3_decode_exact() {
+  CHECK(si4::si4_decode_e4m3(0x00) == 0.0f);
+  CHECK(std::signbit(si4::si4_decode_e4m3(0x80)));
+  CHECK(si4::si4_decode_e4m3(0x38) == 1.0f);
+  CHECK(si4::si4_decode_e4m3(0x01) == (1.0f / 512.0f));
+  CHECK(si4::si4_decode_e4m3(0x7E) == 448.0f);
+  CHECK(si4::si4_decode_e4m3(0xFE) == -448.0f);
+  CHECK(si4::si4_decode_e4m3(0x40) == 2.0f);   // e=8,m=0 -> 2^(1)
+  // 0x3F: e=7 (exp field 7 -> unbiased 0), m=7 -> 1 + 7/8 = 1.875.
+  CHECK(si4::si4_decode_e4m3(0x3F) == 1.875f);
+  std::cout << "[PASS] test_si4_e4m3_decode_exact\n";
+}
+
+void test_si4_total_order_and_keys() {
+  // Score desc, pos asc.
+  CHECK(si4::si4_better(1.0f, 10, 1.0f, 20));
+  CHECK(!si4::si4_better(1.0f, 20, 1.0f, 10));
+  CHECK(si4::si4_better(2.0f, 99, 1.0f, 0));
+  // Rank keys are unique per position even on equal scores.
+  uint64_t k0 = si4::si4_rank_key(0.5f, 0);
+  uint64_t k1 = si4::si4_rank_key(0.5f, 1);
+  CHECK(k0 > k1);
+  CHECK(si4::si4_rank_key(1.0f, 100) > si4::si4_rank_key(0.9f, 0));
+  // Order-preserving float key monotonic across the interesting range.
+  std::vector<float> vals = {-INFINITY, -100.0f, -1.0f, -0.0f, 0.0f,
+                             1e-6f, 1.0f, 100.0f, INFINITY};
+  for (size_t i = 1; i < vals.size(); ++i) {
+    CHECK(si4::si4_fp32_order_key(vals[i - 1]) <
+          si4::si4_fp32_order_key(vals[i]));
+  }
+  std::cout << "[PASS] test_si4_total_order_and_keys\n";
+}
+
+// The streaming heap filter must equal brute force for every score shape,
+// chunk size and boundary length. This is the algorithmic core of the GPU
+// kernel and the place the 1024-entry tie overflow would surface.
+void test_si4_streaming_filter_parity() {
+  const int Ks[] = {512, 2048};
+  const int chunks[] = {8, 64, 256, 1024, 4096};
+  const int lens[] = {1, 7, 8, 511, 512, 513, 1023, 1024, 1025, 4095,
+                      4096, 4097, 5000, 12000};
+  uint64_t seed = 0x51A4ULL ^ 0x9e3779b97f4a7c15ULL;
+  for (int K : Ks) {
+    for (int len : lens) {
+      std::vector<float> rnd(len), six(len), tied(len), masked(len);
+      for (int i = 0; i < len; ++i) {
+        uint64_t x = si4_xorshift64(seed);
+        rnd[i] = static_cast<float>((x >> 11) % 100000) * 1e-4f;
+        static const float sixv[6] = {0.1f, 0.3f, 0.7f, 1.5f, 3.0f, 7.0f};
+        six[i] = sixv[i % 6];
+        tied[i] = 2.5f;
+        uint64_t y = si4_xorshift64(seed);
+        masked[i] = ((y & 3u) == 0) ? rnd[i] : -INFINITY;  // ~75% masked
+      }
+      const std::vector<float>* shapes[4] = {&rnd, &six, &tied, &masked};
+      for (const std::vector<float>* s : shapes) {
+        std::vector<int32_t> expect = si4_bruteforce_topk(*s, K);
+        for (int chunk : chunks) {
+          std::vector<int32_t> got;
+          std::vector<float> gots;
+          si4::cpu_streaming_topk(s->data(), len, K, chunk, &got, &gots);
+          CHECK(got.size() == (size_t)K);
+          for (int i = 0; i < K; ++i) {
+            CHECK(got[i] == expect[i]);
+          }
+        }
+      }
+    }
+  }
+  std::cout << "[PASS] test_si4_streaming_filter_parity\n";
+}
+
+// Reproduce the SuperInfer IdxSelect2 failure class: a boundary tie group far
+// larger than the 1024-entry candidate buffer. The new selector must return
+// the smallest positions in the tie group in exact order.
+void test_si4_boundary_tie_overflow_fix() {
+  // 1000 high blocks, then 4000 equal boundary blocks, K=2048.
+  const int nb = 5000;
+  std::vector<float> bs(nb, 0.5f);
+  for (int i = 0; i < 1000; ++i) bs[i] = 9.0f;
+  std::vector<int32_t> blocks;
+  std::vector<uint32_t> bits;
+  si4::cpu_select_blocks(bs.data(), nb, si4::kBlockTopK, &blocks, &bits,
+                         (nb + 31) / 32);
+  CHECK(blocks.size() == (size_t)si4::kBlockTopK);
+  for (int i = 0; i < 1000; ++i) CHECK(blocks[i] == i);
+  for (int i = 1000; i < 2048; ++i) CHECK(blocks[i] == i);  // 1000..2047
+  // Bitmap has exactly the selected 2048 bits.
+  int pop = 0;
+  for (uint32_t w : bits) {
+    pop += __builtin_popcount(w);
+  }
+  CHECK(pop == 2048);
+
+  // All-equal giant group: first 2048 positions win.
+  std::vector<float> all_equal(12000, 1.0f);
+  std::vector<int32_t> b2;
+  si4::cpu_select_blocks(all_equal.data(), 12000, si4::kBlockTopK, &b2,
+                          nullptr, 0);
+  for (int i = 0; i < 2048; ++i) CHECK(b2[i] == i);
+  std::cout << "[PASS] test_si4_boundary_tie_overflow_fix\n";
+}
+
+// Independent paged-cache oracle check: unique per-page constant K bytes make
+// the expected score a hand-computable formula, exercising block-table indirection
+// and the record layout (K bytes then FP32 scales).
+void test_si4_cpu_oracle_paged_layout() {
+  const int H = si4::kHeads;
+  const int D = si4::kHeadDim;
+  const int P = 8;  // small page for the host test
+  const int rows = 2;
+  const int L = 20;
+  const int npages = (L + P - 1) / P;  // 3
+  const int phys_pages = 6;
+  const int record = P * D + P * 4;
+
+  std::vector<uint8_t> kcache((size_t)phys_pages * record, 0);
+  std::vector<float> scales(phys_pages * P, 1.0f);
+  // Every physical page uses one constant E4M3 byte; page 0..5 map to values.
+  const uint8_t page_byte[6] = {0x20, 0x28, 0x30, 0x38, 0x40, 0x48};
+  for (int pg = 0; pg < phys_pages; ++pg) {
+    uint8_t* rec = kcache.data() + (size_t)pg * record;
+    for (int o = 0; o < P; ++o) {
+      std::memset(rec + (size_t)o * D, page_byte[pg], D);
+      float* sp = reinterpret_cast<float*>(rec + (size_t)P * D);
+      sp[o] = 1.0f;
+    }
+  }
+
+  // Q: all heads/dims byte 0x38 (1.0). W: all 1.0.
+  std::vector<uint8_t> q((size_t)rows * H * D, 0x38);
+  std::vector<float> w((size_t)rows * H, 1.0f);
+
+  // Logical page -> physical permutation per row.
+  std::vector<int32_t> btab((size_t)rows * 4);
+  btab[0] = 5;
+  btab[1] = 2;
+  btab[2] = 0;  // row 0 logical pages 0,1,2 -> phys 5,2,0
+  btab[4] = 1;
+  btab[5] = 4;
+  btab[6] = 3;  // row 1 -> phys 1,4,3
+
+  std::vector<int32_t> seq(rows, L);
+  CpuIndexerInput in;
+  in.rows = rows;
+  in.max_len = L;
+  in.q = q.data();
+  in.w = w.data();
+  in.k_cache = kcache.data();
+  in.record_bytes = record;
+  in.block_table = btab.data();
+  in.block_table_stride = 4;
+  in.seq_lens = seq.data();
+  in.page_tokens = P;
+
+  for (int row = 0; row < rows; ++row) {
+    std::vector<int32_t> idx;
+    std::vector<float> scores;
+    si4::cpu_oracle_topk(in, row, si4::kTopK, &idx, &scores);
+    // Only L=20 real positions; the rest are -1 padding.
+    for (int i = 0; i < L; ++i) CHECK(idx[i] >= 0);
+    for (int i = L; i < si4::kTopK; ++i) CHECK(idx[i] == -1);
+
+    // Hand formula for each position: k byte is page_byte[phys]; q=1.0;
+    // dot uses the same 8-way blocked order as the device/host oracle.
+    for (int p = 0; p < L; ++p) {
+      int lp = p / P;
+      int phys = btab[row * 4 + lp];
+      std::vector<uint8_t> kv(D, page_byte[phys]);
+      std::vector<uint8_t> qv(D, 0x38);
+      float dot = si4::si4_dot128_host(kv.data(), qv.data());
+      float vh[H];
+      for (int h = 0; h < H; ++h) vh[h] = dot;  // q=1, kscale=1, w=1
+      float expect = si4::si4_head_sum_host(vh);
+      CHECK(si4::cpu_score_at(in, row, p) == expect);
+    }
+
+    // Block oracle: 3 blocks; last (block 2) pinned +inf.
+    std::vector<float> bs = si4::cpu_block_scores(in, row);
+    CHECK((int)bs.size() == npages);
+    CHECK(std::isinf(bs[npages - 1]) && bs[npages - 1] > 0);
+  }
+
+  // Mask: clear ~half the bits; oracle must emit -inf scores for masked p.
+  std::vector<uint32_t> mask((size_t)rows * 1, 0x55555555u);
+  in.token_mask = mask.data();
+  in.mask_words = 1;
+  std::vector<float> s0;
+  std::vector<int32_t> i0;
+  si4::cpu_oracle_topk(in, 0, si4::kTopK, &i0, &s0);
+  for (int p = 0; p < L; ++p) {
+    bool valid = ((mask[p >> 5] >> (p & 31)) & 1u) != 0;
+    // Find p's score via the oracle scorer directly.
+    float sp = si4::cpu_score_at(in, 0, p);
+    if (!valid) CHECK(sp == -INFINITY);
+  }
+  std::cout << "[PASS] test_si4_cpu_oracle_paged_layout\n";
+}
+
 }  // namespace
 
 int main() {
@@ -532,6 +761,11 @@ int main() {
   test_disk_persistence_across_restart();
   test_radix_prefix_sharing();
   test_swa_expiration_and_concurrent_stress();
+  test_si4_e4m3_decode_exact();
+  test_si4_total_order_and_keys();
+  test_si4_streaming_filter_parity();
+  test_si4_boundary_tie_overflow_fix();
+  test_si4_cpu_oracle_paged_layout();
   std::cout << "ALL HOST KV CACHE TESTS PASSED!\n";
   return 0;
 }
