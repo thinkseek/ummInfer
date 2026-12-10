@@ -3405,7 +3405,14 @@ __global__ void restore_swa_kv_backup_kernel(
     const dev_bf16* __restrict__ v_backup,
     const int32_t* __restrict__ d_block_table, int block_table_stride,
     const int* __restrict__ d_swa_slots, int anchor_pos, int commit_len,
-    int block_size, int kv_width, int kv_ring_mask) {
+    int block_size, int kv_width, int kv_ring_mask,
+    const int* __restrict__ d_anchor_pos,
+    const int* __restrict__ d_commit_len) {
+  if (d_commit_len != nullptr) {
+    commit_len = *d_commit_len;
+    if (commit_len >= block_size) return;
+    if (d_anchor_pos != nullptr) anchor_pos = *d_anchor_pos;
+  }
   const int swa_idx = blockIdx.y;
   const int off = blockIdx.x * blockDim.x + threadIdx.x;
   if (off >= kv_width) return;
@@ -3431,7 +3438,14 @@ __global__ void restore_swa_kv_backup_fp8_kernel(
     const float* __restrict__ v_scale_backup,
     const int32_t* __restrict__ d_block_table, int block_table_stride,
     const int* __restrict__ d_swa_slots, int anchor_pos, int commit_len,
-    int block_size, int kv_heads, int head_dim, int kv_ring_mask) {
+    int block_size, int kv_heads, int head_dim, int kv_ring_mask,
+    const int* __restrict__ d_anchor_pos,
+    const int* __restrict__ d_commit_len) {
+  if (d_commit_len != nullptr) {
+    commit_len = *d_commit_len;
+    if (commit_len >= block_size) return;
+    if (d_anchor_pos != nullptr) anchor_pos = *d_anchor_pos;
+  }
   const int swa_idx = blockIdx.y;
   const int kv_width = kv_heads * head_dim;
   const int off = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5734,12 +5748,14 @@ __global__ void mtp_block_attention_kernel(
     const dev_bf16* __restrict__ q, const dev_bf16* __restrict__ ctx_k,
     const dev_bf16* __restrict__ ctx_v, const dev_bf16* __restrict__ self_k,
     const dev_bf16* __restrict__ self_v, dev_bf16* __restrict__ out,
-    int ctx_len, int m, bool is_sliding, int swa_window, int kv_ring_mask) {
+    const int* __restrict__ d_ctx_len, int m, bool is_sliding,
+    int swa_window, int kv_ring_mask) {
   constexpr int kHeadDim = 128;
   constexpr int kQHeads = 24;
   constexpr int kKVHeads = 8;
   constexpr int kWarps = 4;
 
+  const int ctx_len = *d_ctx_len;
   const int h = blockIdx.x;
   const int mi = blockIdx.y;
   const int kv_h = h / 3;
@@ -6027,7 +6043,13 @@ __global__ void restore_conv_snaps_kernel(
     float4* __restrict__ conv_v, const float4* __restrict__ conv_v_snap,
     float4* __restrict__ conv_attn, const float4* __restrict__ conv_attn_snap,
     float4* __restrict__ conv_mlp, const float4* __restrict__ conv_mlp_snap,
-    int block_size, int snap_idx, int kv_width, int hidden) {
+    int block_size, int snap_idx, int kv_width, int hidden,
+    const int* __restrict__ d_commit_len) {
+  if (d_commit_len != nullptr) {
+    const int commit_len = *d_commit_len;
+    if (commit_len >= block_size) return;
+    snap_idx = commit_len - 1;
+  }
   const int s = blockIdx.y;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t snap_slot = static_cast<size_t>(s) * block_size + snap_idx;
@@ -6860,35 +6882,38 @@ void launch_kv_write_devpos_fp8(const dev_bf16* k, const dev_bf16* v,
       k_scale_backup, v_backup_fp8, v_scale_backup);
 }
 
-void launch_restore_swa_kv_backup(
+// Graph-capturable variant: length/base read from device scalars; always launch
+// the fixed grid (the kernel no-ops when commit_len >= block_size).
+void launch_restore_swa_kv_backup_devlen(
     dev_bf16* k_pool, dev_bf16* v_pool, const dev_bf16* k_backup,
     const dev_bf16* v_backup, const int32_t* d_block_table,
     int block_table_stride, const int* d_swa_slots, int num_swa_slots,
-    int anchor_pos, int commit_len, int block_size, int kv_width,
-    int kv_ring_mask, cudaStream_t st) {
-  if (commit_len >= block_size || num_swa_slots <= 0) return;
+    int block_size, int kv_width, int kv_ring_mask,
+    const int* d_anchor_pos, const int* d_commit_len, cudaStream_t st) {
+  if (num_swa_slots <= 0) return;
   dim3 grid((kv_width + kBlock - 1) / kBlock, num_swa_slots);
   restore_swa_kv_backup_kernel<<<grid, kBlock, 0, st>>>(
       k_pool, v_pool, k_backup, v_backup, d_block_table, block_table_stride,
-      d_swa_slots, anchor_pos, commit_len, block_size, kv_width, kv_ring_mask);
+      d_swa_slots, 0, 0, block_size, kv_width, kv_ring_mask, d_anchor_pos,
+      d_commit_len);
 }
 
-void launch_restore_swa_kv_backup_fp8(
+void launch_restore_swa_kv_backup_fp8_devlen(
     uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
     float* v_scale_pool, const uint8_t* k_backup_fp8,
     const float* k_scale_backup, const uint8_t* v_backup_fp8,
     const float* v_scale_backup, const int32_t* d_block_table,
     int block_table_stride, const int* d_swa_slots, int num_swa_slots,
-    int anchor_pos, int commit_len, int block_size, int kv_heads, int head_dim,
-    int kv_ring_mask, cudaStream_t st) {
-  if (commit_len >= block_size || num_swa_slots <= 0) return;
+    int block_size, int kv_heads, int head_dim, int kv_ring_mask,
+    const int* d_anchor_pos, const int* d_commit_len, cudaStream_t st) {
+  if (num_swa_slots <= 0) return;
   const int kv_width = kv_heads * head_dim;
   dim3 grid((kv_width + kBlock - 1) / kBlock, num_swa_slots);
   restore_swa_kv_backup_fp8_kernel<<<grid, kBlock, 0, st>>>(
       k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool, k_backup_fp8,
       k_scale_backup, v_backup_fp8, v_scale_backup, d_block_table,
-      block_table_stride, d_swa_slots, anchor_pos, commit_len, block_size,
-      kv_heads, head_dim, kv_ring_mask);
+      block_table_stride, d_swa_slots, 0, 0, block_size, kv_heads, head_dim,
+      kv_ring_mask, d_anchor_pos, d_commit_len);
 }
 
 void launch_attention(const dev_bf16* q, const dev_bf16* k_pool,
@@ -7110,13 +7135,43 @@ void launch_rope_neox(dev_bf16* x, int m, int heads, int head_dim,
 void launch_mtp_block_attention(const dev_bf16* q, const dev_bf16* ctx_k,
                                 const dev_bf16* ctx_v, const dev_bf16* self_k,
                                 const dev_bf16* self_v, dev_bf16* out,
-                                int ctx_len, int m, bool is_sliding,
-                                int swa_window, cudaStream_t st,
-                                int kv_ring_mask) {
+                                const int* d_ctx_len, int m,
+                                bool is_sliding, int swa_window,
+                                cudaStream_t st, int kv_ring_mask) {
   dim3 grid(24, m);
   mtp_block_attention_kernel<<<grid, 128, 0, st>>>(
-      q, ctx_k, ctx_v, self_k, self_v, out, ctx_len, m, is_sliding, swa_window,
-      kv_ring_mask);
+      q, ctx_k, ctx_v, self_k, self_v, out, d_ctx_len, m, is_sliding,
+      swa_window, kv_ring_mask);
+}
+
+// Device-scalar RoPE: base position is *d_base_pos; token mi uses base+mi.
+__global__ void rope_neox_devpos_kernel(dev_bf16* __restrict__ x, int heads,
+                                       int head_dim,
+                                       const int* __restrict__ d_base_pos,
+                                       float theta) {
+  const int mi = blockIdx.x;
+  const int h = blockIdx.y;
+  const int half = head_dim / 2;
+  const int i = threadIdx.x;
+  if (i >= half) return;
+  const float pos = static_cast<float>(*d_base_pos + mi);
+  const float freq =
+      pos / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+  float s, c;
+  sincosf(freq, &s, &c);
+  dev_bf16* p = x + (static_cast<size_t>(mi) * heads + h) * head_dim;
+  const float x1 = bf_to_f(p[i]);
+  const float x2 = bf_to_f(p[i + half]);
+  p[i] = f_to_bf(x1 * c - x2 * s);
+  p[i + half] = f_to_bf(x2 * c + x1 * s);
+}
+
+void launch_rope_neox_devpos(dev_bf16* x, int m, int heads, int head_dim,
+                             const int* d_base_pos, float theta,
+                             cudaStream_t st) {
+  dim3 grid(m, heads);
+  rope_neox_devpos_kernel<<<grid, head_dim / 2, 0, st>>>(x, heads, head_dim,
+                                                         d_base_pos, theta);
 }
 
 void launch_markov_rnn_step(const dev_bf16* state_in, dev_bf16* state_out,
@@ -7153,12 +7208,12 @@ void launch_markov_wfold_combine_softcap_argmax(
                                                  kArgBlocks);
 }
 
-void launch_restore_conv_snaps(float* conv_k, const float* conv_k_snap,
-                               float* conv_v, const float* conv_v_snap,
-                               float* conv_attn, const float* conv_attn_snap,
-                               float* conv_mlp, const float* conv_mlp_snap,
-                               int total_slots, int block_size, int snap_idx,
-                               int kv_width, int hidden, cudaStream_t st) {
+void launch_restore_conv_snaps_devlen(
+    float* conv_k, const float* conv_k_snap, float* conv_v,
+    const float* conv_v_snap, float* conv_attn, const float* conv_attn_snap,
+    float* conv_mlp, const float* conv_mlp_snap, int total_slots,
+    int block_size, int kv_width, int hidden, const int* d_commit_len,
+    cudaStream_t st) {
   const int total_f4 = 2 * kv_width + 2 * hidden;
   dim3 grid((total_f4 + kBlock - 1) / kBlock, total_slots);
   restore_conv_snaps_kernel<<<grid, kBlock, 0, st>>>(
@@ -7169,8 +7224,8 @@ void launch_restore_conv_snaps(float* conv_k, const float* conv_k_snap,
       reinterpret_cast<float4*>(conv_attn),
       reinterpret_cast<const float4*>(conv_attn_snap),
       reinterpret_cast<float4*>(conv_mlp),
-      reinterpret_cast<const float4*>(conv_mlp_snap), block_size, snap_idx,
-      kv_width, hidden);
+      reinterpret_cast<const float4*>(conv_mlp_snap), block_size, 0, kv_width,
+      hidden, d_commit_len);
 }
 
 void launch_markov_combine_softcap(const dev_bf16* z_base,
@@ -7179,6 +7234,217 @@ void launch_markov_combine_softcap(const dev_bf16* z_base,
                                    int V, float cap, cudaStream_t st) {
   markov_combine_softcap_kernel<<<(V + kBlock - 1) / kBlock, kBlock, 0, st>>>(
       z_base, bias_raw, bfold, logits_out, V, cap);
+}
+
+// ---- Device-side CUDA-graph MTP round (block_size=8) ---------------------
+// All variable lengths/base positions are read from device scalars so the whole
+// propose->verify->accept->inject sequence is capturable with fixed grids.
+
+// Replicate one mask embedding row into rows 1..rows (replaces rows D2D copies).
+__global__ void mtp_fill_mask_rows_kernel(dev_bf16* __restrict__ dst,
+                                         const dev_bf16* __restrict__ mask,
+                                         int H, int rows) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * H) return;
+  const int i = idx % H;
+  dst[idx] = mask[i];
+}
+
+void launch_mtp_fill_mask_rows(dev_bf16* dst, const dev_bf16* mask, int H,
+                               int rows, cudaStream_t st) {
+  const int total = rows * H;
+  mtp_fill_mask_rows_kernel<<<(total + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+      dst, mask, H, rows);
+}
+
+// MixRMSNorm over fixed 8 tap rows; rows mi >= *d_commit are zeroed (graph-safe).
+__global__ void mtp_mix_rmsnorm_devlen_kernel(
+    const dev_bf16* __restrict__ taps,
+    const dev_bf16* __restrict__ alpha_row,
+    const dev_bf16* __restrict__ gamma, dev_bf16* __restrict__ out, int H,
+    float eps, const int* __restrict__ d_commit) {
+  const int n = blockIdx.x;
+  if (n >= *d_commit) {
+    dev_bf16* yr = out + static_cast<size_t>(n) * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) yr[i] = f_to_bf(0.f);
+    return;
+  }
+  const float a0 = bf_to_f(alpha_row[0]);
+  const float a1 = bf_to_f(alpha_row[1]);
+  const float a2 = bf_to_f(alpha_row[2]);
+  const float a3 = bf_to_f(alpha_row[3]);
+  const dev_bf16* tbase = taps + static_cast<size_t>(n) * 4 * H;
+  __shared__ float shared[kBlock];
+  float sq = 0.0f;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float m = a0 * bf_to_f(tbase[0 * H + i]) +
+                    a1 * bf_to_f(tbase[1 * H + i]) +
+                    a2 * bf_to_f(tbase[2 * H + i]) +
+                    a3 * bf_to_f(tbase[3 * H + i]);
+    sq += m * m;
+  }
+  shared[threadIdx.x] = sq;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) shared[threadIdx.x] += shared[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float sc = rsqrtf(shared[0] / static_cast<float>(H) + eps);
+  dev_bf16* yr = out + static_cast<size_t>(n) * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float m = a0 * bf_to_f(tbase[0 * H + i]) +
+                    a1 * bf_to_f(tbase[1 * H + i]) +
+                    a2 * bf_to_f(tbase[2 * H + i]) +
+                    a3 * bf_to_f(tbase[3 * H + i]);
+    yr[i] = f_to_bf(m * sc * bf_to_f(gamma[i]));
+  }
+}
+
+void launch_mtp_mix_rmsnorm_devlen(const dev_bf16* taps,
+                                   const dev_bf16* alpha_row,
+                                   const dev_bf16* gamma, dev_bf16* out,
+                                   int H, const int* d_commit,
+                                   cudaStream_t st, float eps) {
+  mtp_mix_rmsnorm_devlen_kernel<<<8, kBlock, 0, st>>>(
+      taps, alpha_row, gamma, out, H, eps, d_commit);
+}
+
+// Final Markov mix for the LAST committed tap row (n = *d_commit - 1).
+__global__ void mtp_mix_last_tap_devlen_kernel(
+    const dev_bf16* __restrict__ taps,
+    const dev_bf16* __restrict__ alpha_row,
+    const dev_bf16* __restrict__ gamma, dev_bf16* __restrict__ out, int H,
+    float eps, const int* __restrict__ d_commit) {
+  const int n = *d_commit - 1;
+  const float a0 = bf_to_f(alpha_row[0]);
+  const float a1 = bf_to_f(alpha_row[1]);
+  const float a2 = bf_to_f(alpha_row[2]);
+  const float a3 = bf_to_f(alpha_row[3]);
+  const dev_bf16* tbase = taps + static_cast<size_t>(n) * 4 * H;
+  __shared__ float shared[kBlock];
+  float sq = 0.0f;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float m = a0 * bf_to_f(tbase[0 * H + i]) +
+                    a1 * bf_to_f(tbase[1 * H + i]) +
+                    a2 * bf_to_f(tbase[2 * H + i]) +
+                    a3 * bf_to_f(tbase[3 * H + i]);
+    sq += m * m;
+  }
+  shared[threadIdx.x] = sq;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) shared[threadIdx.x] += shared[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float sc = rsqrtf(shared[0] / static_cast<float>(H) + eps);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float m = a0 * bf_to_f(tbase[0 * H + i]) +
+                    a1 * bf_to_f(tbase[1 * H + i]) +
+                    a2 * bf_to_f(tbase[2 * H + i]) +
+                    a3 * bf_to_f(tbase[3 * H + i]);
+    out[i] = f_to_bf(m * sc * bf_to_f(gamma[i]));
+  }
+}
+
+void launch_mtp_mix_last_tap_devlen(const dev_bf16* taps,
+                                    const dev_bf16* alpha_row,
+                                    const dev_bf16* gamma, dev_bf16* out,
+                                    int H, const int* d_commit,
+                                    cudaStream_t st, float eps) {
+  mtp_mix_last_tap_devlen_kernel<<<1, kBlock, 0, st>>>(taps, alpha_row, gamma,
+                                                       out, H, eps, d_commit);
+}
+
+// Per-(token,head) weighted RMSNorm over a fixed 8*heads grid; rows beyond
+// *d_commit are skipped. Block id is the flat (mi*heads + h) row.
+__global__ void head_rmsnorm_weighted_devlen_kernel(
+    const dev_bf16* __restrict__ x, const dev_bf16* __restrict__ gamma,
+    dev_bf16* __restrict__ out, int d, float eps, int heads,
+    const int* __restrict__ d_commit) {
+  const int r = blockIdx.x;
+  if (r / heads >= *d_commit) return;
+  const size_t base = static_cast<size_t>(r) * d;
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    const float v = bf_to_f(x[base + i]);
+    sum += v * v;
+  }
+  __shared__ float shared[128];
+  shared[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) shared[threadIdx.x] += shared[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float sc = rsqrtf(shared[0] / static_cast<float>(d) + eps);
+  for (int i = threadIdx.x; i < d; i += blockDim.x) {
+    out[base + i] =
+        f_to_bf(bf_to_f(x[base + i]) * sc * bf_to_f(gamma[i]));
+  }
+}
+
+void launch_head_rmsnorm_weighted_devlen(const dev_bf16* x,
+                                          const dev_bf16* gamma,
+                                          dev_bf16* out, int heads, int d,
+                                          const int* d_commit,
+                                          cudaStream_t st, float eps) {
+  head_rmsnorm_weighted_devlen_kernel<<<8 * heads, 128, 0, st>>>(
+      x, gamma, out, d, eps, heads, d_commit);
+}
+
+// Write commit rows (already normed/roped) from a fixed 8-row staging buffer
+// into the contiguous or ring-masked MTP context cache at *d_anchor_pos.
+__global__ void mtp_ctx_write_devlen_kernel(
+    const dev_bf16* __restrict__ src, dev_bf16* __restrict__ cache,
+    const int* __restrict__ d_anchor_pos,
+    const int* __restrict__ d_commit, int width, int ring_mask) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int commit = *d_commit;
+  if (idx >= commit * width) return;
+  const int mi = idx / width;
+  const int off = idx % width;
+  const int pos = *d_anchor_pos + mi;
+  const int phys = (ring_mask > 0) ? (pos & ring_mask) : pos;
+  cache[static_cast<size_t>(phys) * width + off] =
+      src[static_cast<size_t>(mi) * width + off];
+}
+
+void launch_mtp_ctx_write_devlen(const dev_bf16* src, dev_bf16* cache,
+                                 const int* d_anchor_pos,
+                                 const int* d_commit, int width,
+                                 int ring_mask, cudaStream_t st) {
+  const int total = 8 * width;
+  mtp_ctx_write_devlen_kernel<<<(total + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+      src, cache, d_anchor_pos, d_commit, width, ring_mask);
+}
+
+// Greedy DFlash/DSpark accept: compare draft ids[1..7] against verify argmax
+// [0..7], derive commit length / bonus / compact output, and advance the device
+// context length. Single block, deterministic.
+__global__ void dflash_verify_accept_kernel(
+    const int* __restrict__ d_argmax, const int* __restrict__ d_ids,
+    int* __restrict__ d_commit_len, int* __restrict__ d_out_tokens,
+    int* __restrict__ d_mtp_ctx_len, const int* __restrict__ d_anchor_pos) {
+  if (threadIdx.x != 0) return;
+  int n_acc = 0;
+  while (n_acc < 7 && d_ids[n_acc + 1] == d_argmax[n_acc]) {
+    ++n_acc;
+  }
+  const int bonus = d_argmax[n_acc];
+  const int commit_len = n_acc + 1;
+  *d_commit_len = commit_len;
+  for (int k = 0; k < n_acc; ++k) d_out_tokens[k] = d_ids[k + 1];
+  d_out_tokens[n_acc] = bonus;
+  *d_mtp_ctx_len = *d_anchor_pos + commit_len;
+}
+
+void launch_dflash_verify_accept_update(
+    const int* d_argmax, const int* d_ids, int* d_commit_len,
+    int* d_out_tokens, int* d_mtp_ctx_len, const int* d_anchor_pos,
+    cudaStream_t st) {
+  dflash_verify_accept_kernel<<<1, 128, 0, st>>>(
+      d_argmax, d_ids, d_commit_len, d_out_tokens, d_mtp_ctx_len,
+      d_anchor_pos);
 }
 
 }  // namespace umminfer::inkling2
