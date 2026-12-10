@@ -28,7 +28,10 @@
 //     native/h3_video/{video_scheduler,video_layout,wav_writer}.cpp \
 //     -o test_shared_text_sm90 -lcublas -lcublasLt -lcurand -lz -ldl -lpthread
 //
-// Run with CUDA_VISIBLE_DEVICES=6,7 (logical 0 = physical 6 DiT, 1 = 7 TE).
+// Run with CUDA_VISIBLE_DEVICES=<two free GPUs> and pass logical ordinals,
+// e.g. CUDA_VISIBLE_DEVICES=2,3 ... --gpu 0 --te-gpu 1 (logical 0 = DiT,
+// logical 1 = text encoder). Without masking, pass the physical ids via
+// --gpu/--te-gpu; the built-in defaults 6/7 assume an unmasked 8-GPU box.
 
 #include "h3/engine.hpp"
 #include "h3/device.hpp"
