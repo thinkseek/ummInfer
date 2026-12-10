@@ -114,3 +114,32 @@ Measured on a live resident 60 GiB `Qwen3.8-27B` stage (`umm-native-stage-qwen38
 | GPU weight reload / PID stability | 50.96 GiB / new PID | **0 MiB** (`weights_preserved=true`, same PID across 50 incarnations, `33,437` CUDA Graph replays) |
 | Output parity | Reference | **100% bit-exact** (`parity_ok=true`, identical greedy token SHA-256) |
 | Champion GEMV speedup promoted to `qwen38_gemm*.cu` | `m=1`: `18.18 ms/tok` (`55.0 tok/s`) · `m=4`: `29.28 ms` (`136.6 agg tok/s`) · `m=8`: `54.37 ms` (`147.1 agg tok/s`) | `m=1`: **`16.92 ms/tok` (`59.1 tok/s`, +7.4%, 3,234 GB/s)** · `m=4`: **`25.84 ms` (`154.8 agg tok/s`, +13.3%)** · `m=8`: **`41.91 ms` (`190.9 agg tok/s`, +29.8%)** |
+
+---
+
+## 7. Universal 5/5 Flagship P3b `.cubin` & P3c Native C++ Logic `.so` Verification
+
+### 7.1 Universal P3b `.cubin` Live Hot-Reload Across All 5 Pure C++/CUDA Flagship Stages
+
+Every flagship native stage binary shares `native/stage_cli/kernel_reload_server.hpp` (`--kernel-reload-endpoint`, loopback TCP or POSIX IPC, 4-op JSON protocol `status` / `reload` / `rollback` / `ping` with fail-closed SHA-256 + `CudaGraphGuard` invalidation):
+
+| Flagship Stage | Engine / Hot-Pack | `.cubin` Compile (`nvcc -arch=sm_90a -O3`) | Live Swap Latency | Weight Reload | End-to-End Parity |
+| --- | --- | --- | --- | --- | --- |
+| **`umm-native-stage-inkling2`** | `native/inkling2` (`Inkling-2-Mini`) | `0.74 s` | **`0.79–1.47 ms`** | `0 MiB` | 100% bit-exact tokens (9/9 golden argmax) |
+| **`umm-native-stage-h3-image`** | `native/h3` (`MiniMax-H3-Image`) | `~1.0 s` | **`1.10 ms`** | `0 MiB` | 100% bit-exact PNG (`PSNR=inf`) |
+| **`umm-native-stage-h3-video`** | `native/h3_video` (`MiniMax-H3`) | `~1.2 s` | **`1.84 ms`** | `0 MiB` | 100% bit-exact MP4 + WAV (`PSNR=inf`) |
+| **`umm-native-stage-asr`** | `native/umm_asr_native` (`Qwen3-ASR-1.7B`) | `~0.9 s` | **`1.44 ms`** | `0 MiB` | 100% word-exact EN/ZH |
+| **`umm-native-stage-tts`** | `native/tts` (`Qwen3-TTS-12Hz-1.7B`) | `~1.1 s` | **`1.98 ms`** | `0 MiB` | 100% bit-exact PCM (`0` sample diff) |
+
+### 7.2 Phase P3c: Native Engine C++ Logic `.so/.dylib` Hot-Reload (`native/inkling2/inkling2_logic_plugin.{hpp,cpp}`)
+
+P3c extends the State/Logic split to **host-side engine C++ orchestration logic** (sampling/decode policy, stop/EOS decision, thinking-block filter, MTP acceptance policy) without restarting the stage or unloading GPU weights:
+
+- **Strict C-ABI Versioned Vtable (`InklingLogicPluginV1`)**: Exported via `extern "C" const InklingLogicPluginV1* umm_inkling2_logic_plugin_v1(void)` with `abi_version`, `struct_size`, `policy_revision`, and `logic_abi_tag`.
+- **Fail-Closed `InklingLogicHotLoader`**:
+  - Enforces FIPS 180-4 SHA-256 verification before `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, ABI version & `struct_size` check, and required symbol check (bad SHA / bad ABI / missing symbol reject cleanly with zero state mutation and zero handle leak).
+  - Atomic `std::atomic<const InklingLogicPluginV1*>` swap + monotonic `logic_generation++` + O(1) `CudaGraphGuard` invalidation + deferred retired-handle drain (`dlclose` only after active requests drain).
+  - One-step `rollback_logic_so()` back to the compiled-in default policy.
+- **Verified Measurements (`native/inkling2/test_logic_plugin_hotreload.cpp`, wired into CTest)**:
+  - **Linux SM90**: `.so` compile **`238 ms`**, live `v1 → v2` swap **`0.12 ms`**, rollback **`0.001 ms`**, **96/96 checks PASS**, 20-cycle `RSS Δ = 0 KiB`, `dlopen/dlclose` balanced (`24/24`), zero stale `/proc/self/maps` mappings after drain.
+  - **macOS (CI host)**: `.dylib` live swap + rollback + 20-cycle stability **95/95 checks PASS** (including ASan/UBSan).
