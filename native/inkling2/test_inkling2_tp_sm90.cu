@@ -6,9 +6,10 @@
 // Loads the REAL Inkling-2-Mini checkpoint (mtp.safetensors + the main shard
 // unembed) on logical devices 0..3 (physical GPUs 2..5 under
 // CUDA_VISIBLE_DEVICES). Build:
-//   nvcc -std=c++17 -O3 -arch=sm_90a -I src -I /opt/umm-deps/include \
-//     test_inkling2_tp_sm90.cu src/inkling2_safetensors.cpp -lcublas \
+//   nvcc -std=c++17 -O3 -arch=sm_90a -I. -I /opt/umm-deps/include \
+//     test_inkling2_tp_sm90.cu inkling2_safetensors.cpp -lcublas \
 //     -o test_inkling2_tp_sm90
+// Run with CUDA_VISIBLE_DEVICES=<4 free GPUs>; the binary uses logical 0..3.
 //
 // Usage: ./test_inkling2_tp_sm90 [model_dir] [anchor]
 #include <cublas_v2.h>
@@ -259,11 +260,8 @@ struct RankData {
   // workspaces
   int* ids;
   bf16 *state, *latent;
-  float* cta_val;
-  int* cta_idx, *bar;
   // allreduce
   bf16 *ar_in, *ar_out;
-  float *ar_in_f, *ar_out_f;
 };
 
 struct Prepared {
@@ -365,14 +363,8 @@ Prepared prepare(const std::string& model) {
     alloc((void**)&d.ids, 8 * sizeof(int));
     alloc((void**)&d.state, 2 * R * 2);
     alloc((void**)&d.latent, R * 2);
-    alloc((void**)&d.cta_val, 16384 * sizeof(float));
-    alloc((void**)&d.cta_idx, 16384 * sizeof(int));
-    alloc((void**)&d.bar, 2 * sizeof(int));
     alloc((void**)&d.ar_in, kArMaxElems * 2);
     alloc((void**)&d.ar_out, kArMaxElems * 2);
-    alloc((void**)&d.ar_in_f, kArMaxElems * sizeof(float));
-    alloc((void**)&d.ar_out_f, kArMaxElems * sizeof(float));
-    CK(cudaMemset(d.bar, 0, 2 * sizeof(int)));
 
     if (r == 0) {
       d.mw1 = mw1;
@@ -459,6 +451,10 @@ int main(int argc, char** argv) {
   const std::string model =
       argc > 1 ? argv[1] : "/data01/models/Inkling-2-Mini";
   const int cli_anchor = argc > 2 ? std::atoi(argv[2]) : 12345;
+  if (cli_anchor < 0 || cli_anchor >= V) {
+    std::fprintf(stderr, "anchor must be in [0,%d), got %d\n", V, cli_anchor);
+    return 2;
+  }
   std::printf("== P2-2 NVSwitch TP sharded Markov + P2P allreduce ==\n");
   std::printf("model=%s V=%d R=%d H=%d steps=%d\n", model.c_str(), V, R, H,
               DRAFT);
@@ -552,8 +548,8 @@ int main(int argc, char** argv) {
                            d.st));
         launch_sharded_markov_7step_tp(
             *g, r, d.mw1, d.rnn_w, d.rnn_b, ss.ptr[r], d.bfold, d.zbase,
-            d.hstep, d.frnn, d.ids, d.state, d.latent, d.cta_val, d.cta_idx,
-            d.bar, V, ss.v0[r], ss.S[r], R, H, DRAFT, CAP, prep.ctas, d.st);
+            d.hstep, d.frnn, d.ids, d.state, d.latent, V, ss.v0[r], ss.S[r],
+            R, H, DRAFT, CAP, prep.ctas, d.st);
       }
       for (int r = 0; r < W; ++r) {
         CK(cudaSetDevice(r));
@@ -617,23 +613,30 @@ int main(int argc, char** argv) {
                                 prep.rk[r].st);
     }
     g.sync_all();
-    double max_abs = 0, max_exact_round = 0;
+    // Compare the KERNEL output against the fp32 order-preserving reference.
+    // The previous metric only measured the host bf16 rounding of the
+    // reference and cast bf16 to int (truncating every sub-1 value to 0), so
+    // neither number touched the kernel.
+    double max_abs = 0;
+    long long exact_mismatch = 0;
     std::vector<bf16> ref_bf(n);
+    std::vector<float> ref_f(n);
     for (int i = 0; i < n; ++i) {
       float s = 0;
       for (int r = 0; r < W; ++r) s += href[r][i];
+      ref_f[i] = s;
       ref_bf[i] = __float2bfloat16(s);
-      max_abs = std::max(max_abs,
-                         (double)std::fabs(__bfloat162float(ref_bf[i]) - s));
     }
     for (int r = 0; r < W; ++r) {
       std::vector<bf16> ho(n);
       CK(cudaSetDevice(r));
       CK(cudaMemcpy(ho.data(), prep.rk[r].ar_out, n * 2,
                     cudaMemcpyDeviceToHost));
-      for (int i = 0; i < n; ++i)
-        max_exact_round = std::max(
-            max_exact_round, (double)std::abs((int)ho[i] - (int)ref_bf[i]));
+      for (int i = 0; i < n; ++i) {
+        const float ko = __bfloat162float(ho[i]);
+        max_abs = std::max(max_abs, (double)std::fabs(ko - ref_f[i]));
+        if (ho[i] != ref_bf[i]) ++exact_mismatch;
+      }
     }
     // Latency: device-cycle minimum over tightly aligned rounds. The cycle
     // counter is read inside the kernel, so host launch skew is excluded; the
@@ -690,15 +693,15 @@ int main(int argc, char** argv) {
     std::printf("  AR TP%d m=%d n=%d: max_abs_vs_fp32=%.3e (bf16-round "
                 "exact mismatches=%lld) kernel-latency clock-min max-rank=%.2f "
                 "us (per-rank:",
-                W, m, n, max_abs, (long long)max_exact_round, umax);
+                W, m, n, max_abs, exact_mismatch, umax);
     for (int r = 0; r < W; ++r) std::printf(" %.2f", us[r]);
     std::printf(")\n");
     check(max_abs <= 1e-3,
           "AR TP" + std::to_string(W) + " m=" + std::to_string(m) +
-              " max_abs<=1e-3");
-    check(max_exact_round == 0.0,
+              " kernel max_abs<=1e-3 vs fp32 reference");
+    check(exact_mismatch == 0,
           "AR TP" + std::to_string(W) + " m=" + std::to_string(m) +
-              " matches fp32-sum->bf16 rounding exactly");
+              " kernel output matches fp32-sum->bf16 rounding exactly");
     check(umax < 10.0f,
           "AR TP" + std::to_string(W) + " m=" + std::to_string(m) +
               " latency < 10us");
@@ -746,8 +749,8 @@ int main(int argc, char** argv) {
         RankData& d = prep.rk[r];
         launch_sharded_markov_7step_tp(
             g, r, d.mw1, d.rnn_w, d.rnn_b, ss.ptr[r], d.bfold, d.zbase,
-            d.hstep, d.frnn, d.ids, d.state, d.latent, d.cta_val, d.cta_idx,
-            d.bar, V, ss.v0[r], ss.S[r], R, H, DRAFT, CAP, prep.ctas, d.st);
+            d.hstep, d.frnn, d.ids, d.state, d.latent, V, ss.v0[r], ss.S[r],
+            R, H, DRAFT, CAP, prep.ctas, d.st);
       }
     };
     for (int wm = 0; wm < 10; ++wm) launch_all();
@@ -773,9 +776,8 @@ int main(int argc, char** argv) {
         for (int it = 0; it < iters; ++it)
           launch_sharded_markov_7step_tp(
               g, r, d.mw1, d.rnn_w, d.rnn_b, ss.ptr[r], d.bfold, d.zbase,
-              d.hstep, d.frnn, d.ids, d.state, d.latent, d.cta_val,
-              d.cta_idx, d.bar, V, ss.v0[r], ss.S[r], R, H, DRAFT, CAP,
-              prep.ctas, d.st);
+              d.hstep, d.frnn, d.ids, d.state, d.latent, V, ss.v0[r], ss.S[r],
+              R, H, DRAFT, CAP, prep.ctas, d.st);
         CK(cudaEventRecord(ee[r], d.st));
         CK(cudaEventSynchronize(ee[r]));
         float ms = 0;
@@ -819,8 +821,8 @@ int main(int argc, char** argv) {
         RankData& d = prep.rk[r];
         launch_sharded_markov_7step_tp(
             g, r, d.mw1, d.rnn_w, d.rnn_b, ss.ptr[r], d.bfold, d.zbase,
-            d.hstep, d.frnn, d.ids, d.state, d.latent, d.cta_val, d.cta_idx,
-            d.bar, V, ss.v0[r], ss.S[r], R, H, DRAFT, CAP, prep.ctas, d.st);
+            d.hstep, d.frnn, d.ids, d.state, d.latent, V, ss.v0[r], ss.S[r],
+            R, H, DRAFT, CAP, prep.ctas, d.st);
       }
     g.sync_all();
     for (int r = 0; r < W; ++r) {
@@ -831,8 +833,8 @@ int main(int argc, char** argv) {
       CK(cudaStreamBeginCapture(d.st, cudaStreamCaptureModeGlobal));
       launch_sharded_markov_7step_tp(
           g, r, d.mw1, d.rnn_w, d.rnn_b, ss.ptr[r], d.bfold, d.zbase,
-          d.hstep, d.frnn, d.ids, d.state, d.latent, d.cta_val, d.cta_idx,
-          d.bar, V, ss.v0[r], ss.S[r], R, H, DRAFT, CAP, prep.ctas, d.st);
+          d.hstep, d.frnn, d.ids, d.state, d.latent, V, ss.v0[r], ss.S[r],
+          R, H, DRAFT, CAP, prep.ctas, d.st);
       CK(cudaStreamEndCapture(d.st, &graph[r]));
       CK(cudaGraphInstantiate(&gex[r], graph[r], nullptr, nullptr, 0));
     }

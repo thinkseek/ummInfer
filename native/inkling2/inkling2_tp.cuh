@@ -34,10 +34,8 @@ namespace umminfer::tp {
 using bf16 = __nv_bfloat16;
 
 constexpr int kMaxWorld = 4;       // TP=2 or TP=4 on the assigned GPUs
-constexpr int kMarkovR = 256;
 constexpr int kMarkovH = 2304;
 constexpr int kMarkovSteps = 7;
-constexpr float kSoftcap = 30.0f;
 constexpr int kArMaxElems = 8 * kMarkovH;  // m <= 8, H = 2304
 constexpr int kIdBits = 18;               // V = 200058 < 2^18
 constexpr uint32_t kIdMask = (1u << kIdBits) - 1u;
@@ -61,21 +59,9 @@ __device__ __forceinline__ uint32_t tp_ld_acq_sys_u32(const uint32_t* p) {
   return v;
 }
 
-__device__ __forceinline__ uint64_t tp_ld_acq_sys_u64(const uint64_t* p) {
-  uint64_t v;
-  asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-               : "=l"(v) : "l"(p) : "memory");
-  return v;
-}
-
 __device__ __forceinline__ void tp_st_rel_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;"
                : : "l"(p), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ void tp_st_rel_sys_u64(uint64_t* p, uint64_t v) {
-  asm volatile("st.release.sys.global.u64 [%0], %1;"
-               : : "l"(p), "l"(v) : "memory");
 }
 
 // Device-scope acquire/release for the intra-GPU grid barrier (cheaper than
@@ -123,8 +109,6 @@ __device__ __forceinline__ int tp_key_id(uint64_t key) {
   return static_cast<int>(kIdMask - static_cast<uint32_t>(key & kIdMask));
 }
 
-__device__ __forceinline__ void tp_grid_sync(int* d_bar, int ctas);
-
 // ---- symmetric per-rank resources -----------------------------------------
 
 struct TpMailbox {
@@ -134,7 +118,6 @@ struct TpMailbox {
 
 struct TpArBuf {
   bf16 bf[2][kArMaxElems];
-  float f32[2][kArMaxElems];
 };
 
 struct TpCtl {
@@ -142,7 +125,6 @@ struct TpCtl {
   uint32_t ar_seq;   // all-reduce launch epoch
   uint32_t ar_tag[2];
   int ar_bar[2];     // sense-reversing grid barrier for the all-reduce
-  uint32_t mk_arr;   // (legacy) Markov block arrival counter
   uint32_t gbar_cnt;   // persistent-chain co-resident grid barrier count
   uint32_t gbar_sense; // persistent-chain barrier sense bit
 };
@@ -234,7 +216,6 @@ struct NvSwitchP2pGroup {
 constexpr int kArThreads = 256;
 constexpr int kArBlocks = 16;  // co-resident; many SMs hide P2P read latency
 
-template <bool kF32>
 __global__ void tp_allreduce_kernel(const TpRankRes* __restrict__ res,
                                     int world, int rank, const void* in,
                                     void* out, int n,
@@ -256,12 +237,7 @@ __global__ void tp_allreduce_kernel(const TpRankRes* __restrict__ res,
   const uint32_t par = s_par;
   const int stride = B * kArThreads;
 
-  if constexpr (kF32) {
-    const float4* x = reinterpret_cast<const float4*>(in);
-    float4* dst = reinterpret_cast<float4*>(res[rank].ar->f32[par]);
-    const int n4 = n >> 2;
-    for (int i = bid * kArThreads + tid; i < n4; i += stride) dst[i] = x[i];
-  } else {
+  {
     const uint4* x = reinterpret_cast<const uint4*>(in);
     uint4* dst = reinterpret_cast<uint4*>(res[rank].ar->bf[par]);
     const int n8 = n >> 3;
@@ -287,21 +263,7 @@ __global__ void tp_allreduce_kernel(const TpRankRes* __restrict__ res,
   }
   __syncthreads();
 
-  if constexpr (kF32) {
-    const int n4 = n >> 2;
-    const float4* bp[4];
-    for (int q = 0; q < world; ++q)
-      bp[q] = reinterpret_cast<const float4*>(res[q].ar->f32[par]);
-    float4* o = reinterpret_cast<float4*>(out);
-    for (int i = bid * kArThreads + tid; i < n4; i += stride) {
-      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-      for (int q = 0; q < world; ++q) {
-        float4 v = bp[q][i];
-        a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
-      }
-      o[i] = make_float4(a0, a1, a2, a3);
-    }
-  } else {
+  {
     const int n8 = n >> 3;
     const uint4* bp[4];
     for (int q = 0; q < world; ++q)
@@ -341,16 +303,8 @@ inline void launch_p2p_allreduce_bf16(const NvSwitchP2pGroup& g, int rank,
                                       cudaStream_t st,
                                       unsigned long long* clock_min = nullptr) {
   TP_CK(cudaSetDevice(rank));
-  tp_allreduce_kernel<false><<<kArBlocks, kArThreads, 0, st>>>(
+  tp_allreduce_kernel<<<kArBlocks, kArThreads, 0, st>>>(
       g.dres[rank], g.world, rank, in, out, n, clock_min);
-}
-
-inline void launch_p2p_allreduce_f32(const NvSwitchP2pGroup& g, int rank,
-                                     const float* in, float* out, int n,
-                                     cudaStream_t st) {
-  TP_CK(cudaSetDevice(rank));
-  tp_allreduce_kernel<true><<<kArBlocks, kArThreads, 0, st>>>(
-      g.dres[rank], g.world, rank, in, out, n, nullptr);
 }
 
 // ---- co-resident grid barrier for the persistent Markov chain --------------
@@ -483,8 +437,7 @@ __global__ void tp_markov_chain_kernel(
     const bf16* __restrict__ b_fold, const bf16* __restrict__ z_base,
     const bf16* __restrict__ hstep, const bf16* __restrict__ f_rnn,
     int* __restrict__ d_ids, bf16* __restrict__ state,
-    bf16* __restrict__ latent, float* __restrict__ part_val,
-    int* __restrict__ part_idx, const TpRankRes* __restrict__ res, int rank,
+    bf16* __restrict__ latent, const TpRankRes* __restrict__ res, int rank,
     int world, int V, int v0, int S, int R_, int H_, int steps, float cap) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -608,10 +561,9 @@ inline void launch_sharded_markov_7step_tp(
     const bf16* markov_w1, const bf16* rnn_w, const bf16* rnn_b,
     const bf16* w_fold_shard, const bf16* b_fold, const bf16* z_base,
     const bf16* hstep, const bf16* f_rnn, int* d_ids, bf16* state,
-    bf16* latent, float* cta_val, int* cta_idx, int* d_bar, int V, int v0,
+    bf16* latent, int V, int v0,
     int S, int R, int H, int steps, float cap, int ctas,
     cudaStream_t st) {
-  (void)d_bar;
   TP_CK(cudaSetDevice(rank));
   TP_CK(cudaMemsetAsync(state, 0, 2 * R * sizeof(bf16), st));
   int grid = ctas;
@@ -629,7 +581,7 @@ inline void launch_sharded_markov_7step_tp(
   }
   tp_markov_chain_kernel<<<grid, 128, 0, st>>>(
       markov_w1, rnn_w, rnn_b, w_fold_shard, b_fold, z_base, hstep, f_rnn,
-      d_ids, state, latent, cta_val, cta_idx, g.dres[rank], rank, g.world,
+      d_ids, state, latent, g.dres[rank], rank, g.world,
       V, v0, S, R, H, steps, cap);
 }
 
