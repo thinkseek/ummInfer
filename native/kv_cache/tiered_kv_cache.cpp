@@ -313,6 +313,10 @@ struct TieredPagedKvCache::Impl {
     BlockHash hash = kInvalidBlockHash;
     std::vector<uint8_t> data;
     std::vector<uint8_t> scales;
+    // FIFO sequence assigned at enqueue. Parallel workers may finish writes in
+    // any order; L3 LRU registration must follow this order so budget eviction
+    // drops the logically oldest block rather than the slowest-written one.
+    uint64_t order_seq = 0;
   };
 
   TieredKvConfig cfg;
@@ -396,8 +400,14 @@ struct TieredPagedKvCache::Impl {
   std::vector<std::vector<uint8_t>> spill_scale_pool;
   size_t spill_active = 0;
   bool stop_workers = false;
+  uint64_t next_spill_seq = 0;
   std::atomic<uint64_t> tmp_file_seq{0};
   std::mutex l3_rename_mu;
+  // Enqueue-order gate: spill workers write in parallel but register L3 LRU
+  // entries in enqueue order, so completion order cannot reorder LRU eviction.
+  std::mutex order_mu;
+  std::condition_variable order_cv;
+  uint64_t next_reg_seq = 0;
   std::vector<std::thread> spill_threads;
 
   // Preload background worker
@@ -800,6 +810,7 @@ struct TieredPagedKvCache::Impl {
         return spill_queue.size() < kMaxPendingSpills || stop_workers;
       });
       if (stop_workers) return;
+      job->order_seq = next_spill_seq++;
       spill_queue.push_back(std::move(job));
     }
     spill_cv.notify_all();
@@ -1084,6 +1095,7 @@ struct TieredPagedKvCache::Impl {
         ++spill_active;
       }
       spill_cv.notify_all();
+      const uint64_t order_seq = job->order_seq;
 
       const std::string final_path = l3_path_for(job->hash);
       const uint64_t seq = tmp_file_seq.fetch_add(1, std::memory_order_relaxed);
@@ -1120,6 +1132,13 @@ struct TieredPagedKvCache::Impl {
           write_ok = (::fsync(fd) == 0);
         }
         ::close(fd);
+      }
+
+      // Wait for this job's enqueue turn so L3 LRU registration follows logical
+      // spill order regardless of parallel write completion order.
+      {
+        std::unique_lock<std::mutex> olk(order_mu);
+        order_cv.wait(olk, [this, order_seq]() { return next_reg_seq == order_seq; });
       }
 
       if (write_ok) {
@@ -1173,6 +1192,14 @@ struct TieredPagedKvCache::Impl {
         std::lock_guard<std::mutex> lk(mu);
         inflight_spills.erase(job->hash);
       }
+
+      // Release the registration turn. Every popped job advances exactly once,
+      // including write failures, so the sequence never stalls.
+      {
+        std::lock_guard<std::mutex> olk(order_mu);
+        ++next_reg_seq;
+      }
+      order_cv.notify_all();
 
       recycle_spill_job(job);
       {
