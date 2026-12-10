@@ -43,7 +43,6 @@ class SharedH3TextEncoder {
   SharedH3TextEncoder& operator=(const SharedH3TextEncoder&) = delete;
 
   int device() const;
-  bool fp8() const;
 
   // Runs layers 0..49 and returns Nt*kTeHidden BF16 values as host uint16.
   std::vector<uint16_t> encode_bf16_host(const std::vector<int>& token_ids,
@@ -144,7 +143,6 @@ class H3ResidentEngine {
 // DiT/VAE closure. Only the text-encoder subset is referenced here.
 struct SharedH3TextEncoder::Impl {
   int text_gpu = 0;
-  bool use_fp8 = false;
   std::unique_ptr<H3Runtime> rt;
   std::unique_ptr<WeightStore> ws;
   std::unique_ptr<H3TextEncoder> te;
@@ -154,8 +152,10 @@ struct SharedH3TextEncoder::Impl {
 inline SharedH3TextEncoder::SharedH3TextEncoder(const std::string& model_dir,
                                                  int text_gpu, bool fp8)
     : impl_(std::make_unique<Impl>()) {
+  // The Qwen3VL text tower currently runs BF16 only; fp8 is retained in the
+  // signature for ABI/source compatibility and selects no path yet.
+  (void)fp8;
   impl_->text_gpu = text_gpu;
-  impl_->use_fp8 = fp8;  // Qwen3VL text tower runs BF16; flag kept for ABI.
   impl_->rt = std::make_unique<H3Runtime>(text_gpu);
   impl_->ws =
       std::make_unique<WeightStore>(*impl_->rt, model_dir + "/text_encoder");
@@ -166,8 +166,6 @@ inline SharedH3TextEncoder::SharedH3TextEncoder(const std::string& model_dir,
 inline SharedH3TextEncoder::~SharedH3TextEncoder() = default;
 
 inline int SharedH3TextEncoder::device() const { return impl_->text_gpu; }
-
-inline bool SharedH3TextEncoder::fp8() const { return impl_->use_fp8; }
 
 inline std::vector<uint16_t> SharedH3TextEncoder::encode_bf16_host(
     const std::vector<int>& token_ids, long* encode_ms) {
