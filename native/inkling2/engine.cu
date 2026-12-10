@@ -1646,7 +1646,8 @@ struct Engine::Impl {
                         : nullptr;
         si6m8::launch_fused_wo_sconv_res_fp8_m8(
             attn_out_, lw.wo_fp8, lw.wo_scale, lw.attn_sconv, ca, ca_snap,
-            h_cur_, residual_f32_, sconv_out_, bs_dst, o_buf_, m, stream_);
+            h_cur_, residual_f32_, sconv_out_, bs_dst,
+            /*wo_out=*/nullptr, m, stream_);
         if (is_boundary) K_mlp = K_bs + 1;
       } else {
         linear_dense(attn_out_, lw.wo, lw.wo_fp8, lw.wo_scale, o_buf_, m,
