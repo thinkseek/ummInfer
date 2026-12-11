@@ -83,6 +83,14 @@ struct DitWorkspace {
   DeviceBuf packed, temb_silu, temb_bf16;
   DeviceBuf max_tag;
   DeviceBuf normed, qkv_fused, q, kk, vv, attn_wide, attn, fused, ff, adaln;
+  // FP32 row-parallel partial output for high-fidelity N-way reduction
+  // (one extra BF16 rounding per shard otherwise compounds over 50 blocks).
+  DeviceBuf attn_f32;
+  // Separate FFN-down partial for TP=N so ff_down never overwrites the
+  // attention partial in `attn` while a slow peer still reads it in the
+  // attention all-reduce (mirrors the proven video attn/attn_alt split).
+  DeviceBuf attn_alt;
+  DeviceBuf attn_f32_alt;
   DeviceBuf out_mod, packed_f32;
   DeviceBuf attn_scores_f32, attn_probs_bf16;
   DeviceBuf act_fp8, act_scales_blk;
@@ -191,5 +199,85 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
                      int pdd_step, float* velocity, DitWorkspaceTp2* ws = nullptr,
                      bool reuse_refined_text = false, uint64_t logic_gen = 1,
                      uint64_t layout_epoch = 1);
+
+// ============================================================================
+// Generalized NVLink Tensor-Parallel DiT (TP=N, N = 1/2/4).
+//
+// This is the N-way generalization of the TP=2 path above. Heads (56) and the
+// FFN intermediate (14336) divide evenly by N in {1,2,4}; every rank holds a
+// contiguous column/row shard and the only cross-rank traffic is a one-shot
+// sys-scope P2P BF16 All-Reduce of the two row-parallel partials per block
+// (attention O_proj and FFN down), fused into the residual+RMSNorm+AdaLN
+// kernel. AdaLN column shards are broadcast-written to every rank. Each rank
+// captures its own 50-block body into one standalone CUDA Graph; the N-way
+// rendezvous is an in-stream release/acquire spin barrier (zero host sync).
+// The legacy H3DiTTp2 / dit_forward_tp2 API is untouched and remains the
+// backwards-compatible dit_gpu2 wiring.
+// ============================================================================
+constexpr int kTpMaxWorld = 4;
+constexpr int kTpBarrierSlots = 128;  // > 2*kDitBlocks+1 (101)
+
+struct DitTp {
+  std::vector<std::unique_ptr<H3DiT>> ranks;
+  std::vector<int> gpus;
+  int world = 1;
+  bool fp8 = true;
+};
+
+struct DitWorkspaceTp {
+  int world = 1;
+  std::vector<int> gpus;
+  int cap_txt = 0;
+  int cap_img = 0;
+
+  std::vector<std::unique_ptr<DitWorkspace>> w;  // size world
+
+  // Replicated rotary/tag tables on ranks 1..world-1 (rank 0 uses the caller
+  // pointers directly). Each is allocated on its owning device.
+  std::vector<DeviceBuf> tags_rep, cos_rep, sin_rep;
+
+  // Per-rank N-way barrier slots: [world * kTpBarrierSlots] uint32. Cell
+  // [sender_rank * kTpBarrierSlots + barrier_id] is written by sender.
+  std::vector<DeviceBuf> slots;
+  std::vector<DeviceBuf> epoch;
+  cudaEvent_t copy_done = nullptr;
+
+  // Per-rank captured 50-block body graph + one shared guard/stats.
+  std::vector<cudaGraphExec_t> graphs;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_stats{};
+  bool warmed = false;
+  bool fp32_reduce = false;  // high-fidelity FP32 partial All-Reduce path
+  const DitTp* graph_model = nullptr;
+  const float* graph_cos = nullptr;
+  const float* graph_sin = nullptr;
+  const int* graph_tags = nullptr;
+  bool graph_fp32_reduce = false;  // key: captured graph depends on fp32_reduce
+
+  DitWorkspaceTp() = default;
+  ~DitWorkspaceTp();
+  DitWorkspaceTp(const DitWorkspaceTp&) = delete;
+  DitWorkspaceTp& operator=(const DitWorkspaceTp&) = delete;
+
+  void reset_graphs(bool count_invalidation = false, bool keep_warmed = false);
+  void ensure(const std::vector<int>& devs, int num_txt, int num_img,
+              bool fp8_mode);
+};
+
+// Loads an N-way sharded FP8 DiT across gpus (one WeightStore pointer per
+// GPU/rank, owned by the caller). Rank 0 additionally owns the replicated
+// globals + text refiner.
+std::unique_ptr<DitTp> load_dit_tp(std::vector<WeightStore*> ws,
+                                   const std::vector<int>& gpus, bool fp8);
+
+// One denoise forward across N GPUs. rts[i] is the runtime for gpus[i];
+// inputs/outputs live on rts[0] (gpus[0]).
+void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
+                    const float* image_rows, const Bf16* text_rows,
+                    int num_txt, int num_img, const float* temb,
+                    const float* cos, const float* sin, const int* tags,
+                    int pdd_step, float* velocity, DitWorkspaceTp* ws = nullptr,
+                    bool reuse_refined_text = false, uint64_t logic_gen = 1,
+                    uint64_t layout_epoch = 1);
 
 }  // namespace umminfer::h3

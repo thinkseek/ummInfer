@@ -444,11 +444,11 @@ std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8,
                                          int tp_rank, int tp_size) {
   auto m = std::make_unique<H3VideoDiT>();
   const bool use_fp8 = fp8 && has_fp8_vec128_support();
-  if (tp_size != 1 && tp_size != 2) {
-    throw std::invalid_argument("H3VideoDiT tp_size must be 1 or 2");
+  if (tp_size != 1 && tp_size != 2 && tp_size != 4) {
+    throw std::invalid_argument("H3VideoDiT tp_size must be 1, 2 or 4");
   }
-  if (tp_size == 2 && !use_fp8) {
-    throw std::runtime_error("H3VideoDiT TP=2 requires FP8 VEC128 support");
+  if (tp_size > 1 && !use_fp8) {
+    throw std::runtime_error("H3VideoDiT TP=N requires FP8 VEC128 support");
   }
   m->fp8 = use_fp8;
   m->tp_rank = tp_rank;
@@ -496,9 +496,9 @@ std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8,
     b.norm2 = ws.load_bf16(p + "norm2.weight");
     b.norm_q = ws.load_bf16(p + "attn.norm_q.weight");
     b.norm_k = ws.load_bf16(p + "attn.norm_k.weight");
-    if (quantize_fp8 && blk_tp_size == 2) {
-      const int inner_tp = kDitInner / 2;  // 3584
-      const int ffn_tp = kDitFfn / 2;      // 7168
+    if (quantize_fp8 && blk_tp_size >= 2) {
+      const int inner_tp = kDitInner / blk_tp_size;  // TP2 3584 / TP4 1792
+      const int ffn_tp = kDitFfn / blk_tp_size;      // TP2 7168 / TP4 3584
       const size_t qkv_row_off =
           static_cast<size_t>(blk_tp_rank) * inner_tp * kDitHidden;
       const size_t qkv_slice_bytes =
@@ -622,9 +622,9 @@ std::unique_ptr<H3VideoDiT> load_video_dit(WeightStore& ws, bool fp8,
   for (int i = 0; i < kDitBlocks; ++i) {
     const std::string p = "transformer_blocks." + std::to_string(i) + ".";
     VideoDitBlockW b = load_block(p, use_fp8, !use_fp8, tp_rank, tp_size);
-    if (use_fp8 && tp_size == 2) {
+    if (use_fp8 && tp_size >= 2) {
       const int adaln_full = 6 * kDitHidden * kDitModality;
-      const int adaln_tp = adaln_full / 2;
+      const int adaln_tp = adaln_full / tp_size;
       DeviceBuf aw_full = ws.load_bf16(p + "adaln_proj.linear.weight");
       DeviceBuf ab_full = ws.load_bf16(p + "adaln_proj.linear.bias");
       b.adaln_fp8_row.n_out = adaln_tp;
@@ -919,6 +919,964 @@ void video_dit_forward_tp2(
            m0.proj_out_b.f32(), video_vel_out_0, num_vid, kVideoPatchDim, H);
   gemm_f32(rt0, w0.audio_out_f32.f32(), m0.audio_proj_out_w.f32(),
            m0.audio_proj_out_b.f32(), audio_vel_out_0, num_aud,
+           kAudioLatentChannels, H);
+}
+
+// ============================================================================
+// Generalized TP=N (N=2/4) video DiT
+//
+// Local N-way kernels are kept in this TU (do NOT include
+// hopper_gemm.cuh here: it emits strong __global__ kernels that duplicate
+// kernels.cu at link). They generalize the proven video TP=2 kernels above;
+// the WORLD=2 instantiations execute the same arithmetic in global rank order.
+// ============================================================================
+
+namespace {
+
+using namespace umminfer::h3;
+
+constexpr float kVnFp8Max = 448.0f;
+
+__device__ __forceinline__ float2 vn_bf16x2_f32(uint32_t pair) {
+  float2 out;
+  out.x = __uint_as_float(pair << 16);
+  out.y = __uint_as_float(pair & 0xffff0000u);
+  return out;
+}
+
+__device__ __forceinline__ __half2 vn_fp8x2_half2(uint16_t raw_pair) {
+  const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(
+      static_cast<__nv_fp8x2_storage_t>(raw_pair), __NV_E4M3);
+  return *reinterpret_cast<const __half2*>(&hr);
+}
+
+__device__ float vn_block_sum(float v) {
+  __shared__ float warp_sums[8];
+  __shared__ float result;
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  const int nwarps = blockDim.x >> 5;
+  for (int off = 16; off > 0; off >>= 1)
+    v += __shfl_xor_sync(0xffffffff, v, off);
+  if (lane == 0) warp_sums[wid] = v;
+  __syncthreads();
+  if (wid == 0) {
+    v = (lane < nwarps) ? warp_sums[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1)
+      v += __shfl_xor_sync(0xffffffff, v, off);
+    if (lane == 0) result = v;
+  }
+  __syncthreads();
+  return result;
+}
+
+void vn_enable_p2p_n(const std::vector<int>& gpus) {
+  const int n = static_cast<int>(gpus.size());
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      if (i == j) continue;
+      int can = 0;
+      H3_CUDA_CHECK(cudaDeviceCanAccessPeer(&can, gpus[i], gpus[j]));
+      if (!can) {
+        throw std::runtime_error(
+            "H3VideoDiT TP=" + std::to_string(n) +
+            " requires bidirectional P2P access between GPU " +
+            std::to_string(gpus[i]) + " and " + std::to_string(gpus[j]));
+      }
+      H3_CUDA_CHECK(cudaSetDevice(gpus[i]));
+      cudaError_t e = cudaDeviceEnablePeerAccess(gpus[j], 0);
+      if (e == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+      else H3_CUDA_CHECK(e);
+    }
+  }
+}
+
+// Sender-indexed monotonic-epoch rendezvous (same protocol as image DitTp).
+__global__ void vn_barrier_k(int world, int rank, uint32_t* b0, uint32_t* b1,
+                             uint32_t* b2, uint32_t* b3,
+                             const uint32_t* epoch_dev, int slot) {
+  uint32_t* bases[kVideoTpMaxWorld] = {b0, b1, b2, b3};
+  const uint32_t target = *epoch_dev;
+  __threadfence_system();
+  for (int q = 0; q < world; ++q) {
+    if (q == rank) continue;
+    uint32_t* dst =
+        bases[q] + static_cast<size_t>(rank) * kVideoTpBarrierSlots + slot;
+    asm volatile("st.release.sys.global.u32 [%0], %1;"
+                 :
+                 : "l"(dst), "r"(target)
+                 : "memory");
+  }
+  uint32_t* mine = bases[rank];
+  for (int q = 0; q < world; ++q) {
+    if (q == rank) continue;
+    uint32_t val = 0;
+    const uint32_t* src =
+        mine + static_cast<size_t>(q) * kVideoTpBarrierSlots + slot;
+    do {
+      asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                   : "=r"(val)
+                   : "l"(src)
+                   : "memory");
+    } while (val < target);
+  }
+}
+
+void vn_barrier(int world, int rank, std::vector<DeviceBuf>& slots,
+                const uint32_t* epoch_dev, int slot, cudaStream_t s) {
+  uint32_t* bp[kVideoTpMaxWorld] = {nullptr, nullptr, nullptr, nullptr};
+  for (int q = 0; q < world; ++q) bp[q] = slots[q].u32();
+  vn_barrier_k<<<1, 1, 0, s>>>(world, rank, bp[0], bp[1], bp[2], bp[3],
+                              epoch_dev, slot);
+}
+
+// Sharded video AdaLN GEMV, broadcast-written to every rank's assembled
+// [num_t, full_n_out] table at [t * full_n_out + row_offset + row]. Copy of
+// the proven video TP=2 kernel with WORLD broadcast destinations.
+template <int WORLD, int kBatchT>
+__global__ void __launch_bounds__(256, 2)
+vn_adaln_gemv_tp_n_k(const Fp8* __restrict__ w_fp8,
+                     const float* __restrict__ row_scales,
+                     const Bf16* __restrict__ bias,
+                     const Bf16* __restrict__ x, Bf16* o0, Bf16* o1,
+                     Bf16* o2, Bf16* o3, int local_n_out, int row_offset,
+                     int full_n_out) {
+  constexpr int k = 2688;
+  constexpr int k4 = k / 4;
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  Bf16* outs[kVideoTpMaxWorld] = {o0, o1, o2, o3};
+  auto put = [&](size_t idx, Bf16 v) {
+#pragma unroll
+    for (int q = 0; q < WORLD; ++q) outs[q][idx] = v;
+  };
+
+  float x0_f[21][4];
+  float x1_f[21][4];
+  float max0 = 0.0f, max1 = 0.0f;
+#pragma unroll
+  for (int s = 0; s < 21; ++s) {
+    const int base = (s * 32 + lane) * 4;
+    const uint2 r0 = __ldg(reinterpret_cast<const uint2*>(x + base));
+    const float2 p0 = vn_bf16x2_f32(r0.x);
+    const float2 p1 = vn_bf16x2_f32(r0.y);
+    x0_f[s][0] = p0.x;
+    x0_f[s][1] = p0.y;
+    x0_f[s][2] = p1.x;
+    x0_f[s][3] = p1.y;
+    max0 = fmaxf(max0, fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)),
+                             fmaxf(fabsf(p1.x), fabsf(p1.y))));
+    if constexpr (kBatchT == 2) {
+      const uint2 r1 = __ldg(reinterpret_cast<const uint2*>(x + k + base));
+      const float2 q0 = vn_bf16x2_f32(r1.x);
+      const float2 q1 = vn_bf16x2_f32(r1.y);
+      x1_f[s][0] = q0.x;
+      x1_f[s][1] = q0.y;
+      x1_f[s][2] = q1.x;
+      x1_f[s][3] = q1.y;
+      max1 = fmaxf(max1, fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)),
+                               fmaxf(fabsf(q1.x), fabsf(q1.y))));
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    max0 = fmaxf(max0, __shfl_xor_sync(0xffffffffu, max0, off));
+    if constexpr (kBatchT == 2)
+      max1 = fmaxf(max1, __shfl_xor_sync(0xffffffffu, max1, off));
+  }
+  const float x_scale0 = (max0 > 0.0f) ? max0 : 1.0f;
+  const float inv_x0 = (max0 > 0.0f) ? (1.0f / max0) : 0.0f;
+  const float x_scale1 = (kBatchT == 2 && max1 > 0.0f) ? max1 : 1.0f;
+  const float inv_x1 = (kBatchT == 2 && max1 > 0.0f) ? (1.0f / max1) : 0.0f;
+
+  __half2 rx0_a[21], rx0_b[21];
+  __half2 rx1_a[21], rx1_b[21];
+#pragma unroll
+  for (int s = 0; s < 21; ++s) {
+    rx0_a[s] = __floats2half2_rn(x0_f[s][0] * inv_x0, x0_f[s][1] * inv_x0);
+    rx0_b[s] = __floats2half2_rn(x0_f[s][2] * inv_x0, x0_f[s][3] * inv_x0);
+    if constexpr (kBatchT == 2) {
+      rx1_a[s] = __floats2half2_rn(x1_f[s][0] * inv_x1, x1_f[s][1] * inv_x1);
+      rx1_b[s] = __floats2half2_rn(x1_f[s][2] * inv_x1, x1_f[s][3] * inv_x1);
+    }
+  }
+
+  const uint32_t* w4 = reinterpret_cast<const uint32_t*>(w_fp8);
+  const int row0 = (blockIdx.x * 8 + wid) * 2;
+  const int stride = gridDim.x * 16;
+  for (int row = row0; row < local_n_out; row += stride) {
+    const bool has_r1 = (row + 1 < local_n_out);
+    const uint32_t* wr0 = w4 + static_cast<size_t>(row) * k4;
+    const uint32_t* wr1 =
+        has_r1 ? (w4 + static_cast<size_t>(row + 1) * k4) : wr0;
+
+    float a00 = 0.0f, a10 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+    __half2 h00 = __floats2half2_rn(0.0f, 0.0f);
+    __half2 h01 = __floats2half2_rn(0.0f, 0.0f);
+    __half2 h10 = __floats2half2_rn(0.0f, 0.0f);
+    __half2 h11 = __floats2half2_rn(0.0f, 0.0f);
+#pragma unroll
+    for (int s = 0; s < 21; ++s) {
+      const uint32_t wu0 = __ldcs(wr0 + s * 32 + lane);
+      const uint32_t wu1 = __ldcs(wr1 + s * 32 + lane);
+      const __half2 w0a =
+          vn_fp8x2_half2(static_cast<uint16_t>(wu0 & 0xFFFFu));
+      const __half2 w0b =
+          vn_fp8x2_half2(static_cast<uint16_t>(wu0 >> 16));
+      const __half2 w1a =
+          vn_fp8x2_half2(static_cast<uint16_t>(wu1 & 0xFFFFu));
+      const __half2 w1b =
+          vn_fp8x2_half2(static_cast<uint16_t>(wu1 >> 16));
+      h00 = __hfma2(w0a, rx0_a[s], h00);
+      h00 = __hfma2(w0b, rx0_b[s], h00);
+      h10 = __hfma2(w1a, rx0_a[s], h10);
+      h10 = __hfma2(w1b, rx0_b[s], h10);
+      if constexpr (kBatchT == 2) {
+        h01 = __hfma2(w0a, rx1_a[s], h01);
+        h01 = __hfma2(w0b, rx1_b[s], h01);
+        h11 = __hfma2(w1a, rx1_a[s], h11);
+        h11 = __hfma2(w1b, rx1_b[s], h11);
+      }
+      if ((s & 3) == 3 || s == 20) {
+        const float2 f00 = __half22float2(h00);
+        const float2 f10 = __half22float2(h10);
+        a00 += f00.x + f00.y;
+        a10 += f10.x + f10.y;
+        h00 = __floats2half2_rn(0.0f, 0.0f);
+        h10 = __floats2half2_rn(0.0f, 0.0f);
+        if constexpr (kBatchT == 2) {
+          const float2 f01 = __half22float2(h01);
+          const float2 f11 = __half22float2(h11);
+          a01 += f01.x + f01.y;
+          a11 += f11.x + f11.y;
+          h01 = __floats2half2_rn(0.0f, 0.0f);
+          h11 = __floats2half2_rn(0.0f, 0.0f);
+        }
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      a00 += __shfl_down_sync(0xffffffffu, a00, off);
+      a10 += __shfl_down_sync(0xffffffffu, a10, off);
+      if constexpr (kBatchT == 2) {
+        a01 += __shfl_down_sync(0xffffffffu, a01, off);
+        a11 += __shfl_down_sync(0xffffffffu, a11, off);
+      }
+    }
+    if (lane == 0) {
+      const size_t dst0 = static_cast<size_t>(row_offset) + row;
+      const float sc0 = __ldg(row_scales + row);
+      const float bv0 = bias ? __bfloat162float(__ldg(bias + row)) : 0.0f;
+      const Bf16 v00 = __float2bfloat16(fmaf(a00, sc0 * x_scale0, bv0));
+      put(dst0, v00);
+      if constexpr (kBatchT == 2) {
+        const Bf16 v01 =
+            __float2bfloat16(fmaf(a01, sc0 * x_scale1, bv0));
+        put(static_cast<size_t>(full_n_out) + dst0, v01);
+      }
+      if (has_r1) {
+        const size_t dst1 = dst0 + 1;
+        const float sc1 = __ldg(row_scales + row + 1);
+        const float bv1 =
+            bias ? __bfloat162float(__ldg(bias + row + 1)) : 0.0f;
+        const Bf16 v10 =
+            __float2bfloat16(fmaf(a10, sc1 * x_scale0, bv1));
+        put(dst1, v10);
+        if constexpr (kBatchT == 2) {
+          const Bf16 v11 =
+              __float2bfloat16(fmaf(a11, sc1 * x_scale1, bv1));
+          put(static_cast<size_t>(full_n_out) + dst1, v11);
+        }
+      }
+    }
+  }
+}
+
+void vn_adaln_launch(int world, const Fp8* w_fp8, const float* row_scales,
+                     const Bf16* bias, const Bf16* x,
+                     const std::vector<Bf16*>& outs, int num_t,
+                     int local_n_out, int row_offset, int full_n_out,
+                     int sm_count, cudaStream_t s) {
+  const int num_ctas = std::max(1, sm_count * 4);
+  Bf16* o0 = outs.size() > 0 ? outs[0] : nullptr;
+  Bf16* o1 = outs.size() > 1 ? outs[1] : nullptr;
+  Bf16* o2 = outs.size() > 2 ? outs[2] : nullptr;
+  Bf16* o3 = outs.size() > 3 ? outs[3] : nullptr;
+  for (int t = 0; t < num_t; t += 2) {
+    const Bf16* xt = x + static_cast<size_t>(t) * 2688;
+    // Destination bases already include the timestep block offset (caller
+    // passes one base per rank positioned at t * full_n_out).
+    Bf16* p0 = o0 + static_cast<size_t>(t) * full_n_out;
+    Bf16* p1 = o1 + static_cast<size_t>(t) * full_n_out;
+    Bf16* p2 = o2 + static_cast<size_t>(t) * full_n_out;
+    Bf16* p3 = o3 + static_cast<size_t>(t) * full_n_out;
+    if (world == 2) {
+      if (t + 1 < num_t)
+        vn_adaln_gemv_tp_n_k<2, 2><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, p0, p1, p2, p3, local_n_out,
+            row_offset, full_n_out);
+      else
+        vn_adaln_gemv_tp_n_k<2, 1><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, p0, p1, p2, p3, local_n_out,
+            row_offset, full_n_out);
+    } else {
+      if (t + 1 < num_t)
+        vn_adaln_gemv_tp_n_k<4, 2><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, p0, p1, p2, p3, local_n_out,
+            row_offset, full_n_out);
+      else
+        vn_adaln_gemv_tp_n_k<4, 1><<<num_ctas, 256, 0, s>>>(
+            w_fp8, row_scales, bias, xt, p0, p1, p2, p3, local_n_out,
+            row_offset, full_n_out);
+    }
+  }
+}
+
+__device__ __forceinline__ void vn_add_branch(const uint2* __restrict__ bp,
+                                              size_t row_off, int c4,
+                                              float2& s0, float2& s1) {
+  const uint2 b = __ldcg(bp + row_off + c4);
+  const float2 a0 = vn_bf16x2_f32(b.x);
+  const float2 a1 = vn_bf16x2_f32(b.y);
+  s0.x += a0.x;
+  s0.y += a0.y;
+  s1.x += a1.x;
+  s1.y += a1.y;
+}
+
+// N-way version of gated_residual_p2p_next_rms_norm_adaln_fp8_k. Sums all
+// WORLD global-rank partials in rank order, then performs the same gated
+// residual + RMSNorm + (next) AdaLN + VEC128 FP8 quant.
+template <int WORLD>
+__global__ void __launch_bounds__(256, 4)
+vn_gated_next_n_k(
+    uint2* __restrict__ x, const uint2* __restrict__ br0,
+    const uint2* __restrict__ br1, const uint2* __restrict__ br2,
+    const uint2* __restrict__ br3, const uint2* __restrict__ prev_table,
+    int gate_c, const uint2* __restrict__ next_w,
+    const uint2* __restrict__ next_table, int shift_c, int scale_c,
+    const int* __restrict__ indices, uint32_t* __restrict__ fp8_out,
+    float* __restrict__ scales_km, int rows, int rows_pad, int dim,
+    float eps) {
+  const int row = blockIdx.x;
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int kb = dim >> 7;
+  const int dim4 = dim >> 2;
+
+  if (row >= rows) {
+    uint32_t* dst_r = fp8_out + static_cast<size_t>(row) * dim4;
+    for (int bk = wid; bk < kb; bk += 8) {
+      dst_r[(bk << 5) + lane] = 0u;
+      if (lane == 0)
+        scales_km[static_cast<size_t>(bk) * rows_pad + row] = 1.0f;
+    }
+    return;
+  }
+
+  const size_t row_off = static_cast<size_t>(row) * dim4;
+  const size_t tbase = static_cast<size_t>(indices[row]) * 6 * dim4;
+  const uint2* gate_p =
+      prev_table + tbase + static_cast<size_t>(gate_c) * dim4;
+  const uint2* shift_p =
+      next_table + tbase + static_cast<size_t>(shift_c) * dim4;
+  const uint2* scale_p =
+      next_table + tbase + static_cast<size_t>(scale_c) * dim4;
+  uint2* x_row = x + row_off;
+  uint32_t* dst_r = fp8_out + row_off;
+
+  float reg[6][4];
+  float sum = 0.0f;
+  int r = 0;
+  for (int bk = wid; bk < kb; bk += 8, ++r) {
+    const int c4 = (bk << 5) + lane;
+    const uint2 xr = x_row[c4];
+    const float2 x0 = vn_bf16x2_f32(xr.x);
+    const float2 x1 = vn_bf16x2_f32(xr.y);
+    float2 s0{0.0f, 0.0f}, s1{0.0f, 0.0f};
+    vn_add_branch(br0, row_off, c4, s0, s1);
+    if constexpr (WORLD >= 2) vn_add_branch(br1, row_off, c4, s0, s1);
+    if constexpr (WORLD >= 3) vn_add_branch(br2, row_off, c4, s0, s1);
+    if constexpr (WORLD >= 4) vn_add_branch(br3, row_off, c4, s0, s1);
+    const uint2 gr = __ldcg(gate_p + c4);
+    const float2 g0 = vn_bf16x2_f32(gr.x);
+    const float2 g1 = vn_bf16x2_f32(gr.y);
+    const __nv_bfloat162 n0 = __floats2bfloat162_rn(
+        fmaf(g0.x, s0.x, x0.x), fmaf(g0.y, s0.y, x0.y));
+    const __nv_bfloat162 n1 = __floats2bfloat162_rn(
+        fmaf(g1.x, s1.x, x1.x), fmaf(g1.y, s1.y, x1.y));
+    uint2 upd;
+    upd.x = *reinterpret_cast<const uint32_t*>(&n0);
+    upd.y = *reinterpret_cast<const uint32_t*>(&n1);
+    x_row[c4] = upd;
+    const float2 f0 = __bfloat1622float2(n0);
+    const float2 f1 = __bfloat1622float2(n1);
+    reg[r][0] = f0.x;
+    reg[r][1] = f0.y;
+    reg[r][2] = f1.x;
+    reg[r][3] = f1.y;
+    sum = fmaf(f0.x, f0.x,
+               fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sum))));
+  }
+
+  const float total = vn_block_sum(sum);
+  const float inv_rms = rsqrtf(total / static_cast<float>(dim) + eps);
+
+  r = 0;
+  for (int bk = wid; bk < kb; bk += 8, ++r) {
+    const int c4 = (bk << 5) + lane;
+    const uint2 wr = __ldg(next_w + c4);
+    const uint2 shr = __ldcg(shift_p + c4);
+    const uint2 scr = __ldcg(scale_p + c4);
+    const float2 g0 = vn_bf16x2_f32(wr.x);
+    const float2 g1 = vn_bf16x2_f32(wr.y);
+    const float2 sh0 = vn_bf16x2_f32(shr.x);
+    const float2 sh1 = vn_bf16x2_f32(shr.y);
+    const float2 sc0 = vn_bf16x2_f32(scr.x);
+    const float2 sc1 = vn_bf16x2_f32(scr.y);
+
+    const float m0 =
+        __bfloat162float(__float2bfloat16(reg[r][0] * inv_rms * g0.x));
+    const float m1 =
+        __bfloat162float(__float2bfloat16(reg[r][1] * inv_rms * g0.y));
+    const float m2 =
+        __bfloat162float(__float2bfloat16(reg[r][2] * inv_rms * g1.x));
+    const float m3 =
+        __bfloat162float(__float2bfloat16(reg[r][3] * inv_rms * g1.y));
+    const float y0 = fmaf(m0, 1.0f + sc0.x, sh0.x);
+    const float y1 = fmaf(m1, 1.0f + sc0.y, sh0.y);
+    const float y2 = fmaf(m2, 1.0f + sc1.x, sh1.x);
+    const float y3 = fmaf(m3, 1.0f + sc1.y, sh1.y);
+
+    float amax =
+        fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float scale = fmaxf(amax / kVnFp8Max, 1e-12f);
+    const float inv = 1.0f / scale;
+    if (lane == 0)
+      scales_km[static_cast<size_t>(bk) * rows_pad + row] = scale;
+
+    const uint16_t p0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+        make_float2(y0 * inv, y1 * inv), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t p1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(
+        make_float2(y2 * inv, y3 * inv), __NV_SATFINITE, __NV_E4M3));
+    dst_r[c4] = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+  }
+}
+
+void vn_gated_next_launch(
+    int world, Bf16* x, const std::vector<const Bf16*>& branches,
+    const Bf16* prev_table, int gate_c, const Bf16* next_w,
+    const Bf16* next_table, int shift_c, int scale_c, const int* indices,
+    Fp8* dst, float* scales, int rows, int rows_pad, int dim, float eps,
+    cudaStream_t s) {
+  const uint2* b[4] = {nullptr, nullptr, nullptr, nullptr};
+  for (int q = 0; q < world && q < 4; ++q)
+    b[q] = reinterpret_cast<const uint2*>(branches[q]);
+  if (world == 2) {
+    vn_gated_next_n_k<2><<<rows_pad, 256, 0, s>>>(
+        reinterpret_cast<uint2*>(x), b[0], b[1], b[2], b[3],
+        reinterpret_cast<const uint2*>(prev_table), gate_c,
+        reinterpret_cast<const uint2*>(next_w),
+        reinterpret_cast<const uint2*>(next_table), shift_c, scale_c, indices,
+        reinterpret_cast<uint32_t*>(dst), scales, rows, rows_pad, dim, eps);
+  } else {
+    vn_gated_next_n_k<4><<<rows_pad, 256, 0, s>>>(
+        reinterpret_cast<uint2*>(x), b[0], b[1], b[2], b[3],
+        reinterpret_cast<const uint2*>(prev_table), gate_c,
+        reinterpret_cast<const uint2*>(next_w),
+        reinterpret_cast<const uint2*>(next_table), shift_c, scale_c, indices,
+        reinterpret_cast<uint32_t*>(dst), scales, rows, rows_pad, dim, eps);
+  }
+}
+
+// Final N-way gated residual chunk (rank 0 only).
+template <int WORLD>
+__global__ void vn_chunk_n_vec8_k(
+    uint4* __restrict__ residual, const uint4* __restrict__ br0,
+    const uint4* __restrict__ br1, const uint4* __restrict__ br2,
+    const uint4* __restrict__ br3, const uint4* __restrict__ table,
+    const int* __restrict__ indices, int rows, int dim8, int gate_c) {
+  const int row = blockIdx.y;
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= dim8) return;
+  const size_t base = static_cast<size_t>(indices[row]) * 6 * dim8 +
+                      static_cast<size_t>(gate_c) * dim8;
+  const size_t off = static_cast<size_t>(row) * dim8 + j;
+  const uint4 rv = residual[off];
+  const uint4 gv = __ldcg(table + base + j);
+  const uint32_t* ru = reinterpret_cast<const uint32_t*>(&rv);
+  const uint32_t* gu = reinterpret_cast<const uint32_t*>(&gv);
+  uint4 ov;
+  __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const float2 r = vn_bf16x2_f32(ru[e]);
+    float2 sum{0.0f, 0.0f};
+    auto add4 = [&](const uint4* bp) {
+      const uint4 bv = __ldcg(bp + off);
+      const uint32_t* bu = reinterpret_cast<const uint32_t*>(&bv);
+      const float2 t = vn_bf16x2_f32(bu[e]);
+      sum.x += t.x;
+      sum.y += t.y;
+    };
+    add4(br0);
+    if constexpr (WORLD >= 2) add4(br1);
+    if constexpr (WORLD >= 3) add4(br2);
+    if constexpr (WORLD >= 4) add4(br3);
+    const float2 g = vn_bf16x2_f32(gu[e]);
+    ob[e] = __floats2bfloat162_rn(fmaf(g.x, sum.x, r.x),
+                                  fmaf(g.y, sum.y, r.y));
+  }
+  residual[off] = ov;
+}
+
+void vn_chunk_launch(int world, Bf16* residual,
+                     const std::vector<const Bf16*>& branches,
+                     const Bf16* table, const int* indices, int rows, int dim,
+                     int gate_c, cudaStream_t s) {
+  const int dim8 = dim >> 3;
+  const dim3 grid((dim8 + 255) / 256, rows);
+  const uint4* b[4] = {nullptr, nullptr, nullptr, nullptr};
+  for (int q = 0; q < world && q < 4; ++q)
+    b[q] = reinterpret_cast<const uint4*>(branches[q]);
+  if (world == 2)
+    vn_chunk_n_vec8_k<2><<<grid, 256, 0, s>>>(
+        reinterpret_cast<uint4*>(residual), b[0], b[1], b[2], b[3],
+        reinterpret_cast<const uint4*>(table), indices, rows, dim8, gate_c);
+  else
+    vn_chunk_n_vec8_k<4><<<grid, 256, 0, s>>>(
+        reinterpret_cast<uint4*>(residual), b[0], b[1], b[2], b[3],
+        reinterpret_cast<const uint4*>(table), indices, rows, dim8, gate_c);
+}
+
+// One rank of the generalized TP=N 50-block video body. Fixed device pointers
+// throughout -> captures into one standalone graph.
+void run_video_dit_body_tp_n_rank(
+    int rank, int world, H3Runtime& rt, const H3VideoDiT& m,
+    VideoDitWorkspace& my_w,
+    const std::vector<std::unique_ptr<VideoDitWorkspace>>& all_w,
+    std::vector<DeviceBuf>& slots, uint32_t* my_epoch, int Nt, int Na, int Nv,
+    int num_t, const float* cos, const float* sin, const int* adaln_indices,
+    const int* ts_indices) {
+  H3_CUDA_CHECK(cudaSetDevice(rt.device));
+  cudaStream_t s = rt.stream;
+  const int H = kDitHidden;
+  const int S = Nt + Na + Nv;
+  const int S_pad = (S + 15) & ~15;
+  const int heads_tp = kDitHeads / world;
+  const int inner_tp = kDitInner / world;
+  const int ffn_tp = kDitFfn / world;
+  const int adaln_full = 6 * H * kDitModality;
+  const int adaln_local = adaln_full / world;
+  const int adaln_off = rank * adaln_local;
+
+  tp2_increment_epoch(my_epoch, s);
+
+  // AdaLN parity bases (video uses two separate full-table allocations).
+  auto adaln_bases = [&](int parity) {
+    std::vector<Bf16*> outs(world);
+    for (int q = 0; q < world; ++q)
+      outs[q] = parity ? all_w[q]->adaln_alt.bf16()
+                       : all_w[q]->adaln.bf16();
+    return outs;
+  };
+  std::vector<const Bf16*> attn_branches(world);
+  std::vector<const Bf16*> ffn_branches(world);
+  for (int q = 0; q < world; ++q) {
+    attn_branches[q] = all_w[q]->attn.bf16();
+    ffn_branches[q] = all_w[q]->attn_alt.bf16();
+  }
+
+  // Prime layer-0 sharded AdaLN (parity 0), barrier slot 0, then norm1.
+  {
+    const VideoDitBlockW& b0 = m.blocks[0];
+    std::vector<Bf16*> outs0 = adaln_bases(0);
+    vn_adaln_launch(world, b0.adaln_fp8_row.w.fp8(),
+                    b0.adaln_fp8_row.scales.f32(), b0.adaln_b.bf16(),
+                    my_w.temb_bf16.bf16(), outs0, num_t, adaln_local,
+                    adaln_off, adaln_full, rt.sm_count, s);
+  }
+  vn_barrier(world, rank, slots, my_epoch, 0, s);
+  rms_norm_adaln_quant_fp8_vec128(
+      my_w.packed.bf16(), m.blocks[0].norm1.bf16(), my_w.adaln.bf16(),
+      adaln_indices, my_w.act_fp8.fp8(), my_w.act_scales.f32(), S, S_pad, H,
+      0, 1, kDitEps, s);
+
+  for (int li = 0; li < kDitBlocks; ++li) {
+    const VideoDitBlockW& b = m.blocks[li];
+    const Bf16* adaln_cur =
+        (li & 1) ? my_w.adaln_alt.bf16() : my_w.adaln.bf16();
+
+    gemm_fp8_vec128(rt, my_w.act_fp8.fp8(), b.qkv_fp8.w.fp8(),
+                    my_w.act_scales.f32(), b.qkv_fp8.scale.f32(),
+                    my_w.qkv_fused.bf16(), S_pad, 3 * inner_tp, H);
+    split_qkv_norm_rope_vec_bf16(
+        my_w.qkv_fused.bf16(), my_w.q.bf16(), my_w.kk.bf16(), my_w.vv.bf16(),
+        b.norm_q.bf16(), b.norm_k.bf16(), cos, sin, S, heads_tp, 96,
+        kDitEps, s);
+    flash_attn_sm90_d128_fp8_vec128(
+        my_w.q.bf16(), my_w.kk.bf16(), my_w.vv.bf16(),
+        my_w.act_fp8.fp8(), my_w.act_scales.f32(), S, S_pad, heads_tp, s);
+    gemm_fp8_vec128(rt, my_w.act_fp8.fp8(), b.to_out_fp8.w.fp8(),
+                    my_w.act_scales.f32(), b.to_out_fp8.scale.f32(),
+                    my_w.attn.bf16(), S_pad, H, inner_tp);
+
+    vn_barrier(world, rank, slots, my_epoch, 1 + 2 * li, s);
+    vn_gated_next_launch(
+        world, my_w.packed.bf16(), attn_branches, adaln_cur, 2,
+        b.norm2.bf16(), adaln_cur, 3, 4, adaln_indices, my_w.act_fp8.fp8(),
+        my_w.act_scales.f32(), S, S_pad, H, kDitEps, s);
+
+    gemm_fp8_vec128(rt, my_w.act_fp8.fp8(), b.ff_proj_fp8.w.fp8(),
+                    my_w.act_scales.f32(), b.ff_proj_fp8.scale.f32(),
+                    my_w.fused.bf16(), S_pad, 2 * ffn_tp, H);
+    swiglu_quant_fp8_vec128_bf16(my_w.fused.bf16(), my_w.act_fp8.fp8(),
+                                 my_w.act_scales.f32(), S, S_pad, ffn_tp, s);
+    gemm_fp8_vec128(rt, my_w.act_fp8.fp8(), b.ff_down_fp8.w.fp8(),
+                    my_w.act_scales.f32(), b.ff_down_fp8.scale.f32(),
+                    my_w.attn_alt.bf16(), S_pad, H, ffn_tp);
+
+    if (li + 1 < kDitBlocks) {
+      const VideoDitBlockW& b_next = m.blocks[li + 1];
+      const int next_parity = (li + 1) & 1;
+      std::vector<Bf16*> outs_next = adaln_bases(next_parity);
+      vn_adaln_launch(world, b_next.adaln_fp8_row.w.fp8(),
+                      b_next.adaln_fp8_row.scales.f32(),
+                      b_next.adaln_b.bf16(), my_w.temb_bf16.bf16(), outs_next,
+                      num_t, adaln_local, adaln_off, adaln_full, rt.sm_count,
+                      s);
+      vn_barrier(world, rank, slots, my_epoch, 2 + 2 * li, s);
+      const Bf16* adaln_next = next_parity ? my_w.adaln_alt.bf16()
+                                           : my_w.adaln.bf16();
+      vn_gated_next_launch(
+          world, my_w.packed.bf16(), ffn_branches, adaln_cur, 5,
+          b_next.norm1.bf16(), adaln_next, 0, 1, adaln_indices,
+          my_w.act_fp8.fp8(), my_w.act_scales.f32(), S, S_pad, H, kDitEps,
+          s);
+    } else {
+      vn_barrier(world, rank, slots, my_epoch, 2 + 2 * li, s);
+      if (rank == 0) {
+        vn_chunk_launch(world, my_w.packed.bf16(), ffn_branches, adaln_cur,
+                         adaln_indices, S, H, 5, s);
+      }
+    }
+  }
+
+  // Full rendezvous before graph end so no rank can race into the next
+  // forward and overwrite a partial another rank may still consume.
+  vn_barrier(world, rank, slots, my_epoch, 2 * kDitBlocks + 1, s);
+
+  if (rank == 0) {
+    rms_norm_f32mul_bf16(my_w.packed.bf16(), m.norm_out_norm.bf16(),
+                         my_w.normed.bf16(), S, H, kDitEps, s);
+    gemm_bf16(rt, my_w.temb_bf16.bf16(), m.norm_out_lin_w.bf16(),
+              m.norm_out_lin_b.bf16(), my_w.out_mod.bf16(), num_t, 2 * H,
+              kDitTimeDim);
+    norm_out_modulate_indexed_bf16(my_w.packed.bf16(), my_w.normed.bf16(),
+                                   my_w.out_mod.bf16(), ts_indices, S, H, s);
+    bf16_to_f32(my_w.packed.bf16() + static_cast<size_t>(Nt) * H,
+                my_w.audio_out_f32.f32(), Na * H, s);
+    bf16_to_f32(my_w.packed.bf16() + static_cast<size_t>(Nt + Na) * H,
+                my_w.video_out_f32.f32(), Nv * H, s);
+  }
+}
+
+}  // namespace
+
+// ---- VideoDitWorkspaceTp lifecycle -----------------------------------------
+VideoDitWorkspaceTp::~VideoDitWorkspaceTp() {
+  reset_graphs();
+  if (copy_done) {
+    if (!gpus.empty()) cudaSetDevice(gpus[0]);
+    cudaEventDestroy(copy_done);
+    copy_done = nullptr;
+  }
+}
+
+void VideoDitWorkspaceTp::reset_graphs(bool count_invalidation,
+                                      bool keep_warmed) {
+  bool had = false;
+  // Preserve the vector cardinality: the recapture path assigns graphs[r]
+  // without re-running ensure()/assign().
+  for (auto& g : graphs) {
+    if (g) {
+      had = true;
+      cudaGraphExecDestroy(g);
+      g = nullptr;
+    }
+  }
+  if (had && count_invalidation) ++graph_stats.guard_invalidations;
+  graph_guard.reset();
+  if (!keep_warmed) warmed = false;
+  graph_model = nullptr;
+  graph_cos = nullptr;
+  graph_sin = nullptr;
+  graph_adaln_idx = nullptr;
+  graph_ts_idx = nullptr;
+}
+
+void VideoDitWorkspaceTp::ensure(const std::vector<int>& devs, int num_txt,
+                                 int num_aud, int num_vid, int num_t,
+                                 bool fp8_mode) {
+  const int new_world = static_cast<int>(devs.size());
+  if (world == new_world && gpus == devs && cap_txt == num_txt &&
+      cap_aud == num_aud && cap_vid == num_vid && cap_num_t == num_t) {
+    return;
+  }
+  reset_graphs();
+  vn_enable_p2p_n(devs);
+
+  if (copy_done) {
+    cudaSetDevice(devs[0]);
+    cudaEventDestroy(copy_done);
+    copy_done = nullptr;
+  }
+
+  world = new_world;
+  gpus = devs;
+  cap_txt = num_txt;
+  cap_aud = num_aud;
+  cap_vid = num_vid;
+  cap_num_t = num_t;
+
+  w.clear();
+  w.resize(world);
+  adaln_idx_rep.clear();
+  ts_idx_rep.clear();
+  cos_rep.clear();
+  sin_rep.clear();
+  slots.clear();
+  epoch.clear();
+  graphs.assign(world, nullptr);
+  adaln_idx_rep.resize(world);
+  ts_idx_rep.resize(world);
+  cos_rep.resize(world);
+  sin_rep.resize(world);
+  slots.resize(world);
+  epoch.resize(world);
+
+  const int S = num_txt + num_aud + num_vid;
+  for (int i = 0; i < world; ++i) {
+    H3_CUDA_CHECK(cudaSetDevice(devs[i]));
+    w[i] = std::make_unique<VideoDitWorkspace>();
+    w[i]->ensure(devs[i], num_txt, num_aud, num_vid, num_t, fp8_mode, world);
+    adaln_idx_rep[i] = DeviceBuf({S}, DType::kI32);
+    ts_idx_rep[i] = DeviceBuf({S}, DType::kI32);
+    cos_rep[i] = DeviceBuf({S, 96}, DType::kF32);
+    sin_rep[i] = DeviceBuf({S, 96}, DType::kF32);
+    slots[i] = DeviceBuf({world * kVideoTpBarrierSlots}, DType::kI32);
+    epoch[i] = DeviceBuf({1}, DType::kI32);
+    H3_CUDA_CHECK(cudaMemset(slots[i].data, 0, slots[i].bytes()));
+    H3_CUDA_CHECK(cudaMemset(epoch[i].data, 0, epoch[i].bytes()));
+  }
+
+  H3_CUDA_CHECK(cudaSetDevice(devs[0]));
+  H3_CUDA_CHECK(cudaEventCreateWithFlags(&copy_done, cudaEventDisableTiming));
+}
+
+std::unique_ptr<VideoDitTp> load_video_dit_tp(
+    std::vector<WeightStore*> ws, const std::vector<int>& gpus, bool fp8) {
+  const int world = static_cast<int>(gpus.size());
+  if (world != 2 && world != 4)
+    throw std::invalid_argument("load_video_dit_tp supports world 2 or 4");
+  if (static_cast<int>(ws.size()) != world)
+    throw std::invalid_argument(
+        "load_video_dit_tp: one WeightStore per rank required");
+  vn_enable_p2p_n(gpus);
+  auto out = std::make_unique<VideoDitTp>();
+  out->gpus = gpus;
+  out->world = world;
+  out->fp8 = fp8;
+  out->ranks.resize(world);
+
+  std::vector<std::exception_ptr> ex(world, nullptr);
+  std::vector<std::thread> threads;
+  threads.reserve(world);
+  for (int r = 0; r < world; ++r) {
+    threads.emplace_back([&, r]() {
+      try {
+        H3_CUDA_CHECK(cudaSetDevice(gpus[r]));
+        out->ranks[r] = load_video_dit(*ws[r], fp8, r, world);
+      } catch (...) {
+        ex[r] = std::current_exception();
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  for (auto& e : ex)
+    if (e) std::rethrow_exception(e);
+  H3_CUDA_CHECK(cudaSetDevice(gpus[0]));
+  return out;
+}
+
+void video_dit_forward_tpN(
+    std::vector<H3Runtime*> rts, const VideoDitTp& m,
+    const float* video_rows, const float* audio_rows,
+    const Bf16* refined_text, int num_txt, int num_aud, int num_vid,
+    const float* temb, int num_t, const float* cos, const float* sin,
+    const int* adaln_indices, const int* ts_indices,
+    float* video_vel_out, float* audio_vel_out, VideoDitWorkspaceTp* ws_ptr,
+    uint64_t active_logic_gen, uint64_t active_layout_epoch) {
+  const int world = m.world;
+  if (static_cast<int>(rts.size()) != world)
+    throw std::invalid_argument("video_dit_forward_tpN: runtime != world");
+  H3_CUDA_CHECK(cudaSetDevice(rts[0]->device));
+  cudaStream_t s0 = rts[0]->stream;
+  const int H = kDitHidden;
+  const int S = num_txt + num_aud + num_vid;
+
+  VideoDitWorkspaceTp local_ws;
+  VideoDitWorkspaceTp& w = ws_ptr ? *ws_ptr : local_ws;
+  std::vector<int> devs(world);
+  for (int i = 0; i < world; ++i) devs[i] = rts[i]->device;
+  w.ensure(devs, num_txt, num_aud, num_vid, num_t, m.fp8);
+
+  // Replicate index/rotary tables into fixed peer buffers.
+  for (int q = 1; q < world; ++q) {
+    H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+        w.adaln_idx_rep[q].data, rts[q]->device, adaln_indices,
+        rts[0]->device, static_cast<size_t>(S) * sizeof(int), s0));
+    if (ts_indices) {
+      H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+          w.ts_idx_rep[q].data, rts[q]->device, ts_indices, rts[0]->device,
+          static_cast<size_t>(S) * sizeof(int), s0));
+    }
+    H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+        w.cos_rep[q].data, rts[q]->device, cos, rts[0]->device,
+        static_cast<size_t>(S) * 96 * sizeof(float), s0));
+    H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+        w.sin_rep[q].data, rts[q]->device, sin, rts[0]->device,
+        static_cast<size_t>(S) * 96 * sizeof(float), s0));
+  }
+
+  // Rank 0: project modalities, pack [text|audio|video], SiLU(temb).
+  const H3VideoDiT& m0 = *m.ranks[0];
+  VideoDitWorkspace& w0 = *w.w[0];
+  gemm_f32(*rts[0], video_rows, m0.proj_in_w.f32(), m0.proj_in_b.f32(),
+           w0.vid_emb_f32.f32(), num_vid, H, kVideoPatchDim);
+  f32_to_bf16(w0.vid_emb_f32.f32(), w0.vid_emb.bf16(), num_vid * H, s0);
+  gemm_f32(*rts[0], audio_rows, m0.audio_proj_in_w.f32(),
+           m0.audio_proj_in_b.f32(), w0.aud_emb_f32.f32(), num_aud, H,
+           kAudioLatentChannels);
+  f32_to_bf16(w0.aud_emb_f32.f32(), w0.aud_emb.bf16(), num_aud * H, s0);
+  scatter3_bf16(w0.packed.bf16(), refined_text, w0.aud_emb.bf16(),
+                w0.vid_emb.bf16(), num_txt, num_aud, num_vid, H, s0);
+  H3_CUDA_CHECK(cudaMemcpyAsync(
+      w0.temb_silu.data, temb,
+      static_cast<size_t>(num_t) * kDitTimeDim * sizeof(float),
+      cudaMemcpyDeviceToDevice, s0));
+  silu_inplace_f32(w0.temb_silu.f32(), num_t * kDitTimeDim, s0);
+  f32_to_bf16(w0.temb_silu.f32(), w0.temb_bf16.bf16(),
+              num_t * kDitTimeDim, s0);
+
+  // Broadcast packed + temb to every peer.
+  for (int q = 1; q < world; ++q) {
+    H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+        w.w[q]->packed.data, rts[q]->device, w0.packed.data, rts[0]->device,
+        static_cast<size_t>(S) * H * sizeof(Bf16), s0));
+    H3_CUDA_CHECK(cudaMemcpyPeerAsync(
+        w.w[q]->temb_bf16.data, rts[q]->device, w0.temb_bf16.data,
+        rts[0]->device,
+        static_cast<size_t>(num_t) * kDitTimeDim * sizeof(Bf16), s0));
+  }
+  H3_CUDA_CHECK(cudaEventRecord(w.copy_done, s0));
+  for (int q = 1; q < world; ++q) {
+    H3_CUDA_CHECK(cudaSetDevice(rts[q]->device));
+    H3_CUDA_CHECK(cudaStreamWaitEvent(rts[q]->stream, w.copy_done, 0));
+  }
+  H3_CUDA_CHECK(cudaSetDevice(rts[0]->device));
+
+  const bool can_graph = (ws_ptr != nullptr);
+  const bool guard_valid =
+      w.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
+  bool graphs_ready = true;
+  for (auto g : w.graphs)
+    if (!g) graphs_ready = false;
+
+  auto ptrs_match = [&] {
+    return w.graph_model == &m && w.graph_cos == cos &&
+           w.graph_sin == sin && w.graph_adaln_idx == adaln_indices &&
+           w.graph_ts_idx == ts_indices;
+  };
+
+  auto launch_all = [&] {
+    for (int r = 0; r < world; ++r) {
+      H3_CUDA_CHECK(cudaSetDevice(rts[r]->device));
+      H3_CUDA_CHECK(cudaGraphLaunch(w.graphs[r], rts[r]->stream));
+    }
+  };
+
+  if (can_graph && graphs_ready && guard_valid && ptrs_match()) {
+    ++w.graph_stats.replays;
+    launch_all();
+  } else if (can_graph && w.warmed) {
+    const bool stale_gen = graphs_ready && !guard_valid;
+    w.reset_graphs(/*count_invalidation=*/stale_gen, /*keep_warmed=*/true);
+    for (auto* rt : rts) rt->sync();
+
+    for (int r = 0; r < world; ++r) {
+      H3_CUDA_CHECK(cudaSetDevice(rts[r]->device));
+      cudaGraph_t g = nullptr;
+      H3_CUDA_CHECK(cudaStreamBeginCapture(rts[r]->stream,
+                                           cudaStreamCaptureModeRelaxed));
+      const float* ccos = (r == 0) ? cos : w.cos_rep[r].f32();
+      const float* ssin = (r == 0) ? sin : w.sin_rep[r].f32();
+      const int* aidx =
+          (r == 0) ? adaln_indices : w.adaln_idx_rep[r].i32();
+      const int* tidx = (r == 0) ? ts_indices : w.ts_idx_rep[r].i32();
+      run_video_dit_body_tp_n_rank(
+          r, world, *rts[r], *m.ranks[r], *w.w[r], w.w, w.slots,
+          w.epoch[r].u32(), num_txt, num_aud, num_vid, num_t, ccos, ssin,
+          aidx, tidx);
+      H3_CUDA_CHECK(cudaStreamEndCapture(rts[r]->stream, &g));
+      H3_CUDA_CHECK(cudaGraphInstantiate(&w.graphs[r], g, 0));
+      H3_CUDA_CHECK(cudaGraphDestroy(g));
+    }
+    w.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w.graph_stats.captures;
+    w.graph_model = &m;
+    w.graph_cos = cos;
+    w.graph_sin = sin;
+    w.graph_adaln_idx = adaln_indices;
+    w.graph_ts_idx = ts_indices;
+    launch_all();
+  } else {
+    std::vector<std::exception_ptr> ex(world, nullptr);
+    std::vector<std::thread> threads;
+    threads.reserve(world);
+    for (int r = 0; r < world; ++r) {
+      threads.emplace_back([&, r]() {
+        try {
+          const float* ccos = (r == 0) ? cos : w.cos_rep[r].f32();
+          const float* ssin = (r == 0) ? sin : w.sin_rep[r].f32();
+          const int* aidx =
+              (r == 0) ? adaln_indices : w.adaln_idx_rep[r].i32();
+          const int* tidx =
+              (r == 0) ? ts_indices : w.ts_idx_rep[r].i32();
+          run_video_dit_body_tp_n_rank(
+              r, world, *rts[r], *m.ranks[r], *w.w[r], w.w, w.slots,
+              w.epoch[r].u32(), num_txt, num_aud, num_vid, num_t, ccos, ssin,
+              aidx, tidx);
+        } catch (...) {
+          ex[r] = std::current_exception();
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (auto& e : ex)
+      if (e) std::rethrow_exception(e);
+    if (can_graph) w.warmed = true;
+  }
+
+  // Rank-0 F32 output heads.
+  H3_CUDA_CHECK(cudaSetDevice(rts[0]->device));
+  gemm_f32(*rts[0], w0.video_out_f32.f32(), m0.proj_out_w.f32(),
+           m0.proj_out_b.f32(), video_vel_out, num_vid, kVideoPatchDim, H);
+  gemm_f32(*rts[0], w0.audio_out_f32.f32(), m0.audio_proj_out_w.f32(),
+           m0.audio_proj_out_b.f32(), audio_vel_out, num_aud,
            kAudioLatentChannels, H);
 }
 
