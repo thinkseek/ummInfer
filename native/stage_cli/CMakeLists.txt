@@ -161,6 +161,18 @@ add_executable(h3_unified_flag_test h3_unified_flag_test.cpp)
 target_link_libraries(h3_unified_flag_test PRIVATE umm_stage_common)
 add_test(NAME h3_unified_flag_test COMMAND h3_unified_flag_test)
 
+# Inkling-2 stage flag + P3c ZMQ control protocol test (CUDA-free).
+add_executable(inkling2_p3c_stage_test
+  inkling2_p3c_stage_test.cpp
+  ${NATIVE_DIR}/inkling2/inkling2_logic_plugin.cpp
+)
+target_include_directories(inkling2_p3c_stage_test PRIVATE
+  ${NATIVE_DIR} ${NATIVE_DIR}/inkling2)
+target_compile_definitions(inkling2_p3c_stage_test PRIVATE
+  UMM_INKLING2_SRC_DIR="${NATIVE_DIR}/inkling2")
+target_link_libraries(inkling2_p3c_stage_test PRIVATE umm_stage_common)
+add_test(NAME inkling2_p3c_stage_test COMMAND inkling2_p3c_stage_test)
+
 # ---- Video (host contract-stub always available; CUDA kernels when UMM_STAGE_CUDA=ON) ----
 add_executable(umm-native-stage-video
   main.cpp video_stage.cpp
@@ -420,12 +432,14 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/inkling2_vision/vision_kernels.cu
     ${NATIVE_DIR}/inkling2_vision/vision_encoder.cu
     ${NATIVE_DIR}/kv_cache/tiered_kv_cache.cpp
+    ${NATIVE_DIR}/kv_cache/fused_indexer.cu
   )
   target_include_directories(umm-native-stage-inkling2 PRIVATE
     ${NATIVE_DIR} ${NATIVE_DIR}/inkling2 ${NATIVE_DIR}/inkling2_vision
     ${NATIVE_DIR}/kv_cache ${UMM_ROOT}/include)
   target_compile_definitions(umm-native-stage-inkling2 PRIVATE
-    UMM_KV_CACHE_CUDA=1 UMM_INKLING2_HAS_VISION=1)
+    UMM_KV_CACHE_CUDA=1 UMM_INKLING2_HAS_VISION=1
+    UMM_INKLING2_HAS_FUSED_INDEXER=1)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
     umm_stage_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)

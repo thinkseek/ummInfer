@@ -625,6 +625,7 @@ class InklingControlServer {
           std::lock_guard<std::mutex> lock(*engine_mu_);
           reply = nlohmann::json::parse(engine_->hot_reload_status_json());
           reply["vision_loaded"] = engine_->vision_encoder_loaded();
+          reply["tp_markov_world_size"] = engine_->tp_markov_world_size();
           if (tiered_kv_) {
             const auto st = tiered_kv_->stats();
             reply["tiered_kv"] = {
@@ -819,6 +820,24 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       std::make_shared<inkling2::InklingTokenizer>(options.model_dir);
   auto engine = std::make_shared<inkling2::Engine>(
       options.model_dir, gpu, max_seq, use_mtp, /*use_cuda_graph=*/true);
+  if (!options.tp_gpus.empty()) {
+    std::vector<int> tp_gpus;
+    std::stringstream ss(options.tp_gpus);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      if (!tok.empty()) {
+        tp_gpus.push_back(parse_stage_int(tok, "--tp-gpus"));
+      }
+    }
+    if (!engine->enable_tp_markov(tp_gpus)) {
+      throw std::runtime_error(
+          "failed to enable --tp-gpus " + options.tp_gpus +
+          " (requires --mtp 1, 2 or 4 unique GPUs, and tp_gpus[0] == --gpu)");
+    }
+    std::cerr << "inkling2 NVSwitch TP Markov enabled world_size="
+              << engine->tp_markov_world_size() << " tp_gpus="
+              << options.tp_gpus << std::endl;
+  }
   auto engine_mu = std::make_shared<std::mutex>();
 
   // P3c stateless decode logic hot loader. The builtin vtable is active until
