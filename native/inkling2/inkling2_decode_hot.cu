@@ -184,7 +184,9 @@ extern "C" __global__ void inkling2_fused_qkv_gate_rel_sink_fp8_m1(
 
   // P4 decode-only fast attention-sink tail; must stay identical to the
   // inline production kernel so the hot-reload cross-kernel compare is exact.
-  if (total_rows == 8600 && blockIdx.x >= 536 && blockIdx.x < 539) {
+  // gridDim guard keeps a 538-block older-host launch on the legacy tail.
+  if (total_rows == 8600 && gridDim.x >= 539 && blockIdx.x >= 536 &&
+      blockIdx.x < 539) {
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int rr = (blockIdx.x - 536) * 8 + warp;  // sink index 0..23
