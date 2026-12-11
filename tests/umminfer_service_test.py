@@ -1388,6 +1388,59 @@ def test_h3_unified_topology_omitted_kind_and_endpoint_overrides():
         cleanup(root)
 
 
+def test_standalone_video_entry_endpoint_override_matches_child():
+    root = make_root()
+    try:
+        ipc = root / "ipc"
+        qwen = {"name": "qwen38", "kind": "qwen38",
+                "model": "models/qwen38", "gpu": 1}
+        h3v = {"name": "h3v", "kind": "h3-video", "model": "/m/h3",
+               "gpu": 0, "recv_endpoint": "tcp://127.0.0.1:43321"}
+
+        # A global video_entry_endpoint reaches the standalone video server leg.
+        cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                         video_entry_endpoint="tcp://127.0.0.1:43399",
+                         native_stages=[qwen, h3v])
+        sup = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg, "video-global.json")))
+
+        def value(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        server = sup.by_name["server"].argv
+        require(value(server, "--video-entry") == "h3v",
+                "standalone video entry name routes to the h3-video stage")
+        require(value(server, "--video-entry-endpoint") ==
+                "tcp://127.0.0.1:43399",
+                "global video_entry_endpoint must reach the standalone server leg")
+        child = sup.by_name["h3v"].argv
+        require(value(child, "--recv-endpoint") == "tcp://127.0.0.1:43321",
+                "child binds the stage recv_endpoint")
+
+        # Without a global override the server must follow the stage recv endpoint
+        # so both sides dial/bind the same address.
+        cfg2 = config_for(root, free_port(), vlm_stage="qwen38",
+                          native_stages=[qwen, h3v])
+        sup2 = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg2, "video-stage.json")))
+        server2 = sup2.by_name["server"].argv
+        require(value(server2, "--video-entry-endpoint") ==
+                "tcp://127.0.0.1:43321",
+                "server video endpoint must fall back to the stage recv_endpoint")
+
+        # Default local IPC is unchanged when no override is configured.
+        h3v_ipc = {"name": "h3v2", "kind": "h3-video", "model": "/m/h3", "gpu": 0}
+        cfg3 = config_for(root, free_port(), vlm_stage="qwen38",
+                          native_stages=[qwen, h3v_ipc])
+        sup3 = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg3, "video-ipc.json")))
+        server3 = sup3.by_name["server"].argv
+        require(value(server3, "--video-entry-endpoint") == f"ipc://{ipc}/h3v2",
+                "default standalone video endpoint stays on IPC")
+    finally:
+        cleanup(root)
+
+
 def test_h3_unified_dual_entry_argv_wiring():
     root = make_root()
     try:
@@ -1999,6 +2052,7 @@ def main():
         test_h3_unified_config_validation,
         test_h3_unified_dual_entry_argv_wiring,
         test_h3_unified_topology_omitted_kind_and_endpoint_overrides,
+        test_standalone_video_entry_endpoint_override_matches_child,
         test_hopper_flagship_service_config_loads_unified,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
