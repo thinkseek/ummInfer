@@ -195,6 +195,17 @@ class Engine {
   uint64_t bump_logic_generation();
   uint64_t bump_layout_epoch();
 
+  // Optional zero-NCCL NVSwitch TP=2/TP=4 acceleration for the 7-step Markov
+  // MTP draft head. w_fold is vocabulary-sharded across tp_gpus; every other
+  // compact Markov tensor is replicated. tp_gpus[0] must be the engine's
+  // primary GPU (gpu passed to the constructor). The P2P group ranks are the
+  // process-visible logical ordinals 0..W-1, so under CUDA_VISIBLE_DEVICES the
+  // supported lists are {0,1} and {0,1,2,3}. Returns true when enabled.
+  // Requires construction with enable_mtp=true; the single-GPU path is
+  // unchanged when this is never called.
+  bool enable_tp_markov(const std::vector<int>& tp_gpus);
+  int tp_markov_world_size() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
