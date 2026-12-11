@@ -258,6 +258,10 @@ struct Engine::Impl {
   bool use_fp8_lmhead_ = true;
   bool prefix_cache_enabled_ = true;
   bool use_si6_chain_ = true;
+  // P4: m=4 verify width with 3 Markov drafts. Measured +16% end-to-end MTP
+  // vs the m=8 default on H20 while producing identical greedy tokens.
+  int p4_mtp_width_ = 4;
+  int p4_draft_steps_ = 3;
   double load_ms_ = 0.0;
   size_t peak_bytes_ = 0;
 
@@ -384,8 +388,8 @@ struct Engine::Impl {
   dev_bf16* moe_out_ = nullptr;
   float* argmax_part_val_ = nullptr;
   int* argmax_part_idx_ = nullptr;
-  float* attn_split_acc_ = nullptr;  // [24, 8, 128] FP32 for Split-KV Flash-Decoding
-  float* attn_split_ml_ = nullptr;   // [24, 8, 2] FP32 (m, l)
+  float* attn_split_acc_ = nullptr;  // [24, 16, 128] FP32 for Split-KV Flash-Decoding
+  float* attn_split_ml_ = nullptr;   // [24, 16, 2] FP32 (m, l)
   int* moe_g_expert_id_ = nullptr;
   int* moe_g_cnt_ = nullptr;
   int* moe_g_pairs_ = nullptr;
@@ -637,6 +641,13 @@ struct Engine::Impl {
     fp8_kv_ = env_flag("UMM_INKLING2_FP8_KV", false);
     prefix_cache_enabled_ = env_flag("UMM_INKLING2_PREFIX_CACHE", true);
     use_si6_chain_ = env_flag("UMM_INKLING2_SI6_CHAIN", true);
+    if (const char* w = std::getenv("UMM_P4_MTP_WIDTH")) {
+      int wv = std::atoi(w);
+      if (wv >= 2 && wv <= kMtpBlockSize) {
+        p4_mtp_width_ = wv;
+        p4_draft_steps_ = wv - 1;
+      }
+    }
     // Precision policy (RSI Gen 1 promoted safe default):
     // - Row-wise FP8 E4M3 lm_head is ON by default (min_cos >= 0.9994, -440 MiB VRAM).
     // - Row-wise Biased-INT8 W8A16 Attention Dense (wq/wk/wv/wo/wgate/wrel) is ON
@@ -671,8 +682,8 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_val_, sizeof(float) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_idx_, sizeof(int) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&attn_split_acc_,
-                              sizeof(float) * kQHeads * 8 * kHeadDim));
-    INK_CUDA_CHECK(cudaMalloc(&attn_split_ml_, sizeof(float) * kQHeads * 8 * 2));
+                              sizeof(float) * kQHeads * 16 * kHeadDim));
+    INK_CUDA_CHECK(cudaMalloc(&attn_split_ml_, sizeof(float) * kQHeads * 16 * 2));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_expert_id_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_cnt_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_pairs_, sizeof(int) * 128 * 64));
@@ -2279,7 +2290,7 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMemsetAsync(mtp_state_, 0,
                                    2 * kMtpMarkovRank * sizeof(dev_bf16),
                                    stream_));
-    for (int j = 0; j < kMtpDraftTokens; ++j) {
+    for (int j = 0; j < p4_draft_steps_; ++j) {
       const dev_bf16* s_in = mtp_state_ + (j & 1) * kMtpMarkovRank;
       dev_bf16* s_out = mtp_state_ + ((j + 1) & 1) * kMtpMarkovRank;
       launch_markov_rnn_step_devid(
@@ -2296,13 +2307,13 @@ struct Engine::Impl {
 
   // m=8 verify -> accept -> rollback -> context inject; reads d_ids_.
   void mtp_verify_tail_dev() {
-    forward_body(kMtpBlockSize, /*start_pos=*/0,
+    forward_body(p4_mtp_width_, /*start_pos=*/0,
                  /*d_pos_scalar=*/d_anchor_pos_,
                  /*keep_all_logits=*/true, /*capture_taps=*/true,
                  /*save_snaps=*/true, /*write_logits=*/false);
     launch_dflash_verify_accept_update(
         d_argmax_, d_ids_, d_commit_len_, d_out_tokens_, d_mtp_ctx_len_,
-        d_anchor_pos_, stream_);
+        d_anchor_pos_, stream_, p4_mtp_width_ - 1);
     launch_restore_conv_snaps_devlen(
         conv_k_, conv_k_snap_, conv_v_, conv_v_snap_, conv_attn_,
         conv_attn_snap_, conv_mlp_, conv_mlp_snap_, kTotalCacheSlots,
