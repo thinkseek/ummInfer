@@ -1011,8 +1011,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       throw RequestAborted("aborted during inkling2 generate");
     }
 
+    // visible_ids is exactly the set that passed the host channel filter and
+    // the live plugin vtable (emit_token). The terminal content must match the
+    // streamed deltas: decoding raw gen.ids here would fail open and leak
+    // filtered thinking tokens or tokens a plugin suppressed.
     const std::string text = tokenizer->decode(
-        visible_ids.empty() ? gen.ids : visible_ids, /*skip_special=*/true);
+        visible_ids, /*skip_special=*/true);
     const bool stopped_eos =
         plugin_stop_reason != 0 ||
         (!gen.ids.empty() && gen.ids.back() == tokenizer->eos_id());
