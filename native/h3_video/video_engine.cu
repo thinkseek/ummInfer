@@ -105,6 +105,189 @@ int resolve_dit_gpu2(int gpu, int param_dit_gpu2, bool use_fp8) {
   return -1;
 }
 
+// Which DiT multi-GPU wiring the resolved GPU list selects.
+enum class DitWiringMode {
+  kSingle,     // one GPU (`gpu`)
+  kLegacyTp2,  // legacy dual-GPU video_dit_forward_tp2 path
+  kNWay        // generalized VideoDitTp world=2/4 path
+};
+
+struct DitGpuResolution {
+  DitWiringMode mode = DitWiringMode::kSingle;
+  std::vector<int> gpus;  // full rank list for kLegacyTp2/kNWay
+  int legacy_gpu2 = -1;   // resolved peer for kLegacyTp2
+};
+
+// Strict comma-separated integer parser for UMM_H3_VIDEO_DIT_GPUS
+// (e.g. "0,5,6,7"). Returns false on any malformed token.
+bool parse_dit_gpus_csv(const char* env_val, std::vector<int>* out) {
+  out->clear();
+  if (env_val == nullptr || env_val[0] == '\0') return false;
+  std::string token;
+  const char* p = env_val;
+  while (true) {
+    char c = *p;
+    if (c == ',' || c == '\0') {
+      size_t begin = 0;
+      size_t end = token.size();
+      while (begin < end && token[begin] == ' ') ++begin;
+      while (end > begin && token[end - 1] == ' ') --end;
+      if (begin == end) return false;
+      int value = 0;
+      try {
+        size_t used = 0;
+        const std::string trimmed = token.substr(begin, end - begin);
+        value = std::stoi(trimmed, &used, 10);
+        if (used != trimmed.size()) return false;
+      } catch (...) {
+        return false;
+      }
+      out->push_back(value);
+      token.clear();
+      if (c == '\0') break;
+    } else if (c == ' ' || (c >= '0' && c <= '9') || c == '-' || c == '+') {
+      token.push_back(c);
+    } else {
+      return false;
+    }
+    ++p;
+  }
+  return !out->empty();
+}
+
+// Validates an explicit/env N-way list and normalizes it so rank 0 is
+// `primary_gpu` (the list is stably reordered when primary appears later).
+// Accepts world 1/2/4; world >= 2 requires unique in-range ids and bidirectional
+// all-pairs peer access. On failure returns false with an English reason.
+bool validate_and_normalize_tp_gpus(int primary_gpu,
+                                    const std::vector<int>& requested,
+                                    std::vector<int>* normalized,
+                                    std::string* err) {
+  normalized->clear();
+  if (requested.empty()) {
+    *err = "empty GPU list";
+    return false;
+  }
+  if (requested.size() != 1 && requested.size() != 2 &&
+      requested.size() != 4) {
+    *err = "GPU list size must be 1, 2, or 4";
+    return false;
+  }
+  int ndev = 0;
+  if (cudaGetDeviceCount(&ndev) != cudaSuccess) {
+    *err = "cudaGetDeviceCount failed";
+    return false;
+  }
+  for (int id : requested) {
+    if (id < 0 || id >= ndev) {
+      *err = "GPU id " + std::to_string(id) + " out of range [0," +
+             std::to_string(ndev) + ")";
+      return false;
+    }
+  }
+  for (size_t i = 0; i < requested.size(); ++i) {
+    for (size_t j = i + 1; j < requested.size(); ++j) {
+      if (requested[i] == requested[j]) {
+        *err = "duplicate GPU id " + std::to_string(requested[i]);
+        return false;
+      }
+    }
+  }
+  bool has_primary = false;
+  for (int id : requested) {
+    if (id == primary_gpu) has_primary = true;
+  }
+  if (!has_primary) {
+    *err = "primary gpu " + std::to_string(primary_gpu) +
+           " is not in the DiT GPU list";
+    return false;
+  }
+  normalized->push_back(primary_gpu);
+  for (int id : requested) {
+    if (id != primary_gpu) normalized->push_back(id);
+  }
+  for (size_t i = 0; i < normalized->size(); ++i) {
+    for (size_t j = i + 1; j < normalized->size(); ++j) {
+      int can_ij = 0, can_ji = 0;
+      const int a = (*normalized)[i];
+      const int b = (*normalized)[j];
+      if (cudaDeviceCanAccessPeer(&can_ij, a, b) != cudaSuccess ||
+          cudaDeviceCanAccessPeer(&can_ji, b, a) != cudaSuccess ||
+          !can_ij || !can_ji) {
+        *err = "GPUs " + std::to_string(a) + " and " + std::to_string(b) +
+               " lack bidirectional peer access";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Single resolution entry point for both run_h3_video and the resident engine.
+// Precedence:
+//   1. explicit params/ctor dit_gpus (invalid => loud std::invalid_argument);
+//   2. UMM_H3_VIDEO_DIT_GPUS CSV (invalid => stderr warning + fail-safe single);
+//   3. legacy dit_gpu2 arg / UMM_H3_VIDEO_DIT_GPU2 / UMM_H3_VIDEO_TP=2,
+//      semantics unchanged via resolve_dit_gpu2;
+//   4. {gpu}.
+DitGpuResolution resolve_dit_gpu_list(int gpu,
+                                      const std::vector<int>& param_dit_gpus,
+                                      int param_dit_gpu2, bool use_fp8) {
+  DitGpuResolution out;
+
+  if (!param_dit_gpus.empty()) {
+    std::vector<int> norm;
+    std::string err;
+    if (!validate_and_normalize_tp_gpus(gpu, param_dit_gpus, &norm, &err)) {
+      throw std::invalid_argument("invalid dit_gpus: " + err);
+    }
+    out.gpus = norm;
+    if (norm.size() >= 2) {
+      out.mode = DitWiringMode::kNWay;
+    }
+    return out;
+  }
+
+  if (const char* env_csv = std::getenv("UMM_H3_VIDEO_DIT_GPUS")) {
+    std::vector<int> ids;
+    std::vector<int> norm;
+    std::string err;
+    const bool parse_ok = parse_dit_gpus_csv(env_csv, &ids);
+    if (parse_ok && ids.size() != 2 && ids.size() != 4) {
+      err = "CSV must list exactly 2 or 4 GPUs";
+    }
+    const bool valid =
+        parse_ok && (ids.size() == 2 || ids.size() == 4) &&
+        validate_and_normalize_tp_gpus(gpu, ids, &norm, &err);
+    if (valid) {
+      out.mode = DitWiringMode::kNWay;
+      out.gpus = norm;
+      return out;
+    }
+    std::fprintf(
+        stderr,
+        "[h3-video] UMM_H3_VIDEO_DIT_GPUS=\"%s\" ignored (%s); failing safe "
+        "to single GPU %d\n",
+        env_csv,
+        parse_ok ? err.c_str()
+                 : "malformed CSV, expected e.g. \"0,1,2,3\"",
+        gpu);
+    out.mode = DitWiringMode::kSingle;
+    out.gpus = {gpu};
+    return out;
+  }
+
+  const int gpu2 = resolve_dit_gpu2(gpu, param_dit_gpu2, use_fp8);
+  if (gpu2 >= 0) {
+    out.mode = DitWiringMode::kLegacyTp2;
+    out.legacy_gpu2 = gpu2;
+    out.gpus = {gpu, gpu2};
+  } else {
+    out.gpus = {gpu};
+  }
+  return out;
+}
+
 void read_norm_stats(const std::string& config_path,
                      std::vector<float>& mean_out,
                      std::vector<float>& std_out) {
@@ -161,7 +344,7 @@ class PromptEmbedLruCache {
 // optional Dual-GPU NVLink TP=2 execution.
 // Returns the number of actual DiT forward evaluations executed.
 int run_dit_denoise_loop(
-    H3Runtime& rt, const H3VideoDiT& dit, VideoDitWorkspace& dit_work,
+    H3Runtime& rt, const H3VideoDiT& dit, VideoDitWorkspace* dit_work,
     const FlowSchedule& v_sched, const FlowSchedule& a_sched,
     const Bf16* refined_text_d, int Nt, int Na, int Nv, const float* cos_d,
     const float* sin_d, const int* adaln_idx_d, const int* ts_idx_d,
@@ -171,7 +354,9 @@ int run_dit_denoise_loop(
     const H3VideoDiT* dit2 = nullptr, VideoDitWorkspace* dit_work2 = nullptr,
     const float* cos_d2 = nullptr, const float* sin_d2 = nullptr,
     const int* adaln_idx_d2 = nullptr, uint64_t active_logic_gen = 1,
-    uint64_t active_layout_epoch = 1) {
+    uint64_t active_layout_epoch = 1, VideoDitTp* tp_n = nullptr,
+    VideoDitWorkspaceTp* tp_ws = nullptr,
+    std::vector<H3Runtime*>* rts_n = nullptr) {
   constexpr int kNumT = 2;
   const int num_denoise_steps = static_cast<int>(
       std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
@@ -221,16 +406,25 @@ int run_dit_denoise_loop(
     }
 
     if (!skip_dit) {
-      if (use_tp2) {
+      if (tp_n != nullptr) {
+        if (rts_n == nullptr || tp_ws == nullptr) {
+          throw std::invalid_argument(
+              "run_dit_denoise_loop: tp_n requires tp_ws and rts_n");
+        }
+        video_dit_forward_tpN(
+            *rts_n, *tp_n, v_rows_d, a_rows_d, refined_text_d, Nt, Na, Nv,
+            temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, v_vel_d,
+            a_vel_d, tp_ws, active_logic_gen, active_layout_epoch);
+      } else if (use_tp2) {
         video_dit_forward_tp2(
             rt, *rt2, dit, *dit2, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
             Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, cos_d2,
-            sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, dit_work, *dit_work2,
+            sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, *dit_work, *dit_work2,
             active_logic_gen, active_layout_epoch);
       } else {
         video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
                           Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d,
-                          ts_idx_d, v_vel_d, a_vel_d, &dit_work,
+                          ts_idx_d, v_vel_d, a_vel_d, dit_work,
                           active_logic_gen, active_layout_epoch);
       }
       ++dit_evals;
@@ -318,6 +512,14 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
   const bool use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", p.fp8);
   const bool use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", use_fp8);
   const float teacache_thresh = resolve_teacache_thresh(p.teacache_thresh);
+
+  // Explicit p.dit_gpus > UMM_H3_VIDEO_DIT_GPUS > legacy dit_gpu2/env TP=2.
+  // Every multi-GPU resolution (legacy TP2 included) uses the generalized
+  // VideoDitTp group on this one-shot path (the free function never had the
+  // legacy tp2 wiring).
+  const DitGpuResolution dit_res =
+      resolve_dit_gpu_list(p.gpu, p.dit_gpus, p.dit_gpu2, use_fp8);
+  const bool use_tp_n_free = (dit_res.mode != DitWiringMode::kSingle);
 
   // 1. Tokenize prompt & build packed 3-modality layout + dual schedules.
   H3Tokenizer tokenizer(p.model_dir + "/tokenizer");
@@ -412,8 +614,46 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
       static_cast<size_t>(kAudioChannels) * kAudioLatentChannels * Na_per_ch);
   {
     auto t0 = Clock::now();
-    WeightStore dit_ws(rt, p.model_dir + "/transformer");
-    auto dit = load_video_dit(dit_ws, use_fp8);
+    // Generalized TP=N locals. Declaration order enforces safe teardown:
+    // workspaces/models/stores are destroyed before peer H3Runtimes.
+    std::vector<std::unique_ptr<H3Runtime>> tp_rts;
+    std::vector<H3Runtime*> tp_rt_ptrs;
+    std::vector<std::unique_ptr<WeightStore>> tp_ws;
+    std::unique_ptr<VideoDitTp> dit_tp;
+    std::unique_ptr<VideoDitWorkspaceTp> dit_ws_tp;
+
+    std::unique_ptr<WeightStore> dit_ws;
+    std::unique_ptr<H3VideoDiT> dit_owned;
+    const H3VideoDiT* dit = nullptr;  // single: dit_owned.get(); tpN: ranks[0]
+
+    if (use_tp_n_free) {
+      const int world = static_cast<int>(dit_res.gpus.size());
+      tp_rts.resize(world);
+      tp_rt_ptrs.assign(world, nullptr);
+      tp_rt_ptrs[0] = &rt;  // rank 0 is the engine's existing runtime
+      for (int r = 1; r < world; ++r) {
+        H3_CUDA_CHECK(cudaSetDevice(dit_res.gpus[r]));
+        tp_rts[r] = std::make_unique<H3Runtime>(dit_res.gpus[r]);
+        tp_rt_ptrs[r] = tp_rts[r].get();
+      }
+      std::vector<WeightStore*> ws_ptrs(world, nullptr);
+      for (int r = 0; r < world; ++r) {
+        H3_CUDA_CHECK(cudaSetDevice(dit_res.gpus[r]));
+        tp_ws.push_back(std::make_unique<WeightStore>(
+            *tp_rt_ptrs[r], p.model_dir + "/transformer"));
+        ws_ptrs[r] = tp_ws.back().get();
+      }
+      H3_CUDA_CHECK(cudaSetDevice(p.gpu));
+      dit_tp = load_video_dit_tp(ws_ptrs, dit_res.gpus, use_fp8);
+      dit = dit_tp->ranks[0].get();  // no standalone rank-0 reload
+      dit_ws_tp = std::make_unique<VideoDitWorkspaceTp>();
+      for (H3Runtime* rrt : tp_rt_ptrs) rrt->sync();
+    } else {
+      dit_ws =
+          std::make_unique<WeightStore>(rt, p.model_dir + "/transformer");
+      dit_owned = load_video_dit(*dit_ws, use_fp8);
+      dit = dit_owned.get();
+    }
     rt.sync();
     sample_vram();
     load_ms += elapsed_ms(t0);
@@ -482,7 +722,11 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
                              cudaMemcpyHostToDevice));
 
     VideoDitWorkspace dit_work;
-    dit_work.ensure(p.gpu, Nt, Na, Nv, kNumT, dit->fp8);
+    if (use_tp_n_free) {
+      dit_ws_tp->ensure(dit_res.gpus, Nt, Na, Nv, kNumT, dit_tp->fp8);
+    } else {
+      dit_work.ensure(p.gpu, Nt, Na, Nv, kNumT, dit->fp8);
+    }
     sample_vram();
 
     const int total_runs = 1 + std::max(0, p.warmup_runs);
@@ -511,16 +755,29 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
       rt.sync();
 
       auto t_den = Clock::now();
+      VideoDitWorkspace& refine_work =
+          use_tp_n_free ? *dit_ws_tp->w[0] : dit_work;
       video_dit_refine_text(rt, *dit, text_raw_d.bf16(), Nt,
-                            refined_text_d.bf16(), dit_work);
+                            refined_text_d.bf16(), refine_work);
 
       dit_evals = run_dit_denoise_loop(
-          rt, *dit, dit_work, v_sched, a_sched, refined_text_d.bf16(), Nt, Na,
-          Nv, cos_d.f32(), sin_d.f32(), static_cast<const int*>(adaln_idx_d.data),
+          rt, *dit, use_tp_n_free ? nullptr : &dit_work, v_sched, a_sched,
+          refined_text_d.bf16(), Nt, Na, Nv, cos_d.f32(), sin_d.f32(),
+          static_cast<const int*>(adaln_idx_d.data),
           static_cast<const int*>(ts_idx_d.data), v_rows_d.f32(),
           a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
-          temb_hid_d.f32(), temb_d.f32(), teacache_thresh);
+          temb_hid_d.f32(), temb_d.f32(), teacache_thresh,
+          /*rt2=*/nullptr, /*dit2=*/nullptr, /*dit_work2=*/nullptr,
+          /*cos_d2=*/nullptr, /*sin_d2=*/nullptr,
+          /*adaln_idx_d2=*/nullptr, /*active_logic_gen=*/1,
+          /*active_layout_epoch=*/1,
+          use_tp_n_free ? dit_tp.get() : nullptr,
+          use_tp_n_free ? dit_ws_tp.get() : nullptr,
+          use_tp_n_free ? &tp_rt_ptrs : nullptr);
       rt.sync();
+      if (use_tp_n_free) {
+        for (size_t r = 1; r < tp_rt_ptrs.size(); ++r) tp_rt_ptrs[r]->sync();
+      }
       dit_ms = elapsed_ms(t_den);
     }
 
@@ -613,6 +870,24 @@ struct H3VideoResidentEngine::Impl {
   int dit_gpu2 = -1;
   bool dual_gpu = false;
   bool tp2 = false;
+
+  // Generalized TP=N group (N=2/4), activated by the ctor dit_gpus argument
+  // or UMM_H3_VIDEO_DIT_GPUS. Mutually exclusive with the legacy tp2 wiring:
+  // legacy dit_gpu2/UMM_H3_VIDEO_TP=2 keeps using rt2/dit2/video_dit_forward_tp2.
+  bool tp_n = false;
+  std::vector<int> tp_gpus;
+  std::unique_ptr<VideoDitTp> dit_tp;
+  std::unique_ptr<VideoDitWorkspaceTp> dit_ws_tp;
+  std::vector<std::unique_ptr<WeightStore>> dit_ws_n;
+  // rt_n[0] is intentionally null: rank 0 aliases the existing `rt`.
+  // Ranks >= 1 are owned here; rt_n_ptrs[r] is always the live runtime.
+  std::vector<std::unique_ptr<H3Runtime>> rt_n;
+  std::vector<H3Runtime*> rt_n_ptrs;
+  // Per-rank hot cubin state indexed by rank (slot 0 unused: rank 0 uses
+  // active_hot_mod_/active_hot_table_).
+  std::vector<HotCubinModule> active_hot_mod_tp_;
+  std::vector<HotVideoKernelTable> active_hot_table_tp_;
+
   bool use_fp8 = true;
   bool use_fp8_vae = true;
 
@@ -673,10 +948,19 @@ struct H3VideoResidentEngine::Impl {
     if (tp2 && dit_gpu2 >= 0) {
       set_hot_video_kernel_table(dit_gpu2, nullptr);
     }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        set_hot_video_kernel_table(tp_gpus[r], nullptr);
+      }
+    }
     // Destroy CUDA Graphs referencing hot CUfunctions before unloading CUmodule.
     dit_work.reset();
     dit_work2.reset();
+    dit_ws_tp.reset();
     vae_work.reset();
+    // Release sharded DiT weights/stores while peer runtimes are still alive.
+    dit_tp.reset();
+    dit_ws_n.clear();
     if (rt) {
       (void)cudaSetDevice(gpu);
       active_hot_mod_.unload();
@@ -684,6 +968,13 @@ struct H3VideoResidentEngine::Impl {
     if (tp2 && rt2 && dit_gpu2 >= 0) {
       (void)cudaSetDevice(dit_gpu2);
       active_hot_mod_gpu2_.unload();
+    }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        (void)cudaSetDevice(tp_gpus[r]);
+        if (r < active_hot_mod_tp_.size()) active_hot_mod_tp_[r].unload();
+      }
+      (void)cudaSetDevice(gpu);
     }
   }
 
@@ -704,6 +995,12 @@ struct H3VideoResidentEngine::Impl {
       out.captures += dit_work2->graph_guard_stats.captures;
       out.guard_invalidations +=
           dit_work2->graph_guard_stats.guard_invalidations;
+    }
+    if (dit_ws_tp) {
+      out.replays += dit_ws_tp->graph_stats.replays;
+      out.captures += dit_ws_tp->graph_stats.captures;
+      out.guard_invalidations +=
+          dit_ws_tp->graph_stats.guard_invalidations;
     }
     if (vae_work) {
       out.replays += vae_work->graph_guard_stats.replays;
@@ -778,6 +1075,27 @@ struct H3VideoResidentEngine::Impl {
       }
       (void)cudaSetDevice(gpu);
     }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        const cudaError_t devr_rc = cudaSetDevice(tp_gpus[r]);
+        const cudaError_t syncr_rc =
+            (devr_rc == cudaSuccess && r < rt_n_ptrs.size() &&
+             rt_n_ptrs[r] != nullptr)
+                ? cudaStreamSynchronize(rt_n_ptrs[r]->stream)
+                : (devr_rc == cudaSuccess ? cudaErrorUnknown : devr_rc);
+        if (syncr_rc != cudaSuccess) {
+          res.drain_ms = elapsed_ms_f64(t_drain0);
+          res.error = "cudaStreamSynchronize(tp_rank" + std::to_string(r) +
+                      ") failed during drain: " +
+                      cudaGetErrorString(syncr_rc);
+          (void)cudaSetDevice(gpu);
+          res.guard_stats = graph_guard_stats_locked();
+          res.total_ms = elapsed_ms_f64(t_total0);
+          return res;
+        }
+      }
+      (void)cudaSetDevice(gpu);
+    }
     res.drain_ms = elapsed_ms_f64(t_drain0);
 
     // 2. 2PC prepare (fail-closed monotonicity & layout epoch check).
@@ -830,6 +1148,30 @@ struct H3VideoResidentEngine::Impl {
       }
       (void)cudaSetDevice(gpu);
     }
+    // One validated candidate module per generalized TP=N peer rank.
+    std::vector<HotCubinModule> candidate_tp;
+    if (tp_n) {
+      candidate_tp.resize(tp_gpus.size());
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        const cudaError_t dr = cudaSetDevice(tp_gpus[r]);
+        if (dr != cudaSuccess ||
+            !candidate_tp[r].load_from_file(cubin_path, req_syms,
+                                            candidate.sha256(), load_err)) {
+          (void)cudaSetDevice(gpu);
+          candidate.unload();
+          tpc_machine_.abort(tx_id);
+          res.load_ms = elapsed_ms_f64(t_load0);
+          res.error = (dr != cudaSuccess)
+                          ? ("cudaSetDevice(tp_rank" + std::to_string(r) +
+                             ") failed: " + cudaGetErrorString(dr))
+                          : load_err;
+          res.guard_stats = graph_guard_stats_locked();
+          res.total_ms = elapsed_ms_f64(t_total0);
+          return res;
+        }
+      }
+      (void)cudaSetDevice(gpu);
+    }
     res.load_ms = elapsed_ms_f64(t_load0);
 
     // 4. Safe commit window: invalidate stale CUDA Graphs, swap CUfunction
@@ -853,6 +1195,27 @@ struct H3VideoResidentEngine::Impl {
       set_hot_video_kernel_table(dit_gpu2, &active_hot_table_gpu2_);
     }
 
+    // Generalized TP=N: install the per-device dispatch table on every peer
+    // rank (rank 0 already got active_hot_table_ above) and invalidate captured
+    // N-way graphs so the next forward recaptures through the new CUfunctions.
+    std::vector<HotCubinModule> retired_tp;
+    if (tp_n) {
+      active_hot_mod_tp_.resize(tp_gpus.size());
+      active_hot_table_tp_.resize(tp_gpus.size());
+      retired_tp.resize(tp_gpus.size());
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        HotVideoKernelTable new_tbl = bind_hot_video_table(candidate_tp[r]);
+        retired_tp[r] = std::move(active_hot_mod_tp_[r]);
+        active_hot_mod_tp_[r] = std::move(candidate_tp[r]);
+        active_hot_table_tp_[r] = new_tbl;
+        set_hot_video_kernel_table(tp_gpus[r], &active_hot_table_tp_[r]);
+      }
+      if (dit_ws_tp) {
+        dit_ws_tp->reset_graphs(/*count_invalidation=*/true,
+                               /*keep_warmed=*/false);
+      }
+    }
+
     const uint64_t new_gen =
         active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     (void)tpc_machine_.commit(tx_id, tpc_err);
@@ -862,6 +1225,15 @@ struct H3VideoResidentEngine::Impl {
     if (tp2 && rt2 && retired2.loaded()) {
       (void)cudaSetDevice(dit_gpu2);
       retired2.unload();
+      (void)cudaSetDevice(gpu);
+    }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        if (r < retired_tp.size() && retired_tp[r].loaded()) {
+          (void)cudaSetDevice(tp_gpus[r]);
+          retired_tp[r].unload();
+        }
+      }
       (void)cudaSetDevice(gpu);
     }
 
@@ -912,9 +1284,34 @@ struct H3VideoResidentEngine::Impl {
         return res;
       }
     }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        (void)cudaSetDevice(tp_gpus[r]);
+        const cudaError_t syncr_rc =
+            (r < rt_n_ptrs.size() && rt_n_ptrs[r] != nullptr)
+                ? cudaStreamSynchronize(rt_n_ptrs[r]->stream)
+                : cudaErrorUnknown;
+        (void)cudaSetDevice(gpu);
+        if (syncr_rc != cudaSuccess) {
+          res.drain_ms = elapsed_ms_f64(t_drain0);
+          res.error = "cudaStreamSynchronize(tp_rank" + std::to_string(r) +
+                      ") failed during rollback: " +
+                      cudaGetErrorString(syncr_rc);
+          res.guard_stats = graph_guard_stats_locked();
+          res.total_ms = elapsed_ms_f64(t_total0);
+          return res;
+        }
+      }
+    }
     res.drain_ms = elapsed_ms_f64(t_drain0);
 
     invalidate_all_graphs_for_reload();
+    // Destroy N-way graph execs before any rank's hot CUmodule is unloaded
+    // (the shared helper only covers the legacy dit/dit2/vae workspaces).
+    if (tp_n && dit_ws_tp) {
+      dit_ws_tp->reset_graphs(/*count_invalidation=*/true,
+                             /*keep_warmed=*/false);
+    }
     set_hot_video_kernel_table(gpu, nullptr);
     (void)cudaSetDevice(gpu);
     active_hot_mod_.unload();
@@ -924,6 +1321,17 @@ struct H3VideoResidentEngine::Impl {
       (void)cudaSetDevice(dit_gpu2);
       active_hot_mod_gpu2_.unload();
       active_hot_table_gpu2_ = HotVideoKernelTable{};
+      (void)cudaSetDevice(gpu);
+    }
+    if (tp_n) {
+      for (size_t r = 1; r < tp_gpus.size(); ++r) {
+        set_hot_video_kernel_table(tp_gpus[r], nullptr);
+        (void)cudaSetDevice(tp_gpus[r]);
+        if (r < active_hot_mod_tp_.size()) active_hot_mod_tp_[r].unload();
+        if (r < active_hot_table_tp_.size()) {
+          active_hot_table_tp_[r] = HotVideoKernelTable{};
+        }
+      }
       (void)cudaSetDevice(gpu);
     }
     active_cubin_sha256_.clear();
@@ -954,7 +1362,8 @@ struct H3VideoResidentEngine::Impl {
   std::string hot_reload_status_json() const {
     std::lock_guard<std::mutex> lock(reload_mu_);
     const auto st = graph_guard_stats_locked();
-    const bool weights_ok = (dit != nullptr || vvae != nullptr);
+    const bool weights_ok =
+        (dit != nullptr || dit_tp != nullptr || vvae != nullptr);
     std::ostringstream ss;
     ss << "{"
        << "\"abi_version\":"
@@ -966,12 +1375,16 @@ struct H3VideoResidentEngine::Impl {
        << ","
        << "\"sha256\":\"" << active_cubin_sha256_ << "\","
        << "\"weights_preserved\":" << (weights_ok ? "true" : "false") << ","
-       << "\"dit_loaded\":" << (dit != nullptr ? "true" : "false") << ","
+       << "\"dit_loaded\":"
+       << ((dit != nullptr || dit_tp != nullptr) ? "true" : "false") << ","
        << "\"video_vae_loaded\":" << (vvae != nullptr ? "true" : "false") << ","
        << "\"audio_vae_loaded\":" << (avae != nullptr ? "true" : "false") << ","
        << "\"fp8\":" << (use_fp8 ? "true" : "false") << ","
        << "\"fp8_vae\":" << (use_fp8_vae ? "true" : "false") << ","
        << "\"tp2\":" << (tp2 ? "true" : "false") << ","
+       << "\"tp_n\":" << (tp_n ? "true" : "false") << ","
+       << "\"tp_world\":"
+       << (tp_n ? static_cast<int>(tp_gpus.size()) : (tp2 ? 2 : 1)) << ","
        << "\"text_encoder_shared\":" << (shared_text ? "true" : "false") << ","
        << "\"guard_replays\":" << st.replays << ","
        << "\"guard_captures\":" << st.captures << ","
@@ -979,7 +1392,43 @@ struct H3VideoResidentEngine::Impl {
     return ss.str();
   }
 
+  // Loads the generalized N-way sharded DiT group exactly once. Rank 0 reuses
+  // `rt`; each peer rank owns an H3Runtime created in the constructor. One
+  // device-bound WeightStore is kept alive per rank for the engine lifetime.
+  void ensure_dit_tp_loaded(long* load_ms_out = nullptr) {
+    if (dit_tp) return;
+    if (!tp_n || tp_gpus.size() < 2) {
+      throw std::runtime_error("ensure_dit_tp_loaded called without tp_n");
+    }
+    auto t0 = Clock::now();
+    const int world = static_cast<int>(tp_gpus.size());
+    if (static_cast<int>(rt_n_ptrs.size()) != world) {
+      throw std::runtime_error("TP=N runtime vector not initialized");
+    }
+    dit_ws_n.clear();
+    dit_ws_n.reserve(world);
+    std::vector<WeightStore*> ws_ptrs(world, nullptr);
+    for (int r = 0; r < world; ++r) {
+      H3_CUDA_CHECK(cudaSetDevice(tp_gpus[r]));
+      dit_ws_n.push_back(std::make_unique<WeightStore>(
+          *rt_n_ptrs[r], model_dir + "/transformer"));
+      ws_ptrs[r] = dit_ws_n.back().get();
+    }
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    dit_tp = load_video_dit_tp(ws_ptrs, tp_gpus, use_fp8);
+    dit_ws_tp = std::make_unique<VideoDitWorkspaceTp>();
+    for (H3Runtime* rrt : rt_n_ptrs) {
+      if (rrt) rrt->sync();
+    }
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    if (load_ms_out) *load_ms_out += elapsed_ms(t0);
+  }
+
   void ensure_dit_loaded(long* load_ms_out = nullptr) {
+    if (tp_n) {
+      ensure_dit_tp_loaded(load_ms_out);
+      return;
+    }
     if (dit && (!tp2 || dit2)) return;
     auto t0 = Clock::now();
     if (tp2) {
@@ -1119,7 +1568,8 @@ struct H3VideoResidentEngine::Impl {
     H3_CUDA_CHECK(cudaSetDevice(gpu));
     size_t free_b = 0, total_b = 0;
     H3_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    if (free_b < kTextEncoderMinFreeBytes && dit) {
+    const bool dit_resident = (dit != nullptr || dit_tp != nullptr);
+    if (free_b < kTextEncoderMinFreeBytes && dit_resident) {
       // Temporarily release DiT + workspace so 63 GiB Qwen3VL fits cleanly.
       if (dit_work) {
         retired_replays_ += dit_work->graph_guard_stats.replays;
@@ -1127,9 +1577,24 @@ struct H3VideoResidentEngine::Impl {
         retired_invalidations_ +=
             dit_work->graph_guard_stats.guard_invalidations;
       }
+      if (dit_ws_tp) {
+        retired_replays_ += dit_ws_tp->graph_stats.replays;
+        retired_captures_ += dit_ws_tp->graph_stats.captures;
+        retired_invalidations_ += dit_ws_tp->graph_stats.guard_invalidations;
+      }
       dit_work.reset();
       dit.reset();
       dit_ws.reset();
+      // Release the whole N-way group; ensure_dit_loaded reloads it on the
+      // next generate(). Peer H3Runtimes stay alive.
+      dit_ws_tp.reset();
+      dit_tp.reset();
+      dit_ws_n.clear();
+      if (tp_n) {
+        for (size_t r = 1; r < rt_n_ptrs.size(); ++r) {
+          if (rt_n_ptrs[r]) (void)cudaStreamSynchronize(rt_n_ptrs[r]->stream);
+        }
+      }
       H3_CUDA_CHECK(cudaDeviceSynchronize());
     }
 
@@ -1165,10 +1630,19 @@ struct H3VideoResidentEngine::Impl {
   }
 };
 
+H3VideoResidentEngine::H3VideoResidentEngine(
+    const std::string& model_dir, int gpu, int text_gpu, bool fp8,
+    size_t prompt_cache_capacity, int dit_gpu2,
+    std::shared_ptr<h3::SharedH3TextEncoder> shared_text)
+    : H3VideoResidentEngine(model_dir, gpu, text_gpu, fp8,
+                            prompt_cache_capacity, dit_gpu2,
+                            /*dit_gpus=*/{}, std::move(shared_text)) {}
+
 H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
                                              int gpu, int text_gpu, bool fp8,
                                              size_t prompt_cache_capacity,
                                              int dit_gpu2,
+                                             const std::vector<int>& dit_gpus,
                                              std::shared_ptr<h3::SharedH3TextEncoder>
                                                  shared_text)
     : impl_(std::make_unique<Impl>(prompt_cache_capacity)) {
@@ -1181,8 +1655,14 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
   m.dual_gpu = (m.text_gpu != m.gpu);
   m.use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", fp8);
   m.use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", m.use_fp8);
-  m.dit_gpu2 = resolve_dit_gpu2(gpu, dit_gpu2, m.use_fp8);
-  m.tp2 = (m.dit_gpu2 >= 0);
+
+  // Explicit dit_gpus > UMM_H3_VIDEO_DIT_GPUS > legacy dit_gpu2/env TP=2.
+  const DitGpuResolution dit_res =
+      resolve_dit_gpu_list(gpu, dit_gpus, dit_gpu2, m.use_fp8);
+  m.dit_gpu2 = dit_res.legacy_gpu2;
+  m.tp2 = (dit_res.mode == DitWiringMode::kLegacyTp2);
+  m.tp_n = (dit_res.mode == DitWiringMode::kNWay);
+  if (m.tp_n) m.tp_gpus = dit_res.gpus;
 
   m.tokenizer = std::make_unique<H3Tokenizer>(model_dir + "/tokenizer");
 
@@ -1203,6 +1683,21 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
 
   H3_CUDA_CHECK(cudaSetDevice(m.gpu));
   m.rt = std::make_unique<H3Runtime>(m.gpu);
+
+  if (m.tp_n) {
+    const int world = static_cast<int>(m.tp_gpus.size());
+    m.rt_n.resize(world);
+    m.rt_n_ptrs.assign(world, nullptr);
+    m.rt_n_ptrs[0] = m.rt.get();  // rank 0 shares the engine runtime
+    m.active_hot_mod_tp_.resize(world);
+    m.active_hot_table_tp_.resize(world);
+    for (int r = 1; r < world; ++r) {
+      H3_CUDA_CHECK(cudaSetDevice(m.tp_gpus[r]));
+      m.rt_n[r] = std::make_unique<H3Runtime>(m.tp_gpus[r]);
+      m.rt_n_ptrs[r] = m.rt_n[r].get();
+    }
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  }
 
   m.v_mean_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
   m.v_std_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
@@ -1243,6 +1738,11 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
   }
   m.rt->sync();
   if (m.rt2) m.rt2->sync();
+  if (m.tp_n) {
+    for (size_t r = 1; r < m.rt_n_ptrs.size(); ++r) {
+      if (m.rt_n_ptrs[r]) m.rt_n_ptrs[r]->sync();
+    }
+  }
 }
 
 H3VideoResidentEngine::~H3VideoResidentEngine() = default;
@@ -1337,12 +1837,18 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   DeviceBuf temb_hid_d({kNumT, kDitTimeHidden}, DType::kF32);
   DeviceBuf temb_d({kNumT, kDitTimeDim}, DType::kF32);
 
-  if (!m.dit_work) m.dit_work = std::make_unique<VideoDitWorkspace>();
-  m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8, m.tp2 ? 2 : 1);
-  if (m.tp2) {
-    if (!m.dit_work2) m.dit_work2 = std::make_unique<VideoDitWorkspace>();
-    m.dit_work2->ensure(m.dit_gpu2, Nt, Na, Nv, kNumT, m.dit2->fp8, 2);
-    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  if (m.tp_n) {
+    if (!m.dit_ws_tp) m.dit_ws_tp = std::make_unique<VideoDitWorkspaceTp>();
+    m.dit_ws_tp->ensure(m.tp_gpus, Nt, Na, Nv, kNumT, m.dit_tp->fp8);
+  } else {
+    if (!m.dit_work) m.dit_work = std::make_unique<VideoDitWorkspace>();
+    m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8,
+                       m.tp2 ? 2 : 1);
+    if (m.tp2) {
+      if (!m.dit_work2) m.dit_work2 = std::make_unique<VideoDitWorkspace>();
+      m.dit_work2->ensure(m.dit_gpu2, Nt, Na, Nv, kNumT, m.dit2->fp8, 2);
+      H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+    }
   }
   sample_vram();
 
@@ -1379,23 +1885,40 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
     }
     m.rt->sync();
     if (m.tp2) m.rt2->sync();
+    if (m.tp_n) {
+      for (size_t r = 1; r < m.rt_n_ptrs.size(); ++r) {
+        if (m.rt_n_ptrs[r]) m.rt_n_ptrs[r]->sync();
+      }
+    }
 
     auto t_den = Clock::now();
-    video_dit_refine_text(*m.rt, *m.dit, text_raw_d.bf16(), Nt,
-                          refined_text_d.bf16(), *m.dit_work);
+    const H3VideoDiT& dit_ref =
+        m.tp_n ? *m.dit_tp->ranks[0] : *m.dit;
+    VideoDitWorkspace& refine_work =
+        m.tp_n ? *m.dit_ws_tp->w[0] : *m.dit_work;
+    video_dit_refine_text(*m.rt, dit_ref, text_raw_d.bf16(), Nt,
+                          refined_text_d.bf16(), refine_work);
     dit_evals = run_dit_denoise_loop(
-        *m.rt, *m.dit, *m.dit_work, v_sched, a_sched, refined_text_d.bf16(), Nt,
-        Na, Nv, m.cos_d.f32(), m.sin_d.f32(),
-        static_cast<const int*>(m.adaln_idx_d.data),
+        *m.rt, dit_ref, m.tp_n ? nullptr : m.dit_work.get(), v_sched,
+        a_sched, refined_text_d.bf16(), Nt, Na, Nv, m.cos_d.f32(),
+        m.sin_d.f32(), static_cast<const int*>(m.adaln_idx_d.data),
         static_cast<const int*>(m.ts_idx_d.data), v_rows_d.f32(),
         a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
         temb_hid_d.f32(), temb_d.f32(), teacache_thresh,
         m.tp2 ? m.rt2.get() : nullptr, m.tp2 ? m.dit2.get() : nullptr,
         m.tp2 ? m.dit_work2.get() : nullptr,
         m.tp2 ? m.cos_d2.f32() : nullptr, m.tp2 ? m.sin_d2.f32() : nullptr,
-        m.tp2 ? m.adaln_idx_d2.i32() : nullptr, logic_gen, layout_epoch);
+        m.tp2 ? m.adaln_idx_d2.i32() : nullptr, logic_gen, layout_epoch,
+        m.tp_n ? m.dit_tp.get() : nullptr,
+        m.tp_n ? m.dit_ws_tp.get() : nullptr,
+        m.tp_n ? &m.rt_n_ptrs : nullptr);
     m.rt->sync();
     if (m.tp2) m.rt2->sync();
+    if (m.tp_n) {
+      for (size_t r = 1; r < m.rt_n_ptrs.size(); ++r) {
+        if (m.rt_n_ptrs[r]) m.rt_n_ptrs[r]->sync();
+      }
+    }
     dit_ms = elapsed_ms(t_den);
   }
 

@@ -188,4 +188,85 @@ void video_dit_forward_tp2(
     float* audio_vel_out_0, VideoDitWorkspace& ws0, VideoDitWorkspace& ws1,
     uint64_t active_logic_gen = 1, uint64_t active_layout_epoch = 1);
 
+// ============================================================================
+// Generalized NVLink Tensor-Parallel Video DiT (TP=N, N=2/4).
+//
+// N-way generalization of the TP=2 path. Heads (56), inner (7168), FFN
+// (14336) and the full AdaLN row count (6*H*3 = 96768) divide evenly by
+// N in {2,4}. Each rank holds one contiguous shard; cross-rank traffic is the
+// row-parallel attention/FFN partials, fused into the video-specific
+// all-reduce + gated residual + (next-layer) RMSNorm + AdaLN + FP8 kernels,
+// plus broadcast-written sharded AdaLN. Rendezvous uses sender-indexed epoch
+// slots (graph safe). The legacy video_dit_forward_tp2 API is untouched.
+// ============================================================================
+constexpr int kVideoTpMaxWorld = 4;
+constexpr int kVideoTpBarrierSlots = 128;  // > 2*kDitBlocks+1 (101)
+
+struct VideoDitTp {
+  std::vector<std::unique_ptr<H3VideoDiT>> ranks;
+  std::vector<int> gpus;
+  int world = 1;
+  bool fp8 = true;
+};
+
+struct VideoDitWorkspaceTp {
+  int world = 1;
+  std::vector<int> gpus;
+  int cap_txt = 0;
+  int cap_aud = 0;
+  int cap_vid = 0;
+  int cap_num_t = 0;
+
+  // One pre-sized legacy workspace per rank (tp_size = world).
+  std::vector<std::unique_ptr<VideoDitWorkspace>> w;
+
+  // Rank-0 tables replicated to ranks 1..world-1 (fixed owning-device bufs).
+  std::vector<DeviceBuf> adaln_idx_rep, ts_idx_rep, cos_rep, sin_rep;
+
+  // Per-rank N-way barrier slot table [world * kVideoTpBarrierSlots] + epoch.
+  std::vector<DeviceBuf> slots;
+  std::vector<DeviceBuf> epoch;
+
+  cudaEvent_t copy_done = nullptr;
+
+  // Per-rank captured body graph + one shared guard/stats.
+  std::vector<cudaGraphExec_t> graphs;
+  umminfer::native_hot_reload::CudaGraphGuard graph_guard{};
+  umminfer::native_hot_reload::CudaGraphGuardStats graph_stats{};
+  bool warmed = false;
+  const VideoDitTp* graph_model = nullptr;
+  const float* graph_cos = nullptr;
+  const float* graph_sin = nullptr;
+  const int* graph_adaln_idx = nullptr;
+  const int* graph_ts_idx = nullptr;
+
+  VideoDitWorkspaceTp() = default;
+  ~VideoDitWorkspaceTp();
+  VideoDitWorkspaceTp(const VideoDitWorkspaceTp&) = delete;
+  VideoDitWorkspaceTp& operator=(const VideoDitWorkspaceTp&) = delete;
+
+  void reset_graphs(bool count_invalidation = false,
+                    bool keep_warmed = false);
+  void ensure(const std::vector<int>& devs, int num_txt, int num_aud,
+              int num_vid, int num_t, bool fp8_mode);
+};
+
+// Loads an N-way sharded FP8 VideoDiT (one WeightStore pointer per rank,
+// owned by the caller). world must be 2 or 4. Rank 0 owns globals/refiner.
+std::unique_ptr<VideoDitTp> load_video_dit_tp(
+    std::vector<WeightStore*> ws, const std::vector<int>& gpus, bool fp8);
+
+// Generalized N-GPU 3-modality denoising forward. Inputs/outputs live on
+// rts[0]. Mirrors video_dit_forward_tp2 orchestration with N-way barriers and
+// reductions. ts_indices is replicated to peers but consumed on rank 0 only.
+void video_dit_forward_tpN(
+    std::vector<H3Runtime*> rts, const VideoDitTp& m,
+    const float* video_rows, const float* audio_rows,
+    const Bf16* refined_text, int num_txt, int num_aud, int num_vid,
+    const float* temb, int num_t, const float* cos, const float* sin,
+    const int* adaln_indices, const int* ts_indices,
+    float* video_vel_out, float* audio_vel_out,
+    VideoDitWorkspaceTp* ws = nullptr, uint64_t active_logic_gen = 1,
+    uint64_t active_layout_epoch = 1);
+
 }  // namespace umminfer::h3_video
