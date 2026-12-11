@@ -140,6 +140,8 @@ P3c extends the State/Logic split to **host-side engine C++ orchestration logic*
   - Enforces FIPS 180-4 SHA-256 verification before `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, ABI version & `struct_size` check, and required symbol check (bad SHA / bad ABI / missing symbol reject cleanly with zero state mutation and zero handle leak).
   - Atomic `std::atomic<const InklingLogicPluginV1*>` swap + monotonic `logic_generation++` + O(1) `CudaGraphGuard` invalidation + deferred retired-handle drain (`dlclose` only after active requests drain).
   - One-step `rollback_logic_so()` back to the compiled-in default policy.
-- **Verified Measurements (`native/inkling2/test_logic_plugin_hotreload.cpp`, wired into CTest)**:
-  - **Linux SM90**: `.so` compile **`238 ms`**, live `v1 → v2` swap **`0.12 ms`**, rollback **`0.001 ms`**, **96/96 checks PASS**, 20-cycle `RSS Δ = 0 KiB`, `dlopen/dlclose` balanced (`24/24`), zero stale `/proc/self/maps` mappings after drain.
-  - **macOS (CI host)**: `.dylib` live swap + rollback + 20-cycle stability **95/95 checks PASS** (including ASan/UBSan).
+- **Verified Measurements (`native/inkling2/test_logic_plugin_hotreload.cpp` + live `umm-native-stage-inkling2` ZMQ stage)**:
+  - **Standalone Linux SM90 (`test_logic_plugin_hotreload`)**: `.so` compile **`238 ms`**, live `v1 → v2` swap **`0.12 ms`**, rollback **`0.001 ms`**, **96/96 checks PASS**, 20-cycle `RSS Δ = 0 KiB`, `dlopen/dlclose` balanced (`24/24`), zero stale `/proc/self/maps` mappings after drain.
+  - **Live Production ZMQ Stage (`umm-native-stage-inkling2` + `inkling2_p3c_stage_test`)**: `reload_logic_so` **`0.175 ms`** (`< 2 ms`, `0 MiB` weight reload), `rollback_logic_so` **`0.00057 ms`**, bad-SHA fail-closed, live deny-all policy switches both SSE deltas and non-streaming terminal `content` to `""` cleanly and restores coherent output after rollback; coexists cleanly with P3b `reload_cubin` (`1.44–1.76 ms` warm) on the same stage process.
+  - **Dual P3b in Co-Resident `umm-native-stage-h3-unified`**: Both `--image-kernel-reload-endpoint` and `--video-kernel-reload-endpoint` hot-reload independently inside the single 2-GPU shared-Qwen3VL process with 100% SHA-256 bit-exact PNG & MP4+AAC outputs.
+  - **macOS & Ubuntu CI**: `inkling2_logic_plugin_test` (95/95) and `inkling2_p3c_stage_test` (71/71) run automatically in CTest on every push.

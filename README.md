@@ -10,16 +10,16 @@ A **100% pure C++20/CUDA** unified multimodal inference engine engineered for **
   - **VLM**: `Inkling-2-Mini` (`native/inkling2` + `native/inkling2_vision`) — 24L 3-pass Loop Transformer, 128-expert Top-8 NVFP4/MXFP8 MoE, INT8 `__dp4a` dense GEMV, folded 3-launch `m=8` verify attention chain, device-side CUDA-Graphed 3-layer Markov MTP (`block_size=8`), zero-NCCL NVSwitch `TP=2/TP=4` vocabulary-sharded 7-step Markov head (`169.17 µs` / `2.68×`), and lazy 23L native Vision Encoder.
   - **Image**: `MiniMax-H3-Image` (`native/h3`) — 50L `H3DiT` (SM90a WGMMA FA3 + blockwise FP8 + persistent row-wise FP8 AdaLN), 24L 25-tile Transformer VAE, optional NVLink `TP=2`.
   - **Video + Stereo Audio**: `MiniMax-H3` (`native/h3_video`) — 50L tri-modal `[text, audio, video]` `H3VideoDiT`, 36L 6-tile 3D ViT VideoVAE + BigVGAN 32 kHz stereo AudioVAE, optional NVLink `TP=2` & TeaCache.
-  - **Shared Text Encoder**: `SharedH3TextEncoder` shares one in-process resident `Qwen3VL-32B` handle across `H3ResidentEngine` and `H3VideoResidentEngine`, saving **46.9 GiB VRAM** with 100% bit-exact PNG/MP4/WAV outputs.
+  - **Shared Text Encoder (`umm-native-stage-h3-unified`)**: Co-resident pure C++/CUDA stage shares one `Qwen3VL-32B` (`SharedH3TextEncoder`) across `H3-Image` and `H3-Video` on just **2 GPUs** (`72.3 / 48.4 GiB`, saving **46.9 GiB VRAM**), serving concurrent 1024² PNG + 512×288 MP4/AAC requests in `3.71 s` with 100% SHA-256 bit-exact parity — shrinking the entire 5-modality flagship stack in `service/hopper-flagship-service.json` from 6 GPUs to **4 GPUs**.
   - **Speech**: `Qwen3-ASR-1.7B` (`native/umm_asr_native`) + streaming `Qwen3-TTS-12Hz-1.7B` (`native/tts`, CustomVoice & native ECAPA-TDNN zero-shot voice cloning).
 - **Four-Layer Live Hot-Reload (Zero Weight Reload)**:
   - **P1 Control Plane (`umm-infer` gateway)**: `361 ms` live swap on a 5-GPU 224 GiB stack (`1,125×` faster than cold start, `0 MiB` GPU reload).
   - **P3b Native CUDA `.cubin` Kernels (5/5 Flagship Stages)**: `0.79–1.98 ms` live swap (`0.7–1.3 s` `nvcc --cubin` compile) with O(1) `CudaGraphGuard` invalidation and 100% bit-exact parity.
-  - **P3c Native Engine C++ Logic `.so` (`native/inkling2/inkling2_logic_plugin.{hpp,cpp}`)**: `238 ms` compile, **`0.12 ms`** live `dlopen` policy swap, **`0.001 ms`** rollback, `0 KiB` RSS growth across 20 cycles.
+  - **P3c Native Engine C++ Logic `.so` (`native/inkling2/inkling2_logic_plugin.{hpp,cpp}` + `umm-native-stage-inkling2`)**: `238 ms` compile, **`0.12–0.175 ms`** live ZMQ `reload_logic_so` swap, **`0.001 ms`** rollback, `0 KiB` RSS growth across 20 cycles, live thinking/content policy switching verified end-to-end.
 - **Hopper SM90 Core Subsystems**:
   - **3-Tier Paged KV Cache & Fused Sparse Indexer (`native/kv_cache`)**: PagedAttention (16-tok/page) + SWA-1024 ring eviction + L1 HBM / L2 RAM / L3 NVMe cascading cache (`5.36 GB/s` preload) + single-pass FP8 MQA fused sparse indexer (`2.37×` at 8K, `1.80×` at 32K, `1.37×` at 82K).
   - **Pure C++/CUDA Speculative Decoding (`native/spec_decode`)**: DFlash / DFlash2 / DSpark draft preparation, tree candidate walk, greedy & Gumbel-Max rejection sampling, and device-side commit (`19.7 µs/replay` in CUDA Graph).
-  - **Zero-NCCL NVSwitch `TP=2/TP=4` (`native/inkling2/inkling2_tp.cuh`)**: One-shot sys-scope P2P BF16 all-reduce (`5.96–6.05 µs` TP2 / `8.62–8.72 µs` TP4) + vocabulary-sharded register-resident 7-step Markov head (`169.17 µs` CUDA-Graph replay, `2.68×` vs TP1 eager, `42/42` bit-exact).
+  - **Zero-NCCL NVSwitch `TP=2/TP=4` (`native/inkling2/inkling2_tp.cuh` + `Engine::enable_tp_markov`)**: One-shot sys-scope P2P BF16 all-reduce (`5.96–6.05 µs` TP2 / `8.62–8.72 µs` TP4) + vocabulary-sharded register-resident 7-step Markov head (`169.17 µs` CUDA-Graph replay, `2.68×` head speedup, `42/42` bit-exact; wired into `inkling2::Engine` & `--tp-gpus` for `+0.84%..+1.03%` end-to-end MTP speedup across 9 real prompts, 9/9 bit-exact).
 - **Interleaved Multimodal & Full-Duplex Voice**: Stream text, inline images, videos, and sentence-level PCM16 speech in one response (`POST /v1/chat/completions`), animate images in-place (`POST /v1/visual/render`), or run full-duplex `/v1/realtime` voice with server VAD and barge-in cancellation.
 - **Clients Included**: `umm-infer` CLI & C++ client, single-file browser UI (`web/index.html`), and native macOS SwiftUI client (`clients/ummmlx`).
 
@@ -31,21 +31,16 @@ flowchart LR
   SERVER["umm-infer serve (P1 Hot-Reload: 361 ms)<br/>HTTP/SSE · /v1/realtime WS<br/>Coordinator · UnifiedEngine"]
   ZMQ["ZeroMQ + MessagePack + POSIX SHM<br/>+ P3b .cubin / P3c .so Control Endpoints"]
 
-  ASR["umm-native-stage-asr<br/>Qwen3-ASR-1.7B (P3b: 1.44 ms)"]
-  VLM["umm-native-stage-inkling2<br/>Inkling-2-Mini + Vision + Tiered KV + MTP<br/>(P3b: 0.79 ms · P3c: 0.12 ms)"]
-  IMG["umm-native-stage-h3-image<br/>MiniMax-H3-Image (P3b: 1.10 ms)"]
-  VID["umm-native-stage-h3-video<br/>MiniMax-H3 Video+Audio (P3b: 1.84 ms)"]
-  TXT["SharedH3TextEncoder<br/>Qwen3VL-32B (-46.9 GiB VRAM)"]
-  TTS["umm-native-stage-tts<br/>Qwen3-TTS-12Hz-1.7B (P3b: 1.98 ms)"]
+  ASR["umm-native-stage-asr<br/>Qwen3-ASR-1.7B (GPU 0 · P3b: 1.44 ms)"]
+  VLM["umm-native-stage-inkling2<br/>Inkling-2-Mini + Vision + Tiered KV + SI-4 + MTP/TP<br/>(GPU 1 · P3b: 0.79 ms · P3c: 0.175 ms)"]
+  H3U["umm-native-stage-h3-unified (GPUs 2–3 · -46.9 GiB)<br/>SharedH3TextEncoder (Qwen3VL-32B)<br/>+ H3-Image (P3b: 1.10 ms) + H3-Video (P3b: 1.84 ms)"]
+  TTS["umm-native-stage-tts<br/>Qwen3-TTS-12Hz-1.7B (GPU 0 · P3b: 1.98 ms)"]
 
   CLIENT --> SERVER --> ZMQ
   ZMQ --> ASR
   ZMQ --> VLM
-  ZMQ --> IMG
-  ZMQ --> VID
+  ZMQ --> H3U
   ZMQ --> TTS
-  IMG --- TXT
-  VID --- TXT
 ```
 
 `/ready` returns `200` once the entry and VLM stages register; optional output legs never gate readiness.
