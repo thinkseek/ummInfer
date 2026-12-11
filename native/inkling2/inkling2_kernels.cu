@@ -1560,7 +1560,10 @@ __global__ void __launch_bounds__(256, 8) fused_qkv_gate_rel_sink_fp8_m1_kernel(
   // P4 decode-only fast attention-sink tail. Blocks 536..538 = 3 blocks x 8
   // warps, one full 32-lane warp per sink row (24 rows), shortening the serial
   // dot chain vs the legacy 16-lane/18-iter tail. Same elementwise FP order.
-  if (total_rows == 8600 && blockIdx.x >= 536 && blockIdx.x < 539) {
+  // gridDim guard: a 538-block launch (older host geometry) must fall through
+  // to the legacy tail, which covers sink rows 16..23 from block 537.
+  if (total_rows == 8600 && gridDim.x >= 539 && blockIdx.x >= 536 &&
+      blockIdx.x < 539) {
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int rr = (blockIdx.x - 536) * 8 + warp;  // sink index 0..23
@@ -7512,9 +7515,9 @@ void launch_mtp_ctx_write_devlen(const dev_bf16* src, dev_bf16* cache,
       src, cache, d_anchor_pos, d_commit, width, ring_mask);
 }
 
-// Greedy DFlash/DSpark accept: compare draft ids[1..7] against verify argmax
-// [0..7], derive commit length / bonus / compact output, and advance the device
-// context length. Single block, deterministic.
+// Greedy DFlash/DSpark accept: compare draft ids[1..max_drafts] against
+// verify argmax [0..max_drafts], derive commit length / bonus / compact output,
+// and advance the device context length. Single block, deterministic.
 __global__ void dflash_verify_accept_kernel(
     const int* __restrict__ d_argmax, const int* __restrict__ d_ids,
     int* __restrict__ d_commit_len, int* __restrict__ d_out_tokens,

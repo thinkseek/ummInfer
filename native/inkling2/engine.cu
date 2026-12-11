@@ -2305,7 +2305,7 @@ struct Engine::Impl {
     }
   }
 
-  // m=8 verify -> accept -> rollback -> context inject; reads d_ids_.
+  // m=p4_mtp_width_ verify -> accept -> rollback -> context inject; reads d_ids_.
   void mtp_verify_tail_dev() {
     forward_body(p4_mtp_width_, /*start_pos=*/0,
                  /*d_pos_scalar=*/d_anchor_pos_,
@@ -3267,8 +3267,8 @@ struct Engine::Impl {
                                        sizeof(int), cudaMemcpyHostToDevice,
                                        stream_));
 
-        // One captured round: propose -> m=8 verify -> device accept -> rollback
-        // -> context inject. All variable lengths are device scalars.
+        // One captured round: propose -> m=p4_mtp_width_ verify -> device accept
+        // -> rollback -> context inject. All variable lengths are device scalars.
         auto run_mtp_round = [&]() {
           mtp_propose_dev();
           mtp_verify_tail_dev();

@@ -591,7 +591,7 @@ void launch_mtp_ctx_write_devlen(const dev_bf16* src, dev_bf16* cache,
 void launch_dflash_verify_accept_update(
     const int* d_argmax, const int* d_ids, int* d_commit_len,
     int* d_out_tokens, int* d_mtp_ctx_len, const int* d_anchor_pos,
-    cudaStream_t st, int max_drafts = 7);
+    cudaStream_t st, int max_drafts);
 
 // Device-length rollback restores (graph capturable; no-op at full commit).
 void launch_restore_conv_snaps_devlen(
