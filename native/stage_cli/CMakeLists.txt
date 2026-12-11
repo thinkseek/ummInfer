@@ -155,6 +155,12 @@ target_include_directories(stage_flag_test PRIVATE ${NATIVE_DIR})
 target_link_libraries(stage_flag_test PRIVATE umm_stage_common)
 add_test(NAME stage_flag_test COMMAND stage_flag_test)
 
+# h3-unified flag contract is CUDA-free: the test includes the parser section of
+# h3_unified_main.cpp with UMM_H3_UNIFIED_FLAG_TEST, so it runs on macOS/CI.
+add_executable(h3_unified_flag_test h3_unified_flag_test.cpp)
+target_link_libraries(h3_unified_flag_test PRIVATE umm_stage_common)
+add_test(NAME h3_unified_flag_test COMMAND h3_unified_flag_test)
+
 # ---- Video (host contract-stub always available; CUDA kernels when UMM_STAGE_CUDA=ON) ----
 add_executable(umm-native-stage-video
   main.cpp video_stage.cpp
@@ -450,4 +456,38 @@ if(UMM_STAGE_CUDA)
   target_link_libraries(umm-native-stage-h3-video PRIVATE
     umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::curand ZLIB::ZLIB)
   set_target_properties(umm-native-stage-h3-video PROPERTIES CUDA_ARCHITECTURES 90a)
+
+  # ---- Flagship co-resident H3-Image + H3-Video sharing one Qwen3VL-32B ----
+  # The main TU is compiled by nvcc so the inline SharedH3TextEncoder bodies in
+  # h3/engine.hpp are visible to the host parser/runtime. Sources are the exact
+  # union of the h3-image and h3-video target lists, each compiled once.
+  set_source_files_properties(h3_unified_main.cpp PROPERTIES LANGUAGE CUDA)
+  add_executable(umm-native-stage-h3-unified
+    h3_unified_main.cpp
+    ${NATIVE_DIR}/h3/scheduler.cpp
+    ${NATIVE_DIR}/h3/layout.cpp
+    ${NATIVE_DIR}/h3/embeddings.cpp
+    ${NATIVE_DIR}/h3/tokenizer.cpp
+    ${NATIVE_DIR}/h3/png.cpp
+    ${NATIVE_DIR}/h3/device.cu
+    ${NATIVE_DIR}/h3/weights.cu
+    ${NATIVE_DIR}/h3/kernels.cu
+    ${NATIVE_DIR}/h3/text_encoder.cu
+    ${NATIVE_DIR}/h3/dit.cu
+    ${NATIVE_DIR}/h3/vae.cu
+    ${NATIVE_DIR}/h3/engine.cu
+    ${NATIVE_DIR}/h3_video/video_scheduler.cpp
+    ${NATIVE_DIR}/h3_video/video_layout.cpp
+    ${NATIVE_DIR}/h3_video/wav_writer.cpp
+    ${NATIVE_DIR}/h3_video/video_kernels.cu
+    ${NATIVE_DIR}/h3_video/video_dit.cu
+    ${NATIVE_DIR}/h3_video/video_vae.cu
+    ${NATIVE_DIR}/h3_video/audio_vae.cu
+    ${NATIVE_DIR}/h3_video/video_engine.cu
+  )
+  target_include_directories(umm-native-stage-h3-unified PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/h3 ${NATIVE_DIR}/h3_video)
+  target_link_libraries(umm-native-stage-h3-unified PRIVATE
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::curand ZLIB::ZLIB)
+  set_target_properties(umm-native-stage-h3-unified PROPERTIES CUDA_ARCHITECTURES 90a)
 endif()

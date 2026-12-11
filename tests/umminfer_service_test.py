@@ -1141,17 +1141,27 @@ def test_inkling2_optional_vlm_registration():
                                   "--upstream-url", "http://127.0.0.1:8000"])
         SERVICE_MODULE.validate_stage(openai_stage, "test inkling2 openai")
 
-        # A launcher-only kind without a launcher must fail closed (there is no
-        # umm-native-stage-inkling2 binary).
+        # The native umm-native-stage-inkling2 binary exists, so a stage
+        # without a launcher is accepted and spawns the native executable.
         no_launcher = dict(inkling_stage)
         del no_launcher["launcher"]
-        try:
-            SERVICE_MODULE.validate_stage(no_launcher, "test inkling2")
-        except SystemExit:
-            pass
-        else:
-            raise AssertionError(
-                "inkling2 stage without launcher must be rejected")
+        SERVICE_MODULE.validate_stage(no_launcher, "test inkling2")
+        native_config = config_for(
+            root, free_port(), vlm_stage="inkling2",
+            native_stages=[
+                {"name": "qwen38", "kind": "qwen38",
+                 "model": "models/qwen38", "gpu": 3},
+                no_launcher,
+            ])
+        native_sup = SERVICE_MODULE.Supervisor(SERVICE_MODULE.load_config(
+            write_config(root, native_config, "inkling2-native.json")))
+        native_argv = native_sup.by_name["inkling2"].argv
+        require(native_argv[0].endswith("umm-native-stage-inkling2"),
+                f"inkling2 without launcher must use the native binary: "
+                f"{native_argv}")
+        require("--kind" in native_argv and
+                native_argv[native_argv.index("--kind") + 1] == "inkling2",
+                "native inkling2 argv must carry --kind")
 
         # A cross-container TCP VLM leg overrides the server vlm-entry endpoint.
         tcp_stage = dict(inkling_stage,
@@ -1188,6 +1198,319 @@ def test_inkling2_optional_vlm_registration():
                 "inkling2 must remain an opt-in stage absent from shipped config")
     finally:
         cleanup(root)
+
+
+# ---------------------------------------------------------------- h3-unified
+
+def h3_unified_stage(**overrides):
+    stage = {
+        "name": "h3-unified",
+        "kind": "h3-unified",
+        "image_model": "/models/MiniMax-H3-Image",
+        "video_model": "/models/MiniMax-H3",
+        "text_gpu": 1,
+        "image_gpu": 0,
+        "video_gpu": 0,
+    }
+    stage.update(overrides)
+    return stage
+
+
+def test_h3_unified_config_validation():
+    validate = SERVICE_MODULE.validate_stage
+    # The spec-only field set is valid without generic model/gpu.
+    validate(h3_unified_stage(), "test unified")
+    # Generic model/gpu may coexist for schema uniformity.
+    validate(h3_unified_stage(model="/m/img", gpu=0), "test unified+generic")
+    validate(h3_unified_stage(image_dit_gpu2=2, video_dit_gpu2=3),
+             "test unified dit gpu2")
+
+    for key in ("image_model", "video_model", "text_gpu", "image_gpu",
+                "video_gpu"):
+        stage = h3_unified_stage()
+        del stage[key]
+        try:
+            validate(stage, "test unified")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"unified missing {key} must fail closed")
+
+    for key in ("text_gpu", "image_gpu", "video_gpu", "image_dit_gpu2",
+                "video_dit_gpu2", "gpu"):
+        for bad in (-1, True, "0", 1.5):
+            stage = h3_unified_stage(**{key: bad})
+            try:
+                validate(stage, "test unified")
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(
+                    f"unified {key}={bad!r} must be rejected")
+
+    for key in ("image_model", "video_model"):
+        for bad in ("", "   ", 7):
+            stage = h3_unified_stage(**{key: bad})
+            try:
+                validate(stage, "test unified")
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"unified {key}={bad!r} must be rejected")
+
+    for key in ("image_name", "video_name"):
+        for bad in ("", "  ", 5, "a/b", "a b"):
+            stage = h3_unified_stage(**{key: bad})
+            try:
+                validate(stage, "test unified")
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"unified {key}={bad!r} must be rejected")
+
+    # Equal leg names, a generic recv_endpoint, and launcher keys are rejected.
+    try:
+        validate(h3_unified_stage(image_name="v", video_name="v"), "test unified")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("equal image/video leg names must be rejected")
+    for extra in ({"recv_endpoint": "ipc:///tmp/x"},
+                  {"launcher": "python/x.py"}, {"python": "/bin/python"}):
+        try:
+            validate(h3_unified_stage(**extra), "test unified")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"unified {extra} must be rejected")
+
+    # Per-leg endpoint overrides are accepted and normalized.
+    validated = h3_unified_stage(
+        image_recv_endpoint="  tcp://127.0.0.1:43320  ",
+        video_recv_endpoint="tcp://127.0.0.1:43321")
+    validate(validated, "test unified")
+    require(validated["image_recv_endpoint"] == "tcp://127.0.0.1:43320",
+            "leg endpoint must be trimmed/normalized")
+
+    bad_args = h3_unified_stage(args=["--fp8", 1])
+    try:
+        validate(bad_args, "test unified")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("unified args must be all strings")
+
+
+def test_h3_unified_topology_omitted_kind_and_endpoint_overrides():
+    root = make_root()
+    try:
+        ipc = root / "ipc"
+        qwen = {"name": "qwen38", "kind": "qwen38",
+                "model": "models/qwen38", "gpu": 1}
+
+        # A stage named h3-unified without an explicit kind still routes both legs.
+        bare = h3_unified_stage(name="h3-unified")
+        del bare["kind"]
+        cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                         native_stages=[qwen, bare])
+        sup = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg, "bare-kind.json")))
+
+        def value(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        server = sup.by_name["server"].argv
+        require(value(server, "--image-entry") == "image" and
+                value(server, "--video-entry") == "video",
+                "omitted kind must still route both entries")
+        child = sup.by_name["h3-unified"].argv
+        require(value(child, "--image-recv-endpoint") == f"ipc://{ipc}/image" and
+                value(child, "--video-recv-endpoint") == f"ipc://{ipc}/video",
+                "omitted kind must still derive leg endpoints")
+
+        # Leg-name collision with another started stage is rejected at load.
+        collision = h3_unified_stage(image_name="qwen38")
+        bad_cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                             native_stages=[qwen, collision])
+        try:
+            SERVICE_MODULE.load_config(write_config(root, bad_cfg, "collide.json"))
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("leg colliding with a stage name must fail")
+
+        # Two unified instances are rejected.
+        two = config_for(root, free_port(), vlm_stage="qwen38",
+                         native_stages=[qwen, h3_unified_stage(),
+                                        h3_unified_stage(name="h3u2")])
+        try:
+            SERVICE_MODULE.load_config(write_config(root, two, "two.json"))
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("two h3-unified stages must fail")
+
+        # Cross-container per-leg overrides reach both server and child argv.
+        overrides = h3_unified_stage(
+            image_recv_endpoint="tcp://127.0.0.1:43320",
+            video_recv_endpoint="tcp://127.0.0.1:43321")
+        tcp_cfg = config_for(
+            root, free_port(), vlm_stage="qwen38",
+            image_entry_endpoint="tcp://127.0.0.1:43320",
+            video_entry_endpoint="tcp://127.0.0.1:43321",
+            native_stages=[qwen, overrides])
+        tcp_sup = SERVICE_MODULE.Supervisor(SERVICE_MODULE.load_config(
+            write_config(root, tcp_cfg, "tcp-unified.json")))
+        tcp_server = tcp_sup.by_name["server"].argv
+        require(value(tcp_server, "--image-entry-endpoint") ==
+                "tcp://127.0.0.1:43320", "server image endpoint override")
+        require(value(tcp_server, "--video-entry-endpoint") ==
+                "tcp://127.0.0.1:43321", "server video endpoint override")
+        tcp_child = tcp_sup.by_name["h3-unified"].argv
+        require(value(tcp_child, "--image-recv-endpoint") ==
+                "tcp://127.0.0.1:43320", "child image endpoint override")
+        require(value(tcp_child, "--video-recv-endpoint") ==
+                "tcp://127.0.0.1:43321", "child video endpoint override")
+
+        # Hyphen-kind native h3-video/h3-image stages route their entries too.
+        h3v = {"name": "h3v", "kind": "h3-video", "model": "/m/h3", "gpu": 0}
+        h3i = {"name": "h3i", "kind": "h3-image", "model": "/m/img", "gpu": 0}
+        alias_cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                               native_stages=[qwen, h3i, h3v])
+        alias_sup = SERVICE_MODULE.Supervisor(SERVICE_MODULE.load_config(
+            write_config(root, alias_cfg, "alias-kinds.json")))
+        alias_server = alias_sup.by_name["server"].argv
+        require(value(alias_server, "--image-entry") == "h3i",
+                "h3-image kind must route the image entry")
+        require(value(alias_server, "--video-entry") == "h3v",
+                "h3-video kind must route the video entry")
+    finally:
+        cleanup(root)
+
+
+def test_h3_unified_dual_entry_argv_wiring():
+    root = make_root()
+    try:
+        ipc = root / "ipc"
+        qwen = {"name": "qwen38", "kind": "qwen38",
+                "model": "models/qwen38", "gpu": 1}
+        stages = [
+            qwen,
+            h3_unified_stage(args=["--fp8", "1", "--image-size", "1024x1024",
+                                   "--image-kernel-reload-endpoint",
+                                   "ipc:///tmp/u/img-rel"]),
+        ]
+        cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                         native_stages=stages)
+        sup = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg, "unified.json")))
+
+        def value(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        server = sup.by_name["server"].argv
+        require(value(server, "--image-entry") == "image",
+                f"server image entry must be image: {server}")
+        require(value(server, "--image-entry-endpoint") == f"ipc://{ipc}/image",
+                f"server image endpoint mismatch: {server}")
+        require(value(server, "--video-entry") == "video",
+                f"server video entry must be video: {server}")
+        require(value(server, "--video-entry-endpoint") == f"ipc://{ipc}/video",
+                f"server video endpoint mismatch: {server}")
+
+        child = sup.by_name["h3-unified"].argv
+        require(child[0].endswith("umm-native-stage-h3-unified"),
+                f"unified child must use the unified binary: {child[0]}")
+        expected = {
+            "--kind": "h3-unified",
+            "--image-model": "/models/MiniMax-H3-Image",
+            "--video-model": "/models/MiniMax-H3",
+            "--image-name": "image",
+            "--video-name": "video",
+            "--image-recv-endpoint": f"ipc://{ipc}/image",
+            "--video-recv-endpoint": f"ipc://{ipc}/video",
+            "--coordinator-endpoint": f"ipc://{ipc}/done",
+            "--abort-endpoint": f"ipc://{ipc}/abort",
+            "--text-gpu": "1", "--image-gpu": "0", "--video-gpu": "0",
+        }
+        for flag, want in expected.items():
+            require(flag in child and value(child, flag) == want,
+                    f"unified argv {flag} must be {want}: {child}")
+        require("--fp8" in child and value(child, "--fp8") == "1",
+                f"stage args must be appended verbatim: {child}")
+        require("--recv-endpoint" not in child and "--model" not in child,
+                f"unified child must not use single-stage transport flags: "
+                f"{child}")
+
+        # Custom leg names and optional second DiT GPUs propagate end to end.
+        custom = h3_unified_stage(
+            name="h3u", image_name="img", video_name="vid",
+            image_dit_gpu2=2, video_dit_gpu2=3)
+        cfg2 = config_for(root, free_port(), vlm_stage="qwen38",
+                           native_stages=[qwen, custom])
+        sup2 = SERVICE_MODULE.Supervisor(SERVICE_MODULE.load_config(
+            write_config(root, cfg2, "unified-custom.json")))
+        server2 = sup2.by_name["server"].argv
+        require(value(server2, "--image-entry") == "img" and
+                value(server2, "--image-entry-endpoint") == f"ipc://{ipc}/img",
+                "custom image leg must reach server argv")
+        require(value(server2, "--video-entry") == "vid" and
+                value(server2, "--video-entry-endpoint") == f"ipc://{ipc}/vid",
+                "custom video leg must reach server argv")
+        child2 = sup2.by_name["h3u"].argv
+        require(value(child2, "--image-recv-endpoint") == f"ipc://{ipc}/img" and
+                value(child2, "--video-recv-endpoint") == f"ipc://{ipc}/vid",
+                "custom leg endpoints must match server entries")
+        require(value(child2, "--image-dit-gpu2") == "2" and
+                value(child2, "--video-dit-gpu2") == "3",
+                "optional dit gpu2 flags must be emitted")
+    finally:
+        cleanup(root)
+
+
+def test_hopper_flagship_service_config_loads_unified():
+    path = REPO_ROOT / "service" / "hopper-flagship-service.json"
+    cfg = SERVICE_MODULE.load_config(path)
+    stages = cfg["native_stages"]
+    kinds = [stage.get("kind", stage["name"]) for stage in stages]
+    require(kinds.count("h3-unified") == 1,
+            f"flagship config must contain exactly one h3-unified: {kinds}")
+    require("h3-image" not in kinds and "h3-video" not in kinds,
+            f"separate h3 stages must be replaced: {kinds}")
+    unified = next(stage for stage in stages if stage["kind"] == "h3-unified")
+    require(unified["image_name"] == "image" and
+            unified["video_name"] == "video", "default leg names")
+    require(unified["text_gpu"] == 3 and unified["image_gpu"] == 2 and
+            unified["video_gpu"] == 2,
+            f"unified must use GPUs 2/3 layout: {unified}")
+
+    supervisor = SERVICE_MODULE.Supervisor(cfg)
+
+    def value(argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    server = supervisor.by_name["server"].argv
+    require(value(server, "--image-entry") == "image" and
+            value(server, "--video-entry") == "video",
+            "flagship server must route both image and video entries")
+    child = supervisor.by_name[unified["name"]].argv
+    require(child[0].endswith("umm-native-stage-h3-unified"),
+            f"flagship unified child binary wrong: {child[0]}")
+    require(value(child, "--image-model").endswith("MiniMax-H3-Image") and
+            value(child, "--video-model").endswith("MiniMax-H3"),
+            "unified child must receive both model dirs")
+    require(value(child, "--text-gpu") == "3" and
+            value(child, "--image-gpu") == "2" and
+            value(child, "--video-gpu") == "2",
+            "unified child must receive the 2/3 GPU layout")
+    # Inkling stays a native stage in the same four-stage stack.
+    inkling = supervisor.by_name["inkling2"].argv
+    require(inkling[0].endswith("umm-native-stage-inkling2"),
+            f"inkling2 must spawn the native binary: {inkling[0]}")
+    stage_children = [c for c in supervisor.children if c.name != "server"]
+    require(len(stage_children) == 4,
+            f"flagship stack must have four stage children, got "
+            f"{[c.name for c in stage_children]}")
 
 
 # ---------------------------------------------------------------- P1 hot reload
@@ -1673,6 +1996,10 @@ def main():
         test_tcp_loopback_control_endpoints_for_external_container_stage,
         test_zmp_endpoint_and_stage_args_hardening,
         test_inkling2_optional_vlm_registration,
+        test_h3_unified_config_validation,
+        test_h3_unified_dual_entry_argv_wiring,
+        test_h3_unified_topology_omitted_kind_and_endpoint_overrides,
+        test_hopper_flagship_service_config_loads_unified,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
         test_server_restart_preserves_running_workers,
