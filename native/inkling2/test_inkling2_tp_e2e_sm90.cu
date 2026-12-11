@@ -256,6 +256,36 @@ int main(int argc, char** argv) {
   check(exact_tp4 == n_prompts, "TP=4 all prompts bit-exact vs 1-GPU MTP");
   check(m1_nonempty == n_prompts, "m=1 baseline produces output on every prompt");
 
+  // ---- Long-prompt regression: workspace growth past the 256-row initial
+  // cap reallocates d_ids_; the rank-0 Markov graph must keep the live pointer.
+  std::printf("\n[Regression] long prompt (>256 tokens) workspace growth\n");
+  {
+    std::string long_body;
+    for (int i = 0; i < 120; ++i)
+      long_body += "The quick brown fox jumps over the lazy dog near the river. ";
+    const std::vector<int> long_ids = tok.render_chat(
+        {{"user", {{"text", long_body}}}}, 0.0f);
+    std::printf("  long prompt tokens=%zu\n", long_ids.size());
+    check(long_ids.size() > 256, "long prompt exceeds initial workspace cap");
+    const Meas long1 = run_gen(e0, long_ids, 48, true);
+    const Meas long4 = run_gen(e4, long_ids, 48, true);
+    const bool long_exact = long1.ids == long4.ids;
+    std::printf("  long mtp1 rounds=%d | tp4 rounds=%d\n",
+                long1.rounds, long4.rounds);
+    std::printf("  long token parity: %s (n1=%zu n4=%zu)\n",
+                long_exact ? "EXACT" : "DIFF (informational)",
+                long1.ids.size(), long4.ids.size());
+    // Exact token equality is only a stable gate on the short fixtures: at long
+    // context two independent single-GPU engines can already flip a greedy token
+    // from reduction-order noise (verified A/B control, first diff ~token 20 at
+    // 334 tokens). The stale-d_ids_ defect instead collapses TP acceptance,
+    // which inflates round count (pre-fix 1-GPU 17 rounds vs TP4 40). Guard the
+    // discriminating property: TP must keep pace with 1-GPU MTP.
+    check(!long4.ids.empty(), "TP=4 long prompt produces tokens");
+    check(long4.rounds <= long1.rounds + 3,
+          "TP=4 keeps speculative acceptance on long prompt (no draft collapse)");
+  }
+
   // ---- sequential phase table (informational; drift-prone across phases) -----
   std::printf("\n[Perf:sequential phases] decode tok/s\n");
   std::printf("  %-12s %10s %10s %10s %10s\n", "prompt", "m1", "mtp1", "tp2",

@@ -475,6 +475,12 @@ struct Engine::Impl {
       if (tp_gpus[r] != r) return false;
 
     INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    // The rank-0 Markov graph bakes d_ids_ (and only d_ids_) as a raw device
+    // pointer at capture. ensure_workspace() frees/reallocates d_ids_ when a
+    // prompt exceeds cap_m_; the per-rank Markov graph is never recaptured, so
+    // pre-grow to the max sequence bound here. generate() rejects m beyond
+    // max_seq_, hence the alias stays valid for the Engine lifetime.
+    ensure_workspace(max_seq_);
     destroy_graph(/*count_invalidation=*/false);
     constexpr int R = kMtpMarkovRank, H = kHidden, B = kMtpDraftTokens;
     const int V = kVocabOut;
