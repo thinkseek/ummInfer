@@ -1538,7 +1538,7 @@ __global__ void fused_qkv_gate_rel_sink_m1_kernel(
 // Grid: (total_rows + 15) / 16 blocks x 256 threads (16 half-warps = 16 rows/block, 16 lanes/row).
 // Quantizes x per-256-group into bank-conflict-free SoA s_xq[4][144] (2.25 KiB SMEM) ONCE per block,
 // then runs 9 exact LDG.128 iterations with 4x __dp4a/iter -> saturates HBM3 bandwidth!
-__global__ void fused_qkv_gate_rel_sink_fp8_m1_kernel(
+__global__ void __launch_bounds__(256, 8) fused_qkv_gate_rel_sink_fp8_m1_kernel(
     const dev_bf16* __restrict__ q_in, const dev_bf16* __restrict__ k_in,
     const dev_bf16* __restrict__ v_in, const uint8_t* __restrict__ wq,
     const float* __restrict__ sq, const uint8_t* __restrict__ wk,
@@ -1556,6 +1556,42 @@ __global__ void fused_qkv_gate_rel_sink_fp8_m1_kernel(
   const int tid = threadIdx.x;  // 0..255
   const int hw = tid >> 4;      // 0..15 (16 rows/block)
   const int hlane = tid & 15;   // 0..15 (16 lanes/row -> 256B coalesced LDG.128)
+
+  // P4 decode-only fast attention-sink tail. Blocks 536..538 = 3 blocks x 8
+  // warps, one full 32-lane warp per sink row (24 rows), shortening the serial
+  // dot chain vs the legacy 16-lane/18-iter tail. Same elementwise FP order.
+  if (total_rows == 8600 && blockIdx.x >= 536 && blockIdx.x < 539) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rr = (blockIdx.x - 536) * 8 + warp;  // sink index 0..23
+    if (rr < 24) {
+      const uint4* xv = reinterpret_cast<const uint4*>(q_in);
+      const uint4* wp = reinterpret_cast<const uint4*>(
+          wsink + static_cast<size_t>(rr) * kH);
+      float acc = 0.0f;
+#pragma unroll
+      for (int iter = 0; iter < 9; ++iter) {
+        const int i = lane + iter * 32;  // 0..287 uint4 chunks over H=2304
+        const uint4 vx = __ldg(xv + i);
+        const uint4 vw = __ldcs(wp + i);
+        const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&vx);
+        const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(&vw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 fx = __bfloat1622float2(bx[j]);
+          const float2 fw = __bfloat1622float2(bw[j]);
+          acc = fmaf(fx.x, fw.x, fmaf(fx.y, fw.y, acc));
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+      }
+      if (lane == 0) sink_out[rr] = f_to_bf(acc);
+    }
+    return;
+  }
+
   const int g_row0 = blockIdx.x * 16;
   const int g_row = g_row0 + hw;
 
@@ -2115,6 +2151,9 @@ __global__ void fused_wo_sconv_res_fp8_m1_kernel(
 }
 
 // Fused AR_1 (F32 partial) + msg_gate_norm_cat for MLP MessageGate (m == 1, H == 2304).
+// NF = K + 1 compile-time keeps float v[NF][8] in registers (runtime N spilled it
+// to a 208B local stack frame). FP op order is unchanged.
+template <int NF>
 __global__ void attn_res_msg_norm_cat_m1_kernel(
     const dev_bf16* __restrict__ bs_base, int bs_stride_elems, int K,
     const float* __restrict__ partial_f32, const float* __restrict__ query,
@@ -2125,9 +2164,9 @@ __global__ void attn_res_msg_norm_cat_m1_kernel(
   const int tid = threadIdx.x;  // 0..287 (9 warps, 8 elems/thread)
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int N = K + 1;
+  constexpr int N = NF;
 
-  float v[kMaxN][8];
+  float v[N][8];
   const float4* q4 = reinterpret_cast<const float4*>(query);
   const float4 q0 = q4[tid * 2];
   const float4 q1 = q4[tid * 2 + 1];
@@ -2136,6 +2175,7 @@ __global__ void attn_res_msg_norm_cat_m1_kernel(
   __shared__ float s_wdot[kMaxN][9];
   __shared__ float s_alpha[kMaxN];
 
+#pragma unroll
   for (int n = 0; n < N; ++n) {
     if (n < K) {
       const uint4 vp = reinterpret_cast<const uint4*>(
@@ -2171,6 +2211,7 @@ __global__ void attn_res_msg_norm_cat_m1_kernel(
     float logits[kMaxN];
     float inv_rms[kMaxN];
     float mx = -FLT_MAX;
+#pragma unroll
     for (int n = 0; n < N; ++n) {
       float tsq = 0.0f, tdot = 0.0f;
 #pragma unroll
@@ -2184,16 +2225,19 @@ __global__ void attn_res_msg_norm_cat_m1_kernel(
       mx = fmaxf(mx, logits[n]);
     }
     float sm = 0.0f;
+#pragma unroll
     for (int n = 0; n < N; ++n) {
       logits[n] = expf(logits[n] - mx);
       sm += logits[n];
     }
     const float inv = 1.0f / sm;
+#pragma unroll
     for (int n = 0; n < N; ++n) s_alpha[n] = logits[n] * inv * inv_rms[n];
   }
   __syncthreads();
 
   float ar[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
   for (int n = 0; n < N; ++n) {
     const float a = s_alpha[n];
 #pragma unroll
@@ -2243,7 +2287,9 @@ __global__ void attn_res_msg_norm_cat_m1_kernel(
 
 // Parallel R-block vectorized 288-thread AR_R: grid(m, R) runs all R queries in
 // parallel across R SMs! Uses LDG.128 (uint4/float4) and optionally fuses RMSNorm.
-template <bool kFuseRmsNorm>
+// SF = K + 1 is compile-time: it makes every z[s] index constant so z stays in
+// registers. A runtime S forced float z[5][8] into local memory (192B stack frame).
+template <bool kFuseRmsNorm, int SF>
 __global__ void attn_res_vec288_kernel(
     const dev_bf16* __restrict__ bs_base, int bs_stride_elems, int K,
     const void* __restrict__ partial, bool partial_is_bf16,
@@ -2256,10 +2302,10 @@ __global__ void attn_res_vec288_kernel(
   const int tid = threadIdx.x;  // 0..287 (9 warps)
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int S = K + 1;  // <= 5
+  constexpr int S = SF;  // K + 1 <= 5
 
-  float z[5][8];
-  float sq[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float z[SF][8];
+  float sq[SF] = {};
 #pragma unroll
   for (int s = 0; s < 5; ++s) {
     if (s < S) {
@@ -2312,6 +2358,7 @@ __global__ void attn_res_vec288_kernel(
   __shared__ float s_wsq[5][9];
   __shared__ float s_wdot[5][9];
   __shared__ float s_weights[5];
+#pragma unroll
   for (int s = 0; s < S; ++s) {
     const float ws = warp_sum(sq[s]);
     if (lane == 0) s_wsq[s][wid] = ws;
@@ -2326,6 +2373,7 @@ __global__ void attn_res_vec288_kernel(
   if (tid == 0) {
     float sc[5];
     float mx = -FLT_MAX;
+#pragma unroll
     for (int s = 0; s < S; ++s) {
       float tsq = 0.0f, tdot = 0.0f;
 #pragma unroll
@@ -2339,11 +2387,13 @@ __global__ void attn_res_vec288_kernel(
       mx = fmaxf(mx, sc[s]);
     }
     float sum_e = 0.0f;
+#pragma unroll
     for (int s = 0; s < S; ++s) {
       sc[s] = expf(sc[s] - mx);
       sum_e += sc[s];
     }
     const float inv = 1.0f / sum_e;
+#pragma unroll
     for (int s = 0; s < S; ++s) s_weights[s] = sc[s] * inv * s_inv_rms[s];
   }
   __syncthreads();
@@ -2352,6 +2402,7 @@ __global__ void attn_res_vec288_kernel(
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     float v = 0.0f;
+#pragma unroll
     for (int s = 0; s < S; ++s) v += s_weights[s] * z[s][k];
     acc[k] = v;
   }
@@ -2399,7 +2450,7 @@ __global__ void attn_res_vec288_kernel(
 
 // Fused parallel msg4 (blocks 0..3) + attention AR (blocks 4..4+R_attn-1) in ONE launch!
 // Runs 5 or 7 blocks in parallel across SMs with only 1 barrier inside each block!
-__global__ void fused_msg4_and_attn_res_m1_kernel(
+__global__ void __launch_bounds__(288) fused_msg4_and_attn_res_m1_kernel(
     const dev_bf16* __restrict__ prev_bs, const dev_bf16* __restrict__ h_prev,
     const float* __restrict__ msg_queries, float* __restrict__ msg4_out,
     const dev_bf16* __restrict__ bs_base, int bs_stride_elems, int K_bs,
@@ -2450,7 +2501,9 @@ __global__ void fused_msg4_and_attn_res_m1_kernel(
   __shared__ float s_wsq[5][9];
   __shared__ float s_wdot[5][9];
   __shared__ float s_weights[5];
-  for (int s = 0; s < S; ++s) {
+#pragma unroll
+  for (int s = 0; s < 5; ++s) {
+    if (s >= S) continue;
     const float ws = warp_sum(sq[s]);
     if (lane == 0) s_wsq[s][wid] = ws;
     const float dot = q0.x * z[s][0] + q0.y * z[s][1] + q0.z * z[s][2] +
@@ -2488,7 +2541,10 @@ __global__ void fused_msg4_and_attn_res_m1_kernel(
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     float v = 0.0f;
-    for (int s = 0; s < S; ++s) v += s_weights[s] * z[s][k];
+#pragma unroll
+    for (int s = 0; s < 5; ++s) {
+      if (s < S) v += s_weights[s] * z[s][k];
+    }
     acc[k] = v;
   }
   float4* dst4 = reinterpret_cast<float4*>(out_ptr);
@@ -3789,8 +3845,8 @@ __global__ void attention_fp8_kernel(
   }
 }
 
-// Flash-Decoding Split-KV Stage 1 (m == 1, CUDA-Graph safe, grid=(24, 8), 128 threads/block = 768 warps!).
-// Saturates all 78 Hopper SMs on long contexts (512..16384+) while early-exiting unused splits on short contexts.
+// Flash-Decoding Split-KV Stage 1 (m == 1, CUDA-Graph safe, grid=(24, 16), 256 threads/block = 3072 warps!).
+// 16 splits x 8 warps hide the online-softmax recurrence latency on 78 Hopper SMs; early-exits unused splits on short contexts.
 template <bool kFp8>
 __global__ void attention_splitkv_m1_stage1_kernel(
     const dev_bf16* __restrict__ q, const dev_bf16* __restrict__ k_pool,
@@ -3806,11 +3862,13 @@ __global__ void attention_splitkv_m1_stage1_kernel(
   constexpr int kHeadDim = 128;
   constexpr int kKVHeads = 8;
   constexpr int kRelDim = 16;
-  constexpr int kWarps = 4;
-  constexpr int kSplits = 8;
+  // P4: 8 warps / 16 splits x 256 threads to hide the online-softmax recurrence
+  // latency across 78 SMs. Threads >= kHeadDim return after the merge barrier.
+  constexpr int kWarps = 8;
+  constexpr int kSplits = 16;
 
   const int h = blockIdx.x;       // 0..23
-  const int sp = blockIdx.y;      // 0..7
+  const int sp = blockIdx.y;      // 0..15
   const int kv_h = h / 3;
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -3940,6 +3998,8 @@ __global__ void attention_splitkv_m1_stage1_kernel(
   }
   reinterpret_cast<float4*>(s_acc[warp_id])[lane] = make_float4(a0, a1, a2, a3);
   __syncthreads();
+  // kWarps=8 -> 256 threads/block; only the first kHeadDim lanes own d in [0,128).
+  if (threadIdx.x >= kHeadDim) return;
 
   float g_m = -FLT_MAX;
 #pragma unroll
@@ -3970,7 +4030,7 @@ __global__ void attention_splitkv_m1_reduce_kernel(
     const dev_bf16* __restrict__ sinks, const dev_bf16* __restrict__ gate_raw,
     dev_bf16* __restrict__ out) {
   constexpr int kHeadDim = 128;
-  constexpr int kSplits = 8;
+  constexpr int kSplits = 16;  // must match stage1 kSplits and the workspace sizing
   const int h = blockIdx.x;
   const int d = threadIdx.x;
 
@@ -4007,79 +4067,78 @@ __global__ void attention_splitkv_m1_reduce_kernel(
 
 // ---- MoE Router + Quantized NVFP4 / MXFP8 Experts -------------------------
 
-// 1-Barrier Parallel Top-8 Router over E=128 experts (4 warps = 128 threads):
-// Phase 1: each warp finds its own local top-8 in registers (0 __syncthreads()!).
-// Phase 2: ONE single __syncthreads(), then warp 0 merges 32 candidates -> final top-8!
-__global__ void router_topk_e128_k8_1sync_kernel(
+// ---- P4 router top-8: single warp, 4 contiguous experts/lane, redux.sync ----
+// Bit-exact replacement for router_topk_e128_k8_1sync_kernel. Expert mapping
+// e = lane*4 + j makes the lowest tied lane the minimum expert id, so one
+// redux.sync.max.u32 + ballot resolves the exact (score desc, id asc) order.
+// Same sigmoid, same sequential wsum association -> identical output bits.
+__device__ __forceinline__ unsigned p4r_rxmax_u32(unsigned x) {
+  unsigned r;
+  asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(x));
+  return r;
+}
+// Monotone float->uint order key; canonicalizes +/-0 to one key so exact
+// float-equal ties (incl. +0/-0) share a key.
+__device__ __forceinline__ unsigned p4r_key(float f) {
+  unsigned b = __float_as_uint(f);
+  if ((b & 0x7FFFFFFFu) == 0u) b = 0u;
+  const unsigned m = (b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+  return b ^ m;
+}
+
+__global__ void router_topk_e128_k8_redux32_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias,
     int* __restrict__ topk_idx, float* __restrict__ topk_w, float route_scale) {
   const int mi = blockIdx.x;
-  const int tid = threadIdx.x;  // 0..127
-  const int wid = tid >> 5;     // 0..3
-  const int lane = tid & 31;    // 0..31
+  const int lane = threadIdx.x;  // 0..31, launch with exactly 32 threads
   const float* lr = logits + static_cast<size_t>(mi) * 128;
 
-  const float sc = 1.0f / (1.0f + expf(-lr[tid]));
-  float sel = sc + bias[tid];
+  float sv[4], ss[4];
+  int ee[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int e = lane * 4 + j;
+    ss[j] = 1.0f / (1.0f + expf(-lr[e]));
+    sv[j] = ss[j] + bias[e];
+    ee[j] = e;
+  }
 
-  __shared__ float s_cand_v[32];
-  __shared__ float s_cand_s[32];
-  __shared__ int s_cand_e[32];
-
-  // Phase 1: Each warp extracts its own top-8 (ZERO block barriers!).
+  int win_e[8];
+  float win_s[8];
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    float bv = sel, bs = sc;
-    int be = tid;
+    float bv = sv[0], bs = ss[0];
+    int be = ee[0];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-      const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
-      const int oe = __shfl_xor_sync(0xFFFFFFFFu, be, off);
-      if (ov > bv || (ov == bv && oe < be)) {
-        bv = ov; bs = os; be = oe;
+    for (int j = 1; j < 4; ++j) {
+      if (sv[j] > bv || (sv[j] == bv && ee[j] < be)) {
+        bv = sv[j];
+        bs = ss[j];
+        be = ee[j];
       }
     }
-    if (lane == 0) {
-      s_cand_v[wid * 8 + k] = bv;
-      s_cand_s[wid * 8 + k] = bs;
-      s_cand_e[wid * 8 + k] = be;
+    const unsigned key = p4r_key(bv);
+    const unsigned km = p4r_rxmax_u32(key);
+    const unsigned tmask = __ballot_sync(0xFFFFFFFFu, key == km);
+    const int wl = __ffs(tmask) - 1;
+    const int we = __shfl_sync(0xFFFFFFFFu, be, wl);
+    const float ws = __shfl_sync(0xFFFFFFFFu, bs, wl);
+    win_e[k] = we;
+    win_s[k] = ws;
+    if (lane == wl) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (ee[j] == we) sv[j] = -FLT_MAX;
     }
-    if (tid == be) sel = -FLT_MAX;
   }
-  __syncthreads();
 
-  // Phase 2: Warp 0 selects final top-8 from the 32 candidates (ZERO block barriers!).
-  if (wid == 0) {
-    float v = s_cand_v[lane];
-    const float s = s_cand_s[lane];
-    const int e = s_cand_e[lane];
-    int chosen[8];
-    float weights[8];
-    float wsum = 0.0f;
+  float wsum = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      float bv = v, bs = s;
-      int be = e;
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-        const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
-        const int oe = __shfl_xor_sync(0xFFFFFFFFu, be, off);
-        if (ov > bv || (ov == bv && oe < be)) {
-          bv = ov; bs = os; be = oe;
-        }
-      }
-      chosen[k] = be;
-      weights[k] = bs;
-      wsum += bs;
-      if (e == be) v = -FLT_MAX;
-    }
-    if (lane < 8) {
-      const float inv = route_scale / (wsum + 1e-20f);
-      topk_idx[mi * 8 + lane] = chosen[lane];
-      topk_w[mi * 8 + lane] = weights[lane] * inv;
-    }
+  for (int k = 0; k < 8; ++k) wsum += win_s[k];
+  if (lane < 8) {
+    const float inv = route_scale / (wsum + 1e-20f);
+    topk_idx[mi * 8 + lane] = win_e[lane];
+    topk_w[mi * 8 + lane] = win_s[lane] * inv;
   }
 }
 
@@ -4587,7 +4646,7 @@ __global__ void __launch_bounds__(128, 8) moe_w13_swiglu_nvfp4_turbo_m1_kernel(
 // 92%-Occupancy Turbo NVFP4 W2 across all 8 experts + fused post-MLP static_sconv4 + residual!
 // Grid: 288 blocks x 512 threads (16 warps = 8 rows x 2 warps/row -> 59 warps/SM!).
 // Each warp handles 4 experts x 8 lanes/expert (64B coalesced), 9 exact iters, zero bank conflicts!
-__global__ void __launch_bounds__(512, 3) moe_w2_sconv_res_nvfp4_turbo_m1_kernel(
+__global__ void __launch_bounds__(512, 4) moe_w2_sconv_res_nvfp4_turbo_m1_kernel(
     const dev_bf16* __restrict__ moe_inter, const int* __restrict__ topk_idx,
     const float* __restrict__ topk_w, const uint8_t* __restrict__ w2,
     const uint8_t* __restrict__ w2_scale, const float* __restrict__ w2_amax,
@@ -6562,7 +6621,9 @@ void launch_fused_qkv_gate_rel_sink_fp8_m1(
     dev_bf16* v_out, dev_bf16* gate_out, dev_bf16* rel_out, dev_bf16* sink_out,
     dev_bf16* dyn_wk_out, dev_bf16* dyn_wv_out, bool is_full, cudaStream_t st) {
   int total_rows = is_full ? 8664 : 8600;
-  const int blocks = (total_rows + 15) / 16;
+  // Decode (!is_full) uses 536 W8 row-blocks + 3 fast 32-lane sink blocks.
+  // Full/prefill keeps the legacy ceil(total_rows/16) geometry.
+  const int blocks = is_full ? (total_rows + 15) / 16 : 539;
   const HotDecodeTable* ht = g_hot_decode_table.load(std::memory_order_acquire);
   if (ht != nullptr && ht->fused_qkv_gate_rel_sink_fp8_m1 != nullptr) {
     void* params[] = {
@@ -6675,15 +6736,37 @@ void launch_fused_wo_sconv_res_fp8_m1(
       residual_f32, bs_dst_or_null);
 }
 
+template <bool Fuse>
+static void dispatch_attn_res_vec288(
+    dim3 grid, int K, const dev_bf16* bs_base, int bs_stride_elems,
+    const void* partial, bool partial_is_bf16, const float* queries,
+    float* out, const dev_bf16* gamma0, const dev_bf16* gamma1,
+    const dev_bf16* gamma2, dev_bf16* dst0, dev_bf16* dst1,
+    dev_bf16* dst2, int m, cudaStream_t st) {
+  const int SF = K + 1;  // callers guarantee 1 <= SF <= 5
+#define UMM_LAUNCH_AR288(SFC)                                     \
+  attn_res_vec288_kernel<Fuse, SFC><<<grid, 288, 0, st>>>(        \
+      bs_base, bs_stride_elems, K, partial, partial_is_bf16,     \
+      queries, out, gamma0, gamma1, gamma2, dst0, dst1, dst2, m)
+  switch (SF) {
+    case 1: UMM_LAUNCH_AR288(1); break;
+    case 2: UMM_LAUNCH_AR288(2); break;
+    case 3: UMM_LAUNCH_AR288(3); break;
+    case 4: UMM_LAUNCH_AR288(4); break;
+    default: UMM_LAUNCH_AR288(5); break;
+  }
+#undef UMM_LAUNCH_AR288
+}
+
 void launch_attn_res(const dev_bf16* bs_base, int bs_stride_elems, int K,
                      const void* partial, bool partial_is_bf16,
                      const float* queries, float* out, int R, int m, int H,
                      cudaStream_t st) {
   if (H == 2304 && K + 1 <= 5 && R <= 4) {
     dim3 grid(m, R);
-    attn_res_vec288_kernel<false><<<grid, 288, 0, st>>>(
-        bs_base, bs_stride_elems, K, partial, partial_is_bf16, queries, out,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m);
+    dispatch_attn_res_vec288<false>(
+        grid, K, bs_base, bs_stride_elems, partial, partial_is_bf16, queries,
+        out, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, st);
     return;
   }
   attn_res_kernel<<<m, kBlock, 0, st>>>(bs_base, bs_stride_elems, K, partial,
@@ -6696,9 +6779,9 @@ void launch_attn_res_rmsnorm_m1(
     const dev_bf16* gamma1, const dev_bf16* gamma2, dev_bf16* dst0,
     dev_bf16* dst1, dev_bf16* dst2, int R, cudaStream_t st, int m) {
   dim3 grid(m, R);
-  attn_res_vec288_kernel<true><<<grid, 288, 0, st>>>(
-      bs_base, bs_stride_elems, K, partial, partial_is_bf16, queries, nullptr,
-      gamma0, gamma1, gamma2, dst0, dst1, dst2, m);
+  dispatch_attn_res_vec288<true>(
+      grid, K, bs_base, bs_stride_elems, partial, partial_is_bf16, queries,
+      nullptr, gamma0, gamma1, gamma2, dst0, dst1, dst2, m, st);
 }
 
 void launch_fused_msg4_and_attn_res_m1(
@@ -6735,8 +6818,19 @@ void launch_attn_res_msg_norm_cat_m1(
     const dev_bf16* bs_base, int bs_stride_elems, int K,
     const float* partial_f32, const float* query, const float* msg,
     float* ar_out, dev_bf16* cat_out, cudaStream_t st) {
-  attn_res_msg_norm_cat_m1_kernel<<<1, 288, 0, st>>>(
-      bs_base, bs_stride_elems, K, partial_f32, query, msg, ar_out, cat_out);
+  const int NF = K + 1;  // callers guarantee 1 <= NF <= 5
+#define UMM_LAUNCH_MSGCAT(NFC)                                     \
+  attn_res_msg_norm_cat_m1_kernel<NFC><<<1, 288, 0, st>>>(        \
+      bs_base, bs_stride_elems, K, partial_f32, query, msg,       \
+      ar_out, cat_out)
+  switch (NF) {
+    case 1: UMM_LAUNCH_MSGCAT(1); break;
+    case 2: UMM_LAUNCH_MSGCAT(2); break;
+    case 3: UMM_LAUNCH_MSGCAT(3); break;
+    case 4: UMM_LAUNCH_MSGCAT(4); break;
+    default: UMM_LAUNCH_MSGCAT(5); break;
+  }
+#undef UMM_LAUNCH_MSGCAT
 }
 
 void launch_msg_gate_norm_cat(const float* x, const float* msg,
@@ -6955,8 +7049,8 @@ void launch_attention_splitkv_m1(
     const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
     bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
     float* split_acc, float* split_ml, cudaStream_t st) {
-  dim3 g1(24, 8);
-  attention_splitkv_m1_stage1_kernel<false><<<g1, 128, 0, st>>>(
+  dim3 g1(24, 16);
+  attention_splitkv_m1_stage1_kernel<false><<<g1, 256, 0, st>>>(
       q, k_pool, v_pool, nullptr, nullptr, nullptr, nullptr, block_table, rel_s,
       rel_proj_t, d_pos, is_sliding, swa_window, rel_extent, kv_ring_mask,
       split_acc, split_ml);
@@ -6972,8 +7066,8 @@ void launch_attention_fp8_splitkv_m1(
     const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
     bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
     float* split_acc, float* split_ml, cudaStream_t st) {
-  dim3 g1(24, 8);
-  attention_splitkv_m1_stage1_kernel<true><<<g1, 128, 0, st>>>(
+  dim3 g1(24, 16);
+  attention_splitkv_m1_stage1_kernel<true><<<g1, 256, 0, st>>>(
       q, nullptr, nullptr, k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool,
       block_table, rel_s, rel_proj_t, d_pos, is_sliding, swa_window, rel_extent,
       kv_ring_mask, split_acc, split_ml);
@@ -6985,7 +7079,7 @@ void launch_router_topk_from_logits(const float* logits, const float* bias,
                                     int* topk_idx, float* topk_w, int m, int E,
                                     int K, float route_scale, cudaStream_t st) {
   if (E == 128 && K == 8) {
-    router_topk_e128_k8_1sync_kernel<<<m, 128, 0, st>>>(
+    router_topk_e128_k8_redux32_kernel<<<m, 32, 0, st>>>(
         logits, bias, topk_idx, topk_w, route_scale);
     return;
   }
@@ -7044,7 +7138,7 @@ void launch_moe_turbo_nvfp4_m1(
     dev_bf16* h_cur_out, float route_scale, cudaStream_t st) {
   gemv_bf16_vec8_block_kernel<true><<<128, 128, 0, st>>>(
       mlp_in, router_w, router_logits_scratch, 2304);
-  router_topk_e128_k8_1sync_kernel<<<1, 128, 0, st>>>(
+  router_topk_e128_k8_redux32_kernel<<<1, 32, 0, st>>>(
       router_logits_scratch, router_bias, topk_idx_scratch, topk_w_scratch,
       route_scale);
   moe_w13_swiglu_nvfp4_turbo_m1_kernel<<<dim3(144, 8), 128, 0, st>>>(
@@ -7064,7 +7158,7 @@ void launch_moe_turbo_mxfp8_m1(
     dev_bf16* h_cur_out, float route_scale, cudaStream_t st) {
   gemv_bf16_vec8_block_kernel<true><<<128, 128, 0, st>>>(
       mlp_in, router_w, router_logits_scratch, 2304);
-  router_topk_e128_k8_1sync_kernel<<<1, 128, 0, st>>>(
+  router_topk_e128_k8_redux32_kernel<<<1, 32, 0, st>>>(
       router_logits_scratch, router_bias, topk_idx_scratch, topk_w_scratch,
       route_scale);
   moe_w13_swiglu_mxfp8_turbo_m1_kernel<<<dim3(144, 8), 128, 0, st>>>(
@@ -7424,10 +7518,11 @@ void launch_mtp_ctx_write_devlen(const dev_bf16* src, dev_bf16* cache,
 __global__ void dflash_verify_accept_kernel(
     const int* __restrict__ d_argmax, const int* __restrict__ d_ids,
     int* __restrict__ d_commit_len, int* __restrict__ d_out_tokens,
-    int* __restrict__ d_mtp_ctx_len, const int* __restrict__ d_anchor_pos) {
+    int* __restrict__ d_mtp_ctx_len, const int* __restrict__ d_anchor_pos,
+    int max_drafts) {
   if (threadIdx.x != 0) return;
   int n_acc = 0;
-  while (n_acc < 7 && d_ids[n_acc + 1] == d_argmax[n_acc]) {
+  while (n_acc < max_drafts && d_ids[n_acc + 1] == d_argmax[n_acc]) {
     ++n_acc;
   }
   const int bonus = d_argmax[n_acc];
@@ -7441,10 +7536,10 @@ __global__ void dflash_verify_accept_kernel(
 void launch_dflash_verify_accept_update(
     const int* d_argmax, const int* d_ids, int* d_commit_len,
     int* d_out_tokens, int* d_mtp_ctx_len, const int* d_anchor_pos,
-    cudaStream_t st) {
+    cudaStream_t st, int max_drafts) {
   dflash_verify_accept_kernel<<<1, 128, 0, st>>>(
       d_argmax, d_ids, d_commit_len, d_out_tokens, d_mtp_ctx_len,
-      d_anchor_pos);
+      d_anchor_pos, max_drafts);
 }
 
 }  // namespace umminfer::inkling2

@@ -181,6 +181,41 @@ extern "C" __global__ void inkling2_fused_qkv_gate_rel_sink_fp8_m1(
   const int tid = threadIdx.x;  // 0..255
   const int hw = tid >> 4;      // 0..15 (16 rows/block)
   const int hlane = tid & 15;   // 0..15 (16 lanes/row -> 256B coalesced LDG.128)
+
+  // P4 decode-only fast attention-sink tail; must stay identical to the
+  // inline production kernel so the hot-reload cross-kernel compare is exact.
+  if (total_rows == 8600 && blockIdx.x >= 536 && blockIdx.x < 539) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rr = (blockIdx.x - 536) * 8 + warp;  // sink index 0..23
+    if (rr < 24) {
+      const uint4* xv = reinterpret_cast<const uint4*>(q_in);
+      const uint4* wp = reinterpret_cast<const uint4*>(
+          wsink + static_cast<size_t>(rr) * kH);
+      float acc = 0.0f;
+#pragma unroll
+      for (int iter = 0; iter < 9; ++iter) {
+        const int i = lane + iter * 32;
+        const uint4 vx = __ldg(xv + i);
+        const uint4 vw = __ldcs(wp + i);
+        const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&vx);
+        const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(&vw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 fx = __bfloat1622float2(bx[j]);
+          const float2 fw = __bfloat1622float2(bw[j]);
+          acc = fmaf(fx.x, fw.x, fmaf(fx.y, fw.y, acc));
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+      }
+      if (lane == 0) sink_out[rr] = f_to_bf(acc);
+    }
+    return;
+  }
+
   const int g_row0 = blockIdx.x * 16;
   const int g_row = g_row0 + hw;
 
