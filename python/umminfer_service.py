@@ -292,9 +292,19 @@ class Supervisor:
                                if k in started_by_kind), None)
             if video_kind is not None:
                 video_entry = started_by_kind[video_kind]
+                video_stage = next(
+                    (s for s in cfg["native_stages"]
+                     if s["name"] == video_entry), None)
+                # Match the child's --recv-endpoint resolution in
+                # _build_children so a cross-container override cannot split
+                # the server entry endpoint from the bound stage socket.
+                video_entry_endpoint = (
+                    cfg.get("video_entry_endpoint")
+                    or (video_stage or {}).get("recv_endpoint")
+                    or f"ipc://{ipc}/{video_entry}")
                 server_argv += [
                     "--video-entry", video_entry,
-                    "--video-entry-endpoint", f"ipc://{ipc}/{video_entry}",
+                    "--video-entry-endpoint", video_entry_endpoint,
                 ]
         return server_argv + list(cfg.get("server_args", []))
 
