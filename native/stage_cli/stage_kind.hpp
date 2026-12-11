@@ -52,6 +52,15 @@ struct StageOptions {
   bool h3_fp8 = false;        // H3-Image/Video: enable Hopper SM90 FP8 WGMMA DiT
   bool inkling_mtp = false;   // Inkling-2-Mini: enable 3-layer Markov MTP (block_size=8)
   float inkling_effort = 0.0f;  // Inkling-2-Mini: chat reasoning effort in [0.0, 0.99]
+  // Inkling-2-Mini P3c: optional startup C++ logic .so (ABI/SHA verified by
+  // the hot loader). Empty = builtin policy only.
+  std::string logic_plugin_so;
+  // Inkling-2-Mini SI-4: opt-in fused sparse indexer top-K. 0 = off; the
+  // control-plane bench/probe ops stay available when compiled in.
+  int sparse_indexer_topk = 0;
+  // Inkling-2-Mini P3-3: comma-separated physical GPU list for NVSwitch TP.
+  // Parsed and stored only in this unit; the TP wiring lands in P3-3.
+  std::string tp_gpus;
 };
 
 // The kind this executable was built for: "asr", "omni", "qwen38", "inkling2",

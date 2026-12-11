@@ -3,8 +3,19 @@
 // 128-expert Top-8 NVFP4/MXFP8 MoE, lazy 23-layer Vision Encoder, PagedAttention
 // + SWA-1024 ring + FP8 KV + PrefixCache + 3-tier L1/L2/L3 TieredPagedKvCache,
 // CUDA Graph, optional 3-layer Markov MTP, true per-token UTF-8 streaming,
-// per-step /abort, and P3b .cubin live hot-reload) behind the single
-// strongly-typed Stage protocol.
+// per-step /abort, P3b .cubin live hot-reload, P3c C++ logic .so live
+// hot-reload, and the SI-4 FP8 fused sparse indexer bench/probe) behind the
+// single strongly-typed Stage protocol.
+#include "stage_kind.hpp"
+
+#include <stdexcept>
+#include <string>
+
+// The standalone host test includes this translation unit with
+// UMM_INKLING2_FLAG_PARSE_ONLY to compile the real parse_stage_flag on a
+// machine without CUDA. Everything below needs the CUDA toolchain.
+#ifndef UMM_INKLING2_FLAG_PARSE_ONLY
+#define UMM_LOGIC_ENABLE_LOADER
 #include <cuda_runtime.h>
 #include <zmq.h>
 
@@ -19,8 +30,6 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
-#include <stdexcept>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -32,23 +41,128 @@
 #include "common/stb_image.h"
 
 #include "inkling2/engine.hpp"
+#include "inkling2/inkling2_logic_plugin.hpp"
+// The stage target does not compile inkling2_logic_plugin.cpp yet. Include the
+// implementation here so the binary links today with zero CMake edits. When
+// P3-1 adds the .cpp to the target, define UMM_INKLING2_LOGIC_PLUGIN_LINKED
+// to avoid the duplicate extern "C" symbol.
+#ifndef UMM_INKLING2_LOGIC_PLUGIN_LINKED
+#include "inkling2/inkling2_logic_plugin.cpp"
+#endif
 #include "inkling2/inkling2_tokenizer.hpp"
 #include "kernel_reload_server.hpp"
 #include "kv_cache/tiered_kv_cache.hpp"
+#ifdef UMM_INKLING2_HAS_FUSED_INDEXER
+#include "fused_indexer.cuh"
+#endif
 #include "stage_common.hpp"
-#include "stage_kind.hpp"
+#endif  // UMM_INKLING2_FLAG_PARSE_ONLY
 
 namespace umminfer::stage {
+
+const char* compiled_kind() { return "inkling2"; }
+
+const char* stage_usage_flags() {
+  return "[--max-new-tokens M] [--max-seq N] [--mtp 0|1] [--effort F] "
+         "[--logic-plugin-so PATH] [--sparse-indexer-topk K] [--tp-gpus CSV] "
+         "[--kernel-reload-endpoint EP] ";
+}
+
 namespace {
 
-constexpr int kDefaultMaxNewTokens = 256;
-constexpr int kDefaultMaxSeq = 4096;
+// SI-4 block Top-K contract caps at 2048; 0 keeps the indexer off.
+constexpr int kSparseIndexerTopkLimit = 2048;
 
 bool parse_bool_flag(const std::string& value, const char* option) {
   if (value == "1" || value == "true" || value == "on") return true;
   if (value == "0" || value == "false" || value == "off") return false;
   throw std::runtime_error(std::string("invalid ") + option + ": " + value);
 }
+
+int parse_sparse_indexer_topk(const std::string& text) {
+  const int value = parse_stage_int(text, "--sparse-indexer-topk");
+  if (value > kSparseIndexerTopkLimit) {
+    throw std::runtime_error("invalid --sparse-indexer-topk: " + text +
+                            " (allowed 0..2048)");
+  }
+  return value;
+}
+
+// Strict comma-separated non-negative integer GPU list: no spaces, signs,
+// empty entries or trailing commas. Syntax only; topology is resolved by
+// CUDA when P3-3 consumes it.
+std::string parse_tp_gpus_csv(const std::string& text) {
+  if (text.empty()) {
+    throw std::runtime_error("invalid --tp-gpus: empty GPU list");
+  }
+  size_t begin = 0;
+  while (begin <= text.size()) {
+    const size_t comma = text.find(',', begin);
+    const std::string item = text.substr(
+        begin, comma == std::string::npos ? std::string::npos : comma - begin);
+    if (item.empty() ||
+        item.find_first_not_of("0123456789") != std::string::npos) {
+      throw std::runtime_error("invalid --tp-gpus: " + text);
+    }
+    // Reject overflow / absurd ordinals with the shared int parser.
+    (void)parse_stage_int(item, "--tp-gpus");
+    if (comma == std::string::npos) break;
+    begin = comma + 1;
+  }
+  return text;
+}
+
+}  // namespace
+
+bool parse_stage_flag(const std::string& key, const std::string& value,
+                      StageOptions& options) {
+  if (key == "max-new-tokens") {
+    options.max_new_tokens = parse_stage_int(value, "--max-new-tokens");
+    return true;
+  }
+  if (key == "max-seq") {
+    options.max_seq = parse_stage_int(value, "--max-seq");
+    return true;
+  }
+  if (key == "mtp") {
+    options.inkling_mtp = parse_bool_flag(value, "--mtp");
+    return true;
+  }
+  if (key == "effort") {
+    options.inkling_effort =
+        parse_stage_float_range(value, "--effort", 0.0f, 0.99f);
+    return true;
+  }
+  if (key == "logic-plugin-so") {
+    if (value.empty()) {
+      throw std::runtime_error("invalid --logic-plugin-so: empty path");
+    }
+    options.logic_plugin_so = value;
+    return true;
+  }
+  if (key == "sparse-indexer-topk") {
+    options.sparse_indexer_topk = parse_sparse_indexer_topk(value);
+    return true;
+  }
+  if (key == "tp-gpus") {
+    options.tp_gpus = parse_tp_gpus_csv(value);
+    return true;
+  }
+  if (key == "kernel-reload-endpoint") {
+    options.kernel_reload_endpoint = value;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace umminfer::stage
+
+#ifndef UMM_INKLING2_FLAG_PARSE_ONLY
+namespace umminfer::stage {
+namespace {
+
+constexpr int kDefaultMaxNewTokens = 256;
+constexpr int kDefaultMaxSeq = 4096;
 
 inkling2::ImageInput decode_inkling_image(const std::string& url) {
   const std::string bytes = load_image_bytes(url);
@@ -200,6 +314,230 @@ int export_prefix_pages_to_tiered_kv(const inkling2::Engine& engine,
   return exported;
 }
 
+// SI-4 live probe: build one deterministic FP8 page cache, run the real
+// single-pass fused indexer on the stage GPU, select Block Top-2048, and compare
+// the ordered result against the bit-exact CPU oracle. All scratch is freed on
+// return; the op is explicit so the default path pays zero cost.
+#ifdef UMM_INKLING2_HAS_FUSED_INDEXER
+struct SparseBenchResult {
+  bool ok = false;
+  bool recall_ok = false;
+  std::string error;
+  int seq_len = 0;
+  int topk = 0;
+  int blocks = 0;
+  int compared = 0;
+  int matched = 0;
+  double elapsed_us = 0.0;
+  size_t workspace_bytes = 0;
+};
+
+inline uint32_t sparse_lcg_next(uint64_t& state) {
+  state = state * 6364136223846793005ULL + 1ULL;
+  return static_cast<uint32_t>(state >> 32);
+}
+
+SparseBenchResult run_sparse_indexer_bench(int gpu, int seq_len, int topk) {
+  SparseBenchResult out;
+  out.seq_len = seq_len;
+  out.topk = topk;
+  if (cudaSetDevice(gpu) != cudaSuccess) {
+    out.error = "cudaSetDevice failed";
+    return out;
+  }
+  if (seq_len < kv_cache::si4::kBlockTokens || seq_len > 131072) {
+    out.error = "seq_len out of supported range [8,131072]";
+    return out;
+  }
+  if (topk < 1 || topk > kv_cache::si4::kBlockTopK) {
+    out.error = "topk out of supported range [1,2048]";
+    return out;
+  }
+
+  constexpr int H = kv_cache::si4::kHeads;
+  constexpr int D = kv_cache::si4::kHeadDim;
+  constexpr int P = kv_cache::si4::kPageTokens;
+  const int L = seq_len;
+  const int npages = (L + P - 1) / P;
+  const int record_bytes = P * D + P * static_cast<int>(sizeof(float));
+  out.blocks = (L + kv_cache::si4::kBlockTokens - 1) / kv_cache::si4::kBlockTokens;
+
+  // Deterministic host fixtures. Exclude the two E4M3 NaN encodings so the
+  // total-order sort stays well-defined.
+  uint64_t rng = 0x51A7E4ull ^ static_cast<uint64_t>(L) * 0x9E3779B97F4A7C15ull;
+  auto fp8_byte = [&]() -> uint8_t {
+    uint32_t b = sparse_lcg_next(rng) & 0xFFu;
+    if (b == 0x7F || b == 0xFF) b = 0x7E;
+    return static_cast<uint8_t>(b);
+  };
+  std::vector<uint8_t> h_q(static_cast<size_t>(H) * D);
+  for (auto& b : h_q) b = fp8_byte();
+  std::vector<float> h_w(H);
+  for (int h = 0; h < H; ++h) {
+    h_w[h] = 0.5f + static_cast<float>(sparse_lcg_next(rng) % 1000) / 1000.0f;
+  }
+  std::vector<uint8_t> h_cache(static_cast<size_t>(npages) * record_bytes);
+  for (int pg = 0; pg < npages; ++pg) {
+    uint8_t* rec = h_cache.data() + static_cast<size_t>(pg) * record_bytes;
+    for (int i = 0; i < P * D; ++i) rec[i] = fp8_byte();
+    float* scales = reinterpret_cast<float*>(rec + P * D);
+    for (int off = 0; off < P; ++off) {
+      scales[off] =
+          0.5f + static_cast<float>(sparse_lcg_next(rng) % 1000) / 1000.0f;
+    }
+  }
+  std::vector<int32_t> h_btab(npages);
+  for (int pg = 0; pg < npages; ++pg) h_btab[pg] = pg;
+  const int32_t h_seq[1] = {L};
+
+  uint8_t *d_q = nullptr, *d_cache = nullptr;
+  float* d_w = nullptr;
+  int32_t *d_btab = nullptr, *d_seq = nullptr, *d_tokens = nullptr;
+  int32_t* d_blocks = nullptr;
+  kv_cache::si4::FusedIndexerWorkspace ws{};
+  auto fail = [&](const std::string& e) {
+    out.error = e;
+    if (d_q) cudaFree(d_q);
+    if (d_w) cudaFree(d_w);
+    if (d_cache) cudaFree(d_cache);
+    if (d_btab) cudaFree(d_btab);
+    if (d_seq) cudaFree(d_seq);
+    if (d_tokens) cudaFree(d_tokens);
+    if (d_blocks) cudaFree(d_blocks);
+    if (ws.epoch) kv_cache::si4::fused_indexer_workspace_destroy(ws);
+    return out;
+  };
+
+  if (cudaMalloc(&d_q, h_q.size()) != cudaSuccess ||
+      cudaMalloc(&d_w, h_w.size() * sizeof(float)) != cudaSuccess ||
+      cudaMalloc(&d_cache, h_cache.size()) != cudaSuccess ||
+      cudaMalloc(&d_btab, h_btab.size() * sizeof(int32_t)) != cudaSuccess ||
+      cudaMalloc(&d_seq, sizeof(int32_t)) != cudaSuccess ||
+      cudaMalloc(&d_tokens, kv_cache::si4::kTopK * sizeof(int32_t)) != cudaSuccess ||
+      cudaMalloc(&d_blocks, kv_cache::si4::kBlockTopK * sizeof(int32_t)) !=
+          cudaSuccess) {
+    return fail("cudaMalloc fixture failed");
+  }
+  if (cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice) !=
+          cudaSuccess ||
+      cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float),
+                 cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_cache, h_cache.data(), h_cache.size(),
+                 cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_btab, h_btab.data(), h_btab.size() * sizeof(int32_t),
+                 cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_seq, h_seq, sizeof(int32_t), cudaMemcpyHostToDevice) !=
+          cudaSuccess) {
+    return fail("cudaMemcpy fixture failed");
+  }
+
+  kv_cache::si4::FusedIndexerConfig cfg;
+  cfg.rows = 1;
+  cfg.max_len = L;
+  cfg.topk = kv_cache::si4::kTopK;
+  cfg.block_topk = kv_cache::si4::kBlockTopK;
+  ws = kv_cache::si4::fused_indexer_workspace_create(cfg, 1);
+  out.workspace_bytes = ws.bytes;
+  if (ws.epoch == nullptr) return fail("indexer workspace alloc failed");
+
+  kv_cache::si4::FusedIndexerParams fp;
+  fp.cfg = cfg;
+  fp.q = d_q;
+  fp.w = d_w;
+  fp.k_cache = d_cache;
+  fp.block_table = d_btab;
+  fp.block_table_stride = npages;
+  fp.seq_lens = d_seq;
+  fp.out_topk = d_tokens;
+  fp.ws = &ws;
+  fp.stream = nullptr;
+
+  auto launch_all = [&]() -> int {
+    int rc = kv_cache::si4::launch_fused_sparse_indexer_fp8(fp);
+    if (rc != 0) return rc;
+    rc = kv_cache::si4::launch_block_scores_from_keys(fp);
+    if (rc != 0) return rc;
+    kv_cache::si4::BlockSelectParams bp;
+    bp.cfg = cfg;
+    bp.block_scores = ws.block_scores;
+    bp.score_stride = cfg.max_blocks();
+    bp.seq_lens = d_seq;
+    bp.out_blocks = d_blocks;
+    bp.ws = &ws;
+    bp.stream = nullptr;
+    return kv_cache::si4::launch_idx_select_blocks(bp);
+  };
+
+  if (launch_all() != 0 || cudaDeviceSynchronize() != cudaSuccess) {
+    return fail("indexer launch/sync failed: " +
+                std::string(cudaGetErrorString(cudaGetLastError())));
+  }
+
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  cudaEventCreate(&ev0);
+  cudaEventCreate(&ev1);
+  cudaEventRecord(ev0);
+  const int rc = launch_all();
+  cudaEventRecord(ev1);
+  cudaEventSynchronize(ev1);
+  float gpu_ms = 0.0f;
+  cudaEventElapsedTime(&gpu_ms, ev0, ev1);
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+  if (rc != 0) return fail("timed indexer launch failed");
+  out.elapsed_us = static_cast<double>(gpu_ms) * 1000.0;
+
+  std::vector<int32_t> got(kv_cache::si4::kBlockTopK, -1);
+  if (cudaMemcpy(got.data(), d_blocks, got.size() * sizeof(int32_t),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return fail("cudaMemcpy output failed");
+  }
+
+  // CPU reference over the same fixture.
+  kv_cache::si4::CpuIndexerInput ci;
+  ci.rows = 1;
+  ci.max_len = L;
+  ci.q = h_q.data();
+  ci.w = h_w.data();
+  ci.k_cache = h_cache.data();
+  ci.record_bytes = record_bytes;
+  ci.block_table = h_btab.data();
+  ci.block_table_stride = npages;
+  ci.seq_lens = h_seq;
+  ci.page_tokens = P;
+  const std::vector<float> block_scores = kv_cache::si4::cpu_block_scores(ci, 0);
+  std::vector<int32_t> expected;
+  std::vector<uint32_t> bits;
+  kv_cache::si4::cpu_select_blocks(block_scores.data(),
+                         static_cast<int>(block_scores.size()),
+                         kv_cache::si4::kBlockTopK, &expected, &bits,
+                         (static_cast<int>(block_scores.size()) + 31) / 32);
+
+  out.compared = topk;
+  out.matched = 0;
+  bool exact = true;
+  for (int i = 0; i < topk; ++i) {
+    if (i < static_cast<int>(expected.size()) && got[i] == expected[i]) {
+      ++out.matched;
+    } else {
+      exact = false;
+    }
+  }
+  out.recall_ok = exact;
+  out.ok = true;
+
+  cudaFree(d_q);
+  cudaFree(d_w);
+  cudaFree(d_cache);
+  cudaFree(d_btab);
+  cudaFree(d_seq);
+  cudaFree(d_tokens);
+  cudaFree(d_blocks);
+  kv_cache::si4::fused_indexer_workspace_destroy(ws);
+  return out;
+}
+#endif  // UMM_INKLING2_HAS_FUSED_INDEXER
+
 // Background ZMQ REP control listener for flagship Inkling-2-Mini:
 //   - reload_cubin / rollback / status (P3b L3 .cubin live hot-reload)
 //   - preload_prefix (proactive PrefixCache + 3-tier KV cache warmup)
@@ -209,16 +547,19 @@ class InklingControlServer {
                        std::shared_ptr<inkling2::InklingTokenizer> tokenizer,
                        std::shared_ptr<kv_cache::TieredPagedKvCache> tiered_kv,
                        std::shared_ptr<std::mutex> engine_mu,
+                       std::shared_ptr<inkling2::InklingLogicHotLoader> logic,
                        std::string endpoint, int gpu, bool use_mtp,
-                       float effort)
+                       float effort, int sparse_topk)
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         tiered_kv_(std::move(tiered_kv)),
         engine_mu_(std::move(engine_mu)),
+        logic_(std::move(logic)),
         endpoint_(std::move(endpoint)),
         gpu_(gpu),
         use_mtp_(use_mtp),
-        effort_(effort) {
+        effort_(effort),
+        sparse_topk_(sparse_topk) {
     if (!is_safe_local_reload_endpoint(endpoint_)) {
       throw std::runtime_error(
           "--kernel-reload-endpoint must use ipc:// or tcp://127.0.0.1:PORT");
@@ -298,6 +639,111 @@ class InklingControlServer {
                 {"preloads_completed", st.preloads_completed},
             };
           }
+          if (logic_) {
+            reply["logic_plugin"] =
+                nlohmann::json::parse(logic_->status_json());
+          }
+#ifdef UMM_INKLING2_HAS_FUSED_INDEXER
+          reply["sparse_indexer"] = {
+              {"compiled", true},
+              {"enabled", sparse_topk_ > 0},
+              {"default_topk", sparse_topk_},
+              {"token_topk", kv_cache::si4::kTopK},
+              {"block_topk", kv_cache::si4::kBlockTopK},
+          };
+#else
+          reply["sparse_indexer"] = {
+              {"compiled", false},
+              {"enabled", false},
+              {"default_topk", 0},
+          };
+#endif
+        } else if (op == "reload_logic_so") {
+          const std::string path = req.value("so_path", "");
+          const std::string sha = req.value("expected_sha256", "");
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto t0 = std::chrono::steady_clock::now();
+          const bool committed = logic_->reload_logic_so(path, sha);
+          const double reload_ms =
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+          const uint64_t drained = logic_->drain_retired_handles();
+          const auto* plugin = logic_->active();
+          reply = {
+              {"status", committed ? "committed" : "rejected"},
+              {"committed", committed},
+              {"logic_generation", logic_->generation()},
+              {"logic_abi_tag",
+               plugin && plugin->logic_abi_tag ? plugin->logic_abi_tag : ""},
+              {"policy_revision", plugin ? plugin->policy_revision : 0},
+              {"reload_ms", reload_ms},
+              {"drained_handles", drained},
+              {"error", committed ? "" : logic_->last_error()},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "rollback_logic_so") {
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto t0 = std::chrono::steady_clock::now();
+          const bool committed = logic_->rollback_logic_so();
+          const double rollback_ms =
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+          const uint64_t drained = logic_->drain_retired_handles();
+          const auto* plugin = logic_->active();
+          reply = {
+              {"status", committed ? "committed" : "rejected"},
+              {"committed", committed},
+              {"logic_generation", logic_->generation()},
+              {"logic_abi_tag",
+               plugin && plugin->logic_abi_tag ? plugin->logic_abi_tag : ""},
+              {"policy_revision", plugin ? plugin->policy_revision : 0},
+              {"rollback_ms", rollback_ms},
+              {"drained_handles", drained},
+              {"error", committed ? "" : logic_->last_error()},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "sparse_indexer_bench" ||
+                   op == "sparse_indexer_probe") {
+          const int seq_len = req.value("seq_len", 8192);
+          const int fallback_topk =
+#ifdef UMM_INKLING2_HAS_FUSED_INDEXER
+              kv_cache::si4::kBlockTopK;
+#else
+              2048;
+#endif
+          const int default_topk =
+              sparse_topk_ > 0 ? sparse_topk_ : fallback_topk;
+          const int topk = req.value("topk", default_topk);
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+#ifdef UMM_INKLING2_HAS_FUSED_INDEXER
+          const SparseBenchResult bench =
+              run_sparse_indexer_bench(gpu_, seq_len, topk);
+          reply = {
+              {"status", bench.ok ? "ok" : "error"},
+              {"seq_len", bench.seq_len},
+              {"topk", bench.topk},
+              {"blocks", bench.blocks},
+              {"compared", bench.compared},
+              {"matched", bench.matched},
+              {"elapsed_us", bench.elapsed_us},
+              {"recall_ok", bench.recall_ok},
+              {"workspace_bytes", bench.workspace_bytes},
+              {"error", bench.error},
+              {"stage", "inkling2"},
+          };
+#else
+          reply = {
+              {"status", "unavailable"},
+              {"committed", false},
+              {"seq_len", seq_len},
+              {"topk", topk},
+              {"error", "sparse indexer not compiled into this build "
+                        "(UMM_INKLING2_HAS_FUSED_INDEXER)"},
+              {"stage", "inkling2"},
+          };
+#endif
         } else if (op == "reload_cubin") {
           const std::string path = req.value("cubin_path", "");
           const std::string sha = req.value("expected_sha256", "");
@@ -346,10 +792,12 @@ class InklingControlServer {
   std::shared_ptr<inkling2::InklingTokenizer> tokenizer_;
   std::shared_ptr<kv_cache::TieredPagedKvCache> tiered_kv_;
   std::shared_ptr<std::mutex> engine_mu_;
+  std::shared_ptr<inkling2::InklingLogicHotLoader> logic_;
   std::string endpoint_;
   int gpu_ = 0;
   bool use_mtp_ = false;
   float effort_ = 0.0f;
+  int sparse_topk_ = 0;
   void* ctx_ = nullptr;
   void* sock_ = nullptr;
   std::atomic<bool> stop_{false};
@@ -357,39 +805,6 @@ class InklingControlServer {
 };
 
 }  // namespace
-
-const char* compiled_kind() { return "inkling2"; }
-
-const char* stage_usage_flags() {
-  return "[--max-new-tokens M] [--max-seq N] [--mtp 0|1] [--effort F] "
-         "[--kernel-reload-endpoint EP] ";
-}
-
-bool parse_stage_flag(const std::string& key, const std::string& value,
-                      StageOptions& options) {
-  if (key == "max-new-tokens") {
-    options.max_new_tokens = parse_stage_int(value, "--max-new-tokens");
-    return true;
-  }
-  if (key == "max-seq") {
-    options.max_seq = parse_stage_int(value, "--max-seq");
-    return true;
-  }
-  if (key == "mtp") {
-    options.inkling_mtp = parse_bool_flag(value, "--mtp");
-    return true;
-  }
-  if (key == "effort") {
-    options.inkling_effort =
-        parse_stage_float_range(value, "--effort", 0.0f, 0.99f);
-    return true;
-  }
-  if (key == "kernel-reload-endpoint") {
-    options.kernel_reload_endpoint = value;
-    return true;
-  }
-  return false;
-}
 
 CancellableComputeFn make_compute(const StageOptions& options) {
   require_inkling2_paths(options.model_dir, options.inkling_mtp);
@@ -406,6 +821,26 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       options.model_dir, gpu, max_seq, use_mtp, /*use_cuda_graph=*/true);
   auto engine_mu = std::make_shared<std::mutex>();
 
+  // P3c stateless decode logic hot loader. The builtin vtable is active until
+  // a verified reload or --logic-plugin-so startup load swaps it.
+  auto logic = std::make_shared<inkling2::InklingLogicHotLoader>();
+  if (!options.logic_plugin_so.empty()) {
+    bool sha_ok = false;
+    const std::string sha =
+        inkling2::InklingLogicHotLoader::sha256_file_hex(
+            options.logic_plugin_so, sha_ok);
+    if (!sha_ok ||
+        !logic->reload_logic_so(options.logic_plugin_so, sha)) {
+      throw std::runtime_error("failed to load --logic-plugin-so " +
+                               options.logic_plugin_so + ": " +
+                               logic->last_error());
+    }
+    logic->drain_retired_handles();
+    std::cerr << "inkling2 logic plugin loaded path="
+              << options.logic_plugin_so << " gen=" << logic->generation()
+              << std::endl;
+  }
+
   // Initialize optional 3-tier L1(HBM3)/L2(Pinned RAM)/L3(NVMe Disk)
   // PagedAttention backing pool when UMM_KV_L3_DIR or UMM_KV_L2_MB is set.
   std::shared_ptr<kv_cache::TieredPagedKvCache> tiered_kv;
@@ -420,13 +855,14 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   std::shared_ptr<InklingControlServer> control_server;
   if (!options.kernel_reload_endpoint.empty()) {
     control_server = std::make_shared<InklingControlServer>(
-        engine, tokenizer, tiered_kv, engine_mu, options.kernel_reload_endpoint,
-        gpu, use_mtp, effort);
+        engine, tokenizer, tiered_kv, engine_mu, logic,
+        options.kernel_reload_endpoint, gpu, use_mtp, effort,
+        options.sparse_indexer_topk);
   }
 
-  return [tokenizer, engine, tiered_kv, engine_mu, control_server, gpu, max_seq,
-          default_tokens, use_mtp, effort](const Value& work,
-                                           const AbortCheck& aborted) {
+  return [tokenizer, engine, tiered_kv, engine_mu, control_server, logic, gpu,
+          max_seq, default_tokens, use_mtp, effort](const Value& work,
+                                                     const AbortCheck& aborted) {
     (void)control_server;
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
@@ -483,23 +919,43 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     // Per-token UTF-8 streaming callback (exact Stage vlm_delta wire contract).
     // Filters internal <|content_thinking|>...<|end_message|> channel tokens so
     // private chain-of-thought never leaks into public SSE deltas or TTS audio.
+    // active_plugin is read once per request under engine_mu_ and stays valid
+    // for the whole generate: reload/rollback and handle drain also take that
+    // mutex, so a retired vtable cannot be dlclosed mid-callback.
     std::string pending_utf8;
     std::vector<int> visible_ids;
     bool in_thinking = false;
+    const inkling2::InklingLogicPluginV1* active_plugin = nullptr;
+    uint32_t plugin_stop_reason = 0;
     const StreamFn stream = bound_stream_fn();
     auto emit_token = [&tokenizer, &pending_utf8, &visible_ids, &in_thinking,
-                       &tracker, stream, req_id, tok_thinking, tok_text,
-                       tok_end_msg](int id) -> bool {
+                       &active_plugin, &tracker, stream, req_id, tok_thinking,
+                       tok_text, tok_end_msg](int id) -> bool {
       if (tracker()) return false;
+      // Host-owned channel state transitions.
       if (id == tok_thinking) {
         in_thinking = true;
-        return true;
-      }
-      if (id == tok_text || id == tok_end_msg) {
+      } else if (id == tok_text || id == tok_end_msg) {
         in_thinking = false;
-        return true;
       }
-      if (in_thinking) return true;
+      // Live P3c vtable verdict. The host channel policy remains the
+      // fail-closed baseline: the plugin can only add suppression, so the
+      // builtin plugin yields byte-identical filtering.
+      bool plugin_filtered = false;
+      if (active_plugin != nullptr) {
+        inkling2::InklingLogicInput logic_in{};
+        logic_in.struct_size = sizeof(logic_in);
+        logic_in.token = static_cast<uint32_t>(id);
+        logic_in.eos_token_id =
+            static_cast<uint32_t>(tokenizer->eos_id());
+        logic_in.think_begin_id = static_cast<uint32_t>(tok_thinking);
+        logic_in.think_end_id = static_cast<uint32_t>(tok_text);
+        logic_in.in_thinking = in_thinking ? 1u : 0u;
+        plugin_filtered = active_plugin->thinking_filter(&logic_in) != 0;
+      }
+      const bool host_filtered = id == tok_thinking || id == tok_text ||
+                                 id == tok_end_msg || in_thinking;
+      if (host_filtered || plugin_filtered) return true;
       visible_ids.push_back(id);
       pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
       const size_t safe = utf8_complete_prefix(pending_utf8);
@@ -521,6 +977,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     int tiered_exported_pages = 0;
     try {
       std::lock_guard<std::mutex> lock(*engine_mu);
+      active_plugin = logic ? logic->active() : nullptr;
       auto abort_cb = [&tracker]() { return tracker(); };
       if (has_image) {
         gen = engine->generate_with_images(prompt_ids, images, max_new_tokens,
@@ -532,6 +989,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           tiered_exported_pages =
               export_prefix_pages_to_tiered_kv(*engine, *tiered_kv, prompt_ids);
         }
+      }
+      // Stop decision through the live vtable while the plugin pointer and its
+      // handle are still pinned by this lock.
+      if (active_plugin != nullptr && !gen.ids.empty()) {
+        inkling2::InklingLogicInput stop_in{};
+        stop_in.struct_size = sizeof(stop_in);
+        stop_in.token = static_cast<uint32_t>(gen.ids.back());
+        stop_in.eos_token_id =
+            static_cast<uint32_t>(tokenizer->eos_id());
+        plugin_stop_reason = active_plugin->stop_reason(&stop_in);
       }
     } catch (const inkling2::GenerationAborted& err) {
       log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
@@ -547,7 +1014,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const std::string text = tokenizer->decode(
         visible_ids.empty() ? gen.ids : visible_ids, /*skip_special=*/true);
     const bool stopped_eos =
-        !gen.ids.empty() && gen.ids.back() == tokenizer->eos_id();
+        plugin_stop_reason != 0 ||
+        (!gen.ids.empty() && gen.ids.back() == tokenizer->eos_id());
     const std::string finish_reason = stopped_eos ? "stop" : "length";
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
@@ -575,3 +1043,4 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 }
 
 }  // namespace umminfer::stage
+#endif  // UMM_INKLING2_FLAG_PARSE_ONLY
