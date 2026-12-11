@@ -42,30 +42,23 @@
       ]
     },
     {
-      "name": "image",
-      "kind": "h3-image",
-      "model": "/opt/umminfer/models/MiniMax-H3-Image",
-      "gpu": 2,
+      "name": "h3-unified",
+      "kind": "h3-unified",
+      "image_model": "/opt/umminfer/models/MiniMax-H3-Image",
+      "video_model": "/opt/umminfer/models/MiniMax-H3",
+      "image_name": "image",
+      "video_name": "video",
+      "text_gpu": 3,
+      "image_gpu": 2,
+      "video_gpu": 2,
       "args": [
-        "--dit-gpu2", "3",
-        "--text-gpu", "3",
         "--fp8", "1",
-        "--size", "1024x1024",
-        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/h3-image-reload.ipc"
-      ]
-    },
-    {
-      "name": "video",
-      "kind": "h3-video",
-      "model": "/opt/umminfer/models/MiniMax-H3",
-      "gpu": 4,
-      "args": [
-        "--dit-gpu2", "5",
-        "--text-gpu", "5",
-        "--fp8", "1",
-        "--steps", "20",
-        "--size", "512x288",
-        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/h3-video-reload.ipc"
+        "--image-size", "1024x1024",
+        "--video-size", "512x288",
+        "--video-steps", "20",
+        "--teacache", "0.0",
+        "--image-kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/h3-image-reload.ipc",
+        "--video-kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-ipc/h3-video-reload.ipc"
       ]
     }
   ],

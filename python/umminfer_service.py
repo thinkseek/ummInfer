@@ -225,16 +225,36 @@ class Supervisor:
             stage.get("kind", stage["name"]): stage["name"]
             for stage in cfg["native_stages"]
         }
-        image_entry = cfg.get(
-            "image_stage",
-            "image"
-            if any(s["name"] == "image" for s in cfg["native_stages"])
-            else started_by_kind.get(
-                "flux2", started_by_kind.get("h3_image", "image")),
-        )
+        # A co-resident h3-unified stage owns both the image and video entries
+        # under its configured leg names (defaults "image"/"video"). The kind
+        # defaults to the stage name, so a stage named "h3-unified" needs no kind.
+        unified = next(
+            (stage for stage in cfg["native_stages"]
+             if stage.get("kind", stage["name"]) == "h3-unified"),
+            None)
+        if unified is not None:
+            image_entry = unified.get("image_name", "image")
+        elif cfg.get("image_stage"):
+            image_entry = cfg["image_stage"]
+        elif any(s["name"] == "image" for s in cfg["native_stages"]):
+            image_entry = "image"
+        else:
+            image_entry = (started_by_kind.get("flux2")
+                           or started_by_kind.get("h3_image")
+                           or started_by_kind.get("h3-image")
+                           or "image")
         completion_ep, abort_ep = self._control_endpoints(cfg)
-        image_entry_endpoint = cfg.get(
-            "image_entry_endpoint") or f"ipc://{ipc}/{image_entry}"
+        if unified is not None:
+            # The child binds the same endpoint; precedence: global
+            # image_entry_endpoint (cross-container recipe), then a per-leg
+            # override on the stage, then the local IPC default.
+            image_entry_endpoint = (
+                cfg.get("image_entry_endpoint")
+                or unified.get("image_recv_endpoint")
+                or f"ipc://{ipc}/{image_entry}")
+        else:
+            image_entry_endpoint = cfg.get(
+                "image_entry_endpoint") or f"ipc://{ipc}/{image_entry}"
         # The VLM entry endpoint defaults to the per-stage IPC path; a
         # cross-container TCP VLM leg overrides it exactly like the image leg.
         vlm_entry_endpoint = cfg.get(
@@ -257,12 +277,25 @@ class Supervisor:
             server_argv += ["--api-key", str(cfg["api_key"])]
         if cfg.get("ws_port") is not None:
             server_argv += ["--realtime-port", str(cfg["ws_port"])]
-        if "video" in started_by_kind:
-            video_entry = started_by_kind["video"]
+        if unified is not None:
+            video_entry = unified.get("video_name", "video")
+            video_entry_endpoint = (
+                cfg.get("video_entry_endpoint")
+                or unified.get("video_recv_endpoint")
+                or f"ipc://{ipc}/{video_entry}")
             server_argv += [
                 "--video-entry", video_entry,
-                "--video-entry-endpoint", f"ipc://{ipc}/{video_entry}",
+                "--video-entry-endpoint", video_entry_endpoint,
             ]
+        else:
+            video_kind = next((k for k in ("video", "h3-video")
+                               if k in started_by_kind), None)
+            if video_kind is not None:
+                video_entry = started_by_kind[video_kind]
+                server_argv += [
+                    "--video-entry", video_entry,
+                    "--video-entry-endpoint", f"ipc://{ipc}/{video_entry}",
+                ]
         return server_argv + list(cfg.get("server_args", []))
 
     def _build_children(self):
@@ -276,6 +309,43 @@ class Supervisor:
             kind = stage.get("kind", name)
             launcher = stage.get("launcher")
             recv_ep = stage.get("recv_endpoint") or f"ipc://{ipc}/{name}"
+            if kind == "h3-unified":
+                # One process, two Stage legs sharing one Qwen3VL encoder.
+                image_name = stage.get("image_name", "image")
+                video_name = stage.get("video_name", "video")
+                # Keep these identical to _build_server_argv's entry endpoints.
+                image_recv = (
+                    cfg.get("image_entry_endpoint")
+                    or stage.get("image_recv_endpoint")
+                    or f"ipc://{ipc}/{image_name}")
+                video_recv = (
+                    cfg.get("video_entry_endpoint")
+                    or stage.get("video_recv_endpoint")
+                    or f"ipc://{ipc}/{video_name}")
+                unified_argv = [
+                    str(Path(binary_dir) / "umm-native-stage-h3-unified"),
+                    "--kind", "h3-unified",
+                    "--image-model", stage["image_model"],
+                    "--video-model", stage["video_model"],
+                    "--image-name", image_name,
+                    "--video-name", video_name,
+                    "--image-recv-endpoint", image_recv,
+                    "--video-recv-endpoint", video_recv,
+                    "--coordinator-endpoint", completion_ep,
+                    "--abort-endpoint", abort_ep,
+                    "--text-gpu", str(stage["text_gpu"]),
+                    "--image-gpu", str(stage["image_gpu"]),
+                    "--video-gpu", str(stage["video_gpu"]),
+                ]
+                if "image_dit_gpu2" in stage:
+                    unified_argv += [
+                        "--image-dit-gpu2", str(stage["image_dit_gpu2"])]
+                if "video_dit_gpu2" in stage:
+                    unified_argv += [
+                        "--video-dit-gpu2", str(stage["video_dit_gpu2"])]
+                unified_argv += list(stage.get("args", []))
+                children.append(Child(name, unified_argv, depends_on="server"))
+                continue
             if launcher:
                 argv = [
                     str(stage.get("python", sys.executable)),
@@ -900,12 +970,15 @@ class Supervisor:
 
 
 STAGE_KINDS = ("asr", "omni", "qwen38", "tts", "image", "flux2", "h3_image",
+               "h3-image", "h3-video", "h3-unified",
                "video", "inkling2")
 
 # Kinds that exist only as Python launcher stages: there is no
 # umm-native-stage-<kind> binary for them. A stage of one of these kinds must
-# name a launcher. ("video" is excluded because the native video stage exists.)
-LAUNCHER_ONLY_KINDS = ("flux2", "h3_image", "inkling2")
+# name a launcher. ("video" is excluded because the native video stage exists;
+# "inkling2" has a native umm-native-stage-inkling2 binary and only needs a
+# launcher for the optional Python backend.)
+LAUNCHER_ONLY_KINDS = ("flux2", "h3_image")
 
 
 def validate_zmp_endpoint(value, where):
@@ -934,9 +1007,8 @@ def validate_zmp_endpoint(value, where):
 def validate_stage(stage, where):
     if not isinstance(stage, dict):
         raise SystemExit(f"{where} must be an object")
-    for key in ("name", "model", "gpu"):
-        if key not in stage:
-            raise SystemExit(f"{where} is missing {key}")
+    if "name" not in stage:
+        raise SystemExit(f"{where} is missing name")
     name = stage["name"]
     if not isinstance(name, str) or not name:
         raise SystemExit(f"{where} name must be a nonempty string")
@@ -947,11 +1019,17 @@ def validate_stage(stage, where):
         raise SystemExit(
             f"{where} {name} has kind '{kind}' which is launcher-only; "
             "set 'launcher' to the Python stage script")
-    if not isinstance(stage["model"], str) or not stage["model"]:
-        raise SystemExit(f"{where} {name} model must be a nonempty string")
-    gpu = stage["gpu"]
-    if not isinstance(gpu, int) or isinstance(gpu, bool) or gpu < 0:
-        raise SystemExit(f"{where} {name} gpu must be a non-negative integer")
+    if kind == "h3-unified":
+        validate_h3_unified_stage(stage, where, name)
+    else:
+        for key in ("model", "gpu"):
+            if key not in stage:
+                raise SystemExit(f"{where} is missing {key}")
+        if not isinstance(stage["model"], str) or not stage["model"]:
+            raise SystemExit(f"{where} {name} model must be a nonempty string")
+        gpu = stage["gpu"]
+        if not isinstance(gpu, int) or isinstance(gpu, bool) or gpu < 0:
+            raise SystemExit(f"{where} {name} gpu must be a non-negative integer")
     if not isinstance(stage.get("args", []), list):
         raise SystemExit(f"{where} {name} args must be an array")
     if not all(isinstance(arg, str) for arg in stage.get("args", [])):
@@ -964,6 +1042,70 @@ def validate_stage(stage, where):
     if "recv_endpoint" in stage:
         stage["recv_endpoint"] = validate_zmp_endpoint(
             stage["recv_endpoint"], f"{where} {name} recv_endpoint")
+
+
+def _validate_nonneg_int(stage, key, where, name, optional=False):
+    if key not in stage:
+        if optional:
+            return
+        raise SystemExit(f"{where} {name} is missing {key}")
+    value = stage[key]
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise SystemExit(
+            f"{where} {name} {key} must be a non-negative integer")
+
+
+def _validate_leg_name(value, where, name, key):
+    # Must mirror umm-native-stage-h3-unified's C++ validate_name exactly.
+    if not isinstance(value, str) or not value:
+        raise SystemExit(f"{where} {name} {key} must be a nonempty string")
+    if "/" in value or " " in value:
+        raise SystemExit(
+            f"{where} {name} {key} must be a single path segment without "
+            f"'/' or spaces: {value!r}")
+    return value
+
+
+def validate_h3_unified_stage(stage, where, name):
+    """h3-unified owns one binary with two model dirs and three GPUs."""
+    for key in ("image_model", "video_model"):
+        value = stage.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise SystemExit(
+                f"{where} {name} {key} must be a nonempty string")
+    for key in ("text_gpu", "image_gpu", "video_gpu"):
+        _validate_nonneg_int(stage, key, where, name)
+    image_name = _validate_leg_name(
+        stage.get("image_name", "image"), where, name, "image_name")
+    video_name = _validate_leg_name(
+        stage.get("video_name", "video"), where, name, "video_name")
+    if image_name == video_name:
+        raise SystemExit(
+            f"{where} {name} image_name and video_name must differ")
+    for key in ("image_dit_gpu2", "video_dit_gpu2"):
+        _validate_nonneg_int(stage, key, where, name, optional=True)
+    # The generic single recv_endpoint cannot address two legs; require the
+    # per-leg overrides instead so a cross-container config cannot split.
+    if "recv_endpoint" in stage:
+        raise SystemExit(
+            f"{where} {name} h3-unified uses image_recv_endpoint and "
+            "video_recv_endpoint, not a single recv_endpoint")
+    for key in ("image_recv_endpoint", "video_recv_endpoint"):
+        if key in stage:
+            stage[key] = validate_zmp_endpoint(stage[key], f"{where} {name} {key}")
+    # The unified binary is always native; a launcher/python key would be
+    # silently ignored, so reject it at config load.
+    for key in ("launcher", "python"):
+        if key in stage:
+            raise SystemExit(
+                f"{where} {name} h3-unified is a native stage and cannot use "
+                f"the {key} key")
+    # Accept the generic model/gpu keys too when present for schema uniformity.
+    if "model" in stage and (not isinstance(stage["model"], str)
+                             or not stage["model"].strip()):
+        raise SystemExit(f"{where} {name} model must be a nonempty string")
+    if "gpu" in stage:
+        _validate_nonneg_int(stage, "gpu", where, name)
 
 
 def load_config(path):
@@ -981,7 +1123,8 @@ def load_config(path):
             f"refusing to bind {host}: use the container private address "
             "or loopback")
     for endpoint_key in ("completion_endpoint", "abort_endpoint",
-                         "image_entry_endpoint", "vlm_entry_endpoint"):
+                         "image_entry_endpoint", "video_entry_endpoint",
+                         "vlm_entry_endpoint"):
         if endpoint_key in config:
             config[endpoint_key] = validate_zmp_endpoint(
                 config[endpoint_key], f"config {endpoint_key}")
@@ -1020,6 +1163,24 @@ def load_config(path):
             raise SystemExit(f"duplicate native stage name: {stage['name']}")
         names.add(stage["name"])
         kinds[stage["name"]] = stage.get("kind", stage["name"])
+
+    # h3-unified exposes two implicit legs whose IPC endpoints are derived from
+    # the leg names; enforce one instance and unique, non-colliding leg names.
+    unified_stages = [s for s in config["native_stages"]
+                      if s.get("kind", s["name"]) == "h3-unified"]
+    if len(unified_stages) > 1:
+        raise SystemExit("at most one h3-unified native stage is supported")
+    leg_names = set()
+    for stage in unified_stages:
+        for key, default in (("image_name", "image"), ("video_name", "video")):
+            leg = stage.get(key, default)
+            if leg in leg_names:
+                raise SystemExit(f"duplicate h3-unified leg name: {leg}")
+            leg_names.add(leg)
+            if leg in names and leg != stage["name"]:
+                raise SystemExit(
+                    f"h3-unified {key} '{leg}' collides with native stage "
+                    f"name '{leg}'")
 
     # Configured-but-not-started stages. They are validated the same way so an
     # entry can be re-enabled by moving it into native_stages.
