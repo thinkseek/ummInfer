@@ -419,6 +419,19 @@ int main(int argc, char** argv) {
       if (!args.dump_rows.empty())
         write_file(args.dump_rows, tr.final_vrows.data(),
                    tr.final_vrows.size() * sizeof(float));
+      if (!args.ref_rows.empty()) {
+        std::string rb = read_file(args.ref_rows);
+        std::vector<float> ref(
+            reinterpret_cast<const float*>(rb.data()),
+            reinterpret_cast<const float*>(rb.data() + rb.size()));
+        const double rc = cosine_f32(tr.final_vrows, ref);
+        std::printf("[P4-3-VID] tp4_vs_ref_cos=%.6f\n", rc);
+        // Final rows accumulate 20 denoise steps, so cross-world reduction
+        // order differences amplify into trajectory divergence (the strict
+        // 0.999 bar belongs to same-process step0/AB parity). 0.95 still
+        // rejects any sharding/coverage defect.
+        if (rc < 0.95) return 5;
+      }
 
       // ---- P3b .cubin hot-reload on TP=4 -----------------------------------
       if (args.reload_check) {

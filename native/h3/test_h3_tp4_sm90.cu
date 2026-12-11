@@ -178,7 +178,7 @@ double psnr_f32_peakmax(const std::vector<float>& a,
   for (size_t i = 0; i < a.size(); ++i) {
     double d = double(a[i]) - b[i];
     se += d * d;
-    peak = std::max(peak, std::fabs(double(a[i])));
+    peak = std::max(peak, std::fabs(double(b[i])));  // peak over reference
   }
   double mse = se / double(a.size());
   if (mse <= 1e-14) return 99.0;
@@ -485,6 +485,9 @@ int run(const Args& args) {
   double vel_cos = -1.0, vel_psnr = -1.0;
   bool vel_compared = false;
   if (!args.ref_vel0.empty() && !args.dump_vel0.empty()) {
+    if (args.ref_vel0 == args.dump_vel0)
+      throw std::runtime_error(
+          "--ref-vel0 and --dump-vel0 must be distinct files (self-compare is vacuous)");
     std::string gb = read_file(args.dump_vel0);
     std::string rb = read_file(args.ref_vel0);
     std::vector<float> got(
@@ -560,7 +563,6 @@ int run(const Args& args) {
     const uint64_t gen = 2;
     // Run one generation under the new logic generation -> recapture.
     std::vector<float> rgb_hot;
-    double dn = 0, vm = 0, tt = 0;
     // Temporarily run with gen=2 by calling the body through a small wrapper:
     // dit_forward_tp reads logic_gen parameter; pass 2 below via a dedicated
     // step loop reusing run_generation is not parameterized, so do a direct
