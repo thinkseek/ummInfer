@@ -1600,6 +1600,18 @@ def test_h3_dit_gpus_list_validation_and_argv():
         else:
             raise AssertionError(f"h3-image dit_gpus={bad!r} must be rejected")
 
+    # Generic dit_gpus/dit_gpu2 on h3-unified must be rejected: unified has
+    # per-leg image_/video_ keys and a generic key would be silently dropped.
+    for key in ("dit_gpus", "dit_gpu2"):
+        try:
+            validate(h3_unified_stage(**{key: [0, 1, 2, 3]}),
+                      "test unified generic " + key)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(
+                f"h3-unified generic {key} must be rejected")
+
     # dit_gpus is only meaningful for the native h3 stage kinds.
     for kind in ("asr", "tts", "qwen38"):
         stage = {"name": kind, "kind": kind, "model": "/m", "gpu": 0,

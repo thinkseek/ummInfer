@@ -1142,6 +1142,14 @@ def validate_h3_unified_stage(stage, where, name):
         _validate_nonneg_int(stage, key, where, name, optional=True)
     for key in ("image_dit_gpus", "video_dit_gpus"):
         _validate_optional_gpu_list(stage, key, where, name)
+    # h3-unified has two independent DiT legs. A generic dit_gpus/dit_gpu2
+    # would be silently absent from argv and make both legs fall back to a
+    # single GPU, so reject it instead of ignoring the topology request.
+    for key in ("dit_gpus", "dit_gpu2"):
+        if key in stage:
+            raise SystemExit(
+                f"{where} {name} h3-unified requires image_{key} and/or "
+                f"video_{key}; the generic {key} key is not emitted")
     # The generic single recv_endpoint cannot address two legs; require the
     # per-leg overrides instead so a cross-container config cannot split.
     if "recv_endpoint" in stage:
