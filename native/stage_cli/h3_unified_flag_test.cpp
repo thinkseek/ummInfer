@@ -222,6 +222,67 @@ void test_bad_names_and_reload_endpoints() {
   }
 }
 
+void test_dit_gpus_flags() {
+  // Shared parser contract used by the standalone --dit-gpus stages too.
+  using umminfer::h3::parse_dit_gpus_csv;
+  using umminfer::h3::parse_dit_gpus_flag;
+  using umminfer::h3::validate_dit_gpus_shape;
+  std::vector<int> ids;
+  check(parse_dit_gpus_csv("0,1,2,3", &ids) && ids.size() == 4 &&
+            ids[0] == 0 && ids[3] == 3,
+        "csv 0,1,2,3 parsed");
+  check(parse_dit_gpus_csv("7", &ids) && ids.size() == 1 && ids[0] == 7,
+        "single id parsed");
+  for (const char* bad : {"", "0,,1", "0,", ",0", "0, 1", "-1,0", "0,x",
+                          "0;1", "0|1", "1..2"}) {
+    check(!parse_dit_gpus_csv(bad, &ids),
+          (std::string("malformed csv rejected: ") + bad).c_str());
+  }
+  std::string shape_err;
+  check(validate_dit_gpus_shape({0}, &shape_err), "world 1 shape valid");
+  check(validate_dit_gpus_shape({0, 1}, &shape_err), "world 2 shape valid");
+  check(validate_dit_gpus_shape({0, 1, 2, 3}, &shape_err),
+        "world 4 shape valid");
+  check(!validate_dit_gpus_shape({0, 1, 2}, &shape_err),
+        "world 3 rejected");
+  check(!validate_dit_gpus_shape({0, 1, 2, 3, 4}, &shape_err),
+        "world 5 rejected");
+  check(!validate_dit_gpus_shape({0, 1, 1}, &shape_err),
+        "duplicate ids rejected");
+  bool threw = false;
+  try {
+    (void)parse_dit_gpus_flag("0,1,2", "--dit-gpus");
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  check(threw, "parse_dit_gpus_flag throws on world 3");
+
+  // Unified end-to-end flag parsing.
+  for (const char* valid : {"0", "0,1", "0,1,2,3"}) {
+    auto args = base_args();
+    args.insert(args.end(), {"--image-dit-gpus", valid,
+                             "--video-dit-gpus", valid});
+    UnifiedConfig cfg;
+    std::string error;
+    check(parse(args, &cfg, &error) == FlagParse::Ok,
+          (std::string("valid dit-gpus accepted: ") + valid + " " + error)
+              .c_str());
+    check(cfg.image_dit_gpus == valid && cfg.video_dit_gpus == valid,
+          "dit-gpus strings stored");
+  }
+  for (const char* bad : {"0,1,2", "0,1,2,3,4", "0,0", "0,,1", "-1", "x",
+                          "0, 1"}) {
+    auto args = base_args();
+    args.insert(args.end(), {"--image-dit-gpus", bad});
+    check(parse(args) == FlagParse::Error,
+          (std::string("bad --image-dit-gpus rejected: ") + bad).c_str());
+    auto args2 = base_args();
+    args2.insert(args2.end(), {"--video-dit-gpus", bad});
+    check(parse(args2) == FlagParse::Error,
+          (std::string("bad --video-dit-gpus rejected: ") + bad).c_str());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -234,6 +295,7 @@ int main() {
   test_bad_sizes();
   test_bad_numeric_options();
   test_bad_names_and_reload_endpoints();
+  test_dit_gpus_flags();
   if (g_failures != 0) {
     std::printf("h3_unified_flag_test: %d FAILURE(S)\n", g_failures);
     return 1;

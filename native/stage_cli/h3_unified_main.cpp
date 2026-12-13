@@ -21,6 +21,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "h3/engine.hpp"
 #include "stage_kind.hpp"
 namespace umminfer::stage {
 const char* compiled_kind() { return "h3-unified"; }
@@ -32,6 +33,7 @@ struct UnifiedConfig {
   std::string image_recv, video_recv, coordinator, abort_endpoint;
   int text_gpu = -1, image_gpu = -1, video_gpu = -1;
   int image_dit_gpu2 = -1, video_dit_gpu2 = -1;
+  std::string image_dit_gpus, video_dit_gpus;  // optional "0,1,2,3" CSV
   bool fp8 = false;
   std::string image_size = "1024x1024", video_size = "512x288";
   int video_steps = 20;
@@ -69,7 +71,8 @@ inline void print_usage(std::ostream& out) {
   out << "usage: umm-native-stage-h3-unified --kind h3-unified --image-model DIR --video-model DIR "
          "--image-recv-endpoint EP --video-recv-endpoint EP --coordinator-endpoint EP "
          "--abort-endpoint EP --text-gpu N --image-gpu N --video-gpu N [--image-name N] "
-         "[--video-name N] [--image-dit-gpu2 N] [--video-dit-gpu2 N] [--fp8 0|1] "
+         "[--video-name N] [--image-dit-gpu2 N] [--video-dit-gpu2 N] "
+         "[--image-dit-gpus 0,1,2,3] [--video-dit-gpus 0,1,2,3] [--fp8 0|1] "
          "[--image-size WxH] [--video-size WxH] [--video-steps N] [--teacache F] "
          "[--image-kernel-reload-endpoint EP] [--video-kernel-reload-endpoint EP] [-h|--help]\n";
 }
@@ -96,6 +99,14 @@ inline FlagParse parse_unified_flags(const std::vector<std::string>& args,
       else if (key == "video-gpu") cfg.video_gpu = parse_stage_int(value, "--video-gpu");
       else if (key == "image-dit-gpu2") cfg.image_dit_gpu2 = parse_stage_int(value, "--image-dit-gpu2");
       else if (key == "video-dit-gpu2") cfg.video_dit_gpu2 = parse_stage_int(value, "--video-dit-gpu2");
+      else if (key == "image-dit-gpus") {
+        (void)h3::parse_dit_gpus_flag(value, "--image-dit-gpus");
+        cfg.image_dit_gpus = value;
+      }
+      else if (key == "video-dit-gpus") {
+        (void)h3::parse_dit_gpus_flag(value, "--video-dit-gpus");
+        cfg.video_dit_gpus = value;
+      }
       else if (key == "fp8") cfg.fp8 = parse_bool_flag(value, "--fp8");
       else if (key == "image-size") { parse_size(value, 256, 2048, 64, "image"); cfg.image_size = value; }
       else if (key == "video-size") { parse_size(value, 128, 1280, 32, "video"); cfg.video_size = value; }
@@ -236,6 +247,10 @@ CancellableComputeFn make_video_compute(const unified::UnifiedConfig& cfg,
                                         std::shared_ptr<std::mutex> mu) {
   const std::string model_dir = cfg.video_model;
   const int gpu = cfg.video_gpu, text_gpu = cfg.text_gpu, gpu2 = cfg.video_dit_gpu2;
+  const std::vector<int> dit_gpus =
+      cfg.video_dit_gpus.empty()
+          ? std::vector<int>{}
+          : h3::parse_dit_gpus_flag(cfg.video_dit_gpus, "--video-dit-gpus");
   const bool fp8 = cfg.fp8;
   const int steps = cfg.video_steps;
   const float teacache = cfg.teacache;
@@ -254,7 +269,8 @@ CancellableComputeFn make_video_compute(const unified::UnifiedConfig& cfg,
     p.frames = in.num_frames > 0 ? in.num_frames : 22;
     p.steps = in.steps > 0 ? in.steps : steps;
     p.seed = in.has_seed ? in.seed : 42ULL; p.fp8 = fp8; p.gpu = gpu;
-    p.text_gpu = text_gpu; p.dit_gpu2 = gpu2; p.teacache_thresh = teacache;
+    p.text_gpu = text_gpu; p.dit_gpu2 = gpu2; p.dit_gpus = dit_gpus;
+    p.teacache_thresh = teacache;
     h3_video::H3VideoTimings t{};
     std::string mp4;
     try {
@@ -316,11 +332,20 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     // One Qwen3VL-32B tower shared by both resident engines.
     auto shared_text = h3::create_shared_h3_text_encoder(cfg.image_model, cfg.text_gpu, cfg.fp8);
+    const std::vector<int> image_dit_gpus =
+        cfg.image_dit_gpus.empty()
+            ? std::vector<int>{}
+            : h3::parse_dit_gpus_flag(cfg.image_dit_gpus, "--image-dit-gpus");
+    const std::vector<int> video_dit_gpus =
+        cfg.video_dit_gpus.empty()
+            ? std::vector<int>{}
+            : h3::parse_dit_gpus_flag(cfg.video_dit_gpus, "--video-dit-gpus");
     auto image_engine = std::make_shared<h3::H3ResidentEngine>(
-        cfg.image_model, cfg.image_gpu, cfg.text_gpu, cfg.fp8, cfg.image_dit_gpu2, shared_text);
+        cfg.image_model, cfg.image_gpu, cfg.text_gpu, cfg.fp8,
+        cfg.image_dit_gpu2, shared_text, image_dit_gpus);
     auto video_engine = std::make_shared<h3_video::H3VideoResidentEngine>(
         cfg.video_model, cfg.video_gpu, cfg.text_gpu, cfg.fp8, 16,
-        cfg.video_dit_gpu2, shared_text);
+        cfg.video_dit_gpu2, video_dit_gpus, shared_text);
     const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     std::cout << "h3-unified loaded text_gpu=" << cfg.text_gpu << " image_gpu=" << cfg.image_gpu
@@ -340,9 +365,11 @@ int main(int argc, char** argv) {
           [g = cfg.video_gpu] { (void)cudaSetDevice(g); });
     StageOptions io, vo;
     io.model_dir = cfg.image_model; io.gpu = cfg.image_gpu; io.text_gpu = cfg.text_gpu;
-    io.dit_gpu2 = cfg.image_dit_gpu2; io.h3_fp8 = cfg.fp8; io.image_size = cfg.image_size;
+    io.dit_gpu2 = cfg.image_dit_gpu2; io.tp_gpus = cfg.image_dit_gpus;
+    io.h3_fp8 = cfg.fp8; io.image_size = cfg.image_size;
     vo.model_dir = cfg.video_model; vo.gpu = cfg.video_gpu; vo.text_gpu = cfg.text_gpu;
-    vo.dit_gpu2 = cfg.video_dit_gpu2; vo.h3_fp8 = cfg.fp8; vo.steps = cfg.video_steps;
+    vo.dit_gpu2 = cfg.video_dit_gpu2; vo.tp_gpus = cfg.video_dit_gpus;
+    vo.h3_fp8 = cfg.fp8; vo.steps = cfg.video_steps;
     vo.video_teacache_thresh = cfg.teacache; vo.image_size = cfg.video_size;
     Stage image_stage(stage_config(cfg, cfg.image_name, cfg.image_recv, cfg.image_gpu),
                       with_native_request_telemetry(make_image_compute(cfg, image_engine, image_mu),

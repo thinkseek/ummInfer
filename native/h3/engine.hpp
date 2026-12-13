@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,76 @@
 #endif
 
 namespace umminfer::h3 {
+
+// Strict comma-separated non-negative decimal GPU list ("0,1,2,3"). Rejects
+// whitespace, signs, empty tokens and trailing commas. Host-only and CUDA-free
+// so stage flag tests exercise the exact parser the binaries use.
+inline bool parse_dit_gpus_csv(const std::string& text,
+                                std::vector<int>* out) {
+  out->clear();
+  if (text.empty()) return false;
+  size_t begin = 0;
+  while (begin <= text.size()) {
+    const size_t comma = text.find(',', begin);
+    const std::string token =
+        text.substr(begin, comma == std::string::npos
+                               ? std::string::npos
+                               : comma - begin);
+    if (token.empty() ||
+        token.find_first_not_of("0123456789") != std::string::npos) {
+      return false;
+    }
+    int value = 0;
+    try {
+      size_t used = 0;
+      value = std::stoi(token, &used, 10);
+      if (used != token.size() || value < 0) return false;
+    } catch (...) {
+      return false;
+    }
+    out->push_back(value);
+    if (comma == std::string::npos) break;
+    begin = comma + 1;
+  }
+  return !out->empty();
+}
+
+// CLI-level fail-closed shape gate: world size in {1,2,4} and unique ids.
+// In-range and peer-access topology is validated by the engine at load.
+inline bool validate_dit_gpus_shape(const std::vector<int>& gpus,
+                                     std::string* err) {
+  if (gpus.empty()) {
+    if (err) *err = "empty GPU list";
+    return false;
+  }
+  if (gpus.size() != 1 && gpus.size() != 2 && gpus.size() != 4) {
+    if (err) *err = "GPU list size must be 1, 2, or 4";
+    return false;
+  }
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    for (size_t j = i + 1; j < gpus.size(); ++j) {
+      if (gpus[i] == gpus[j]) {
+        if (err) *err = "duplicate GPU id " + std::to_string(gpus[i]);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Throwing flag-parser helper used by the stage CLIs.
+inline std::vector<int> parse_dit_gpus_flag(const std::string& text,
+                                             const char* option) {
+  std::vector<int> gpus;
+  std::string err;
+  if (!parse_dit_gpus_csv(text, &gpus)) {
+    throw std::runtime_error(std::string("invalid ") + option + ": " + text);
+  }
+  if (!validate_dit_gpus_shape(gpus, &err)) {
+    throw std::runtime_error(std::string("invalid ") + option + ": " + err);
+  }
+  return gpus;
+}
 
 // Thread-safe shared resident Qwen3VL-32B text tower. H3ResidentEngine and
 // H3VideoResidentEngine accept the same instance so co-deployed image and video
@@ -81,6 +152,9 @@ struct H3Params {
   int gpu = 0;            // DiT + VAE device
   int text_gpu = 0;       // text encoder device (same as gpu = single-GPU)
   int dit_gpu2 = -1;      // optional 2nd DiT GPU for NVLink TP=2 (-1 = off)
+  // Explicit generalized TP=N DiT GPU list (size 1/2/4), rank 0 on `gpu`.
+  // Non-empty wins over dit_gpu2.
+  std::vector<int> dit_gpus;
   int warmup_runs = 0;    // optional warm runs before timed measurement
 };
 
@@ -103,7 +177,8 @@ class H3ResidentEngine {
  public:
   H3ResidentEngine(const std::string& model_dir, int gpu, int text_gpu,
                    bool fp8, int dit_gpu2 = -1,
-                   std::shared_ptr<SharedH3TextEncoder> shared_text = nullptr);
+                   std::shared_ptr<SharedH3TextEncoder> shared_text = nullptr,
+                   const std::vector<int>& dit_gpus = {});
   ~H3ResidentEngine();
   H3ResidentEngine(const H3ResidentEngine&) = delete;
   H3ResidentEngine& operator=(const H3ResidentEngine&) = delete;

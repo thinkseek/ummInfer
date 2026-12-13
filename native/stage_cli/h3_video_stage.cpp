@@ -15,7 +15,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "h3/engine.hpp"
 #include "h3_video/video_engine.hpp"
 #include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
@@ -55,8 +57,9 @@ std::string read_file_bytes(const std::filesystem::path& path) {
 const char* compiled_kind() { return "h3-video"; }
 
 const char* stage_usage_flags() {
-  return "[--text-gpu N] [--dit-gpu2 N] [--steps N] [--fp8 0|1] [--teacache F] "
-         "[--size WxH] [--kernel-reload-endpoint EP] ";
+  return "[--text-gpu N] [--dit-gpu2 N] [--dit-gpus 0,1,2,3] [--steps N] "
+         "[--fp8 0|1] [--teacache F] [--size WxH] "
+         "[--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -67,6 +70,12 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
   }
   if (key == "dit-gpu2") {
     options.dit_gpu2 = parse_stage_int(value, "--dit-gpu2");
+    return true;
+  }
+  if (key == "dit-gpus") {
+    // Fail-closed syntax/shape gate; topology is validated by the engine.
+    (void)h3::parse_dit_gpus_flag(value, "--dit-gpus");
+    options.tp_gpus = value;
     return true;
   }
   if (key == "steps") {
@@ -99,12 +108,17 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   const int gpu = options.gpu;
   const int text_gpu = options.text_gpu >= 0 ? options.text_gpu : -1;
   const int dit_gpu2 = options.dit_gpu2;
+  const std::vector<int> dit_gpus =
+      options.tp_gpus.empty()
+          ? std::vector<int>{}
+          : h3::parse_dit_gpus_flag(options.tp_gpus, "--dit-gpus");
   const bool fp8 = options.h3_fp8;
   const int default_steps = options.steps > 0 ? options.steps : 20;
   const float teacache_thresh = options.video_teacache_thresh;
 
   auto engine = std::make_shared<h3_video::H3VideoResidentEngine>(
-      model_dir, gpu, text_gpu, fp8, /*prompt_cache_capacity=*/16, dit_gpu2);
+      model_dir, gpu, text_gpu, fp8, /*prompt_cache_capacity=*/16, dit_gpu2,
+      dit_gpus);
   auto engine_mu = std::make_shared<std::mutex>();
   std::shared_ptr<StageKernelReloadServer<h3_video::H3VideoResidentEngine>>
       reload_server;
@@ -116,7 +130,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   }
 
   return [engine, engine_mu, reload_server, model_dir, gpu, text_gpu, dit_gpu2,
-          fp8, default_steps, teacache_thresh](const Value& work,
+          dit_gpus, fp8, default_steps, teacache_thresh](const Value& work,
                                                const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
@@ -152,6 +166,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.gpu = gpu;
     params.text_gpu = text_gpu;
     params.dit_gpu2 = dit_gpu2;
+    params.dit_gpus = dit_gpus;
     params.teacache_thresh = teacache_thresh;
 
     h3_video::H3VideoTimings timings{};

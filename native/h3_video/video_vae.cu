@@ -94,7 +94,7 @@ VideoClip slice_time(const VideoClip& src, int t_start, int t_end) {
 void run_video_vae_vit_body_batched(H3Runtime& rt, const H3VideoVae& m,
                                     VideoVaeTileWorkspace& w, int num_tiles,
                                     int ny, int nx, int nt, int lh_t, int lw_t,
-                                    int H, int W) {
+                                    int H, int W, bool do_stitch = true) {
   cudaStream_t s = rt.stream;
   const int npix = nt * lh_t * lw_t;
   const int C = kVideoLatentChannels, D = kVideoVaeDim;
@@ -213,11 +213,54 @@ void run_video_vae_vit_body_batched(H3Runtime& rt, const H3VideoVae& m,
   gemm_bf16(rt, w.normed_out_bf16.bf16(), m.proj_out_w.bf16(),
             m.proj_out_b.bf16(), w.out_bf16.bf16(), M_pix, kVideoVaeOutPatchDim,
             D);
-  video_vae_stitch_3d_tiles_gpu(
-      w.out_bf16.bf16(), w.video_f32.f32(), w.y_dst_d.i32(), w.x_dst_d.i32(),
-      w.keep_h_d.i32(), w.keep_w_d.i32(), w.ov_y_d.i32(), w.ov_x_d.i32(), ny,
-      nx, nt, lh_t, lw_t, H, W, kVaeTemporalCompression, kVaeSpatialCompression,
-      s);
+  if (do_stitch) {
+    video_vae_stitch_3d_tiles_gpu(
+        w.out_bf16.bf16(), w.video_f32.f32(), w.y_dst_d.i32(), w.x_dst_d.i32(),
+        w.keep_h_d.i32(), w.keep_w_d.i32(), w.ov_y_d.i32(), w.ov_x_d.i32(), ny,
+        nx, nt, lh_t, lw_t, H, W, kVaeTemporalCompression,
+        kVaeSpatialCompression, s);
+  }
+}
+
+// Executes the ViT body as a replayed CUDA Graph after warmup; first call runs
+// eager, second captures, later calls replay. do_stitch=false is used by
+// data-parallel ranks that only produce proj_out patch rows.
+void launch_vae_body(H3Runtime& rt, const H3VideoVae& m,
+                     VideoVaeTileWorkspace& w, int num_tiles, int ny, int nx,
+                     int nt, int lh_t, int lw_t, int H, int W, bool do_stitch,
+                     uint64_t active_logic_gen, uint64_t active_layout_epoch) {
+  cudaStream_t s = rt.stream;
+  const bool guard_ok =
+      w.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
+  if (w.body_graph && guard_ok && w.graph_model == &m) {
+    H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
+    ++w.graph_guard_stats.replays;
+    return;
+  }
+  if (w.warmed) {
+    const bool stale_capture = w.graph_guard.captured && !guard_ok;
+    w.reset_graph(/*count_invalidation=*/stale_capture,
+                  /*preserve_warmed=*/true);
+    H3_CUDA_CHECK(cudaStreamSynchronize(s));
+    cudaGraph_t graph = nullptr;
+    H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+    run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t,
+                                   lw_t, H, W, do_stitch);
+    H3_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
+    H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
+    H3_CUDA_CHECK(cudaGraphDestroy(graph));
+    w.graph_model = &m;
+    w.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
+    ++w.graph_guard_stats.captures;
+    H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
+    return;
+  }
+  if (w.graph_guard.captured && !guard_ok) {
+    w.reset_graph(/*count_invalidation=*/true, /*preserve_warmed=*/false);
+  }
+  run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
+                                 H, W, do_stitch);
+  w.warmed = true;
 }
 
 // Executes batched 3D tile decoding on GPU and copies [3, out_t, H, W] into
@@ -303,35 +346,8 @@ const float* decode_clip_spatially_tiled_pinned(
                                  lw_full, t0, nt, lh_t, lw_t, s);
 
   // Execute all 36 layers + GPU 3D stitch as ONE CUDA Graph (O(1) CudaGraphGuard)!
-  const bool guard_ok =
-      w.graph_guard.is_valid(active_logic_gen, active_layout_epoch);
-  if (w.body_graph && guard_ok && w.graph_model == &m) {
-    H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
-    ++w.graph_guard_stats.replays;
-  } else if (w.warmed) {
-    const bool stale_capture = w.graph_guard.captured && !guard_ok;
-    w.reset_graph(/*count_invalidation=*/stale_capture,
-                  /*preserve_warmed=*/true);
-    H3_CUDA_CHECK(cudaStreamSynchronize(s));
-    cudaGraph_t graph = nullptr;
-    H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
-    run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
-                                   H, W);
-    H3_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
-    H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
-    H3_CUDA_CHECK(cudaGraphDestroy(graph));
-    w.graph_model = &m;
-    w.graph_guard.mark_captured(active_logic_gen, active_layout_epoch);
-    ++w.graph_guard_stats.captures;
-    H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
-  } else {
-    if (w.graph_guard.captured && !guard_ok) {
-      w.reset_graph(/*count_invalidation=*/true, /*preserve_warmed=*/false);
-    }
-    run_video_vae_vit_body_batched(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t,
-                                   H, W);
-    w.warmed = true;
-  }
+  launch_vae_body(rt, m, w, num_tiles, ny, nx, nt, lh_t, lw_t, H, W,
+                  /*do_stitch=*/true, active_logic_gen, active_layout_epoch);
 
   const int out_t = nt * kVaeTemporalCompression;
   const size_t clip_elems = static_cast<size_t>(3) * out_t * H * W;
@@ -343,6 +359,205 @@ const float* decode_clip_spatially_tiled_pinned(
   *out_h_out = H;
   *out_w_out = W;
   return w.pinned_clip;
+}
+
+// Balanced contiguous partition of `num_tiles` tiles across `world` ranks:
+// first `rem` ranks take one extra tile. Returns per-rank count and start.
+void partition_tiles_balanced(int num_tiles, int world,
+                              std::vector<int>* counts,
+                              std::vector<int>* starts) {
+  counts->assign(world, 0);
+  starts->assign(world, 0);
+  const int base = num_tiles / world;
+  const int rem = num_tiles % world;
+  int acc = 0;
+  for (int r = 0; r < world; ++r) {
+    (*counts)[r] = base + (r < rem ? 1 : 0);
+    (*starts)[r] = acc;
+    acc += (*counts)[r];
+  }
+}
+
+void enable_cluster_peer_access(const VideoVaeCluster& cl) {
+  for (int i = 0; i < cl.world(); ++i) {
+    for (int j = 0; j < cl.world(); ++j) {
+      if (i == j) continue;
+      int can = 0;
+      if (cudaDeviceCanAccessPeer(&can, cl.gpus[i], cl.gpus[j]) !=
+              cudaSuccess ||
+          !can) {
+        throw std::runtime_error(
+            "VideoVAE DP requires bidirectional P2P access between GPU " +
+            std::to_string(cl.gpus[i]) + " and " +
+            std::to_string(cl.gpus[j]));
+      }
+      H3_CUDA_CHECK(cudaSetDevice(cl.gpus[i]));
+      cudaError_t e = cudaDeviceEnablePeerAccess(cl.gpus[j], 0);
+      if (e == cudaErrorPeerAccessAlreadyEnabled) {
+        cudaGetLastError();
+      } else {
+        H3_CUDA_CHECK(e);
+      }
+    }
+  }
+}
+
+// Data-parallel tile decode: each rank runs its contiguous tile subset through
+// the 36-layer ViT body (own CUDA Graph), then rank 0 gathers proj_out rows
+// and runs the exact GPU 3D stitch. Returns rank-0 pinned clip pointer.
+const float* decode_clip_multigpu_pinned(
+    VideoVaeCluster& cl, int nt_full, int lh_full, int lw_full, int t0,
+    int nt, bool use_tiling, int* out_t_out, int* out_h_out, int* out_w_out,
+    uint64_t active_logic_gen, uint64_t active_layout_epoch) {
+  const int world = cl.world();
+  const int ratio = kVaeSpatialCompression;
+  const int H = lh_full * ratio;
+  const int W = lw_full * ratio;
+
+  TileSplit ys, xs;
+  if (!use_tiling || (H <= kVideoVaeTileSize && W <= kVideoVaeTileSize)) {
+    ys.starts = {0};
+    ys.lengths = {H};
+    xs.starts = {0};
+    xs.lengths = {W};
+  } else {
+    ys = split_tiles(H, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
+    xs = split_tiles(W, kVideoVaeTileSize, kVideoVaeTileMinOverlap, ratio);
+  }
+
+  const int ny = static_cast<int>(ys.starts.size());
+  const int nx = static_cast<int>(xs.starts.size());
+  const int num_tiles = ny * nx;
+  const int th = ys.lengths[0];
+  const int tw = xs.lengths[0];
+  const int lh_t = th / ratio;
+  const int lw_t = tw / ratio;
+  const int npix = nt * lh_t * lw_t;
+
+  std::vector<int> counts, starts;
+  partition_tiles_balanced(num_tiles, world, &counts, &starts);
+
+  // Global tile crop origins.
+  std::vector<int> h_ty(num_tiles), h_tx(num_tiles);
+  for (int i = 0; i < ny; ++i) {
+    for (int j = 0; j < nx; ++j) {
+      h_ty[i * nx + j] = ys.starts[i] / ratio;
+      h_tx[i * nx + j] = xs.starts[j] / ratio;
+    }
+  }
+  // Stitch metadata (identical construction to the single-GPU path).
+  std::vector<int> h_ydst(ny), h_kh(ny), h_ovy(ny);
+  int y_cur = 0;
+  for (int i = 0; i < ny; ++i) {
+    h_ydst[i] = y_cur;
+    h_kh[i] = (i < ny - 1) ? (th - ys.overlaps[i]) : th;
+    h_ovy[i] = (i > 0) ? ys.overlaps[i - 1] : 0;
+    y_cur += h_kh[i];
+  }
+  std::vector<int> h_xdst(nx), h_kw(nx), h_ovx(nx);
+  int x_cur = 0;
+  for (int j = 0; j < nx; ++j) {
+    h_xdst[j] = x_cur;
+    h_kw[j] = (j < nx - 1) ? (tw - xs.overlaps[j]) : tw;
+    h_ovx[j] = (j > 0) ? xs.overlaps[j - 1] : 0;
+    x_cur += h_kw[j];
+  }
+
+  // Launch every rank's crop + ViT body independently. No cross-GPU sync
+  // occurs inside the 36-layer forward.
+  for (int r = 0; r < world; ++r) {
+    const int k = counts[r];
+    if (k <= 0) continue;
+    H3Runtime& rt = *cl.rts[r];
+    const H3VideoVae& m = *cl.models[r];
+    VideoVaeTileWorkspace& w = *cl.ws[r];
+    H3_CUDA_CHECK(cudaSetDevice(cl.gpus[r]));
+    w.ensure(cl.gpus[r], k, ny, nx, nt, lh_t, lw_t, H, W, m.fp8);
+
+    std::vector<int> lty(k), ltx(k);
+    for (int i = 0; i < k; ++i) {
+      const int g = starts[r] + i;
+      lty[i] = h_ty[g];
+      ltx[i] = h_tx[g];
+    }
+    H3_CUDA_CHECK(cudaMemcpyAsync(w.tile_y0.data, lty.data(),
+                                  k * sizeof(int), cudaMemcpyHostToDevice,
+                                  rt.stream));
+    H3_CUDA_CHECK(cudaMemcpyAsync(w.tile_x0.data, ltx.data(),
+                                  k * sizeof(int), cudaMemcpyHostToDevice,
+                                  rt.stream));
+    crop_batched_cthw_to_rows_bf16(
+        w.z_dev.f32(), w.z_rows_bf16.bf16(), w.tile_y0.i32(),
+        w.tile_x0.i32(), k, kVideoLatentChannels, nt_full, lh_full, lw_full,
+        t0, nt, lh_t, lw_t, rt.stream);
+    launch_vae_body(rt, m, w, k, ny, nx, nt, lh_t, lw_t, H, W,
+                     /*do_stitch=*/false, active_logic_gen,
+                     active_layout_epoch);
+  }
+
+  // Join all ranks before gathering.
+  for (int r = 0; r < world; ++r) {
+    if (counts[r] > 0) cl.rts[r]->sync();
+  }
+  enable_cluster_peer_access(cl);
+
+  VideoVaeTileWorkspace& w0 = *cl.ws[0];
+  H3Runtime& rt0 = *cl.rts[0];
+  H3_CUDA_CHECK(cudaSetDevice(cl.gpus[0]));
+  w0.ensure_gather(cl.gpus[0], num_tiles, npix, kVideoVaeOutPatchDim);
+  const size_t tile_elems =
+      static_cast<size_t>(npix) * kVideoVaeOutPatchDim;
+  const size_t tile_bytes = tile_elems * sizeof(Bf16);
+  for (int r = 0; r < world; ++r) {
+    const int k = counts[r];
+    if (k <= 0) continue;
+    Bf16* dst = w0.gather_out_bf16.bf16() +
+                static_cast<size_t>(starts[r]) * tile_elems;
+    const Bf16* src = cl.ws[r]->out_bf16.bf16();
+    const size_t bytes = static_cast<size_t>(k) * tile_bytes;
+    if (r == 0) {
+      H3_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice,
+                                   rt0.stream));
+    } else {
+      H3_CUDA_CHECK(cudaMemcpyPeerAsync(dst, cl.gpus[0], src, cl.gpus[r],
+                                       bytes, rt0.stream));
+    }
+  }
+
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.y_dst_d.data, h_ydst.data(),
+                                ny * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.keep_h_d.data, h_kh.data(),
+                                ny * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.ov_y_d.data, h_ovy.data(),
+                                ny * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.x_dst_d.data, h_xdst.data(),
+                                nx * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.keep_w_d.data, h_kw.data(),
+                                nx * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.ov_x_d.data, h_ovx.data(),
+                                nx * sizeof(int), cudaMemcpyHostToDevice,
+                                rt0.stream));
+  video_vae_stitch_3d_tiles_gpu(
+      w0.gather_out_bf16.bf16(), w0.video_f32.f32(), w0.y_dst_d.i32(),
+      w0.x_dst_d.i32(), w0.keep_h_d.i32(), w0.keep_w_d.i32(),
+      w0.ov_y_d.i32(), w0.ov_x_d.i32(), ny, nx, nt, lh_t, lw_t, H, W,
+      kVaeTemporalCompression, kVaeSpatialCompression, rt0.stream);
+
+  const int out_t = nt * kVaeTemporalCompression;
+  const size_t clip_elems = static_cast<size_t>(3) * out_t * H * W;
+  H3_CUDA_CHECK(cudaMemcpyAsync(w0.pinned_clip, w0.video_f32.data,
+                                clip_elems * sizeof(float),
+                                cudaMemcpyDeviceToHost, rt0.stream));
+  rt0.sync();
+  *out_t_out = out_t;
+  *out_h_out = H;
+  *out_w_out = W;
+  return w0.pinned_clip;
 }
 
 }  // namespace
@@ -361,6 +576,19 @@ void VideoVaeTileWorkspace::ensure_z_dev(int dev, size_t elems) {
   H3_CUDA_CHECK(cudaSetDevice(dev));
   z_dev = DeviceBuf({static_cast<int64_t>(elems)}, DType::kF32);
   z_dev_cap = elems;
+}
+
+void VideoVaeTileWorkspace::ensure_gather(int dev, int num_tiles, int npix,
+                                           int out_dim) {
+  const int need_rows = num_tiles * npix;
+  if (device == dev && gather_cap_rows >= need_rows &&
+      gather_cap_dim >= out_dim && gather_out_bf16.data)
+    return;
+  H3_CUDA_CHECK(cudaSetDevice(dev));
+  gather_out_bf16 =
+      DeviceBuf({static_cast<int64_t>(need_rows), out_dim}, DType::kBF16);
+  gather_cap_rows = need_rows;
+  gather_cap_dim = out_dim;
 }
 
 void VideoVaeTileWorkspace::reset_graph(bool count_invalidation,
@@ -564,7 +792,8 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     int lw, int* out_frames, bool use_tiling,
                                     VideoVaeTileWorkspace* ws_ptr,
                                     uint64_t active_logic_gen,
-                                    uint64_t active_layout_epoch) {
+                                    uint64_t active_layout_epoch,
+                                    VideoVaeCluster* cluster) {
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
 
   // Exact AutoencoderKLMiniMaxH3._decode temporal chunking + cross-fade.
@@ -582,17 +811,15 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
   VideoVaeTileWorkspace& ws = ws_ptr ? *ws_ptr : local_ws;
   const size_t z_elems =
       static_cast<size_t>(kVideoLatentChannels) * nt_padded * lh * lw;
-  ws.ensure_z_dev(rt.device, z_elems);
+  // Build the padded latent host buffer once (small: ~0.4 MiB for 22 frames).
+  std::vector<float> z_host(z_elems);
   if (pad_tokens == 0) {
-    H3_CUDA_CHECK(cudaMemcpyAsync(ws.z_dev.data, latents_host,
-                                  z_elems * sizeof(float),
-                                  cudaMemcpyHostToDevice, rt.stream));
+    std::memcpy(z_host.data(), latents_host, z_elems * sizeof(float));
   } else {
-    std::vector<float> z_pad(z_elems);
     const size_t hw = static_cast<size_t>(lh) * lw;
     for (int c = 0; c < kVideoLatentChannels; ++c) {
       const float* src_c = latents_host + static_cast<size_t>(c) * nt * hw;
-      float* dst_c = z_pad.data() + static_cast<size_t>(c) * nt_padded * hw;
+      float* dst_c = z_host.data() + static_cast<size_t>(c) * nt_padded * hw;
       std::memcpy(dst_c, src_c, static_cast<size_t>(nt) * hw * sizeof(float));
       for (int p = 0; p < pad_tokens; ++p) {
         std::memcpy(dst_c + static_cast<size_t>(nt + p) * hw,
@@ -600,10 +827,39 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                     hw * sizeof(float));
       }
     }
-    H3_CUDA_CHECK(cudaMemcpy(ws.z_dev.data, z_pad.data(),
-                             z_pad.size() * sizeof(float),
-                             cudaMemcpyHostToDevice));
   }
+  const bool use_cluster = (cluster != nullptr && cluster->world() >= 2);
+  if (use_cluster) {
+    for (int r = 0; r < cluster->world(); ++r) {
+      VideoVaeTileWorkspace& wr = *cluster->ws[r];
+      wr.ensure_z_dev(cluster->gpus[r], z_elems);
+      H3_CUDA_CHECK(cudaSetDevice(cluster->gpus[r]));
+      H3_CUDA_CHECK(cudaMemcpyAsync(wr.z_dev.data, z_host.data(),
+                                    z_elems * sizeof(float),
+                                    cudaMemcpyHostToDevice,
+                                    cluster->rts[r]->stream));
+    }
+    H3_CUDA_CHECK(cudaSetDevice(rt.device));
+  } else {
+    ws.ensure_z_dev(rt.device, z_elems);
+    H3_CUDA_CHECK(cudaMemcpyAsync(ws.z_dev.data, z_host.data(),
+                                  z_elems * sizeof(float),
+                                  cudaMemcpyHostToDevice, rt.stream));
+  }
+
+  // Clip backend dispatch: data-parallel multi-GPU tiles or the exact
+  // single-GPU batched path. Both return a pinned [3,out_t,H,W] clip.
+  auto run_clip = [&](int t0, int clip_nt, int* out_t, int* out_h,
+                      int* out_w) -> const float* {
+    if (use_cluster) {
+      return decode_clip_multigpu_pinned(
+          *cluster, nt_padded, lh, lw, t0, clip_nt, use_tiling, out_t, out_h,
+          out_w, active_logic_gen, active_layout_epoch);
+    }
+    return decode_clip_spatially_tiled_pinned(
+        rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, t0, clip_nt, use_tiling,
+        out_t, out_h, out_w, active_logic_gen, active_layout_epoch);
+  };
 
   const int H = lh * kVaeSpatialCompression;
   const int W = lw * kVaeSpatialCompression;
@@ -613,9 +869,7 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
   if (num_chunks == 1) {
     const int clip_nt = std::min(tokens_chunk + kVaeTokenOverlap, nt_padded);
     int out_t = 0, out_h = 0, out_w = 0;
-    const float* clip_ptr = decode_clip_spatially_tiled_pinned(
-        rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, 0, clip_nt, use_tiling,
-        &out_t, &out_h, &out_w, active_logic_gen, active_layout_epoch);
+    const float* clip_ptr = run_clip(0, clip_nt, &out_t, &out_h, &out_w);
     const int sub0_start = kVaeFramePrePadding;
     const int sub0_len =
         std::max(0, std::min(chunk_num_frames, out_t) - kVaeFramePrePadding);
@@ -662,10 +916,7 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
     const int start = i * tokens_chunk;
     const int clip_nt = std::min(tokens_chunk + kVaeTokenOverlap, nt_padded - start);
     int out_t = 0, out_h = 0, out_w = 0;
-    const float* clip_ptr = decode_clip_spatially_tiled_pinned(
-        rt, m, ws, ws.z_dev.f32(), nt_padded, lh, lw, start, clip_nt,
-        use_tiling, &out_t, &out_h, &out_w, active_logic_gen,
-        active_layout_epoch);
+    const float* clip_ptr = run_clip(start, clip_nt, &out_t, &out_h, &out_w);
     VideoClip clip{out_t, out_h, out_w, {}};
     clip.cthw.assign(clip_ptr,
                      clip_ptr + static_cast<size_t>(3) * out_t * out_h * out_w);
