@@ -87,6 +87,14 @@ struct VideoVaeTileWorkspace {
   DeviceBuf act_fp8, act_scales;
   DeviceBuf normed_out_bf16, out_bf16, video_f32;
 
+  // Rank-0-only gather buffer for data-parallel multi-GPU tile decode: all
+  // global tiles' proj_out patch rows packed in global tile order. Capacity is
+  // keyed on total patch rows * out_dim so a smaller tile count with larger
+  // per-tile geometry cannot reuse an undersized allocation.
+  DeviceBuf gather_out_bf16;
+  int gather_cap_rows = 0;
+  int gather_cap_dim = 0;
+
   // Persistent latent device buffer & pinned host D2H staging buffer
   DeviceBuf z_dev;
   size_t z_dev_cap = 0;
@@ -103,6 +111,22 @@ struct VideoVaeTileWorkspace {
   void ensure(int dev, int num_tiles, int ny, int nx, int nt, int lh_t,
               int lw_t, int H, int W, bool fp8_mode);
   void ensure_z_dev(int dev, size_t elems);
+  void ensure_gather(int dev, int num_tiles, int npix, int out_dim);
+};
+
+// Data-parallel tile cluster for the 3D Video VAE. Every rank owns the same
+// VAE weights (~2 GiB FP8) and one persistent tile workspace. The spatial
+// tiles are partitioned contiguously across ranks; each rank runs its own
+// 36-layer ViT forward with zero cross-GPU synchronization. Rank 0 gathers
+// proj_out patch rows and runs the exact single-GPU 3D stitch kernel.
+// Pointers are non-owning: the engine owns runtimes, models and workspaces.
+struct VideoVaeCluster {
+  std::vector<int> gpus;
+  std::vector<H3Runtime*> rts;
+  std::vector<const H3VideoVae*> models;
+  std::vector<VideoVaeTileWorkspace*> ws;
+
+  int world() const { return static_cast<int>(gpus.size()); }
 };
 
 // Loads AutoencoderKLMiniMaxH3 3D Video VAE decoder.
@@ -120,6 +144,7 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     bool use_tiling = true,
                                     VideoVaeTileWorkspace* ws = nullptr,
                                     uint64_t active_logic_gen = 1,
-                                    uint64_t active_layout_epoch = 1);
+                                    uint64_t active_layout_epoch = 1,
+                                    VideoVaeCluster* cluster = nullptr);
 
 }  // namespace umminfer::h3_video

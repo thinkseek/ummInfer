@@ -1,0 +1,87 @@
+{
+  "name": "umminfer-hopper-flagship-8gpu-tp4",
+  "run_dir": "/opt/umminfer/native-service-tp4/run",
+  "log_dir": "/opt/umminfer/native-service-tp4/logs",
+  "ipc_dir": "/tmp/umminfer-hopper-flagship-8gpu-tp4-ipc",
+  "host": "127.0.0.1",
+  "port": 43302,
+  "binary": "/opt/umminfer/native-service/bin/umm-infer",
+  "stage_binary_dir": "/opt/umminfer/native-service/bin",
+  "model": "inkling2-native",
+  "vlm_stage": "inkling2",
+  "native_stages": [
+    {
+      "name": "asr",
+      "kind": "asr",
+      "model": "/opt/umminfer/models/asr",
+      "gpu": 0,
+      "args": [
+        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/asr-reload.ipc"
+      ]
+    },
+    {
+      "name": "tts",
+      "kind": "tts",
+      "model": "/opt/umminfer/models/qwen3-tts",
+      "gpu": 0,
+      "args": [
+        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/tts-reload.ipc"
+      ]
+    },
+    {
+      "name": "inkling2",
+      "kind": "inkling2",
+      "model": "/opt/umminfer/models/Inkling-2-Mini",
+      "gpu": 1,
+      "args": [
+        "--max-new-tokens", "256",
+        "--max-seq", "4096",
+        "--mtp", "1",
+        "--effort", "0",
+        "--kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/inkling2-reload.ipc"
+      ]
+    },
+    {
+      "name": "h3-unified",
+      "kind": "h3-unified",
+      "image_model": "/opt/umminfer/models/MiniMax-H3-Image",
+      "video_model": "/opt/umminfer/models/MiniMax-H3",
+      "image_name": "image",
+      "video_name": "video",
+      "text_gpu": 6,
+      "image_gpu": 2,
+      "video_gpu": 2,
+      "image_dit_gpus": [2, 3, 4, 5],
+      "video_dit_gpus": [2, 3, 4, 5],
+      "args": [
+        "--fp8", "1",
+        "--image-size", "1024x1024",
+        "--video-size", "512x288",
+        "--video-steps", "20",
+        "--teacache", "0.0",
+        "--image-kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/h3-image-reload.ipc",
+        "--video-kernel-reload-endpoint", "ipc:///tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/h3-video-reload.ipc"
+      ]
+    }
+  ],
+  "optional_stages": [],
+  "env": {
+    "LD_LIBRARY_PATH": "/opt/umminfer/deps/lib:/opt/umminfer/curl-prefix/lib",
+    "UMM_H3_FP8": "1",
+    "UMM_INKLING2_PREFIX_CACHE": "1",
+    "UMM_KV_L1_MB": "2048",
+    "UMM_KV_L2_MB": "8192",
+    "UMM_KV_L3_MB": "32768",
+    "UMM_KV_L3_DIR": "/tmp/umminfer-hopper-flagship-8gpu-tp4-ipc/kv-l3"
+  },
+  "health_path": "/health",
+  "ready_path": "/ready",
+  "ready_grace_s": 180,
+  "ready_failures": 5,
+  "health_interval_s": 2,
+  "health_grace_s": 8,
+  "health_failures": 3,
+  "stop_grace_s": 10,
+  "backoff_s": [1, 2, 4, 8, 15, 30],
+  "stable_s": 60
+}

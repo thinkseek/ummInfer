@@ -91,8 +91,8 @@ ImageWork parse_h3_image_work(const Value& work, int default_w, int default_h) {
 const char* compiled_kind() { return "h3-image"; }
 
 const char* stage_usage_flags() {
-  return "[--text-gpu N] [--dit-gpu2 N] [--fp8 0|1] [--size WxH] "
-         "[--kernel-reload-endpoint EP] ";
+  return "[--text-gpu N] [--dit-gpu2 N] [--dit-gpus 0,1,2,3] [--fp8 0|1] "
+         "[--size WxH] [--kernel-reload-endpoint EP] ";
 }
 
 bool parse_stage_flag(const std::string& key, const std::string& value,
@@ -103,6 +103,12 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
   }
   if (key == "dit-gpu2") {
     options.dit_gpu2 = parse_stage_int(value, "--dit-gpu2");
+    return true;
+  }
+  if (key == "dit-gpus") {
+    // Fail-closed syntax/shape gate; topology is validated by the engine.
+    (void)h3::parse_dit_gpus_flag(value, "--dit-gpus");
+    options.tp_gpus = value;
     return true;
   }
   if (key == "fp8") {
@@ -125,13 +131,18 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   const int gpu = options.gpu;
   const int text_gpu = options.text_gpu >= 0 ? options.text_gpu : gpu;
   const int dit_gpu2 = options.dit_gpu2;
+  const std::vector<int> dit_gpus =
+      options.tp_gpus.empty()
+          ? std::vector<int>{}
+          : h3::parse_dit_gpus_flag(options.tp_gpus, "--dit-gpus");
   int default_w = 1024;
   int default_h = 1024;
   if (!options.image_size.empty()) {
     std::tie(default_w, default_h) = parse_h3_size(options.image_size);
   }
   auto engine = std::make_shared<h3::H3ResidentEngine>(
-      options.model_dir, gpu, text_gpu, options.h3_fp8, dit_gpu2);
+      options.model_dir, gpu, text_gpu, options.h3_fp8, dit_gpu2,
+      /*shared_text=*/nullptr, dit_gpus);
   auto engine_mu = std::make_shared<std::mutex>();
   std::shared_ptr<StageKernelReloadServer<h3::H3ResidentEngine>> reload_server;
   if (!options.kernel_reload_endpoint.empty()) {

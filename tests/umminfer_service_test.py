@@ -1566,6 +1566,125 @@ def test_hopper_flagship_service_config_loads_unified():
             f"{[c.name for c in stage_children]}")
 
 
+def test_h3_dit_gpus_list_validation_and_argv():
+    validate = SERVICE_MODULE.validate_stage
+    valid_lists = ([0], [0, 1], [0, 1, 2, 3])
+    for gpus in valid_lists:
+        validate(h3_unified_stage(image_dit_gpus=gpus,
+                                  video_dit_gpus=gpus), "test unified gpus")
+        stage = {"name": "h3i", "kind": "h3-image",
+                 "model": "/models/H3-Image", "gpu": 0, "dit_gpus": gpus}
+        validate(stage, "test h3-image gpus")
+        stage = {"name": "h3v", "kind": "h3-video",
+                 "model": "/models/H3", "gpu": 0, "dit_gpus": gpus}
+        validate(stage, "test h3-video gpus")
+
+    bad_lists = ([], [0, 1, 2], [0, 1, 2, 3, 4], [0, 0], [-1, 0],
+                 [True, 0], ["0", "1"], [0, 1.0])
+    for key in ("image_dit_gpus", "video_dit_gpus"):
+        for bad in bad_lists:
+            try:
+                validate(h3_unified_stage(**{key: bad}), "test unified bad")
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(
+                    f"unified {key}={bad!r} must be rejected")
+    for bad in bad_lists:
+        stage = {"name": "h3i", "kind": "h3-image",
+                 "model": "/m", "gpu": 0, "dit_gpus": bad}
+        try:
+            validate(stage, "test standalone bad")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"h3-image dit_gpus={bad!r} must be rejected")
+
+    # dit_gpus is only meaningful for the native h3 stage kinds.
+    for kind in ("asr", "tts", "qwen38"):
+        stage = {"name": kind, "kind": kind, "model": "/m", "gpu": 0,
+                 "dit_gpus": [0, 1]}
+        try:
+            validate(stage, "test wrong kind")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"{kind} must reject dit_gpus")
+
+    # Argv emission: unified CSV and standalone --dit-gpus.
+    root = make_root()
+    try:
+        qwen = {"name": "qwen38", "kind": "qwen38",
+                "model": "models/qwen38", "gpu": 1}
+        unified = h3_unified_stage(
+            image_dit_gpus=[2, 3, 4, 5], video_dit_gpus=[2, 3, 4, 5])
+        img = {"name": "h3i", "kind": "h3-image",
+               "model": "/models/H3-Image", "gpu": 0,
+               "dit_gpus": [0, 1, 2, 3]}
+        vid = {"name": "h3v", "kind": "h3-video",
+               "model": "/models/H3", "gpu": 1, "dit_gpus": [1, 2]}
+        cfg = config_for(root, free_port(), vlm_stage="qwen38",
+                         native_stages=[qwen, unified, img, vid])
+        sup = SERVICE_MODULE.Supervisor(
+            SERVICE_MODULE.load_config(write_config(root, cfg, "gpus.json")))
+
+        def value(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        uchild = sup.by_name["h3-unified"].argv
+        require(value(uchild, "--image-dit-gpus") == "2,3,4,5" and
+                value(uchild, "--video-dit-gpus") == "2,3,4,5",
+                f"unified dit gpus csv must be emitted: {uchild}")
+        ichild = sup.by_name["h3i"].argv
+        require("--dit-gpus" in ichild and
+                value(ichild, "--dit-gpus") == "0,1,2,3",
+                f"h3-image --dit-gpus must be emitted: {ichild}")
+        vchild = sup.by_name["h3v"].argv
+        require("--dit-gpus" in vchild and
+                value(vchild, "--dit-gpus") == "1,2",
+                f"h3-video --dit-gpus must be emitted: {vchild}")
+    finally:
+        cleanup(root)
+
+
+def test_hopper_flagship_8gpu_tp4_config_loads():
+    path = REPO_ROOT / "service" / "hopper-flagship-8gpu-tp4.json"
+    cfg = SERVICE_MODULE.load_config(path)
+    stages = cfg["native_stages"]
+    kinds = [stage.get("kind", stage["name"]) for stage in stages]
+    require(kinds.count("h3-unified") == 1,
+            f"8gpu config must contain one h3-unified: {kinds}")
+    unified = next(s for s in stages if s["kind"] == "h3-unified")
+    require(unified["text_gpu"] == 6,
+            f"shared text encoder must be on GPU 6: {unified['text_gpu']}")
+    require(unified["image_gpu"] == 2 and unified["video_gpu"] == 2,
+            "image/video rank 0 must be GPU 2")
+    require(unified["image_dit_gpus"] == [2, 3, 4, 5] and
+            unified["video_dit_gpus"] == [2, 3, 4, 5],
+            f"both legs must use TP=4 on GPUs 2-5: {unified}")
+    asr = next(s for s in stages if s["name"] == "asr")
+    tts = next(s for s in stages if s["name"] == "tts")
+    ink = next(s for s in stages if s["name"] == "inkling2")
+    require(asr["gpu"] == 0 and tts["gpu"] == 0, "asr/tts share GPU 0")
+    require(ink["gpu"] == 1, "inkling2 on GPU 1")
+
+    supervisor = SERVICE_MODULE.Supervisor(cfg)
+
+    def value(argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    child = supervisor.by_name["h3-unified"].argv
+    require(value(child, "--image-dit-gpus") == "2,3,4,5" and
+            value(child, "--video-dit-gpus") == "2,3,4,5",
+            f"8gpu unified argv must carry TP4 lists: {child}")
+    require(value(child, "--text-gpu") == "6",
+            "unified argv must place the shared text tower on GPU 6")
+    stage_children = [c for c in supervisor.children if c.name != "server"]
+    require(len(stage_children) == 4,
+            f"8gpu stack must have four stage children: "
+            f"{[c.name for c in stage_children]}")
+
+
 # ---------------------------------------------------------------- P1 hot reload
 
 def hot_config(root, port, name="service.json", **overrides):
@@ -2054,6 +2173,8 @@ def main():
         test_h3_unified_topology_omitted_kind_and_endpoint_overrides,
         test_standalone_video_entry_endpoint_override_matches_child,
         test_hopper_flagship_service_config_loads_unified,
+        test_h3_dit_gpus_list_validation_and_argv,
+        test_hopper_flagship_8gpu_tp4_config_loads,
         test_full_lifecycle,
         test_health_failure_restarts_server_with_backoff_counter,
         test_server_restart_preserves_running_workers,

@@ -883,6 +883,10 @@ struct H3VideoResidentEngine::Impl {
   // Ranks >= 1 are owned here; rt_n_ptrs[r] is always the live runtime.
   std::vector<std::unique_ptr<H3Runtime>> rt_n;
   std::vector<H3Runtime*> rt_n_ptrs;
+  // TP=N AudioVAE gets a DEDICATED runtime/stream on the last rank device so
+  // its kernels never race the DP-VAE rank's CUDA graph capture on the shared
+  // rank stream. (TP=2 instead reused the separate legacy rt2.)
+  std::unique_ptr<H3Runtime> avae_rt_n;
   // Per-rank hot cubin state indexed by rank (slot 0 unused: rank 0 uses
   // active_hot_mod_/active_hot_table_).
   std::vector<HotCubinModule> active_hot_mod_tp_;
@@ -906,6 +910,9 @@ struct H3VideoResidentEngine::Impl {
   std::unique_ptr<H3VideoDiT> dit2;
   std::unique_ptr<WeightStore> vae_ws;
   std::unique_ptr<H3VideoVae> vvae;
+  // Data-parallel tile VideoVAE replicas on TP=N peer ranks (rank 0 uses vvae).
+  std::vector<std::unique_ptr<WeightStore>> vae_ws_tp;
+  std::vector<std::unique_ptr<H3VideoVae>> vvae_tp;
   std::unique_ptr<WeightStore> avae_ws;
   std::unique_ptr<H3AudioVae> avae;
 
@@ -916,6 +923,8 @@ struct H3VideoResidentEngine::Impl {
   std::unique_ptr<VideoDitWorkspace> dit_work;
   std::unique_ptr<VideoDitWorkspace> dit_work2;
   std::unique_ptr<VideoVaeTileWorkspace> vae_work;
+  // One persistent tile workspace per TP=N peer rank (index r-1).
+  std::vector<std::unique_ptr<VideoVaeTileWorkspace>> vae_work_peer;
 
   // Persistent layout tables so CUDA Graph pointer checks stay valid across requests
   int layout_nt = 0, layout_w = 0, layout_h = 0, layout_frames = 0;
@@ -958,9 +967,12 @@ struct H3VideoResidentEngine::Impl {
     dit_work2.reset();
     dit_ws_tp.reset();
     vae_work.reset();
+    for (auto& pw : vae_work_peer) pw.reset();
     // Release sharded DiT weights/stores while peer runtimes are still alive.
     dit_tp.reset();
     dit_ws_n.clear();
+    vvae_tp.clear();
+    vae_ws_tp.clear();
     if (rt) {
       (void)cudaSetDevice(gpu);
       active_hot_mod_.unload();
@@ -1008,6 +1020,13 @@ struct H3VideoResidentEngine::Impl {
       out.guard_invalidations +=
           vae_work->graph_guard_stats.guard_invalidations;
     }
+    for (const auto& pw : vae_work_peer) {
+      if (!pw) continue;
+      out.replays += pw->graph_guard_stats.replays;
+      out.captures += pw->graph_guard_stats.captures;
+      out.guard_invalidations +=
+          pw->graph_guard_stats.guard_invalidations;
+    }
     out.active_logic_gen = active_logic_gen_.load(std::memory_order_acquire);
     out.active_layout_epoch =
         active_layout_epoch_.load(std::memory_order_acquire);
@@ -1026,6 +1045,12 @@ struct H3VideoResidentEngine::Impl {
     if (vae_work) {
       vae_work->reset_graph(/*count_invalidation=*/true,
                             /*preserve_warmed=*/true);
+    }
+    for (auto& pw : vae_work_peer) {
+      if (pw) {
+        pw->reset_graph(/*count_invalidation=*/true,
+                        /*preserve_warmed=*/true);
+      }
     }
   }
 
@@ -1719,9 +1744,37 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
 
   // Always keep 3D Video VAE (FP8 when enabled) + BigVGAN Audio VAE resident.
   // In TP=2 mode, place Audio VAE on GPU 2 so AudioVAE overlaps 100% with VideoVAE!
+  // In TP=N DP tile mode, every DiT peer also holds an FP8 VideoVAE replica
+  // (~2 GiB) and AudioVAE is placed on the last rank so its 14 ms decode
+  // overlaps the multi-GPU tile ViT critical path.
   m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae");
   m.vvae = load_video_vae(*m.vae_ws, m.use_fp8_vae);
-  H3Runtime& avae_rt = m.tp2 ? *m.rt2 : *m.rt;
+  if (m.tp_n) {
+    const int world = static_cast<int>(m.tp_gpus.size());
+    m.vae_ws_tp.resize(world - 1);
+    m.vvae_tp.resize(world - 1);
+    for (int r = 1; r < world; ++r) {
+      H3_CUDA_CHECK(cudaSetDevice(m.tp_gpus[r]));
+      m.vae_ws_tp[r - 1] = std::make_unique<WeightStore>(
+          *m.rt_n_ptrs[r], model_dir + "/vae");
+      m.vvae_tp[r - 1] =
+          load_video_vae(*m.vae_ws_tp[r - 1], m.use_fp8_vae);
+      m.rt_n_ptrs[r]->sync();
+    }
+    H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  }
+  H3Runtime* avae_rt_ptr = m.rt.get();
+  if (m.tp2) {
+    avae_rt_ptr = m.rt2.get();
+  } else if (m.tp_n) {
+    // Dedicated stream/context handle on the last peer device so AudioVAE
+    // overlap cannot interfere with that rank's VAE graph capture.
+    const int last_gpu = m.tp_gpus[m.tp_gpus.size() - 1];
+    H3_CUDA_CHECK(cudaSetDevice(last_gpu));
+    m.avae_rt_n = std::make_unique<H3Runtime>(last_gpu);
+    avae_rt_ptr = m.avae_rt_n.get();
+  }
+  H3Runtime& avae_rt = *avae_rt_ptr;
   H3_CUDA_CHECK(cudaSetDevice(avae_rt.device));
   m.avae_ws = std::make_unique<WeightStore>(avae_rt, model_dir + "/audio_vae");
   m.avae = load_audio_vae(avae_rt, *m.avae_ws);
@@ -1947,7 +2000,8 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   m.rt->sync();
 
   // 3D Video VAE Decode + BigVGAN Audio VAE Decode
-  // In TP=2 dual-GPU mode, run AudioVAE on GPU 2 concurrently with VideoVAE on GPU 0!
+  // TP=N: data-parallel spatial tiles across all DiT peers; AudioVAE runs
+  // concurrently on the last rank. TP=2: AudioVAE on GPU 2 concurrently.
   if (!m.vae_work) m.vae_work = std::make_unique<VideoVaeTileWorkspace>();
   int decoded_frames = 0;
   long video_vae_ms = 0;
@@ -1955,7 +2009,57 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   std::vector<float> decoded_video_cthw;
   std::vector<float> decoded_audio_stereo;
 
-  if (m.tp2) {
+  if (m.tp_n && m.tp_gpus.size() >= 2) {
+    const int world = static_cast<int>(m.tp_gpus.size());
+    while (static_cast<int>(m.vae_work_peer.size()) < world - 1) {
+      m.vae_work_peer.push_back(std::make_unique<VideoVaeTileWorkspace>());
+    }
+    VideoVaeCluster cl;
+    cl.gpus = m.tp_gpus;
+    cl.rts = m.rt_n_ptrs;
+    cl.models.resize(world);
+    cl.ws.resize(world);
+    cl.models[0] = m.vvae.get();
+    cl.ws[0] = m.vae_work.get();
+    for (int r = 1; r < world; ++r) {
+      cl.models[r] = m.vvae_tp[r - 1].get();
+      cl.ws[r] = m.vae_work_peer[r - 1].get();
+    }
+
+    H3Runtime& audio_rt = *m.avae_rt_n;
+    std::exception_ptr avae_err;
+    auto t_both = Clock::now();
+    std::thread audio_thr([&]() {
+      try {
+        auto t_a0 = Clock::now();
+        decoded_audio_stereo = audio_vae_decode(
+            audio_rt, *m.avae, denoised_audio_latents_host.data(),
+            kAudioChannels, Na_per_ch);
+        audio_vae_ms = elapsed_ms(t_a0);
+      } catch (...) {
+        avae_err = std::current_exception();
+      }
+    });
+    // RAII join so a VAE decode throw cannot leave a joinable thread (which
+    // would std::terminate) or escape without joining the audio worker.
+    struct JoinGuard {
+      std::thread& t;
+      ~JoinGuard() {
+        if (t.joinable()) t.join();
+      }
+    } join_guard{audio_thr};
+    auto t_vvae = Clock::now();
+    decoded_video_cthw = video_vae_decode(
+        *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,
+        &decoded_frames, p.use_vae_tiling, m.vae_work.get(), logic_gen,
+        layout_epoch, &cl);
+    video_vae_ms = elapsed_ms(t_vvae);
+    audio_thr.join();
+    if (avae_err) std::rethrow_exception(avae_err);
+    const long both_ms = elapsed_ms(t_both);
+    audio_vae_ms = std::max(0L, both_ms - video_vae_ms);
+    sample_vram();
+  } else if (m.tp2) {
     std::exception_ptr avae_err;
     auto t_both = Clock::now();
     std::thread audio_thr([&]() {
@@ -1969,6 +2073,12 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
         avae_err = std::current_exception();
       }
     });
+    struct JoinGuard2 {
+      std::thread& t;
+      ~JoinGuard2() {
+        if (t.joinable()) t.join();
+      }
+    } join_guard{audio_thr};
     auto t_vvae = Clock::now();
     decoded_video_cthw = video_vae_decode(
         *m.rt, *m.vvae, denoised_video_latents_host.data(), lf, lh, lw,

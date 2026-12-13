@@ -353,6 +353,12 @@ class Supervisor:
                 if "video_dit_gpu2" in stage:
                     unified_argv += [
                         "--video-dit-gpu2", str(stage["video_dit_gpu2"])]
+                if stage.get("image_dit_gpus"):
+                    unified_argv += [
+                        "--image-dit-gpus", _gpu_list_csv(stage["image_dit_gpus"])]
+                if stage.get("video_dit_gpus"):
+                    unified_argv += [
+                        "--video-dit-gpus", _gpu_list_csv(stage["video_dit_gpus"])]
                 unified_argv += list(stage.get("args", []))
                 children.append(Child(name, unified_argv, depends_on="server"))
                 continue
@@ -377,6 +383,8 @@ class Supervisor:
                 ]
                 if stage.get("image_backend"):
                     argv += ["--image-backend", str(stage["image_backend"])]
+                if stage.get("dit_gpus"):
+                    argv += ["--dit-gpus", _gpu_list_csv(stage["dit_gpus"])]
             argv += list(stage.get("args", []))
             children.append(Child(name, argv, depends_on="server"))
         return children
@@ -1040,6 +1048,12 @@ def validate_stage(stage, where):
         gpu = stage["gpu"]
         if not isinstance(gpu, int) or isinstance(gpu, bool) or gpu < 0:
             raise SystemExit(f"{where} {name} gpu must be a non-negative integer")
+        if "dit_gpus" in stage:
+            if kind not in ("h3-image", "h3-video"):
+                raise SystemExit(
+                    f"{where} {name} dit_gpus is only supported by "
+                    "h3-image/h3-video native stages")
+            _validate_optional_gpu_list(stage, "dit_gpus", where, name)
     if not isinstance(stage.get("args", []), list):
         raise SystemExit(f"{where} {name} args must be an array")
     if not all(isinstance(arg, str) for arg in stage.get("args", [])):
@@ -1063,6 +1077,38 @@ def _validate_nonneg_int(stage, key, where, name, optional=False):
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise SystemExit(
             f"{where} {name} {key} must be a non-negative integer")
+
+
+def validate_gpu_list(value, where, name, key):
+    """Strict TP GPU list shape gate: nonempty list of unique non-negative
+    ints (bool rejected), world size in {1, 2, 4}. Topology is checked by the
+    native engine at startup."""
+    if not isinstance(value, list) or not value:
+        raise SystemExit(
+            f"{where} {name} {key} must be a nonempty list of non-negative "
+            "integers")
+    if len(value) not in (1, 2, 4):
+        raise SystemExit(
+            f"{where} {name} {key} must contain 1, 2, or 4 GPUs")
+    seen = set()
+    for gpu in value:
+        if not isinstance(gpu, int) or isinstance(gpu, bool) or gpu < 0:
+            raise SystemExit(
+                f"{where} {name} {key} entries must be non-negative integers")
+        if gpu in seen:
+            raise SystemExit(
+                f"{where} {name} {key} contains duplicate GPU id {gpu}")
+        seen.add(gpu)
+    return value
+
+
+def _validate_optional_gpu_list(stage, key, where, name):
+    if key in stage:
+        validate_gpu_list(stage[key], where, name, key)
+
+
+def _gpu_list_csv(value):
+    return ",".join(str(gpu) for gpu in value)
 
 
 def _validate_leg_name(value, where, name, key):
@@ -1094,6 +1140,8 @@ def validate_h3_unified_stage(stage, where, name):
             f"{where} {name} image_name and video_name must differ")
     for key in ("image_dit_gpu2", "video_dit_gpu2"):
         _validate_nonneg_int(stage, key, where, name, optional=True)
+    for key in ("image_dit_gpus", "video_dit_gpus"):
+        _validate_optional_gpu_list(stage, key, where, name)
     # The generic single recv_endpoint cannot address two legs; require the
     # per-leg overrides instead so a cross-container config cannot split.
     if "recv_endpoint" in stage:
