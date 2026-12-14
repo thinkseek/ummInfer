@@ -147,4 +147,65 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
                                     uint64_t active_layout_epoch = 1,
                                     VideoVaeCluster* cluster = nullptr);
 
+// ============================================================================
+// First-frame FL2VA encoder: AutoencoderKLMiniMaxH3.encoder + quant_conv.
+//
+// Single-frame input collapses every causal 3D conv (temporal padding=2,
+// kernel t=3) to its last temporal tap (index 2), i.e. an exact 2D conv on the
+// one real frame. All encoder weights are FP32 in the checkpoint.
+// ============================================================================
+struct VideoEncConvW {
+  DeviceBuf w;  // F32 [OC, IC*KH*KW] contiguous (3x3: temporal tap 2 sliced)
+  DeviceBuf b;  // F32 [OC]
+  int oc = 0, ic = 0, kh = 3, kw = 3;
+};
+
+struct VideoEncGNW {
+  DeviceBuf w;  // F32 [C] gamma
+  DeviceBuf b;  // F32 [C] beta
+  int ch = 0;
+};
+
+struct VideoEncResnetW {
+  VideoEncGNW norm1, norm2;
+  VideoEncConvW conv1, conv2, shortcut;
+  bool has_shortcut = false;
+};
+
+struct VideoEncBlockW {
+  std::vector<VideoEncResnetW> res;
+  VideoEncConvW down;  // valid when has_down
+  bool has_down = false;
+  int sstride = 2;
+};
+
+struct H3VideoEncoder {
+  VideoEncConvW conv_in;
+  std::vector<VideoEncBlockW> blocks;
+  VideoEncGNW norm_out;
+  VideoEncConvW conv_out;
+  VideoEncConvW quant;  // 1x1 [48,48]
+};
+
+// Loads encoder.* + quant_conv weights from the VAE component directory.
+std::unique_ptr<H3VideoEncoder> load_video_encoder(H3Runtime& rt,
+                                                  WeightStore& ws);
+
+// Decode encoded PNG/JPEG bytes with stb, center-cover crop to the target
+// aspect and bilinear resize to W x H, returning tightly packed RGB8.
+// Throws std::runtime_error on undecodable/empty input or bad dimensions.
+std::vector<uint8_t> prepare_first_frame_rgb8(const std::string& encoded,
+                                             int W, int H);
+
+// Same crop/resize then ImageNet-normalize to CHW float32.
+std::vector<float> prepare_first_frame_chw(const std::string& encoded, int W,
+                                           int H);
+
+// Runs the single-frame encoder and returns the posterior mean latent
+// [24, 1, H/16, W/16] on host (first 24 channels of quant_conv output).
+// `chw_norm` is [3, H, W] ImageNet-normalized float32.
+std::vector<float> video_vae_encode_first_frame(
+    H3Runtime& rt, const H3VideoEncoder& m, const float* chw_norm, int H,
+    int W);
+
 }  // namespace umminfer::h3_video

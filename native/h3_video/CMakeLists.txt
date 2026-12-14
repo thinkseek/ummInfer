@@ -59,6 +59,7 @@ if(UMM_H3_VIDEO_CUDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/../h3/weights.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/../h3/text_encoder.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/../common/safetensors_shard.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/image_preprocess_common.cpp
   )
   target_include_directories(umm_h3_video_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -85,4 +86,10 @@ if(UMM_H3_VIDEO_CUDA)
     CUDA_ARCHITECTURES 90a
     CUDA_STANDARD 20)
   add_test(NAME h3_video_parity COMMAND h3_video_parity)
+
+  add_executable(h3_video_i2v_sm90 test_h3_video_i2v_sm90.cu)
+  target_link_libraries(h3_video_i2v_sm90 PRIVATE umm_h3_video_cuda)
+  set_target_properties(h3_video_i2v_sm90 PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20)
 endif()

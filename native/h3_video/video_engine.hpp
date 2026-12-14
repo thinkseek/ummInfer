@@ -38,6 +38,11 @@ struct H3VideoParams {
   // Non-empty wins over dit_gpu2 and UMM_H3_VIDEO_DIT_GPUS.
   std::vector<int> dit_gpus;
   float teacache_thresh = 0.0f;      // 0 = exact (OFF); >0 (e.g. 0.06/0.10) = TeaCache step reuse
+  // FL2VA first-frame I2V. first_frame_bytes is encoded PNG/JPEG. Empty means
+  // T2V and must keep the historical path bit-exact.
+  std::string first_frame_bytes;
+  bool anchor_explicit = false;      // fail-closed anchor provenance gate
+  std::string anchor_sha256;          // optional lowercase hex digest of bytes
 };
 
 struct H3VideoTimings {
@@ -45,6 +50,7 @@ struct H3VideoTimings {
   long text_encode_ms = 0;
   long dit_ms = 0;
   long video_vae_ms = 0;
+  long vae_encode_ms = 0;   // FL2VA first-frame encoder (0 for T2V)
   long audio_vae_ms = 0;
   long mux_ms = 0;
   long total_ms = 0;
@@ -99,6 +105,12 @@ class H3VideoResidentEngine {
 
   // Pre-encodes and caches prompt embeddings in a single Qwen3VL pass.
   void preencode_prompts(const std::vector<std::string>& prompts);
+
+  // Test/parity seam: inject a raw Qwen3VL hidden-state [num_tokens, 5120]
+  // BF16 embedding for `prompt` into the LRU cache. Used by the SM90 I2V
+  // parity harness to feed reference FL2VA presentation embeddings.
+  void test_seed_prompt_embedding(const std::string& prompt,
+                                  const uint16_t* hidden_bf16, int num_tokens);
 
   // Generates MP4+WAV reusing resident models, workspaces, and prompt cache.
   void generate(const H3VideoParams& params, H3VideoTimings* timings = nullptr);

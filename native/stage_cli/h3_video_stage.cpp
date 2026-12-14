@@ -169,6 +169,22 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.dit_gpus = dit_gpus;
     params.teacache_thresh = teacache_thresh;
 
+    // FL2VA first-frame anchor. parse_video_work already validated the
+    // image/SHA boundary; pass the provenance through so the resident engine
+    // re-verifies fail-closed at the native boundary.
+    params.first_frame_bytes = input.init_image_bytes;
+    if (const Value* explicit_anchor = work.find("anchor_explicit");
+        explicit_anchor != nullptr && explicit_anchor->is_bool()) {
+      params.anchor_explicit = explicit_anchor->as_bool();
+    }
+    if (const Value* anchor_sha = work.find("anchor_sha256");
+        anchor_sha != nullptr && anchor_sha->is_str()) {
+      params.anchor_sha256 = anchor_sha->as_str();
+    }
+    if (params.anchor_explicit && params.first_frame_bytes.empty()) {
+      throw ProtocolError("explicit I2V anchor requires video.image bytes");
+    }
+
     h3_video::H3VideoTimings timings{};
     std::string mp4_bytes;
     try {
@@ -197,13 +213,17 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     std::cerr << "h3-video request prec=" << (fp8 ? "fp8" : "bf16")
-              << " request_id=" << req_id << " size=" << params.width << "x"
+              << " request_id=" << req_id << " i2v="
+              << (input.init_image_bytes.empty() ? 0 : 1)
+              << " anchor_explicit=" << (params.anchor_explicit ? 1 : 0)
+              << " size=" << params.width << "x"
               << params.height << " frames=" << frames << " steps=" << params.steps
               << " dit_evals=" << timings.dit_evals
               << " prompt_cache_hit=" << (timings.prompt_cache_hit ? 1 : 0)
               << " mp4_bytes=" << mp4_bytes.size()
               << " dit_ms=" << timings.dit_ms
               << " video_vae_ms=" << timings.video_vae_ms
+              << " vae_encode_ms=" << timings.vae_encode_ms
               << " audio_vae_ms=" << timings.audio_vae_ms
               << " elapsed_ms=" << elapsed.count() << "\n";
     return video_result(std::move(mp4_bytes), params.width, params.height, 24,
