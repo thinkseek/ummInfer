@@ -37,6 +37,15 @@ class WhisperMel {
 
   std::vector<float> window_;                       // 400 periodic Hann
   std::vector<float> mel_bank_;                     // [201][128], slaney norm
+  // Nonzero mel-bank terms per band in ascending bin order. Summing only these
+  // in the same order is bit-identical to the dense projection for the finite
+  // PCM inputs this frontend accepts: omitted zero terms contribute +0.0, the
+  // additive identity.
+  struct MelTerm {
+    int bin;
+    double weight;
+  };
+  std::vector<std::vector<MelTerm>> mel_sparse_;
   std::vector<float> dft_cos_;                      // [201][400]
   std::vector<float> dft_sin_;
 };

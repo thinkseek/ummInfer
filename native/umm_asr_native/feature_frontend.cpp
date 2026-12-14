@@ -76,6 +76,14 @@ WhisperMel::WhisperMel() {
     const double enorm = 2.0 / (filter_freqs[m + 2] - filter_freqs[m]);
     for (int b = 0; b < kFftBins; ++b) mel_bank_[b * kMels + m] *= static_cast<float>(enorm);
   }
+  // Sparse nonzero terms per band (ascending bin) for the projection.
+  mel_sparse_.assign(kMels, {});
+  for (int m = 0; m < kMels; ++m) {
+    for (int b = 0; b < kFftBins; ++b) {
+      const float w = mel_bank_[b * kMels + m];
+      if (w != 0.0f) mel_sparse_[m].push_back({b, static_cast<double>(w)});
+    }
+  }
 
   // DFT basis, one-sided: 201 bins, 400 taps.
   dft_cos_.resize(kFftBins * kNfft);
@@ -169,8 +177,9 @@ MelFeatures WhisperMel::compute(const std::vector<float>& samples_in) const {
     const double* prow = power.data() + static_cast<size_t>(t) * kFftBins;
     for (int m = 0; m < kMels; ++m) {
       double acc = 0.0;
-      for (int b = 0; b < kFftBins; ++b)
-        acc += static_cast<double>(mel_bank_[b * kMels + m]) * prow[b];
+      // Order-preserving sparse dot: identical rounding to the dense loop.
+      for (const MelTerm& term : mel_sparse_[m])
+        acc += term.weight * prow[term.bin];
       if (acc < 1e-10) acc = 1e-10;
       const double v = std::log10(acc);
       logmel[static_cast<size_t>(m) * kChunkFrames + t] = v;
