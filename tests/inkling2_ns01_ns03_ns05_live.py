@@ -991,14 +991,22 @@ def main() -> int:
 def evaluate_gate(report: dict, managed: bool) -> dict:
     """Fail-closed verdict over the task's acceptance criteria.
 
-    An explicit measured False fails the gate; a missing metric (e.g. attach
-    mode without stage logs) is "unknown" and does not mask a real failure.
+    An explicit measured False fails the gate. In a managed run every core
+    measurement must be present, so a missing metric also fails (the harness
+    would otherwise report PASS when the feature crashed before measuring).
+    In external --base-url mode stage logs can be absent; missing values stay
+    "unknown" there and do not mask an explicit failure.
     """
     checks: list[dict] = []
 
     def add(name: str, ok):
-        checks.append({"check": name, "status": "pass" if ok is True
-                       else "fail" if ok is False else "unknown"})
+        if ok is True:
+            status = "pass"
+        elif ok is False:
+            status = "fail"
+        else:
+            status = "fail" if managed else "unknown"
+        checks.append({"check": name, "status": status})
 
     if "ns05" in report:
         core = [c for c in report["ns05"]["cases"]
@@ -1006,6 +1014,10 @@ def evaluate_gate(report: dict, managed: bool) -> dict:
         for c in core:
             add(f"ns05 {c['id']} vision<50ms", c.get("vision_encode_ms_lt_50"))
             add(f"ns05 {c['id']} ttft<0.5s", c.get("ttft_lt_0_5s"))
+            stage = c.get("stage") or {}
+            max_frames = c.get("max_frames")
+            add(f"ns05 {c['id']} decoded frames == requested {max_frames}",
+                stage.get("video_frames") == max_frames if max_frames else None)
         me = report["ns05"].get("mutual_exclusion") or {}
         add("ns05 image+video mutual exclusion rejected", me.get("rejected"))
         vqa = report["ns05"].get("image_vqa") or {}
@@ -1016,13 +1028,18 @@ def evaluate_gate(report: dict, managed: bool) -> dict:
         for p in report["ns01"]["prompts"]:
             add(f"ns01 {p['lang']} zero tag leakage",
                 p.get("clean_prose") if p.get("leaked_tag_count") == 0 else False)
-            add(f"ns01 {p['lang']} slot timestamps recorded",
-                p.get("slot0_time_s") is not None)
+            add(f"ns01 {p['lang']} two slots recorded",
+                p.get("slot_count") == 2 and p.get("slot1_time_s") is not None)
+            add(f"ns01 {p['lang']} slot0 dispatched before EOF",
+                p.get("dispatched_before_eof_slot0") is True)
+            add(f"ns01 {p['lang']} slot1 dispatched before EOF",
+                p.get("dispatched_before_eof_slot1") is True)
     if "ns03" in report:
         card = report["ns03"]["card"]
         add("ns03 all cases ran without transport/record errors",
             card["errors"] == 0 and card["accuracy"] is not None)
         add("ns03 full 40-case run", report["ns03"]["total"] == 40)
+        add("ns03 routing accuracy 40/40", card.get("accuracy") == 1.0)
     failed = [c for c in checks if c["status"] == "fail"]
     return {"passed": not failed, "managed_stack": managed,
             "failures": failed, "checks": checks}
