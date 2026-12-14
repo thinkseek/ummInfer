@@ -2432,78 +2432,87 @@ void gemm_fp8_vec128(H3Runtime& rt, const Fp8* in, const Fp8* w,
 
   const float alpha = 1.0f, beta = 0.0f;
   const cublasLtMatmulAlgo_t* algo_ptr = nullptr;
+  const Fp8AlgoKey key{rt.device, m, n, k};
   Fp8AlgoEntry cached{};
+  bool cache_hit = false;
   {
     std::lock_guard<std::mutex> lk(g_fp8_algo_mu);
-    const Fp8AlgoKey key{rt.device, m, n, k};
     auto it = g_fp8_algo_cache.find(key);
     if (it != g_fp8_algo_cache.end()) {
       cached = it->second;
-    } else {
-      cublasLtMatmulPreference_t pref = nullptr;
-      cublasLtMatmulPreferenceCreate(&pref);
-      cublasLtMatmulPreferenceSetAttribute(
-          pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-          &rt.lt_workspace_bytes, sizeof(rt.lt_workspace_bytes));
-      constexpr int kMaxHeur = 16;
-      cublasLtMatmulHeuristicResult_t res[kMaxHeur]{};
-      int returned = 0;
-      cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-          lt, d.op, d.a, d.b, d.c, d.c, pref, kMaxHeur, res, &returned);
-      cublasLtMatmulPreferenceDestroy(pref);
+      cache_hit = true;
+    }
+  }
+  if (!cache_hit) {
+    // Query heuristic and optional autotune WITHOUT holding g_fp8_algo_mu so
+    // concurrent TP=N rank threads never serialize or deadlock on host locks
+    // while GPU P2P barriers are in flight. Skip stream-sync autotuning inside
+    // TP collective bodies for the same deadlock-freedom guarantee.
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &rt.lt_workspace_bytes, sizeof(rt.lt_workspace_bytes));
+    constexpr int kMaxHeur = 16;
+    cublasLtMatmulHeuristicResult_t res[kMaxHeur]{};
+    int returned = 0;
+    cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+        lt, d.op, d.a, d.b, d.c, d.c, pref, kMaxHeur, res, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
 
-      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-      const bool can_bench =
-          (cudaStreamIsCapturing(rt.stream, &cap) == cudaSuccess &&
-           cap == cudaStreamCaptureStatusNone && returned > 1);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool can_bench =
+        (!rt.in_tp_collective &&
+         cudaStreamIsCapturing(rt.stream, &cap) == cudaSuccess &&
+         cap == cudaStreamCaptureStatusNone && returned > 1);
 
-      if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
-        if (can_bench) {
-          float best_ms = 1e30f;
-          cudaEvent_t ev_a = nullptr, ev_b = nullptr;
-          H3_CUDA_CHECK(cudaEventCreate(&ev_a));
-          H3_CUDA_CHECK(cudaEventCreate(&ev_b));
-          for (int i = 0; i < returned; ++i) {
-            if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
-            // Warmup call (also validates algo works with current descriptors).
-            cublasStatus_t wst = cublasLtMatmul(
-                lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c, out, d.c,
-                &res[i].algo, rt.lt_workspace, rt.lt_workspace_bytes,
-                rt.stream);
-            if (wst != CUBLAS_STATUS_SUCCESS) continue;
-            H3_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
-            float min_ms = 1e30f;
-            for (int it_b = 0; it_b < 5; ++it_b) {
-              H3_CUDA_CHECK(cudaEventRecord(ev_a, rt.stream));
-              cublasLtMatmul(lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c,
-                             out, d.c, &res[i].algo, rt.lt_workspace,
-                             rt.lt_workspace_bytes, rt.stream);
-              H3_CUDA_CHECK(cudaEventRecord(ev_b, rt.stream));
-              H3_CUDA_CHECK(cudaEventSynchronize(ev_b));
-              float ms = 0.0f;
-              H3_CUDA_CHECK(cudaEventElapsedTime(&ms, ev_a, ev_b));
-              if (ms < min_ms) min_ms = ms;
-            }
-            if (min_ms < best_ms) {
-              best_ms = min_ms;
-              cached.valid = true;
-              cached.algo = res[i].algo;
-            }
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+      if (can_bench) {
+        float best_ms = 1e30f;
+        cudaEvent_t ev_a = nullptr, ev_b = nullptr;
+        H3_CUDA_CHECK(cudaEventCreate(&ev_a));
+        H3_CUDA_CHECK(cudaEventCreate(&ev_b));
+        for (int i = 0; i < returned; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+          // Warmup call (also validates algo works with current descriptors).
+          cublasStatus_t wst = cublasLtMatmul(
+              lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c, out, d.c,
+              &res[i].algo, rt.lt_workspace, rt.lt_workspace_bytes,
+              rt.stream);
+          if (wst != CUBLAS_STATUS_SUCCESS) continue;
+          H3_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
+          float min_ms = 1e30f;
+          for (int it_b = 0; it_b < 5; ++it_b) {
+            H3_CUDA_CHECK(cudaEventRecord(ev_a, rt.stream));
+            cublasLtMatmul(lt, d.op, &alpha, w, d.a, in, d.b, &beta, out, d.c,
+                           out, d.c, &res[i].algo, rt.lt_workspace,
+                           rt.lt_workspace_bytes, rt.stream);
+            H3_CUDA_CHECK(cudaEventRecord(ev_b, rt.stream));
+            H3_CUDA_CHECK(cudaEventSynchronize(ev_b));
+            float ms = 0.0f;
+            H3_CUDA_CHECK(cudaEventElapsedTime(&ms, ev_a, ev_b));
+            if (ms < min_ms) min_ms = ms;
           }
-          cudaEventDestroy(ev_a);
-          cudaEventDestroy(ev_b);
-        } else {
-          for (int i = 0; i < returned; ++i) {
-            if (res[i].state == CUBLAS_STATUS_SUCCESS) {
-              cached.valid = true;
-              cached.algo = res[i].algo;
-              break;
-            }
+          if (min_ms < best_ms) {
+            best_ms = min_ms;
+            cached.valid = true;
+            cached.algo = res[i].algo;
+          }
+        }
+        cudaEventDestroy(ev_a);
+        cudaEventDestroy(ev_b);
+      } else {
+        for (int i = 0; i < returned; ++i) {
+          if (res[i].state == CUBLAS_STATUS_SUCCESS) {
+            cached.valid = true;
+            cached.algo = res[i].algo;
+            break;
           }
         }
       }
-      g_fp8_algo_cache.emplace(key, cached);
     }
+    std::lock_guard<std::mutex> lk(g_fp8_algo_mu);
+    g_fp8_algo_cache.emplace(key, cached);
   }
   if (cached.valid) algo_ptr = &cached.algo;
 
