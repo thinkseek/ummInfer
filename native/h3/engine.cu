@@ -139,7 +139,10 @@ struct VaePrep {
 VaePrep vae_reference_chw(const RgbImage& im0) {
   auto [rw, rh] = bound_short_edge(im0.w, im0.h, 1024, 2048, 32);
   RgbImage im = resize_rgb(im0, rw, rh);
-  const int ch = 16;
+  // The VAE compresses by 16 and the DiT merges 2x2 latent patches, so the
+  // reference grid must be 32-aligned. Cropping to 16 can leave an odd latent
+  // dimension (e.g. 1040px -> 65 rows) whose last row is silently dropped.
+  const int ch = 32;
   int H = (im.h / ch) * ch;
   int W = (im.w / ch) * ch;
   static const float mean[3] = {0.485f, 0.456f, 0.406f};
