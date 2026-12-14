@@ -4,6 +4,7 @@
 // parse_unified_flags the executable uses, on macOS and Ubuntu CI.
 #define UMM_H3_UNIFIED_FLAG_TEST
 #include "h3_unified_main.cpp"
+#include "h3_media_inputs.hpp"
 
 #include <string>
 #include <vector>
@@ -283,6 +284,60 @@ void test_dit_gpus_flags() {
   }
 }
 
+void test_h3_media_inputs_shared_contract() {
+  using umminfer::ProtocolError;
+  using umminfer::Value;
+  using umminfer::stage::VideoWork;
+  using umminfer::stage::extract_h3_video_anchor;
+  using umminfer::stage::parse_h3_ref_images;
+
+  Value t2i(Value::Map{{"inputs", Value(Value::Map{{"prompt", Value("sky")}})}});
+  check(parse_h3_ref_images(t2i).empty(), "T2I yields zero ref images");
+
+  Value bin_edit(Value::Map{
+      {"inputs",
+       Value(Value::Map{{"prompt", Value("edit")},
+                        {"image", Value::bin(std::string("PNG_BYTES"))}})}});
+  auto refs = parse_h3_ref_images(bin_edit);
+  check(refs.size() == 1 && refs[0] == "PNG_BYTES",
+        "binary inputs.image parsed through envelope");
+
+  Value arr_edit(Value::Map{
+      {"images", Value(Value::Array{Value("aGVsbG8="), Value("d29ybGQ=")})}});
+  auto refs2 = parse_h3_ref_images(arr_edit);
+  check(refs2.size() == 2 && refs2[0] == "hello" && refs2[1] == "world",
+        "base64 inputs.images array parsed");
+
+  bool threw = false;
+  try {
+    Value bad(Value::Map{{"image", Value("")}});
+    (void)parse_h3_ref_images(bad);
+  } catch (const ProtocolError&) {
+    threw = true;
+  }
+  check(threw, "empty inputs.image rejected fail-closed");
+
+  Value vid_env(Value::Map{
+      {"inputs",
+       Value(Value::Map{{"anchor_explicit", Value(true)},
+                        {"anchor_sha256", Value("deadbeef")}})}});
+  VideoWork vw;
+  vw.init_image_bytes = "FRAME0";
+  auto prov = extract_h3_video_anchor(vid_env, vw);
+  check(prov.anchor_explicit && prov.anchor_sha256 == "deadbeef" &&
+            prov.first_frame_bytes == "FRAME0",
+        "video anchor provenance extracted through envelope");
+
+  bool anchor_threw = false;
+  try {
+    VideoWork empty_vw;
+    (void)extract_h3_video_anchor(vid_env, empty_vw);
+  } catch (const ProtocolError&) {
+    anchor_threw = true;
+  }
+  check(anchor_threw, "explicit video anchor without bytes rejected fail-closed");
+}
+
 }  // namespace
 
 int main() {
@@ -296,6 +351,7 @@ int main() {
   test_bad_numeric_options();
   test_bad_names_and_reload_endpoints();
   test_dit_gpus_flags();
+  test_h3_media_inputs_shared_contract();
   if (g_failures != 0) {
     std::printf("h3_unified_flag_test: %d FAILURE(S)\n", g_failures);
     return 1;

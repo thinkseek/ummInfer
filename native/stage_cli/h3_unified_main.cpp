@@ -143,6 +143,7 @@ inline FlagParse parse_unified_flags(const std::vector<std::string>& args,
 }  // namespace umminfer::stage
 #ifndef UMM_H3_UNIFIED_FLAG_TEST
 #include "h3/engine.hpp"
+#include "h3_media_inputs.hpp"
 #include "h3_video/video_engine.hpp"
 #include "kernel_reload_server.hpp"
 #include "request_telemetry_stage.hpp"
@@ -224,10 +225,18 @@ CancellableComputeFn make_image_compute(const unified::UnifiedConfig& cfg,
     AbortTracker tracker = enter_request(gpu, "h3-image", fp8 ? "fp8" : "bf16",
                                         req_id, aborted, started);
     const ImageRequest in = parse_image_request(work, dw, dh);
+    const std::vector<std::string> ref_images = parse_h3_ref_images(work);
     h3::H3Timings timings{};
     std::string png;
-    { std::lock_guard<std::mutex> lock(*mu);
-      png = engine->generate_png(in.prompt, in.width, in.height, in.seed, &timings); }
+    {
+      std::lock_guard<std::mutex> lock(*mu);
+      if (ref_images.empty()) {
+        png = engine->generate_png(in.prompt, in.width, in.height, in.seed, &timings);
+      } else {
+        png = engine->generate_edit_png(in.prompt, ref_images, in.width, in.height,
+                                        in.seed, &timings);
+      }
+    }
     if (tracker()) {
       log_stage_abort("h3-image", fp8 ? "fp8" : "bf16", req_id, "after_render", tracker, started);
       throw RequestAborted("aborted during h3-image render");
@@ -236,6 +245,7 @@ CancellableComputeFn make_image_compute(const unified::UnifiedConfig& cfg,
         std::chrono::steady_clock::now() - started).count();
     std::cerr << "h3-image request prec=" << (fp8 ? "fp8" : "bf16") << " id=" << req_id
               << " " << in.width << "x" << in.height << " seed=" << in.seed
+              << " edit_refs=" << ref_images.size()
               << " png_bytes=" << png.size() << " denoise_ms=" << timings.denoise_ms
               << " elapsed_ms=" << ms << "\n";
     return image_result(std::move(png), in.width, in.height, in.seed, 6,
@@ -271,6 +281,10 @@ CancellableComputeFn make_video_compute(const unified::UnifiedConfig& cfg,
     p.seed = in.has_seed ? in.seed : 42ULL; p.fp8 = fp8; p.gpu = gpu;
     p.text_gpu = text_gpu; p.dit_gpu2 = gpu2; p.dit_gpus = dit_gpus;
     p.teacache_thresh = teacache;
+    const H3VideoAnchorProvenance anchor = extract_h3_video_anchor(work, in);
+    p.first_frame_bytes = anchor.first_frame_bytes;
+    p.anchor_explicit = anchor.anchor_explicit;
+    p.anchor_sha256 = anchor.anchor_sha256;
     h3_video::H3VideoTimings t{};
     std::string mp4;
     try {
@@ -288,6 +302,7 @@ CancellableComputeFn make_video_compute(const unified::UnifiedConfig& cfg,
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count();
     std::cerr << "h3-video request prec=" << (fp8 ? "fp8" : "bf16") << " id=" << req_id
+              << " i2v=" << (p.first_frame_bytes.empty() ? 0 : 1)
               << " " << p.width << "x" << p.height << " frames=" << frames
               << " steps=" << p.steps << " mp4_bytes=" << mp4.size() << " dit_ms=" << t.dit_ms
               << " elapsed_ms=" << ms << "\n";

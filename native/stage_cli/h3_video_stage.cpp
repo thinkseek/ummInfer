@@ -19,6 +19,7 @@
 
 #include "h3/engine.hpp"
 #include "h3_video/video_engine.hpp"
+#include "h3_media_inputs.hpp"
 #include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
@@ -172,21 +173,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     // FL2VA first-frame anchor. parse_video_work already validated the
     // image/SHA boundary; pass the provenance through so the resident engine
     // re-verifies fail-closed at the native boundary.
-    params.first_frame_bytes = input.init_image_bytes;
-    // Match parse_video_work's envelope unwrap so a wrapped {"inputs": {...}}
-    // request still carries the anchor provenance to the engine re-check.
-    const Value& anchor_src = unwrap_inputs(work);
-    if (const Value* explicit_anchor = anchor_src.find("anchor_explicit");
-        explicit_anchor != nullptr && explicit_anchor->is_bool()) {
-      params.anchor_explicit = explicit_anchor->as_bool();
-    }
-    if (const Value* anchor_sha = anchor_src.find("anchor_sha256");
-        anchor_sha != nullptr && anchor_sha->is_str()) {
-      params.anchor_sha256 = anchor_sha->as_str();
-    }
-    if (params.anchor_explicit && params.first_frame_bytes.empty()) {
-      throw ProtocolError("explicit I2V anchor requires video.image bytes");
-    }
+    const H3VideoAnchorProvenance anchor = extract_h3_video_anchor(work, input);
+    params.first_frame_bytes = anchor.first_frame_bytes;
+    params.anchor_explicit = anchor.anchor_explicit;
+    params.anchor_sha256 = anchor.anchor_sha256;
 
     h3_video::H3VideoTimings timings{};
     std::string mp4_bytes;
