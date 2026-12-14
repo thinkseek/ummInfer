@@ -43,6 +43,12 @@ struct UnifiedConfig {
   std::string image_size = "1024x1024", video_size = "512x288";
   int video_steps = 20;
   float teacache = 0.0f;
+  // Run one representative image + I2V request before serving so first real
+  // requests pay no lazy DiT/VAE graph capture, cublasLt selection, encoder
+  // arena growth or weight loading. Startup time rises; single-stream TTFT
+  // falls. --warmup 0 disables.
+  bool warmup = true;
+  int warmup_frames = 39;
   std::string image_reload, video_reload;
 };
 enum class FlagParse { Ok, Help, Error };
@@ -79,6 +85,7 @@ inline void print_usage(std::ostream& out) {
          "[--video-name N] [--image-dit-gpu2 N] [--video-dit-gpu2 N] "
          "[--image-dit-gpus 0,1,2,3] [--video-dit-gpus 0,1,2,3] [--fp8 0|1] "
          "[--image-size WxH] [--video-size WxH] [--video-steps N] [--teacache F] "
+         "[--warmup 0|1] [--warmup-frames N] "
          "[--image-kernel-reload-endpoint EP] [--video-kernel-reload-endpoint EP] [-h|--help]\n";
 }
 inline FlagParse parse_unified_flags(const std::vector<std::string>& args,
@@ -122,6 +129,12 @@ inline FlagParse parse_unified_flags(const std::vector<std::string>& args,
         if (cfg.video_steps < 1 || cfg.video_steps > 100)
           throw std::runtime_error("--video-steps must be in [1,100]");
       } else if (key == "teacache") cfg.teacache = parse_stage_float_range(value, "--teacache", 0.0f, 1.0f);
+      else if (key == "warmup") cfg.warmup = parse_bool_flag(value, "--warmup");
+      else if (key == "warmup-frames") {
+        cfg.warmup_frames = parse_stage_int(value, "--warmup-frames");
+        if (cfg.warmup_frames < 1 || cfg.warmup_frames > 128)
+          throw std::runtime_error("--warmup-frames must be in [1,128]");
+      }
       else if (key == "image-kernel-reload-endpoint") cfg.image_reload = value;
       else if (key == "video-kernel-reload-endpoint") cfg.video_reload = value;
       else throw std::runtime_error("unknown option: --" + key);
@@ -387,6 +400,57 @@ int main(int argc, char** argv) {
     // stuck in cudaFree during VAE workspace grow). Serialize all visual work
     // and cubin reloads on one lock; HTTP requests stay concurrent and queue.
     auto visual_mu = std::make_shared<std::mutex>();
+    if (cfg.warmup) {
+      // Move lazy one-time costs (DiT weight load, FP8/cublasLt selection,
+      // CUDA graph capture, VAE workspace grow, encoder arena) out of the
+      // first served request. Serialized on visual_mu exactly like requests.
+      const auto w0 = std::chrono::steady_clock::now();
+      const auto [iw, ih] = unified::parse_size(cfg.image_size, 256, 2048, 64, "image");
+      const auto [vw, vh] = unified::parse_size(cfg.video_size, 128, 1280, 32, "video");
+      std::string anchor_png;
+      h3::H3Timings it{};
+      h3_video::H3VideoTimings wt{};
+      {
+        std::lock_guard<std::mutex> lk(*visual_mu);
+        anchor_png = image_engine->generate_png(
+            "warmup keyframe, neutral studio light", iw, ih, 0, &it);
+      }
+      const auto warm_mp4 =
+          std::filesystem::temp_directory_path() /
+          ("umminfer_h3_warmup_" + std::to_string(epoch_millis()) + ".mp4");
+      {
+        std::lock_guard<std::mutex> lk(*visual_mu);
+        h3_video::H3VideoParams wp;
+        wp.model_dir = cfg.video_model;
+        wp.prompt = "warmup";
+        wp.out_mp4_path = warm_mp4.string();
+        wp.width = align_h3_video_dim(vw);
+        wp.height = align_h3_video_dim(vh);
+        wp.frames = cfg.warmup_frames;
+        wp.steps = 2;  // shape/graph warmup only; real requests use cfg.video_steps
+        wp.seed = 0;
+        wp.fp8 = cfg.fp8;
+        wp.gpu = cfg.video_gpu;
+        wp.text_gpu = cfg.text_gpu;
+        wp.dit_gpu2 = cfg.video_dit_gpu2;
+        wp.dit_gpus = cfg.video_dit_gpus.empty()
+                          ? std::vector<int>{}
+                          : h3::parse_dit_gpus_flag(cfg.video_dit_gpus,
+                                                    "--video-dit-gpus");
+        wp.teacache_thresh = cfg.teacache;
+        wp.first_frame_bytes = anchor_png;
+        wp.anchor_explicit = true;
+        video_engine->generate(wp, &wt);
+      }
+      std::error_code wec;
+      std::filesystem::remove(warm_mp4, wec);
+      const auto wms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - w0)
+                           .count();
+      std::cout << "h3-unified warmup done ms=" << wms
+                << " image_denoise_ms=" << it.denoise_ms
+                << " video_dit_ms=" << wt.dit_ms << "\n";
+    }
     std::shared_ptr<StageKernelReloadServer<h3::H3ResidentEngine>> image_reload;
     std::shared_ptr<StageKernelReloadServer<h3_video::H3VideoResidentEngine>> video_reload;
     if (!cfg.image_reload.empty())

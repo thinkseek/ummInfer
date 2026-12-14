@@ -1004,40 +1004,9 @@ __device__ int enc_reflect_coord(int x, int n) {
   return x;
 }
 
-// Direct FP32 2D convolution for the collapsed T=1 causal conv3d. Reflect
-// padding is folded with the exact PyTorch F.pad(reflect) index mapping.
-// w layout: [OC, IC*kh*kw].
-__global__ void enc_conv2d_kernel(
-    const float* __restrict__ in, const float* __restrict__ w,
-    const float* __restrict__ bias, float* __restrict__ out,
-    int C, int H, int W, int OC, int OH, int OW, int kh, int kw,
-    int sh, int sw, int pt, int pb, int pl, int pr) {
-  const int oid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total = OC * OH * OW;
-  if (oid >= total) return;
-  const int ow = oid % OW;
-  const int tmp = oid / OW;
-  const int oh = tmp % OH;
-  const int oc = tmp / OH;
-  const int kk = kh * kw;
-  float acc = 0.0f;
-  for (int ic = 0; ic < C; ++ic) {
-    const size_t in_plane = static_cast<size_t>(ic) * H * W;
-    const size_t w_base = static_cast<size_t>(oc) * C * kk + ic * kk;
-    for (int a = 0; a < kh; ++a) {
-      int iy = oh * sh + a - pt;
-      if (iy < 0 || iy >= H) iy = enc_reflect_coord(iy, H);
-      for (int b = 0; b < kw; ++b) {
-        int ix = ow * sw + b - pl;
-        if (ix < 0 || ix >= W) ix = enc_reflect_coord(ix, W);
-        acc += in[in_plane + static_cast<size_t>(iy) * W + ix] *
-               w[w_base + a * kw + b];
-      }
-    }
-  }
-  if (bias != nullptr) acc += bias[oc];
-  out[(static_cast<size_t>(oc) * OH + oh) * OW + ow] = acc;
-}
+// Direct FP32 2D convolution for the collapsed T=1 causal conv3d uses
+// im2col + cuBLAS SGEMM (enc_conv_gemm_into) with the exact reflect index
+// mapping in enc_im2col2d_kernel.
 
 __global__ void enc_silu_kernel(float* x, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1106,41 +1075,118 @@ int enc_conv_out_size(int in, int k, int s, int pad_total) {
   return (in + pad_total - k) / s + 1;
 }
 
-DeviceBuf enc_conv_forward(H3Runtime& rt, const VideoEncConvW& c,
-                           const DeviceBuf& in, int H, int W, int sh, int sw,
-                           int pt, int pb, int pl, int pr) {
+// im2col for the collapsed T=1 encoder conv. col is [OH*OW, IC*kh*kw]
+// row-major with K order (ic, kh, kw), matching the extracted weight layout.
+__global__ void enc_im2col2d_kernel(const float* __restrict__ x,
+                                    float* __restrict__ col, int C, int H,
+                                    int W, int OH, int OW, int kh, int kw,
+                                    int sh, int sw, int pt, int pl, int K) {
+  const long total = static_cast<long>(OH) * OW * K;
+  for (long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += static_cast<long>(gridDim.x) * blockDim.x) {
+    const int k = static_cast<int>(idx % K);
+    const int pos = static_cast<int>(idx / K);
+    const int ow = pos % OW;
+    const int oh = pos / OW;
+    const int kwl = k % kw;
+    const int q = k / kw;
+    const int khl = q % kh;
+    const int ic = q / kh;
+    int iy = oh * sh + khl - pt;
+    int ix = ow * sw + kwl - pl;
+    if (iy < 0 || iy >= H) iy = enc_reflect_coord(iy, H);
+    if (ix < 0 || ix >= W) ix = enc_reflect_coord(ix, W);
+    col[idx] = x[(static_cast<size_t>(ic) * H + iy) * W + ix];
+  }
+}
+
+// Per-channel bias for y[OC, OH*OW] row-major.
+__global__ void enc_bias_channel_kernel(float* __restrict__ y,
+                                        const float* __restrict__ bias,
+                                        int oc, int npix) {
+  const int c = blockIdx.y;
+  if (c >= oc) return;
+  float* row = y + static_cast<size_t>(c) * npix;
+  const float b = bias[c];
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < npix;
+       i += gridDim.x * blockDim.x)
+    row[i] += b;
+}
+
+// W124: im2col + cuBLAS FP32 GEMM replaces the naive one-thread-per-output
+// direct conv. The math is the same reflect-padded FP32 convolution; the GEMM
+// reuses the cached cublasLt algorithms. All temporaries come from the
+// encoder-owned bump arena so the TP=4 hot path issues no cudaMalloc/cudaFree
+// (the multi-GPU context makes those calls and their sync bubbles expensive).
+struct EncT {
+  float* p;
+  int c, h, w;
+};
+
+constexpr size_t kEncArenaBlockFloats = 64ull << 20;  // 256 MiB
+
+void enc_arena_reset(H3VideoEncoder& m) {
+  m.arena_blk = 0;
+  m.arena_off_bytes = 0;
+}
+
+float* enc_arena_alloc(H3VideoEncoder& m, size_t elems) {
+  const size_t bytes = (elems * sizeof(float) + 255) & ~size_t(255);
+  if (m.arena_blocks.empty())
+    m.arena_blocks.emplace_back(
+        DeviceBuf({static_cast<int64_t>(kEncArenaBlockFloats)}, DType::kF32));
+  while (true) {
+    if (m.arena_blk >= m.arena_blocks.size())
+      m.arena_blocks.emplace_back(DeviceBuf(
+          {static_cast<int64_t>(std::max<size_t>(kEncArenaBlockFloats, elems))},
+          DType::kF32));
+    DeviceBuf& blk = m.arena_blocks[m.arena_blk];
+    const size_t cap = blk.numel * sizeof(float);
+    if (m.arena_off_bytes + bytes <= cap) {
+      float* p = blk.f32() + m.arena_off_bytes / sizeof(float);
+      m.arena_off_bytes += bytes;
+      return p;
+    }
+    ++m.arena_blk;
+    m.arena_off_bytes = 0;
+  }
+}
+
+void enc_conv_gemm_into(H3Runtime& rt, const VideoEncConvW& c,
+                        const float* in, int H, int W, int sh, int sw,
+                        int pt, int pb, int pl, int pr, float* out,
+                        float* col) {
   const int oh = enc_conv_out_size(H, c.kh, sh, pt + pb);
   const int ow = enc_conv_out_size(W, c.kw, sw, pl + pr);
-  DeviceBuf out({c.oc, oh, ow}, DType::kF32);
-  const int total = c.oc * oh * ow;
+  const int K = c.ic * c.kh * c.kw;
+  const int npix = oh * ow;
   const int threads = 256;
-  const int blocks = (total + threads - 1) / threads;
-  enc_conv2d_kernel<<<blocks, threads, 0, rt.stream>>>(
-      in.f32(), c.w.f32(), c.b.f32(), out.f32(), c.ic, H, W, c.oc, oh, ow,
-      c.kh, c.kw, sh, sw, pt, pb, pl, pr);
-  return out;
+  const long total_col = static_cast<long>(npix) * K;
+  const int blocks_col = static_cast<int>(
+      std::min<long>((total_col + threads - 1) / threads, 4096));
+  enc_im2col2d_kernel<<<blocks_col, threads, 0, rt.stream>>>(
+      in, col, c.ic, H, W, oh, ow, c.kh, c.kw, sh, sw, pt, pl, K);
+  // out[oc, npix] = W[oc,K] * col[npix,K]^T (same convention as h3 enc_conv).
+  gemm_f32(rt, c.w.f32(), col, nullptr, out, c.oc, npix, K);
+  dim3 bias_grid((npix + 255) / 256, c.oc);
+  enc_bias_channel_kernel<<<bias_grid, 256, 0, rt.stream>>>(
+      out, c.b.f32(), c.oc, npix);
 }
 
-DeviceBuf enc_gn_silu(H3Runtime& rt, const VideoEncGNW& gn,
-                      const DeviceBuf& in, int H, int W) {
-  DeviceBuf y({gn.ch, H, W}, DType::kF32);
+void enc_gn_silu_into(H3Runtime& rt, const VideoEncGNW& gn, const float* in,
+                      int H, int W, float* out) {
   const int groups = 32;
   enc_group_norm_kernel<<<groups, 256, 0, rt.stream>>>(
-      in.f32(), gn.w.f32(), gn.b.f32(), y.f32(), gn.ch, H, W, groups,
-      1e-6f);
+      in, gn.w.f32(), gn.b.f32(), out, gn.ch, H, W, groups, 1e-6f);
   const size_t n = static_cast<size_t>(gn.ch) * H * W;
   const int tb = 256;
-  enc_silu_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(y.f32(), n);
-  return y;
+  enc_silu_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(out, n);
 }
 
-DeviceBuf enc_add(H3Runtime& rt, const DeviceBuf& a, const DeviceBuf& b) {
-  DeviceBuf y(a.shape, DType::kF32);
-  const size_t n = static_cast<size_t>(a.numel);
+void enc_add_into(H3Runtime& rt, const float* a, const float* b, size_t n,
+                 float* out) {
   const int tb = 256;
-  enc_add_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(y.f32(), a.f32(),
-                                                         b.f32(), n);
-  return y;
+  enc_add_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(out, a, b, n);
 }
 
 VideoEncConvW load_enc_conv(H3Runtime& rt, WeightStore& ws,
@@ -1292,54 +1338,85 @@ std::vector<float> prepare_first_frame_chw(const std::string& encoded, int W,
 }
 
 std::vector<float> video_vae_encode_first_frame(
-    H3Runtime& rt, const H3VideoEncoder& m, const float* chw_norm, int H,
-    int W) {
+    H3Runtime& rt, H3VideoEncoder& m, const float* chw_norm, int H, int W) {
   if (H % 16 != 0 || W % 16 != 0) {
     throw std::invalid_argument(
         "first-frame H/W must be multiples of 16 for the encoder");
   }
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
-  DeviceBuf x({3, H, W}, DType::kF32);
-  H3_CUDA_CHECK(cudaMemcpyAsync(x.data, chw_norm, x.bytes(),
+
+  enc_arena_reset(m);
+
+  // Shared im2col buffer, high-water-mark (stream-order safe across convs).
+  auto ensure_col = [&](size_t elems) -> float* {
+    if (m.col_cap_floats < elems) {
+      DeviceBuf nb({static_cast<int64_t>(elems)}, DType::kF32);
+      m.col_scratch = std::move(nb);
+      m.col_cap_floats = elems;
+    }
+    return m.col_scratch.f32();
+  };
+
+  auto conv = [&](const VideoEncConvW& c, const EncT& in, int sh, int sw,
+                  int pt, int pb, int pl, int pr) -> EncT {
+    const int oh = enc_conv_out_size(in.h, c.kh, sh, pt + pb);
+    const int ow = enc_conv_out_size(in.w, c.kw, sw, pl + pr);
+    float* out = enc_arena_alloc(m, static_cast<size_t>(c.oc) * oh * ow);
+    const int K = c.ic * c.kh * c.kw;
+    float* col = ensure_col(static_cast<size_t>(oh * ow) * K);
+    enc_conv_gemm_into(rt, c, in.p, in.h, in.w, sh, sw, pt, pb, pl, pr, out,
+                       col);
+    return EncT{out, c.oc, oh, ow};
+  };
+  auto gn_silu = [&](const VideoEncGNW& g, const EncT& in) -> EncT {
+    float* out = enc_arena_alloc(m, static_cast<size_t>(g.ch) * in.h * in.w);
+    enc_gn_silu_into(rt, g, in.p, in.h, in.w, out);
+    return EncT{out, g.ch, in.h, in.w};
+  };
+  auto add = [&](const EncT& a, const EncT& b) -> EncT {
+    const size_t n = static_cast<size_t>(a.c) * a.h * a.w;
+    float* out = enc_arena_alloc(m, n);
+    enc_add_into(rt, a.p, b.p, n, out);
+    return EncT{out, a.c, a.h, a.w};
+  };
+
+  float* xin = enc_arena_alloc(m, static_cast<size_t>(3) * H * W);
+  H3_CUDA_CHECK(cudaMemcpyAsync(xin, chw_norm,
+                                static_cast<size_t>(3) * H * W * sizeof(float),
                                 cudaMemcpyHostToDevice, rt.stream));
+  EncT x{xin, 3, H, W};
 
   // conv_in: reflect pad 1 on all sides, 3x3 stride 1.
-  x = enc_conv_forward(rt, m.conv_in, x, H, W, 1, 1, 1, 1, 1, 1);
-  H = x.shape[1];
-  W = x.shape[2];
+  x = conv(m.conv_in, x, 1, 1, 1, 1, 1, 1);
 
   for (const VideoEncBlockW& blk : m.blocks) {
     for (const VideoEncResnetW& rs : blk.res) {
-      DeviceBuf h = enc_gn_silu(rt, rs.norm1, x, H, W);
-      h = enc_conv_forward(rt, rs.conv1, h, H, W, 1, 1, 1, 1, 1, 1);
-      h = enc_gn_silu(rt, rs.norm2, h, H, W);
-      h = enc_conv_forward(rt, rs.conv2, h, H, W, 1, 1, 1, 1, 1, 1);
+      EncT h = gn_silu(rs.norm1, x);
+      h = conv(rs.conv1, h, 1, 1, 1, 1, 1, 1);
+      h = gn_silu(rs.norm2, h);
+      h = conv(rs.conv2, h, 1, 1, 1, 1, 1, 1);
       if (rs.has_shortcut) {
-        DeviceBuf sc =
-            enc_conv_forward(rt, rs.shortcut, x, H, W, 1, 1, 0, 0, 0, 0);
-        x = enc_add(rt, sc, h);
+        EncT sc = conv(rs.shortcut, x, 1, 1, 0, 0, 0, 0);
+        x = add(sc, h);
       } else {
-        x = enc_add(rt, x, h);
+        x = add(x, h);
       }
     }
     if (blk.has_down) {
       // Asymmetric reflect pad bottom/right by 1, then 3x3 stride 2.
-      x = enc_conv_forward(rt, blk.down, x, H, W, blk.sstride, blk.sstride,
-                           0, 1, 0, 1);
-      H = static_cast<int>(x.shape[1]);
-      W = static_cast<int>(x.shape[2]);
+      x = conv(blk.down, x, blk.sstride, blk.sstride, 0, 1, 0, 1);
     }
   }
 
-  DeviceBuf h = enc_gn_silu(rt, m.norm_out, x, H, W);
-  h = enc_conv_forward(rt, m.conv_out, h, H, W, 1, 1, 1, 1, 1, 1);
-  h = enc_conv_forward(rt, m.quant, h, H, W, 1, 1, 0, 0, 0, 0);
+  EncT h = gn_silu(m.norm_out, x);
+  h = conv(m.conv_out, h, 1, 1, 1, 1, 1, 1);
+  h = conv(m.quant, h, 1, 1, 0, 0, 0, 0);
 
-  const int lh = H, lw = W;
+  const int lh = h.h, lw = h.w;
   const size_t out_n = static_cast<size_t>(24) * lh * lw;
   std::vector<float> host(out_n);
   // quant output is [48,1,lh,lw] (T collapsed); mean is the first 24 ch.
-  H3_CUDA_CHECK(cudaMemcpyAsync(host.data(), h.f32(), out_n * sizeof(float),
+  H3_CUDA_CHECK(cudaMemcpyAsync(host.data(), h.p, out_n * sizeof(float),
                                 cudaMemcpyDeviceToHost, rt.stream));
   rt.sync();
   return host;

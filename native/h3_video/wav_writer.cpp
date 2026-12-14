@@ -9,8 +9,24 @@
 #include <fstream>
 #include <stdexcept>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace umminfer::h3_video {
 namespace {
+
+// Byte-exact replacement for std::lrint on the default round-to-nearest-even
+// FP environment. std::lrint lowers to a call to lrintf@PLT in scalar loops,
+// which blocks auto-vectorization; SSE2 cvtss2si is the x86-64 baseline and
+// matches lrint for the in-range values produced by the RGB converter.
+inline int fast_lrint_f32(float v) {
+#if defined(__SSE2__)
+  return _mm_cvtss_si32(_mm_set_ss(v));
+#else
+  return static_cast<int>(std::lrint(v));
+#endif
+}
 
 void put_u16_le(std::string& s, uint16_t v) {
   s.push_back(static_cast<char>(v & 0xff));
@@ -110,7 +126,7 @@ std::vector<uint8_t> video_imagenet_to_rgb24(const float* cthw, int frames,
                               kStd[c] +
                           kMean[c];
         const float clamped = std::clamp(val, 0.0f, 1.0f);
-        out[dst + c] = static_cast<uint8_t>(std::lrint(clamped * 255.0f));
+        out[dst + c] = static_cast<uint8_t>(fast_lrint_f32(clamped * 255.0f));
       }
     }
   }
@@ -125,7 +141,7 @@ void mux_rgb24_and_wav_to_mp4(const uint8_t* rgb24, int frames, int height,
       " -f rawvideo -pix_fmt rgb24 -s " +
       std::to_string(width) + "x" + std::to_string(height) + " -r " +
       std::to_string(fps) + " -i pipe:0" + " -i " + shell_quote(wav_path) +
-      " -c:v libx264 -pix_fmt yuv420p -crf 18 -preset fast"
+      " -c:v libx264 -pix_fmt yuv420p -crf 18 -preset veryfast"
       " -c:a aac -b:a 192k -shortest " +
       shell_quote(out_mp4_path);
 

@@ -55,7 +55,7 @@ std::string encode_png(const RgbaImage& img) {
   std::vector<uint8_t> compressed(bound);
   int rc =
       compress2(compressed.data(), &bound, raw.data(), raw.size(),
-                Z_DEFAULT_COMPRESSION);
+                Z_BEST_SPEED);
   if (rc != Z_OK) throw std::runtime_error("png: zlib compress failed");
   compressed.resize(bound);
 
