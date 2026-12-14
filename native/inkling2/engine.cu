@@ -2184,8 +2184,11 @@ struct Engine::Impl {
         }
         INK_CUDA_CHECK(
             cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+        // MTP-enabled engines keep the tap copies in the m=1 graph so the
+        // adaptive gate can coherently inject MTP context after calibration /
+        // fallback steps at negligible node cost. Pure m=1 engines omit them.
         forward_body(/*m=*/1, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
-                     /*keep_all_logits=*/true, /*capture_taps=*/false,
+                     /*keep_all_logits=*/true, /*capture_taps=*/enable_mtp_,
                      /*save_snaps=*/false, /*write_logits=*/false);
         INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &decode_graph_));
         INK_CUDA_CHECK(cudaGraphInstantiate(&decode_graph_exec_, decode_graph_,
@@ -2198,7 +2201,7 @@ struct Engine::Impl {
       INK_CUDA_CHECK(cudaGraphLaunch(decode_graph_exec_, stream_));
     } else {
       forward_body(/*m=*/1, /*start_pos=*/0, /*d_pos_scalar=*/d_pos_,
-                   /*keep_all_logits=*/true, /*capture_taps=*/false,
+                   /*keep_all_logits=*/true, /*capture_taps=*/enable_mtp_,
                    /*save_snaps=*/false, /*write_logits=*/false);
     }
 
@@ -3282,11 +3285,79 @@ struct Engine::Impl {
         }
       }
     } else {
-      while (static_cast<int>(res.ids.size()) < max_new_tokens) {
+      // Adaptive MTP gate (single-GPU only; the NVSwitch TP Markov path keeps
+      // its own schedule). Speculation only pays when a round commits enough
+      // tokens to beat target-only decode. Calibrate the m=1 cost with coherent
+      // steps (they also feed the MTP context), then retire to the pure m=1
+      // graph for the rest of the request once consecutive rounds lose. Both
+      // modes emit the same greedy tokens (the verify kernel is authoritative).
+      const bool adapt = env_flag("UMM_INKLING2_MTP_ADAPT", true) && !tp_enabled_;
+      double ema_m1_ms = 0.0;
+      int mtp_rounds_ema = 0;
+      int lose_streak = 0;
+      double bank_ms = 0.0;  // saved (positive) / lost (negative) vs m=1
+      bool mtp_active = true;
+      int adaptive_fallback = 0;
+
+      auto emit_one = [&](int tok) -> bool {
+        res.ids.push_back(tok);
+        ++res.decode_steps;
+        if (tok == kEosId) return true;
+        return on_token && !on_token(tok);
+      };
+
+      bool calib_eos = false;
+      if (adapt) {
+        // Two real target-only steps. The m=1 graph (tap copies enabled for
+        // MTP engines) gives the accurate production T1; inject each token into
+        // the MTP context so the speculative cache stays contiguous. The first
+        // call may capture the graph, so the second replay seeds the EMA.
+        double t1_samples[2] = {0.0, 0.0};
+        for (int c = 0; c < 2 && static_cast<int>(res.ids.size()) < max_new_tokens;
+             ++c) {
+          if (abort_cb && abort_cb()) {
+            INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            throw GenerationAborted("aborted during MTP calibration");
+          }
+          const int pos_before = cur_pos_;
+          const auto t0 = std::chrono::steady_clock::now();
+          cur_tok = step_decode_m1(cur_tok);
+          t1_samples[c] = ms_since(t0);
+          mtp_inject_ctx(pos_before, /*n_commit=*/1);
+          if (emit_one(cur_tok)) {
+            if (cur_tok == kEosId) calib_eos = true;
+            INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (cur_tok != kEosId)
+              throw GenerationAborted("aborted by stream callback during MTP calibration");
+            break;
+          }
+        }
+        const double t1 =
+            (t1_samples[1] > 0.0) ? t1_samples[1] : t1_samples[0];
+        if (t1 > 0.0) ema_m1_ms = t1;
+      }
+
+      while (!calib_eos && static_cast<int>(res.ids.size()) < max_new_tokens) {
         if (abort_cb && abort_cb()) {
           INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
           throw GenerationAborted("aborted during MTP decode");
         }
+
+        if (!mtp_active) {
+          const auto t0 = std::chrono::steady_clock::now();
+          cur_tok = step_decode_m1(cur_tok);
+          const double step_ms = ms_since(t0);
+          ema_m1_ms = (ema_m1_ms <= 0.0) ? step_ms
+                                         : 0.7 * ema_m1_ms + 0.3 * step_ms;
+          res.ids.push_back(cur_tok);
+          ++res.decode_steps;
+          if (cur_tok == kEosId) break;
+          if (on_token && !on_token(cur_tok)) {
+            throw GenerationAborted("aborted by stream callback during m=1 fallback");
+          }
+          continue;
+        }
+
         const int anchor = cur_tok;
         const int anchor_pos = cur_pos_;
 
@@ -3307,6 +3378,8 @@ struct Engine::Impl {
           mtp_verify_tail_dev();
         };
 
+        const auto t_round = std::chrono::steady_clock::now();
+        const uint64_t cap_before = graph_guard_stats_.captures;
         if (tp_enabled_) {
           run_tp_mtp_round();
         } else if (use_cuda_graph_) {
@@ -3348,14 +3421,38 @@ struct Engine::Impl {
             h_pinned_mtp_out_ + kMtpBlockSize, d_commit_len_, sizeof(int),
             cudaMemcpyDeviceToHost, stream_));
         INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        const double round_ms = ms_since(t_round);
 
-        const int commit_len = h_pinned_mtp_out_[kMtpBlockSize];
+        int commit_len = h_pinned_mtp_out_[kMtpBlockSize];
+        commit_len = std::max(1, std::min(commit_len, p4_mtp_width_));
         const int n_acc = commit_len - 1;
         const int bonus = h_pinned_mtp_out_[commit_len - 1];
         cur_pos_ = anchor_pos + commit_len;
 
         ++res.mtp_rounds;
         res.mtp_accepted += n_acc;
+
+        if (adapt) {
+          const bool captured_this_round =
+              graph_guard_stats_.captures != cap_before;
+          const double per_tok = round_ms / static_cast<double>(commit_len);
+          if (!captured_this_round) {
+            ++mtp_rounds_ema;
+            // Gain bank: positive means this round beat target-only decode for
+            // the same committed tokens.
+            bank_ms += static_cast<double>(commit_len) * ema_m1_ms - round_ms;
+            const bool losing = ema_m1_ms > 0.0 &&
+                                per_tok > ema_m1_ms * 1.03;
+            lose_streak = losing ? lose_streak + 1 : 0;
+            // Retire after two consecutive losing steady rounds, or a deep
+            // cumulative loss. Two rounds let bursty high-accept code pass.
+            if (mtp_rounds_ema >= 2 &&
+                (lose_streak >= 2 || bank_ms < -10.0)) {
+              mtp_active = false;
+              adaptive_fallback = res.mtp_rounds;
+            }
+          }
+        }
 
         bool hit_eos = false;
         for (int k = 0; k < commit_len; ++k) {
@@ -3377,6 +3474,7 @@ struct Engine::Impl {
         cur_tok = bonus;
         if (hit_eos) break;
       }
+      res.mtp_fallback_round = adaptive_fallback;
       INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     res.decode_ms = ms_since(t_dec);
