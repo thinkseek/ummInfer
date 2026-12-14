@@ -31,10 +31,20 @@ std::string UnifiedEngine::slot_kind_locked(
 std::string UnifiedEngine::calibrate_narrative_directive_locked(
     Record& record, const std::string& directive_kind,
     const std::string& mapped_kind) {
+  int image_slots = 0;
+  int video_slots = 0;
+  for (const OutputLeg& leg : record.slot_legs) {
+    if (leg.modality == UnifiedModality::kImage) {
+      ++image_slots;
+    } else if (leg.modality == UnifiedModality::kVideo) {
+      ++video_slots;
+    }
+  }
   return narrative_policy::calibrate_narrative_directive(
       record.narrative_visual_mode, record.narrative_semantic_decision,
       directive_kind, mapped_kind, record.image_leg.enabled,
-      record.video_leg.enabled, record.narrative_next_slot);
+      record.video_leg.enabled, record.narrative_next_slot, image_slots,
+      video_slots, record.narrative_max_slots);
 }
 
 void UnifiedEngine::maybe_semantic_visual_slot_locked(

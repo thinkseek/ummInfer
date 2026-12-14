@@ -35,6 +35,11 @@ struct UnifiedConfig {
   int image_dit_gpu2 = -1, video_dit_gpu2 = -1;
   std::string image_dit_gpus, video_dit_gpus;  // optional "0,1,2,3" CSV
   bool fp8 = false;
+  // When true the image leg loads its own Qwen3-VL text tower + vision
+  // encoder on image_gpu instead of sharing the text-only tower with the
+  // video leg. Required for reference-image I2I edit (generate_edit_png),
+  // which needs the resident vision encoder and edit text encoding.
+  bool image_private_text = false;
   std::string image_size = "1024x1024", video_size = "512x288";
   int video_steps = 20;
   float teacache = 0.0f;
@@ -108,6 +113,8 @@ inline FlagParse parse_unified_flags(const std::vector<std::string>& args,
         cfg.video_dit_gpus = value;
       }
       else if (key == "fp8") cfg.fp8 = parse_bool_flag(value, "--fp8");
+      else if (key == "image-private-text")
+        cfg.image_private_text = parse_bool_flag(value, "--image-private-text");
       else if (key == "image-size") { parse_size(value, 256, 2048, 64, "image"); cfg.image_size = value; }
       else if (key == "video-size") { parse_size(value, 128, 1280, 32, "video"); cfg.video_size = value; }
       else if (key == "video-steps") {
@@ -270,12 +277,13 @@ CancellableComputeFn make_video_compute(const unified::UnifiedConfig& cfg,
     const std::string req_id = bound_request_id();
     AbortTracker tracker = enter_request(gpu, "h3-video", fp8 ? "fp8" : "bf16",
                                          req_id, aborted, started);
-    const VideoWork in = parse_video_work(work, dw, dh, 32, 1, 10, 24, 124, 1, steps, 100);
+    const VideoWork in = parse_video_work(work, dw, dh, 16, 1, 10, 24, 124, 1, steps, 100);
     const auto tmp = std::filesystem::temp_directory_path() /
                      ("umminfer_h3_unified_video_" + std::to_string(epoch_millis()) + ".mp4");
     h3_video::H3VideoParams p;
     p.model_dir = model_dir; p.prompt = in.prompt; p.out_mp4_path = tmp.string();
-    p.width = in.width; p.height = in.height;
+    p.width = align_h3_video_dim(in.width);
+    p.height = align_h3_video_dim(in.height);
     p.frames = in.num_frames > 0 ? in.num_frames : 22;
     p.steps = in.steps > 0 ? in.steps : steps;
     p.seed = in.has_seed ? in.seed : 42ULL; p.fp8 = fp8; p.gpu = gpu;
@@ -355,9 +363,16 @@ int main(int argc, char** argv) {
         cfg.video_dit_gpus.empty()
             ? std::vector<int>{}
             : h3::parse_dit_gpus_flag(cfg.video_dit_gpus, "--video-dit-gpus");
+    // I2I edit needs the resident vision encoder + edit text tower, which the
+    // text-only shared encoder does not expose. Give the image leg a private
+    // tower on its own DiT GPU (the resident free-memory gate loads it).
+    const std::shared_ptr<h3::SharedH3TextEncoder> image_shared =
+        cfg.image_private_text ? nullptr : shared_text;
+    const int image_text_gpu =
+        cfg.image_private_text ? cfg.image_gpu : cfg.text_gpu;
     auto image_engine = std::make_shared<h3::H3ResidentEngine>(
-        cfg.image_model, cfg.image_gpu, cfg.text_gpu, cfg.fp8,
-        cfg.image_dit_gpu2, shared_text, image_dit_gpus);
+        cfg.image_model, cfg.image_gpu, image_text_gpu, cfg.fp8,
+        cfg.image_dit_gpu2, image_shared, image_dit_gpus);
     auto video_engine = std::make_shared<h3_video::H3VideoResidentEngine>(
         cfg.video_model, cfg.video_gpu, cfg.text_gpu, cfg.fp8, 16,
         cfg.video_dit_gpu2, video_dit_gpus, shared_text);
@@ -366,17 +381,21 @@ int main(int argc, char** argv) {
     std::cout << "h3-unified loaded text_gpu=" << cfg.text_gpu << " image_gpu=" << cfg.image_gpu
               << " video_gpu=" << cfg.video_gpu << " fp8=" << (cfg.fp8 ? 1 : 0)
               << " load_ms=" << load_ms << "\n";
-    auto image_mu = std::make_shared<std::mutex>();
-    auto video_mu = std::make_shared<std::mutex>();
+    // Both legs drive TP4 collectives and workspace reallocation on the same
+    // four physical GPUs. Concurrent cross-leg collectives deadlock the P2P
+    // barriers (observed: image stuck in cuStreamSynchronize while video is
+    // stuck in cudaFree during VAE workspace grow). Serialize all visual work
+    // and cubin reloads on one lock; HTTP requests stay concurrent and queue.
+    auto visual_mu = std::make_shared<std::mutex>();
     std::shared_ptr<StageKernelReloadServer<h3::H3ResidentEngine>> image_reload;
     std::shared_ptr<StageKernelReloadServer<h3_video::H3VideoResidentEngine>> video_reload;
     if (!cfg.image_reload.empty())
       image_reload = std::make_shared<StageKernelReloadServer<h3::H3ResidentEngine>>(
-          image_engine, image_mu, "h3-image", cfg.image_reload,
+          image_engine, visual_mu, "h3-image", cfg.image_reload,
           [g = cfg.image_gpu] { (void)cudaSetDevice(g); });
     if (!cfg.video_reload.empty())
       video_reload = std::make_shared<StageKernelReloadServer<h3_video::H3VideoResidentEngine>>(
-          video_engine, video_mu, "h3-video", cfg.video_reload,
+          video_engine, visual_mu, "h3-video", cfg.video_reload,
           [g = cfg.video_gpu] { (void)cudaSetDevice(g); });
     StageOptions io, vo;
     io.model_dir = cfg.image_model; io.gpu = cfg.image_gpu; io.text_gpu = cfg.text_gpu;
@@ -387,10 +406,10 @@ int main(int argc, char** argv) {
     vo.h3_fp8 = cfg.fp8; vo.steps = cfg.video_steps;
     vo.video_teacache_thresh = cfg.teacache; vo.image_size = cfg.video_size;
     Stage image_stage(stage_config(cfg, cfg.image_name, cfg.image_recv, cfg.image_gpu),
-                      with_native_request_telemetry(make_image_compute(cfg, image_engine, image_mu),
+                      with_native_request_telemetry(make_image_compute(cfg, image_engine, visual_mu),
                                                     io, cfg.image_name, false));
     Stage video_stage(stage_config(cfg, cfg.video_name, cfg.video_recv, cfg.video_gpu),
-                      with_native_request_telemetry(make_video_compute(cfg, video_engine, video_mu),
+                      with_native_request_telemetry(make_video_compute(cfg, video_engine, visual_mu),
                                                   vo, cfg.video_name, false));
     image_stage.start(); video_stage.start();
     std::cout << "h3-unified stage " << cfg.image_name << " ready\n";
