@@ -566,8 +566,12 @@ int run_e2e(const std::string& model, const std::string& image_path,
               "total_timing=%ld dit_evals=%d l1_vs_input=%.2f l1_vs_t2i=%.2f\n",
               edit_png.size(), wall_ms, tm.denoise_ms, tm.vae_ms, tm.total_ms,
               tm.dit_evals, l1, l1_t2i);
-  const bool quality_ok = edit_png.size() > 10000 && l1 >= 15.0;
-  std::printf("[e2e-edit] quality gate %s (valid png, l1>=15)\n",
+  // l1_vs_t2i must stay clearly positive: an edit path that silently fell back
+  // to T2I would produce the same bytes as the independent T2I run (L1 ~= 0).
+  const bool quality_ok =
+      edit_png.size() > 10000 && l1 >= 15.0 && l1_t2i >= 10.0;
+  std::printf("[e2e-edit] quality gate %s (valid png, l1_vs_input>=15, "
+              "l1_vs_t2i>=10)\n",
               quality_ok ? "PASS" : "FAIL");
   // Latency gate binds the default TeaCache-accelerated schedule. The exact
   // --edit-exact reference trajectory is reported for parity/ground truth but
