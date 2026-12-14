@@ -88,7 +88,9 @@ inline std::string resolve_narrative_slot_kind(std::string_view visual_mode,
 inline std::string calibrate_narrative_directive(
     std::string_view visual_mode, const NarrativeRouteDecision& decision,
     std::string_view directive_kind, std::string_view mapped_kind,
-    bool image_enabled, bool video_enabled, int next_slot_index) {
+    bool image_enabled, bool video_enabled, int next_slot_index,
+    int image_slot_count = 0, int video_slot_count = 0,
+    int max_slots = 0) {
   (void)directive_kind;
   if (visual_mode != "auto") return std::string(mapped_kind);
   // Neutral prompts with no explicit modality decision stay model-driven.
@@ -100,6 +102,25 @@ inline std::string calibrate_narrative_directive(
   }
   if (decision.route == NarrativeRoute::kMixedVisual) {
     // A turn requesting both a still and motion keeps the marker sequence.
+    // Guard against a nondeterministic director spending the whole bounded
+    // budget on duplicate stills (two [[image:]] markers for two concepts)
+    // and leaving the requested motion slot absent: the EOF complement planner
+    // is then blocked by max_slots. Align the final budget slot to the missing
+    // complementary modality so a max_slots=2 mixed turn still yields one
+    // image plus one video. Multi-shot sequences stay director-authoritative.
+    if (!decision.multi_visual && max_slots > 0 &&
+        next_slot_index + 1 >= max_slots && image_enabled && video_enabled) {
+      const bool has_image =
+          image_slot_count > 0 || mapped_kind == kKindImage;
+      const bool has_video =
+          video_slot_count > 0 || mapped_kind == kKindVideo;
+      if (!has_video && mapped_kind == kKindImage) {
+        return std::string(kKindVideo);
+      }
+      if (!has_image && mapped_kind == kKindVideo) {
+        return std::string(kKindImage);
+      }
+    }
     return std::string(mapped_kind);
   }
 

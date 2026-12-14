@@ -60,6 +60,7 @@ void test_valid_minimal_and_defaults() {
   check(cfg.image_dit_gpu2 == -1 && cfg.video_dit_gpu2 == -1,
         "dit gpu2 defaults off");
   check(!cfg.fp8, "fp8 defaults off");
+  check(!cfg.image_private_text, "image private text defaults off");
   check(cfg.image_size == "1024x1024" && cfg.video_size == "512x288",
         "default sizes");
   check(cfg.video_steps == 20, "default video steps");
@@ -71,7 +72,8 @@ void test_all_options() {
   const std::vector<std::string> extra = {
       "--image-name", "img", "--video-name", "vid",
       "--image-dit-gpu2", "2", "--video-dit-gpu2", "3",
-      "--fp8", "1", "--image-size", "1024x1024", "--video-size", "768x448",
+      "--fp8", "1", "--image-private-text", "1",
+      "--image-size", "1024x1024", "--video-size", "768x448",
       "--video-steps", "12", "--teacache", "0.06",
       "--image-kernel-reload-endpoint", "ipc:///tmp/u/img-rel",
       "--video-kernel-reload-endpoint", "tcp://127.0.0.1:19001",
@@ -82,6 +84,7 @@ void test_all_options() {
   check(cfg.image_name == "img" && cfg.video_name == "vid", "custom names");
   check(cfg.image_dit_gpu2 == 2 && cfg.video_dit_gpu2 == 3, "dit gpu2 stored");
   check(cfg.fp8, "fp8 enabled");
+  check(cfg.image_private_text, "image private text enabled");
   check(cfg.video_size == "768x448" && cfg.video_steps == 12,
         "video size/steps stored");
   check(cfg.teacache > 0.059f && cfg.teacache < 0.061f, "teacache stored");
@@ -336,6 +339,13 @@ void test_h3_media_inputs_shared_contract() {
     anchor_threw = true;
   }
   check(anchor_threw, "explicit video anchor without bytes rejected fail-closed");
+
+  using umminfer::stage::align_h3_video_dim;
+  check(align_h3_video_dim(1280) == 1280 && align_h3_video_dim(720) == 704,
+        "1280x720 snaps to 32-aligned 1280x704 for H3 video");
+  check(align_h3_video_dim(512) == 512 && align_h3_video_dim(288) == 288,
+        "32-aligned dimensions remain exact");
+  check(align_h3_video_dim(96) == 128, "small dimensions clamp to H3 floor 128");
 }
 
 }  // namespace

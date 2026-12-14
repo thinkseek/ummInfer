@@ -1037,7 +1037,7 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
   static const std::set<std::string> kAllowedFields = {
       "kind", "prompt", "size", "steps", "num_frames", "fps", "seconds",
       "guidance_scale", "seed", "image", "teacache_thresh",
-      "teacache_schedule"};
+      "teacache_schedule", "request_id"};
   for (auto it = body.begin(); it != body.end(); ++it) {
     if (!kAllowedFields.count(it.key())) {
       reject(400, "unsupported field: " + it.key(), "invalid_request");
@@ -1064,6 +1064,22 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
       body["prompt"].get_ref<const std::string&>().empty()) {
     reject(400, "prompt must be a non-empty string", "invalid_request");
     return;
+  }
+  // Optional client-supplied id so a synchronous render can be cancelled with
+  // POST /abort while it is still in flight. The coordinator already supports
+  // explicit ids; the binary render response carries no id otherwise.
+  std::string client_request_id;
+  if (body.contains("request_id") && !body["request_id"].is_null()) {
+    if (!body["request_id"].is_string() ||
+        !openai_detail::valid_request_id_chars(
+            body["request_id"].get_ref<const std::string&>())) {
+      reject(400,
+             "request_id must be a non-empty string of at most 160 visible "
+             "ASCII characters",
+             "invalid_request");
+      return;
+    }
+    client_request_id = body["request_id"].get<std::string>();
   }
   Value::Map inputs;
   inputs["prompt"] = Value(body["prompt"].get<std::string>());
@@ -1171,6 +1187,7 @@ void OpenAIApi::Impl::handle_visual_render(const httplib::Request& req,
   }
   StagePayload payload;
   payload.request.inputs = Value(std::move(inputs));
+  if (!client_request_id.empty()) payload.request_id = client_request_id;
   const std::string& stage = image ? unified_engine_->image_stage_name()
                                    : unified_engine_->video_stage_name();
   const SyncCoordinatorResult sync = run_sync_coordinator_request(

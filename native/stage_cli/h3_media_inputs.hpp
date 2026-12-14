@@ -74,4 +74,12 @@ inline H3VideoAnchorProvenance extract_h3_video_anchor(
   return out;
 }
 
+// Snap a 16-pixel-aligned broadcast video dimension (e.g. 1280x720 from the
+// backend-agnostic OpenAI gateway default) down to H3 DiT/VAE's 32-pixel
+// spatial alignment without mutating the gateway wire contract.
+inline int align_h3_video_dim(int dim) {
+  const int aligned = (dim / 32) * 32;
+  return aligned >= 128 ? aligned : 128;
+}
+
 }  // namespace umminfer::stage

@@ -147,7 +147,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 
     const VideoWork input = parse_video_work(
         work, /*default_width=*/512, /*default_height=*/288,
-        /*spatial_align=*/32, /*default_seconds=*/1, /*max_seconds=*/10,
+        /*spatial_align=*/16, /*default_seconds=*/1, /*max_seconds=*/10,
         /*default_fps=*/24, /*max_frames=*/124, /*temporal_stride=*/1,
         default_steps, /*max_steps=*/100);
 
@@ -158,8 +158,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     params.model_dir = model_dir;
     params.prompt = input.prompt;
     params.out_mp4_path = tmp_mp4.string();
-    params.width = input.width;
-    params.height = input.height;
+    params.width = align_h3_video_dim(input.width);
+    params.height = align_h3_video_dim(input.height);
     params.frames = input.num_frames > 0 ? input.num_frames : 22;
     params.steps = input.steps > 0 ? input.steps : default_steps;
     params.seed = input.has_seed ? input.seed : 42ULL;

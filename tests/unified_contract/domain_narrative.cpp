@@ -676,6 +676,36 @@ void test_w6_oneshot_semantics() {
               "auto", one_video, "image", "image", true, true, 0)
               .empty(),
           "W6 exact-one video route must still suppress a wrong-kind image");
+
+    // W123-2 regression: a nondeterministic director can emit two still
+    // markers for a kMixedVisual NS-01 turn and exhaust max_slots=2 before the
+    // motion slot. The final budget slot must align to the missing video kind.
+    const NarrativeRouteDecision ns01_decision =
+        narrative_semantic_route(kNs01);
+    check(ns01_decision.route == NarrativeRoute::kMixedVisual &&
+              !ns01_decision.multi_visual,
+          "W123-2 NS-01 route must be non-multi mixed visual");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns01_decision, "image", "image", true, true, 1,
+              /*image_slots=*/1, /*video_slots=*/0, /*max_slots=*/2) ==
+              "video",
+          "W123-2 mixed final duplicate image must align to video");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns01_decision, "video", "video", true, true, 1, 1, 0,
+              2) == "video",
+          "W123-2 mixed final video marker must stay video");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns01_decision, "image", "image", true, true, 0, 0, 0,
+              2) == "image",
+          "W123-2 mixed first image marker must stay image");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns01_decision, "image", "image", true, true, 2, 2, 0,
+              3) == "video",
+          "W123-2 mixed max_slots=3 last duplicate image must align to video");
+    check(narrative_policy::calibrate_narrative_directive(
+              "auto", ns01_decision, "image", "image", true, false, 1, 1, 0,
+              2) == "image",
+          "W123-2 mixed with video stage disabled must keep image");
     check(narrative_policy::resolve_narrative_slot_kind(
               "auto", "visual", true, false) == "image",
           "W6 resolve kind fallback must prefer the enabled image stage");
