@@ -173,11 +173,14 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     // image/SHA boundary; pass the provenance through so the resident engine
     // re-verifies fail-closed at the native boundary.
     params.first_frame_bytes = input.init_image_bytes;
-    if (const Value* explicit_anchor = work.find("anchor_explicit");
+    // Match parse_video_work's envelope unwrap so a wrapped {"inputs": {...}}
+    // request still carries the anchor provenance to the engine re-check.
+    const Value& anchor_src = unwrap_inputs(work);
+    if (const Value* explicit_anchor = anchor_src.find("anchor_explicit");
         explicit_anchor != nullptr && explicit_anchor->is_bool()) {
       params.anchor_explicit = explicit_anchor->as_bool();
     }
-    if (const Value* anchor_sha = work.find("anchor_sha256");
+    if (const Value* anchor_sha = anchor_src.find("anchor_sha256");
         anchor_sha != nullptr && anchor_sha->is_str()) {
       params.anchor_sha256 = anchor_sha->as_str();
     }
