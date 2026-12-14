@@ -522,26 +522,32 @@ void launch_moe_turbo_mxfp8_m1(
     int* topk_idx_scratch, float* topk_w_scratch, dev_bf16* moe_inter_scratch,
     dev_bf16* h_cur_out, float route_scale, cudaStream_t st);
 
-// Expert-Grouped Batched MoE (2 <= m <= 8, 100% CUDA-Graph-safe!):
-// Groups active experts on device so each unique expert loads w13/w2 from HBM3 ONCE,
-// and fuses moe_reduce_topk + static_sconv4 (with optional state_snaps) + residual -> h_cur_out.
+// Expert-Grouped Batched MoE (all m >= 2; compact device-built pair lists):
+// Groups active experts on device so each unique expert loads w13/w2 from HBM3 ONCE.
+// fuse_tail=true (m<=8) fuses moe_reduce_topk + static_sconv4 (optional snaps) +
+// residual into h_cur_out; fuse_tail=false (large prefill) leaves the tail to the
+// caller via launch_moe_reduce_topk + launch_static_sconv4 + residual add.
+void launch_moe_reduce_topk(const float* partial, dev_bf16* out, int m,
+                            cudaStream_t st);
+
 void launch_moe_grouped_nvfp4_sconv_res(
     const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
     const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
     const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
     const float* w2_amax, const float* w2_denom, const dev_bf16* mlp_sconv,
     float* conv_mlp, float* conv_mlp_snap, const float* residual_f32,
-    int* g_expert_id, int* g_cnt, int* g_pairs, int* g_num_uniq,
+    int* g_expert_id, int* g_cnt, int* g_off, int* g_pairs, int* g_num_uniq,
     dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
-    dev_bf16* h_cur_out, int m, cudaStream_t st);
+    dev_bf16* h_cur_out, int m, cudaStream_t st, bool fuse_tail = true);
 
 void launch_moe_grouped_mxfp8_sconv_res(
     const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
     const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
     const uint8_t* w2_scale, const dev_bf16* mlp_sconv, float* conv_mlp,
     float* conv_mlp_snap, const float* residual_f32, int* g_expert_id,
-    int* g_cnt, int* g_pairs, int* g_num_uniq, dev_bf16* moe_inter_scratch,
-    float* moe_partial_scratch, dev_bf16* h_cur_out, int m, cudaStream_t st);
+    int* g_cnt, int* g_off, int* g_pairs, int* g_num_uniq,
+    dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
+    dev_bf16* h_cur_out, int m, cudaStream_t st, bool fuse_tail = true);
 
 // ---- MTP (3-Layer Markov DSpark) Primitives -------------------------------
 

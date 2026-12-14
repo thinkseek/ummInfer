@@ -392,8 +392,12 @@ struct Engine::Impl {
   float* attn_split_ml_ = nullptr;   // [24, 16, 2] FP32 (m, l)
   int* moe_g_expert_id_ = nullptr;
   int* moe_g_cnt_ = nullptr;
+  int* moe_g_off_ = nullptr;
   int* moe_g_pairs_ = nullptr;
   int* moe_g_num_uniq_ = nullptr;
+  // Prefill MoE uses the device-grouped expert GEMMs for m > 8 (text and
+  // multimodal). Decode m=1 and MTP verify m<=8 always use the grouped path.
+  bool moe_grouped_prefill_ = false;
   float* logits_f32_ = nullptr;
 
   int cur_pos_ = 0;
@@ -686,7 +690,13 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMalloc(&attn_split_ml_, sizeof(float) * kQHeads * 16 * 2));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_expert_id_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_cnt_, sizeof(int) * 128));
-    INK_CUDA_CHECK(cudaMalloc(&moe_g_pairs_, sizeof(int) * 128 * 64));
+    INK_CUDA_CHECK(cudaMalloc(&moe_g_off_, sizeof(int) * 128));
+    // Compact flat pair list for the scalable m>8 layout (max_seq*topk);
+    // the legacy m<=8 layout uses fixed u*64 strides (up to 128*64 entries).
+    INK_CUDA_CHECK(cudaMalloc(
+        &moe_g_pairs_,
+        sizeof(int) * std::max<size_t>(
+                          static_cast<size_t>(max_seq_) * kTopK, 128 * 64)));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_num_uniq_, sizeof(int)));
     INK_CUDA_CHECK(
         cudaMalloc(&logits_f32_, sizeof(float) * kMtpBlockSize * kVocabOut));
@@ -770,6 +780,7 @@ struct Engine::Impl {
     cf(attn_split_ml_);
     cf(moe_g_expert_id_);
     cf(moe_g_cnt_);
+    cf(moe_g_off_);
     cf(moe_g_pairs_);
     cf(moe_g_num_uniq_);
     cf(logits_f32_);
@@ -1937,26 +1948,44 @@ struct Engine::Impl {
             lw.mlp_sconv, cm, residual_f32_, router_logits_, topk_idx_, topk_w_,
             moe_inter_, h_cur_, kRouteScale, stream_);
       }
-    } else if (m >= 2 && m <= kMtpBlockSize) {
+    } else if (m >= 2 && (m <= kMtpBlockSize || moe_grouped_prefill_)) {
+      // Device-grouped expert GEMM: MTP verify / small prefill (m<=8) and
+      // the m>8 prefill fast path. Compact pair lists reuse each expert's
+      // weights across its tokens. UMM_INKLING2_GROUPED_TEXT=0 forces text
+      // prefill through the exact reference token kernels below.
       launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
                                 m, kHidden, kExperts, stream_);
       launch_router_topk_from_logits(router_logits_, lw.router_bias, topk_idx_,
                                      topk_w_, m, kExperts, kTopK, kRouteScale,
                                      stream_);
+      // m<=8 (MTP verify) keeps the single fused reduce+conv+residual kernel
+      // with its exact arithmetic. Large prefill uses the grouped GEMMs plus
+      // the token-parallel reduce and sconv tail: the fused kernel is one
+      // thread per channel looping over all m tokens (only 2304 threads),
+      // which is latency-bound at m~500.
+      const bool fused_tail = (m <= kMtpBlockSize);
       if (lw.experts.nvfp4) {
         launch_moe_grouped_nvfp4_sconv_res(
             mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
             lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2,
             lw.experts.w2_scale, lw.experts.w2_amax, lw.experts.w2_denom,
             lw.mlp_sconv, cm, cm_snap, residual_f32_, moe_g_expert_id_,
-            moe_g_cnt_, moe_g_pairs_, moe_g_num_uniq_, moe_inter_, moe_partial_,
-            h_cur_, m, stream_);
+            moe_g_cnt_, moe_g_off_, moe_g_pairs_, moe_g_num_uniq_, moe_inter_,
+            moe_partial_, h_cur_, m, stream_, fused_tail);
       } else {
         launch_moe_grouped_mxfp8_sconv_res(
             mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
             lw.experts.w2, lw.experts.w2_scale, lw.mlp_sconv, cm, cm_snap,
-            residual_f32_, moe_g_expert_id_, moe_g_cnt_, moe_g_pairs_,
-            moe_g_num_uniq_, moe_inter_, moe_partial_, h_cur_, m, stream_);
+            residual_f32_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+            moe_g_pairs_, moe_g_num_uniq_, moe_inter_, moe_partial_, h_cur_, m,
+            stream_, fused_tail);
+      }
+      if (!fused_tail) {
+        launch_moe_reduce_topk(moe_partial_, moe_out_, m, stream_);
+        launch_static_sconv4(moe_out_, lw.mlp_sconv, cm, sconv_out_, m,
+                             kHidden, stream_, cm_snap);
+        launch_add_f32_bf16_to_bf16(residual_f32_, sconv_out_, h_cur_,
+                                    m * kHidden, stream_);
       }
     } else {
       launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
@@ -3153,6 +3182,9 @@ struct Engine::Impl {
 
   std::vector<float> forward_logits(const std::vector<int>& ids,
                                     bool first_call) {
+    // Text prefill uses the device-grouped expert GEMMs (m > 8); set
+    // UMM_INKLING2_GROUPED_TEXT=0 to force the reference token kernels.
+    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
     if (first_call) reset_cache();
     const int m = static_cast<int>(ids.size());
     if (m <= 0) throw std::invalid_argument("ids must be non-empty");
@@ -3182,6 +3214,7 @@ struct Engine::Impl {
   std::vector<float> forward_logits_with_images(
       const std::vector<int>& prompt_ids,
       const std::vector<ImageInput>& images, bool first_call) {
+    moe_grouped_prefill_ = true;
     if (images.empty()) {
       return forward_logits(prompt_ids, first_call);
     }
@@ -3357,6 +3390,9 @@ struct Engine::Impl {
   GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
                      bool use_mtp, const TokenCallback& on_token,
                      const AbortCallback& abort_cb) {
+    // Text prefill (m > 8) uses the device-grouped expert GEMMs by default;
+    // UMM_INKLING2_GROUPED_TEXT=0 selects the reference token kernels.
+    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
     if (use_mtp && !mw_.loaded) {
       throw std::runtime_error(
           "MTP requested but Engine was created with enable_mtp=false");
@@ -3423,6 +3459,7 @@ struct Engine::Impl {
                                  int max_new_tokens, bool use_mtp,
                                  const TokenCallback& on_token,
                                  const AbortCallback& abort_cb) {
+    moe_grouped_prefill_ = true;  // multimodal prefill: grouped expert GEMM
     if (images.empty()) {
       return generate(prompt_ids, max_new_tokens, use_mtp, on_token, abort_cb);
     }

@@ -4980,10 +4980,16 @@ __device__ __forceinline__ float dot8_h2_f32(const __half2 w0[4],
   return f.x + f.y;
 }
 
-// 1-block 128-thread device expert grouping for 2 <= m <= 64 (<= 512 pairs -> <= 128 unique experts).
+// Legacy small-m grouping (m <= 8): one 128-thread block compacts active
+// experts into slots u with fixed u*64 pair strides (<= 64 pairs).
+// Small-m grouping (m <= 8, MTP verify): one block of 128 threads stages the
+// <= 64 top-k pairs and compacts active experts into slots u. Pair storage
+// stays at the legacy fixed stride u*64; g_off[e] records that base so the
+// GEMM kernels address pairs through g_off[e] for both layouts.
 __global__ void moe_group_experts_kernel(const int* __restrict__ topk_idx,
                                          int* __restrict__ g_expert_id,
                                          int* __restrict__ g_cnt,
+                                         int* __restrict__ g_off,
                                          int* __restrict__ g_pairs,
                                          int* __restrict__ g_num_uniq, int m) {
   __shared__ int s_topk[512];
@@ -5018,6 +5024,7 @@ __global__ void moe_group_experts_kernel(const int* __restrict__ topk_idx,
     const int u = s_wbase[wid] + w_off;
     g_expert_id[u] = e;
     g_cnt[u] = cnt;
+    g_off[e] = u * 64;
     int p = 0;
     int* dst = g_pairs + u * 64;
     for (int idx = 0; idx < total; ++idx) {
@@ -5026,14 +5033,78 @@ __global__ void moe_group_experts_kernel(const int* __restrict__ topk_idx,
   }
 }
 
-// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W13 + SoftcappedSwiGLU (2 <= m <= 64):
+// Scalable grouping for m > 8 (prefill). Three ordered passes:
+//   1. parallel per-expert counts (atomicAdd);
+//   2. one block builds the compact expert offsets g_off[e] and the compact
+//      slot maps g_expert_id[u] / g_cnt[u] consumed by the grouped GEMMs;
+//   3. one block per expert scans the pair list and fills its compact region
+//      with a shared-memory cursor (no global cursor buffer).
+// Pair values are flat top-k indices (token*kTopK + slot).
+__global__ void moe_group_count_kernel(const int* __restrict__ topk_idx,
+                                       int* __restrict__ g_cnt, int total) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < total) atomicAdd(&g_cnt[topk_idx[i]], 1);
+}
+
+__global__ void moe_group_prefix_kernel(const int* __restrict__ cnt_in,
+                                        int* __restrict__ g_off,
+                                        int* __restrict__ g_expert_id,
+                                        int* __restrict__ g_cnt,
+                                        int* __restrict__ g_num_uniq) {
+  __shared__ int s_cnt[128];
+  const int e = threadIdx.x;
+  s_cnt[e] = cnt_in[e];
+  __syncthreads();
+  if (e == 0) {
+    int pair_acc = 0;
+    int slot = 0;
+    for (int expert = 0; expert < 128; ++expert) {
+      g_off[expert] = pair_acc;
+      pair_acc += s_cnt[expert];
+      if (s_cnt[expert] > 0) {
+        g_expert_id[slot] = expert;
+        g_cnt[slot] = s_cnt[expert];
+        ++slot;
+      }
+    }
+    *g_num_uniq = slot;
+  }
+}
+
+__global__ void moe_group_fill_kernel(const int* __restrict__ topk_idx,
+                                      const int* __restrict__ g_off,
+                                      int* __restrict__ g_pairs, int total) {
+  const int expert = blockIdx.x;  // 0..127
+  const int base = g_off[expert];
+  __shared__ int s_cur;
+  if (threadIdx.x == 0) s_cur = 0;
+  __syncthreads();
+  for (int i = threadIdx.x; i < total; i += blockDim.x) {
+    if (topk_idx[i] == expert) {
+      const int pos = atomicAdd(&s_cur, 1);
+      g_pairs[base + pos] = i;
+    }
+  }
+}
+
+// Weight load for the grouped expert GEMMs. An expert with more than one
+// 4-token tile re-reads its weights across tiles: cache them (__ldg). A
+// single-tile expert (MTP m<=8, cnt<=4) reads each weight once, so use the
+// streaming hint (__ldcs) to avoid polluting the cache. cnt is block-uniform.
+template <class T>
+__device__ __forceinline__ T moe_grouped_wload(const T* p, bool reuse) {
+  return reuse ? __ldg(p) : __ldcs(p);
+}
+
+// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W13 + SoftcappedSwiGLU (m >= 2; compact g_off layout for m > 8):
 // Grid: dim3(72, min(m*8, 128)) x 256 threads (16 rows/block, 16 lanes/row).
-// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W13 + SoftcappedSwiGLU (2 <= m <= 64):
+// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W13 + SoftcappedSwiGLU (m >= 2; compact g_off layout for m > 8):
 // Decodes gate and up sequentially -> halves live weight registers -> ZERO local memory spills!
 // Streaming __ldcs on weights + __ldg on scales keeps L2 clean for activation reuse.
 __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel(
     const dev_bf16* __restrict__ mlp_in, const int* __restrict__ g_expert_id,
-    const int* __restrict__ g_cnt, const int* __restrict__ g_pairs,
+    const int* __restrict__ g_cnt, const int* __restrict__ g_off,
+    const int* __restrict__ g_pairs,
     const int* __restrict__ g_num_uniq, const uint8_t* __restrict__ w13,
     const uint8_t* __restrict__ w13_scale, const float* __restrict__ w13_amax,
     const float* __restrict__ w13_denom, dev_bf16* __restrict__ moe_inter) {
@@ -5050,7 +5121,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 
   const int tid = threadIdx.x;  // 0..255
   const int e = g_expert_id[u];
-  const int cnt = g_cnt[u];     // 1..64
+  const int cnt = g_cnt[u];
+  const int pair_base = g_off[e];     // 1..large
   const int hw = tid >> 4;      // 0..15 (16 rows/block)
   const int hlane = tid & 15;   // 0..15 (16 lanes/row -> 128B coalesced!)
   const int j = blockIdx.x * 16 + hw;
@@ -5080,7 +5152,7 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 
   for (int p_base = 0; p_base < cnt; p_base += 4) {
     const int tc = min(4, cnt - p_base);
-    if (tid < tc) s_pairs[tid] = g_pairs[u * 64 + p_base + tid];
+    if (tid < tc) s_pairs[tid] = g_pairs[pair_base + p_base + tid];
     __syncthreads();
 
     const int total_vecs = tc * 288;
@@ -5109,8 +5181,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 #pragma unroll 3
       for (int iter = 0; iter < 9; ++iter) {
         const int b = hlane + iter * 16;
-        const uint2 pg = __ldcs(wg + b);
-        const uint2 pu = __ldcs(wu + b);
+        const uint2 pg = moe_grouped_wload(wg + b, cnt > 4);
+        const uint2 pu = moe_grouped_wload(wu + b, cnt > 4);
         const uint16_t sp = static_cast<uint16_t>(__ldg(sg + b)) |
                             (static_cast<uint16_t>(__ldg(su + b)) << 8);
         const float2 bsp = __half22float2(e4m3x2_to_half2(sp));
@@ -5126,8 +5198,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 #pragma unroll 1
       for (int iter = 0; iter < 9; ++iter) {
         const int b = hlane + iter * 16;
-        const uint2 pg = __ldcs(wg + b);
-        const uint2 pu = __ldcs(wu + b);
+        const uint2 pg = moe_grouped_wload(wg + b, cnt > 4);
+        const uint2 pu = moe_grouped_wload(wu + b, cnt > 4);
         const uint16_t sp = static_cast<uint16_t>(__ldg(sg + b)) |
                             (static_cast<uint16_t>(__ldg(su + b)) << 8);
         const float2 bsp = __half22float2(e4m3x2_to_half2(sp));
@@ -5152,8 +5224,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 #pragma unroll 1
       for (int iter = 0; iter < 9; ++iter) {
         const int b = hlane + iter * 16;
-        const uint2 pg = __ldcs(wg + b);
-        const uint2 pu = __ldcs(wu + b);
+        const uint2 pg = moe_grouped_wload(wg + b, cnt > 4);
+        const uint2 pu = moe_grouped_wload(wu + b, cnt > 4);
         const uint16_t sp = static_cast<uint16_t>(__ldg(sg + b)) |
                             (static_cast<uint16_t>(__ldg(su + b)) << 8);
         const float2 bsp = __half22float2(e4m3x2_to_half2(sp));
@@ -5200,8 +5272,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
 #pragma unroll 1
       for (int iter = 0; iter < 9; ++iter) {
         const int b = hlane + iter * 16;
-        const uint2 pg = __ldcs(wg + b);
-        const uint2 pu = __ldcs(wu + b);
+        const uint2 pg = moe_grouped_wload(wg + b, cnt > 4);
+        const uint2 pu = moe_grouped_wload(wu + b, cnt > 4);
         const uint16_t sp = static_cast<uint16_t>(__ldg(sg + b)) |
                             (static_cast<uint16_t>(__ldg(su + b)) << 8);
         const float2 bsp = __half22float2(e4m3x2_to_half2(sp));
@@ -5258,13 +5330,14 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_nvfp4_grouped_m8_kernel
   }
 }
 
-// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W2 (2 <= m <= 64):
+// Zero-Spill 4-Token-Tiled Expert-Grouped NVFP4 W2 (m >= 2; compact g_off layout for m > 8):
 // Grid: dim3(72, min(m*8, 128)) x 256 threads (32 rows/block, 8 lanes/row).
 // Streaming __ldcs on weights + __ldg on scales -> 6 blocks/SM occupancy!
 __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
     const dev_bf16* __restrict__ moe_inter, const float* __restrict__ topk_w,
     const int* __restrict__ g_expert_id, const int* __restrict__ g_cnt,
-    const int* __restrict__ g_pairs, const int* __restrict__ g_num_uniq,
+    const int* __restrict__ g_off, const int* __restrict__ g_pairs,
+    const int* __restrict__ g_num_uniq,
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_scale,
     const float* __restrict__ w2_amax, const float* __restrict__ w2_denom,
     float* __restrict__ partial) {
@@ -5283,6 +5356,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
   const int tid = threadIdx.x;  // 0..255
   const int e = g_expert_id[u];
   const int cnt = g_cnt[u];
+  const int pair_base = g_off[e];
   const int qw = tid >> 3;      // 0..31 (32 rows/block)
   const int qlane = tid & 7;    // 0..7 (8 lanes/row -> 64B coalesced!)
   const int d = blockIdx.x * 32 + qw;
@@ -5303,7 +5377,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
   for (int p_base = 0; p_base < cnt; p_base += 4) {
     const int tc = min(4, cnt - p_base);
     if (tid < tc) {
-      const int pair = g_pairs[u * 64 + p_base + tid];
+      const int pair = g_pairs[pair_base + p_base + tid];
       s_pairs[tid] = pair;
       s_rw[tid] = topk_w[pair];
     }
@@ -5334,7 +5408,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
 #pragma unroll 3
       for (int iter = 0; iter < 9; ++iter) {
         const int b = qlane + iter * 8;
-        const uint2 pv = __ldcs(wp + b);
+        const uint2 pv = moe_grouped_wload(wp + b, cnt > 4);
         const float bs =
             __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(__ldg(sp + b)))).x;
         const uint4 hq0 = s_h_u4[0][0][b], hq1 = s_h_u4[0][1][b];
@@ -5348,7 +5422,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
 #pragma unroll 3
       for (int iter = 0; iter < 9; ++iter) {
         const int b = qlane + iter * 8;
-        const uint2 pv = __ldcs(wp + b);
+        const uint2 pv = moe_grouped_wload(wp + b, cnt > 4);
         const float bs =
             __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(__ldg(sp + b)))).x;
         __half2 w0[4], w1[4];
@@ -5371,7 +5445,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
 #pragma unroll 1
       for (int iter = 0; iter < 9; ++iter) {
         const int b = qlane + iter * 8;
-        const uint2 pv = __ldcs(wp + b);
+        const uint2 pv = moe_grouped_wload(wp + b, cnt > 4);
         const float bs =
             __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(__ldg(sp + b)))).x;
         __half2 w0[4], w1[4];
@@ -5400,7 +5474,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
 #pragma unroll 1
       for (int iter = 0; iter < 9; ++iter) {
         const int b = qlane + iter * 8;
-        const uint2 pv = __ldcs(wp + b);
+        const uint2 pv = moe_grouped_wload(wp + b, cnt > 4);
         const float bs =
             __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(__ldg(sp + b)))).x;
         __half2 w0[4], w1[4];
@@ -5435,10 +5509,11 @@ __global__ void __launch_bounds__(256, 6) moe_w2_nvfp4_grouped_m8_kernel(
   }
 }
 
-// Zero-Spill 4-Token-Tiled Expert-Grouped MXFP8 W13 + SoftcappedSwiGLU (layers 20..23, 2 <= m <= 64).
+// Zero-Spill 4-Token-Tiled Expert-Grouped MXFP8 W13 + SoftcappedSwiGLU (layers 20..23, m >= 2; compact g_off layout for m > 8).
 __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_grouped_m8_kernel(
     const dev_bf16* __restrict__ mlp_in, const int* __restrict__ g_expert_id,
-    const int* __restrict__ g_cnt, const int* __restrict__ g_pairs,
+    const int* __restrict__ g_cnt, const int* __restrict__ g_off,
+    const int* __restrict__ g_pairs,
     const int* __restrict__ g_num_uniq, const uint8_t* __restrict__ w13,
     const uint8_t* __restrict__ w13_scale, dev_bf16* __restrict__ moe_inter) {
   constexpr int kH = 2304;
@@ -5454,6 +5529,7 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_grouped_m8_kernel
   const int tid = threadIdx.x;
   const int e = g_expert_id[u];
   const int cnt = g_cnt[u];
+  const int pair_base = g_off[e];
   const int hw = tid >> 4;
   const int hlane = tid & 15;
   const int j = blockIdx.x * 16 + hw;
@@ -5498,7 +5574,7 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_grouped_m8_kernel
 
   for (int p_base = 0; p_base < cnt; p_base += 4) {
     const int tc = min(4, cnt - p_base);
-    if (tid < tc) s_pairs[tid] = g_pairs[u * 64 + p_base + tid];
+    if (tid < tc) s_pairs[tid] = g_pairs[pair_base + p_base + tid];
     __syncthreads();
 
     const int total_vecs = tc * 288;
@@ -5526,8 +5602,8 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_grouped_m8_kernel
       const int b = v >> 1;
       const float bsg = decode_ue8m0_device(__ldg(sg + b));
       const float bsu = decode_ue8m0_device(__ldg(su + b));
-      const uint4 pg = __ldcs(wg + v);
-      const uint4 pu = __ldcs(wu + v);
+      const uint4 pg = moe_grouped_wload(wg + v, cnt > 4);
+      const uint4 pu = moe_grouped_wload(wu + v, cnt > 4);
       const __half2 gw0 = e4m3x2_to_half2(pg.x & 0xFFFFu);
       const __half2 gw1 = e4m3x2_to_half2(pg.x >> 16);
       const __half2 gw2 = e4m3x2_to_half2(pg.y & 0xFFFFu);
@@ -5582,11 +5658,12 @@ __global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_grouped_m8_kernel
   }
 }
 
-// Zero-Spill 4-Token-Tiled Expert-Grouped MXFP8 W2 (layers 20..23, 2 <= m <= 64).
+// Zero-Spill 4-Token-Tiled Expert-Grouped MXFP8 W2 (layers 20..23, m >= 2; compact g_off layout for m > 8).
 __global__ void __launch_bounds__(256, 6) moe_w2_mxfp8_grouped_m8_kernel(
     const dev_bf16* __restrict__ moe_inter, const float* __restrict__ topk_w,
     const int* __restrict__ g_expert_id, const int* __restrict__ g_cnt,
-    const int* __restrict__ g_pairs, const int* __restrict__ g_num_uniq,
+    const int* __restrict__ g_off, const int* __restrict__ g_pairs,
+    const int* __restrict__ g_num_uniq,
     const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_scale,
     float* __restrict__ partial) {
   constexpr int kH = 2304;
@@ -5603,6 +5680,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_mxfp8_grouped_m8_kernel(
   const int tid = threadIdx.x;
   const int e = g_expert_id[u];
   const int cnt = g_cnt[u];
+  const int pair_base = g_off[e];
   const int qw = tid >> 3;
   const int qlane = tid & 7;
   const int d = blockIdx.x * 32 + qw;
@@ -5638,7 +5716,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_mxfp8_grouped_m8_kernel(
   for (int p_base = 0; p_base < cnt; p_base += 4) {
     const int tc = min(4, cnt - p_base);
     if (tid < tc) {
-      const int pair = g_pairs[u * 64 + p_base + tid];
+      const int pair = g_pairs[pair_base + p_base + tid];
       s_pairs[tid] = pair;
       s_rw[tid] = topk_w[pair];
     }
@@ -5666,7 +5744,7 @@ __global__ void __launch_bounds__(256, 6) moe_w2_mxfp8_grouped_m8_kernel(
       const int v = qlane + iter * 8;
       const int b = v >> 1;
       const float bs = decode_ue8m0_device(__ldg(sp + b));
-      const uint4 pv = __ldcs(wp + v);
+      const uint4 pv = moe_grouped_wload(wp + v, cnt > 4);
       const __half2 w0 = e4m3x2_to_half2(pv.x & 0xFFFFu);
       const __half2 w1 = e4m3x2_to_half2(pv.x >> 16);
       const __half2 w2v = e4m3x2_to_half2(pv.y & 0xFFFFu);
@@ -7131,6 +7209,12 @@ void launch_moe_w2_mxfp8(const dev_bf16* inter, const int* topk_idx,
   moe_reduce_topk_kernel<<<rgrid, kBlock, 0, st>>>(scratch_partial, out, 2304);
 }
 
+void launch_moe_reduce_topk(const float* partial, dev_bf16* out, int m,
+                            cudaStream_t st) {
+  dim3 rgrid((2304 + kBlock - 1) / kBlock, m);
+  moe_reduce_topk_kernel<<<rgrid, kBlock, 0, st>>>(partial, out, 2304);
+}
+
 void launch_moe_turbo_nvfp4_m1(
     const dev_bf16* mlp_in, const dev_bf16* router_w, const float* router_bias,
     const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
@@ -7171,27 +7255,51 @@ void launch_moe_turbo_mxfp8_m1(
       mlp_sconv, conv_mlp, residual_f32, h_cur_out);
 }
 
+// Runs expert grouping and returns the grid-y slot count for the grouped
+// GEMMs. m <= 8 keeps the legacy single-block compaction with u*64 pair
+// strides (MTP verify, bit-identical hot path); m > 8 uses the scalable
+// count/prefix/fill compact layout.
+static int launch_moe_grouping(const int* topk_idx, int* g_expert_id,
+                               int* g_cnt, int* g_off, int* g_pairs,
+                               int* g_num_uniq, int m, cudaStream_t st) {
+  if (m <= 8) {
+    const int max_uniq = (m * 8 < 128) ? (m * 8) : 128;
+    moe_group_experts_kernel<<<1, 128, 0, st>>>(
+        topk_idx, g_expert_id, g_cnt, g_off, g_pairs, g_num_uniq, m);
+    return max_uniq;
+  }
+  const int total = m * 8;
+  cudaMemsetAsync(g_cnt, 0, sizeof(int) * 128, st);
+  moe_group_count_kernel<<<(total + 255) / 256, 256, 0, st>>>(
+      topk_idx, g_cnt, total);
+  moe_group_prefix_kernel<<<1, 128, 0, st>>>(
+      g_cnt, g_off, g_expert_id, g_cnt, g_num_uniq);
+  moe_group_fill_kernel<<<128, 256, 0, st>>>(topk_idx, g_off, g_pairs, total);
+  return 128;
+}
+
 void launch_moe_grouped_nvfp4_sconv_res(
     const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
     const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
     const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
     const float* w2_amax, const float* w2_denom, const dev_bf16* mlp_sconv,
     float* conv_mlp, float* conv_mlp_snap, const float* residual_f32,
-    int* g_expert_id, int* g_cnt, int* g_pairs, int* g_num_uniq,
+    int* g_expert_id, int* g_cnt, int* g_off, int* g_pairs, int* g_num_uniq,
     dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
-    dev_bf16* h_cur_out, int m, cudaStream_t st) {
-  const int max_uniq = (m * 8 < 128) ? (m * 8) : 128;
-  moe_group_experts_kernel<<<1, 128, 0, st>>>(topk_idx, g_expert_id, g_cnt,
-                                              g_pairs, g_num_uniq, m);
+    dev_bf16* h_cur_out, int m, cudaStream_t st, bool fuse_tail) {
+  const int max_uniq = launch_moe_grouping(
+      topk_idx, g_expert_id, g_cnt, g_off, g_pairs, g_num_uniq, m, st);
   moe_w13_swiglu_nvfp4_grouped_m8_kernel<<<dim3(72, max_uniq), 256, 0, st>>>(
-      mlp_in, g_expert_id, g_cnt, g_pairs, g_num_uniq, w13, w13_scale, w13_amax,
-      w13_denom, moe_inter_scratch);
+      mlp_in, g_expert_id, g_cnt, g_off, g_pairs, g_num_uniq, w13, w13_scale,
+      w13_amax, w13_denom, moe_inter_scratch);
   moe_w2_nvfp4_grouped_m8_kernel<<<dim3(72, max_uniq), 256, 0, st>>>(
-      moe_inter_scratch, topk_w, g_expert_id, g_cnt, g_pairs, g_num_uniq, w2,
-      w2_scale, w2_amax, w2_denom, moe_partial_scratch);
-  moe_reduce_sconv_res_kernel<<<(2304 + kBlock - 1) / kBlock, kBlock, 0, st>>>(
-      moe_partial_scratch, mlp_sconv, conv_mlp, conv_mlp_snap, residual_f32,
-      h_cur_out, m, 2304);
+      moe_inter_scratch, topk_w, g_expert_id, g_cnt, g_off, g_pairs,
+      g_num_uniq, w2, w2_scale, w2_amax, w2_denom, moe_partial_scratch);
+  if (fuse_tail) {
+    moe_reduce_sconv_res_kernel<<<(2304 + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+        moe_partial_scratch, mlp_sconv, conv_mlp, conv_mlp_snap, residual_f32,
+        h_cur_out, m, 2304);
+  }
 }
 
 void launch_moe_grouped_mxfp8_sconv_res(
@@ -7199,20 +7307,22 @@ void launch_moe_grouped_mxfp8_sconv_res(
     const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
     const uint8_t* w2_scale, const dev_bf16* mlp_sconv, float* conv_mlp,
     float* conv_mlp_snap, const float* residual_f32, int* g_expert_id,
-    int* g_cnt, int* g_pairs, int* g_num_uniq, dev_bf16* moe_inter_scratch,
-    float* moe_partial_scratch, dev_bf16* h_cur_out, int m, cudaStream_t st) {
-  const int max_uniq = (m * 8 < 128) ? (m * 8) : 128;
-  moe_group_experts_kernel<<<1, 128, 0, st>>>(topk_idx, g_expert_id, g_cnt,
-                                              g_pairs, g_num_uniq, m);
+    int* g_cnt, int* g_off, int* g_pairs, int* g_num_uniq,
+    dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
+    dev_bf16* h_cur_out, int m, cudaStream_t st, bool fuse_tail) {
+  const int max_uniq = launch_moe_grouping(
+      topk_idx, g_expert_id, g_cnt, g_off, g_pairs, g_num_uniq, m, st);
   moe_w13_swiglu_mxfp8_grouped_m8_kernel<<<dim3(72, max_uniq), 256, 0, st>>>(
-      mlp_in, g_expert_id, g_cnt, g_pairs, g_num_uniq, w13, w13_scale,
+      mlp_in, g_expert_id, g_cnt, g_off, g_pairs, g_num_uniq, w13, w13_scale,
       moe_inter_scratch);
   moe_w2_mxfp8_grouped_m8_kernel<<<dim3(72, max_uniq), 256, 0, st>>>(
-      moe_inter_scratch, topk_w, g_expert_id, g_cnt, g_pairs, g_num_uniq, w2,
-      w2_scale, moe_partial_scratch);
-  moe_reduce_sconv_res_kernel<<<(2304 + kBlock - 1) / kBlock, kBlock, 0, st>>>(
-      moe_partial_scratch, mlp_sconv, conv_mlp, conv_mlp_snap, residual_f32,
-      h_cur_out, m, 2304);
+      moe_inter_scratch, topk_w, g_expert_id, g_cnt, g_off, g_pairs,
+      g_num_uniq, w2, w2_scale, moe_partial_scratch);
+  if (fuse_tail) {
+    moe_reduce_sconv_res_kernel<<<(2304 + kBlock - 1) / kBlock, kBlock, 0, st>>>(
+        moe_partial_scratch, mlp_sconv, conv_mlp, conv_mlp_snap, residual_f32,
+        h_cur_out, m, 2304);
+  }
 }
 
 void launch_mtp_mix_rmsnorm(const dev_bf16* taps, const dev_bf16* alpha_row,
