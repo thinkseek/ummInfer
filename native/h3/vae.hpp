@@ -59,4 +59,39 @@ std::unique_ptr<H3Vae> load_vae(WeightStore& ws);
 void vae_decode(H3Runtime& rt, const H3Vae& m, const float* latents,
                 int lh, int lw, float* rgb_host, bool use_tiling = true);
 
+// ---- Reference-image encoder (AutoencoderKLMiniMaxH3Image.encoder) --------
+// Causal 3D CNN. A single image is one temporal frame: the two-frame causal
+// left pad makes every kT=3 convolution read only its last temporal slice, so
+// the encoder is exactly a stack of FP32 2D reflect-padded convolutions.
+struct VaeEncConvW {
+  DeviceBuf w;  // F32 [OC, IC*kH*kW], last temporal slice flattened
+  DeviceBuf b;  // F32 [OC]
+  int oc = 0, ic = 0, kh = 3, kw = 3;
+};
+
+struct VaeEncResnetW {
+  DeviceBuf n1_w, n1_b;  // GroupNorm(32) affine, channels C
+  DeviceBuf n2_w, n2_b;
+  VaeEncConvW conv1, conv2;
+  bool has_shortcut = false;
+  VaeEncConvW shortcut;  // 1x1 when in != out
+};
+
+struct H3VaeEncoder {
+  VaeEncConvW conv_in;
+  std::vector<std::vector<VaeEncResnetW>> blocks;  // 6 levels x 2 resnets
+  std::vector<std::unique_ptr<VaeEncConvW>> downs;  // 6 optional downsamplers
+  DeviceBuf norm_out_w, norm_out_b;                // GroupNorm(32,1024)
+  VaeEncConvW conv_out;   // 1024 -> 48, k3
+  VaeEncConvW quant_conv; // 48 -> 48, k1
+};
+
+std::unique_ptr<H3VaeEncoder> load_vae_encoder(WeightStore& ws);
+
+// Encodes one normalized RGB image [3,H,W] (ImageNet mean/std, F32 device) into
+// raw moments [48, H/16, W/16] F32 device (mean + logvar channels after
+// quant_conv). The caller applies the posterior sample/normalize recipe.
+void vae_encode(H3Runtime& rt, const H3VaeEncoder& m, const float* rgb_chw,
+                int H, int W, float* moments_out);
+
 }  // namespace umminfer::h3

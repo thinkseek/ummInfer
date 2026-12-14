@@ -58,25 +58,48 @@ void refiner_block(H3Runtime& rt, const DitBlockW& b, Bf16* x, int n,
 // Runs the 50-block DiT stack + norm_out + image row F32 cast. All pointers
 // are fixed device buffers, so this entire function is CUDA-Graph-capturable.
 void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
-                  int Ni, const float* cos, const float* sin, const int* tags) {
+                  int Ni, const float* cos, const float* sin,
+                  const int* tags, const DitEditCtx* edit) {
   cudaStream_t s = rt.stream;
   const int H = kDitHidden;
   const int S = Nt + Ni;
   const int S_pad = (S + 15) & ~15;
+  const int num_ref = edit ? edit->num_ref : 0;
+  const int num_temb = edit ? edit->num_temb : 1;
+  const int Ntgt = Ni - num_ref;
+  // Per-row AdaLN table selector: edit supplies timestep_group*3+tag; T2I uses
+  // the raw modality tag (identical values for the single timestep).
+  const int* mod_sel = (edit && edit->adaln_idx) ? edit->adaln_idx : tags;
 
-  compute_max_tag_i32(tags, S, w.max_tag.i32(), s);
+  compute_max_tag_i32(mod_sel, S, w.max_tag.i32(), s);
 
-  const size_t adaln_stride = static_cast<size_t>(6) * H * kDitModality;
+  const size_t group_stride = static_cast<size_t>(6) * H;  // one modality group
+  const size_t slot_stride = static_cast<size_t>(num_temb) * 3 * group_stride;
   for (int li = 0; li < kDitBlocks; ++li) {
     const DitBlockW& b = m.blocks[li];
-    Bf16* adaln_cur = w.adaln.bf16() + (li & 1) * adaln_stride;
-    const Bf16* adaln_prev = w.adaln.bf16() + ((li - 1) & 1) * adaln_stride;
-    // AdaLN projection -> [active_modalities, 6H]; temb is [1, 2688].
+    Bf16* adaln_cur = w.adaln.bf16() + (li & 1) * slot_stride;
+    const Bf16* adaln_prev = w.adaln.bf16() + ((li - 1) & 1) * slot_stride;
+    // AdaLN projection -> [num_temb*3 modality groups, 6H]; temb is
+    // [num_temb, 2688]. T2I keeps the exact single-row 2-modality projection.
     if (m.fp8) {
-      adaln_gemv_fp8_w8a16_bias(b.adaln_fp8_row.w.fp8(),
+      if (num_temb == 2) {
+        for (int tt = 0; tt < 2; ++tt) {
+          adaln_gemv_fp8_w8a16_bias(
+              b.adaln_fp8_row.w.fp8(), b.adaln_fp8_row.scales.f32(),
+              b.adaln_b.bf16(), w.temb_bf16.bf16() + tt * kDitTimeDim,
+              w.max_tag.i32(),
+              adaln_cur + static_cast<size_t>(tt) * 3 * group_stride,
+              6 * H, kDitTimeDim, rt.sm_count, s);
+        }
+      } else {
+        adaln_gemv_fp8_w8a16_bias(b.adaln_fp8_row.w.fp8(),
                                 b.adaln_fp8_row.scales.f32(), b.adaln_b.bf16(),
                                 w.temb_bf16.bf16(), w.max_tag.i32(), adaln_cur,
                                 6 * H, kDitTimeDim, rt.sm_count, s);
+      }
+    } else if (num_temb == 2) {
+      gemm_bf16(rt, w.temb_bf16.bf16(), b.adaln_w.bf16(), b.adaln_b.bf16(),
+                adaln_cur, 2, 3 * 6 * H, kDitTimeDim);
     } else {
       gemm_bf16(rt, w.temb_bf16.bf16(), b.adaln_w.bf16(), b.adaln_b.bf16(),
                 adaln_cur, 1, w.active_modalities * 6 * H, kDitTimeDim);
@@ -88,12 +111,12 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
     if (m.fp8) {
       if (li == 0) {
         rms_norm_adaln_to_fp8_blk128(w.packed.bf16(), b.norm1.bf16(), adaln_t,
-                                     tags, w.act_fp8.fp8(),
+                                     mod_sel, w.act_fp8.fp8(),
                                      w.act_scales_blk.f32(), S, S_pad, H, 0, 1,
                                      kDitEps, s);
       } else {
         gated_residual_rms_norm_adaln_to_fp8_blk128(
-            w.packed.bf16(), w.attn.bf16(), b.norm1.bf16(), adaln_t, tags,
+            w.packed.bf16(), w.attn.bf16(), b.norm1.bf16(), adaln_t, mod_sel,
             w.act_fp8.fp8(), w.act_scales_blk.f32(), S, S_pad, H, 5, 0, 1,
             kDitEps, s, adaln_prev);
       }
@@ -113,7 +136,7 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
                       w.attn.bf16(), S_pad, H, kDitInner);
       // Fused Attention gated residual + FFN RMSNorm + AdaLN + 1x128 FP8 quant!
       gated_residual_rms_norm_adaln_to_fp8_blk128(
-          w.packed.bf16(), w.attn.bf16(), b.norm2.bf16(), adaln_t, tags,
+          w.packed.bf16(), w.attn.bf16(), b.norm2.bf16(), adaln_t, mod_sel,
           w.act_fp8.fp8(), w.act_scales_blk.f32(), S, S_pad, H, 2, 3, 4,
           kDitEps, s);
       gemm_fp8_blk128(rt, w.act_fp8.fp8(), b.ff_proj_fp8_blk.w.fp8(),
@@ -126,11 +149,11 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
                       w.act_scales_blk.f32(), b.ff_down_fp8_blk.scales.f32(),
                       w.attn.bf16(), S_pad, H, kDitFfn);
       if (li == kDitBlocks - 1) {
-        gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, tags, S,
+        gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, mod_sel, S,
                              H, 5, s);
       }
     } else {
-      rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t, tags,
+      rms_norm_adaln_chunk_bf16(w.packed.bf16(), b.norm1.bf16(), adaln_t, mod_sel,
                                 w.normed.bf16(), S, H, 0, 1, kDitEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.qkv_w.bf16(), nullptr,
                 w.qkv_fused.bf16(), S, 3 * kDitInner, H);
@@ -143,7 +166,7 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
       gemm_bf16(rt, w.attn_wide.bf16(), b.to_out.bf16(), nullptr, w.attn.bf16(),
                 S, H, kDitInner);
       gated_residual_rms_norm_adaln_bf16(w.packed.bf16(), w.attn.bf16(),
-                                         b.norm2.bf16(), adaln_t, tags,
+                                         b.norm2.bf16(), adaln_t, mod_sel,
                                          w.normed.bf16(), S, H, 2, 3, 4,
                                          kDitEps, s);
       gemm_bf16(rt, w.normed.bf16(), b.ff_proj.bf16(), nullptr, w.fused.bf16(),
@@ -151,20 +174,22 @@ void run_dit_body(H3Runtime& rt, const H3DiT& m, DitWorkspace& w, int Nt,
       swiglu_fused_bf16(w.ff.bf16(), w.fused.bf16(), S, kDitFfn, s);
       gemm_bf16(rt, w.ff.bf16(), b.ff_down.bf16(), nullptr, w.attn.bf16(), S, H,
                 kDitFfn);
-      gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, tags, S, H,
+      gated_residual_chunk(w.packed.bf16(), w.attn.bf16(), adaln_t, mod_sel, S, H,
                            5, s);
     }
   }
 
-  // ---- norm_out + image row F32 cast for PDD head ------------------------
+  // ---- norm_out + target image row F32 cast for PDD head -------------------
+  // norm_out is modulated from temb row 0 = the target timestep; every target
+  // row carries timestep group 0. Reference rows are discarded before the head.
   rms_norm_f32mul_bf16(w.packed.bf16(), m.norm_out_norm.bf16(), w.normed.bf16(),
                        S, H, kDitEps, s);
   gemm_bf16(rt, w.temb_bf16.bf16(), m.norm_out_lin_w.bf16(),
             m.norm_out_lin_b.bf16(), w.out_mod.bf16(), 1, 2 * H, kDitTimeDim);
   norm_out_modulate_bf16(w.packed.bf16(), w.normed.bf16(), w.out_mod.bf16(), S,
                          H, s);
-  bf16_to_f32(w.packed.bf16() + static_cast<size_t>(Nt) * H,
-              w.packed_f32.f32(), Ni * H, s);
+  bf16_to_f32(w.packed.bf16() + static_cast<size_t>(Nt + num_ref) * H,
+              w.packed_f32.f32(), static_cast<size_t>(Ntgt) * H, s);
 }
 
 }  // namespace
@@ -184,6 +209,8 @@ void DitWorkspace::reset_graph(bool count_invalidation, bool keep_warmed) {
   graph_cos = nullptr;
   graph_sin = nullptr;
   graph_tags = nullptr;
+  graph_num_ref = -1;
+  graph_num_temb = -1;
   checked_tags = nullptr;
 }
 
@@ -219,8 +246,9 @@ void DitWorkspace::ensure(int dev, int num_txt, int num_img, bool fp8_mode) {
   r_ff = DeviceBuf({num_txt, kDitFfn}, DType::kBF16);
 
   packed = DeviceBuf({S, H}, DType::kBF16);
-  temb_silu = DeviceBuf({1, kDitTimeDim}, DType::kF32);
-  temb_bf16 = DeviceBuf({1, kDitTimeDim}, DType::kBF16);
+  // Edit carries up to two distinct timestep rows (target + reference aug).
+  temb_silu = DeviceBuf({2, kDitTimeDim}, DType::kF32);
+  temb_bf16 = DeviceBuf({2, kDitTimeDim}, DType::kBF16);
   max_tag = DeviceBuf({1}, DType::kI32);
 
   normed = DeviceBuf({S_pad, H}, DType::kBF16);
@@ -234,7 +262,9 @@ void DitWorkspace::ensure(int dev, int num_txt, int num_img, bool fp8_mode) {
   attn_f32_alt = DeviceBuf({S_pad, H}, DType::kF32);
   fused = DeviceBuf({S_pad, kDitFfnFused}, DType::kBF16);
   ff = DeviceBuf({S_pad, kDitFfn}, DType::kBF16);
-  adaln = DeviceBuf({2, 6 * H * kDitModality}, DType::kBF16);
+  // Two ping-pong slots; each slot holds up to two timestep rows of 3 modality
+  // groups (edit). T2I uses only the first 18H of each slot.
+  adaln = DeviceBuf({2, 2 * 6 * H * kDitModality}, DType::kBF16);
   out_mod = DeviceBuf({1, 2 * H}, DType::kBF16);
   packed_f32 = DeviceBuf({num_img, H}, DType::kF32);
 
@@ -347,10 +377,15 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                  const float* temb, const float* cos, const float* sin,
                  const int* tags, int pdd_step, float* velocity,
                  DitWorkspace* ws_ptr, bool reuse_refined_text,
-                 uint64_t logic_gen, uint64_t layout_epoch) {
+                 uint64_t logic_gen, uint64_t layout_epoch,
+                 const DitEditCtx* edit) {
   cudaStream_t s = rt.stream;
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   const int H = kDitHidden, S = num_txt + num_img, Ni = num_img, Nt = num_txt;
+  const int num_ref = edit ? edit->num_ref : 0;
+  const int num_temb = edit ? edit->num_temb : 1;
+  const int Ntgt = Ni - num_ref;
+  const int* mod_sel = (edit && edit->adaln_idx) ? edit->adaln_idx : tags;
 
   DitWorkspace local_ws;
   DitWorkspace& w = ws_ptr ? *ws_ptr : local_ws;
@@ -378,27 +413,32 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
   scatter2_k<<<(S * H + 255) / 256, 256, 0, s>>>(
       w.packed.bf16(), w.txt_emb.bf16(), w.img_emb.bf16(), Nt, Ni, H);
   H3_CUDA_CHECK(cudaMemcpyAsync(w.temb_silu.data, temb,
-                                kDitTimeDim * sizeof(float),
+                                static_cast<size_t>(num_temb) * kDitTimeDim *
+                                    sizeof(float),
                                 cudaMemcpyDeviceToDevice, s));
-  silu_inplace_f32(w.temb_silu.f32(), kDitTimeDim, s);
-  f32_to_bf16(w.temb_silu.f32(), w.temb_bf16.bf16(), kDitTimeDim, s);
+  silu_inplace_f32(w.temb_silu.f32(), num_temb * kDitTimeDim, s);
+  f32_to_bf16(w.temb_silu.f32(), w.temb_bf16.bf16(),
+              num_temb * kDitTimeDim, s);
 
-  // Detect active modality count (2 for image+text, 3 if tag>=2) once per tags ptr.
-  if (!m.fp8 && w.checked_tags != tags) {
-    compute_max_tag_i32(tags, S, w.max_tag.i32(), s);
+  // Detect active modality count (2 for image+text, 3 if selector tag>=2) once
+  // per selector pointer. T2I selector == tags and keeps the exact 2-modality
+  // projection; edit selects up to group 3 and projects all 3 modalities.
+  if (!m.fp8 && w.checked_tags != mod_sel) {
+    compute_max_tag_i32(mod_sel, S, w.max_tag.i32(), s);
     int h_max_tag = 1;
     H3_CUDA_CHECK(cudaMemcpyAsync(&h_max_tag, w.max_tag.data, sizeof(int),
                                   cudaMemcpyDeviceToHost, s));
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     w.active_modalities = (h_max_tag >= 2) ? kDitModality : 2;
-    w.checked_tags = tags;
+    w.checked_tags = mod_sel;
   }
 
   // ---- 50-block DiT stack + norm_out (with O(1) CudaGraphGuard) ----------
   const bool can_graph = (ws_ptr != nullptr);
   const bool guard_valid = w.graph_guard.is_valid(logic_gen, layout_epoch);
   if (can_graph && w.body_graph && guard_valid && w.graph_model == &m &&
-      w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == tags) {
+      w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == mod_sel &&
+      w.graph_num_ref == num_ref && w.graph_num_temb == num_temb) {
     ++w.graph_stats.replays;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else if (can_graph && w.warmed) {
@@ -408,7 +448,7 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
     H3_CUDA_CHECK(cudaStreamSynchronize(s));
     cudaGraph_t graph = nullptr;
     H3_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
-    run_dit_body(rt, m, w, Nt, Ni, cos, sin, tags);
+    run_dit_body(rt, m, w, Nt, Ni, cos, sin, tags, edit);
     H3_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
     H3_CUDA_CHECK(cudaGraphInstantiate(&w.body_graph, graph, 0));
     H3_CUDA_CHECK(cudaGraphDestroy(graph));
@@ -417,16 +457,18 @@ void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
     w.graph_model = &m;
     w.graph_cos = cos;
     w.graph_sin = sin;
-    w.graph_tags = tags;
+    w.graph_tags = mod_sel;
+    w.graph_num_ref = num_ref;
+    w.graph_num_temb = num_temb;
     H3_CUDA_CHECK(cudaGraphLaunch(w.body_graph, s));
   } else {
-    run_dit_body(rt, m, w, Nt, Ni, cos, sin, tags);
+    run_dit_body(rt, m, w, Nt, Ni, cos, sin, tags, edit);
     if (can_graph) w.warmed = true;
   }
 
-  // ---- F32 PDD head over image rows only ---------------------------------
+  // ---- F32 PDD head over target image rows only ---------------------------
   gemm_f32(rt, w.packed_f32.f32(), m.pdd_w[pdd_step].f32(),
-           m.pdd_b[pdd_step].f32(), velocity, Ni, kPatchDim, H);
+           m.pdd_b[pdd_step].f32(), velocity, Ntgt, kPatchDim, H);
 }
 
 // ============================================================================
@@ -769,7 +811,11 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
                      const float* cos, const float* sin, const int* tags,
                      int pdd_step, float* velocity, DitWorkspaceTp2* ws_ptr,
                      bool reuse_refined_text, uint64_t logic_gen,
-                     uint64_t layout_epoch) {
+                     uint64_t layout_epoch, const DitEditCtx* edit) {
+  if (edit)
+    throw std::runtime_error(
+        "edit on the legacy dit_gpu2 TP=2 path is not supported; use "
+        "--dit-gpus 0,1 (generalized DitTp)");
   H3_CUDA_CHECK(cudaSetDevice(rt0.device));
   cudaStream_t s0 = rt0.stream;
   const int H = kDitHidden, S = num_txt + num_img, Ni = num_img, Nt = num_txt;
@@ -1599,7 +1645,8 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
                              std::vector<DeviceBuf>& slots,
                              uint32_t* my_epoch, int Nt, int Ni,
                              const float* cos, const float* sin,
-                             const int* tags, bool fp32_red) {
+                             const int* tags, bool fp32_red,
+                             const DitEditCtx* edit = nullptr) {
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   cudaStream_t s = rt.stream;
   constexpr int H = kDitHidden;
@@ -1608,6 +1655,9 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
   const int kFfnLocal = kDitFfn / world;
   const int kFfnFusedLocal = 2 * kFfnLocal;
   const int rows_per_mod_local = (6 * H) / world;
+  const int num_ref = edit ? edit->num_ref : 0;
+  const int num_temb = edit ? edit->num_temb : 1;
+  const int Ntgt = Ni - num_ref;
   const int S = Nt + Ni;
   const int S_pad = (S + 15) & ~15;
   const size_t adaln_stride = static_cast<size_t>(6) * H * kDitModality;
@@ -1625,30 +1675,40 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
     attn_f32_branches[q] = all_w[q]->attn_f32.f32();
     ffn_f32_branches[q] = all_w[q]->attn_f32_alt.f32();
   }
-  // AdaLN ping-pong slot output bases for a given layer parity.
+  // AdaLN ping-pong slot output bases for a given layer parity. Each slot holds
+  // num_temb contiguous [3 modality groups x 6H] tables.
+  const size_t tp_slot_stride =
+      static_cast<size_t>(num_temb) * adaln_stride;
   auto adaln_out_ptrs = [&](int slot) {
     std::vector<Bf16*> outs(world);
     for (int q = 0; q < world; ++q)
       outs[q] = all_w[q]->adaln.bf16() +
-                static_cast<size_t>(slot) * adaln_stride;
+                static_cast<size_t>(slot) * tp_slot_stride;
     return outs;
   };
 
   // Layer 0 sharded AdaLN broadcast-written to every rank; barrier 0.
+  // Edit projects both timestep rows (target group 0..2, ref group 3..5).
   {
     const DitBlockW& b0 = m.blocks[0];
-    auto outs0 = adaln_out_ptrs(0);
-    adaln_gemv_fp8_w8a16_bias_tp_n(
-        world, b0.adaln_fp8_row.w.fp8(), b0.adaln_fp8_row.scales.f32(),
-        b0.adaln_b.bf16(), my_w.temb_bf16.bf16(), my_w.max_tag.i32(),
-        outs0, rank, rows_per_mod_local, rt.sm_count, s);
+    for (int tt = 0; tt < num_temb; ++tt) {
+      auto outs0 = adaln_out_ptrs(0);
+      for (int q = 0; q < world; ++q)
+        outs0[q] += static_cast<size_t>(tt) * adaln_stride;
+      adaln_gemv_fp8_w8a16_bias_tp_n(
+          world, b0.adaln_fp8_row.w.fp8(), b0.adaln_fp8_row.scales.f32(),
+          b0.adaln_b.bf16(),
+          my_w.temb_bf16.bf16() + static_cast<size_t>(tt) * kDitTimeDim,
+          my_w.max_tag.i32(), outs0, rank, rows_per_mod_local, rt.sm_count, s);
+    }
   }
   tp_n_barrier(world, rank, slots, my_epoch, 0, s);
 
   for (int li = 0; li < kDitBlocks; ++li) {
     const DitBlockW& b = m.blocks[li];
-    const Bf16* adaln_cur = my_w.adaln.bf16() + (li & 1) * adaln_stride;
-    const Bf16* adaln_prev = my_w.adaln.bf16() + ((li - 1) & 1) * adaln_stride;
+    const Bf16* adaln_cur = my_w.adaln.bf16() + (li & 1) * tp_slot_stride;
+    const Bf16* adaln_prev =
+        my_w.adaln.bf16() + ((li - 1) & 1) * tp_slot_stride;
 
     if (li == 0) {
       rms_norm_adaln_to_fp8_blk128_tp2(
@@ -1730,18 +1790,24 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
 
     if (li + 1 < kDitBlocks) {
       const DitBlockW& bn = m.blocks[li + 1];
-      auto outs_next = adaln_out_ptrs((li + 1) & 1);
-      adaln_gemv_fp8_w8a16_bias_tp_n(
-          world, bn.adaln_fp8_row.w.fp8(), bn.adaln_fp8_row.scales.f32(),
-          bn.adaln_b.bf16(), my_w.temb_bf16.bf16(), my_w.max_tag.i32(),
-          outs_next, rank, rows_per_mod_local, rt.sm_count, s);
+      for (int tt = 0; tt < num_temb; ++tt) {
+        auto outs_next = adaln_out_ptrs((li + 1) & 1);
+        for (int q = 0; q < world; ++q)
+          outs_next[q] += static_cast<size_t>(tt) * adaln_stride;
+        adaln_gemv_fp8_w8a16_bias_tp_n(
+            world, bn.adaln_fp8_row.w.fp8(), bn.adaln_fp8_row.scales.f32(),
+            bn.adaln_b.bf16(),
+            my_w.temb_bf16.bf16() + static_cast<size_t>(tt) * kDitTimeDim,
+            my_w.max_tag.i32(), outs_next, rank, rows_per_mod_local,
+            rt.sm_count, s);
+      }
     }
     tp_n_barrier(world, rank, slots, my_epoch, 2 + 2 * li, s);
   }
 
   if (rank == 0) {
     const Bf16* adaln_last =
-        my_w.adaln.bf16() + ((kDitBlocks - 1) & 1) * adaln_stride;
+        my_w.adaln.bf16() + ((kDitBlocks - 1) & 1) * tp_slot_stride;
     if (fp32_red) {
       tp_n_reduce_f32_to_bf16(my_w.attn.bf16(), ffn_f32_branches,
                               static_cast<size_t>(S) * H, s);
@@ -1762,8 +1828,9 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
               kDitTimeDim);
     norm_out_modulate_bf16(my_w.packed.bf16(), my_w.normed.bf16(),
                            my_w.out_mod.bf16(), S, H, s);
-    bf16_to_f32(my_w.packed.bf16() + static_cast<size_t>(Nt) * H,
-                my_w.packed_f32.f32(), Ni * H, s);
+    bf16_to_f32(my_w.packed.bf16() +
+                    static_cast<size_t>(Nt + num_ref) * H,
+                my_w.packed_f32.f32(), static_cast<size_t>(Ntgt) * H, s);
   }
 }
 
@@ -1888,7 +1955,7 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
                     const float* cos, const float* sin, const int* tags,
                     int pdd_step, float* velocity, DitWorkspaceTp* ws_ptr,
                     bool reuse_refined_text, uint64_t logic_gen,
-                    uint64_t layout_epoch) {
+                    uint64_t layout_epoch, const DitEditCtx* edit) {
   const int world = m.world;
   if (static_cast<int>(rts.size()) != world)
     throw std::invalid_argument("dit_forward_tp: runtime count != world");
@@ -1896,6 +1963,10 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
   cudaStream_t s0 = rts[0]->stream;
   const int H = kDitHidden, S = num_txt + num_img, Ni = num_img,
             Nt = num_txt;
+  const int num_ref = edit ? edit->num_ref : 0;
+  const int num_temb = edit ? edit->num_temb : 1;
+  const int Ntgt = Ni - num_ref;
+  const int* sel = (edit && edit->adaln_idx) ? edit->adaln_idx : tags;
 
   DitWorkspaceTp local_ws;
   DitWorkspaceTp& w = ws_ptr ? *ws_ptr : local_ws;
@@ -1903,14 +1974,14 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
   for (int i = 0; i < world; ++i) devs[i] = rts[i]->device;
   w.ensure(devs, Nt, Ni, m.fp8);
 
-  // Replicate rotary/tag tables to ranks 1..world-1 when source pointers move.
-  // graph_* doubles as the stable pointer-change marker and the graph key.
+  // Replicate rotary/tag-selector tables to ranks 1..world-1 when source
+  // pointers move. graph_* doubles as the stable pointer-change marker/key.
   const bool tables_dirty =
-      (w.graph_cos != cos || w.graph_sin != sin || w.graph_tags != tags);
+      (w.graph_cos != cos || w.graph_sin != sin || w.graph_tags != sel);
   if (tables_dirty) {
     for (int q = 1; q < world; ++q) {
       H3_CUDA_CHECK(cudaMemcpyPeerAsync(
-          w.tags_rep[q].data, rts[q]->device, tags, rts[0]->device,
+          w.tags_rep[q].data, rts[q]->device, sel, rts[0]->device,
           S * sizeof(int), s0));
       H3_CUDA_CHECK(cudaMemcpyPeerAsync(
           w.cos_rep[q].data, rts[q]->device, cos, rts[0]->device,
@@ -1944,11 +2015,12 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
       w.w[0]->packed.bf16(), w.w[0]->txt_emb.bf16(),
       w.w[0]->img_emb.bf16(), Nt, Ni, H);
   H3_CUDA_CHECK(cudaMemcpyAsync(w.w[0]->temb_silu.data, temb,
-                                kDitTimeDim * sizeof(float),
+                                static_cast<size_t>(num_temb) * kDitTimeDim *
+                                    sizeof(float),
                                 cudaMemcpyDeviceToDevice, s0));
-  silu_inplace_f32(w.w[0]->temb_silu.f32(), kDitTimeDim, s0);
+  silu_inplace_f32(w.w[0]->temb_silu.f32(), num_temb * kDitTimeDim, s0);
   f32_to_bf16(w.w[0]->temb_silu.f32(), w.w[0]->temb_bf16.bf16(),
-              kDitTimeDim, s0);
+              num_temb * kDitTimeDim, s0);
 
   // Replicate packed + temb to every peer.
   for (int q = 1; q < world; ++q) {
@@ -1957,7 +2029,8 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
         rts[0]->device, static_cast<size_t>(S) * H * sizeof(Bf16), s0));
     H3_CUDA_CHECK(cudaMemcpyPeerAsync(
         w.w[q]->temb_bf16.data, rts[q]->device, w.w[0]->temb_bf16.data,
-        rts[0]->device, kDitTimeDim * sizeof(Bf16), s0));
+        rts[0]->device,
+        static_cast<size_t>(num_temb) * kDitTimeDim * sizeof(Bf16), s0));
   }
   H3_CUDA_CHECK(cudaEventRecord(w.copy_done, s0));
   for (int q = 1; q < world; ++q) {
@@ -1981,8 +2054,9 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
   };
 
   if (can_graph && graphs_ready && guard_valid && w.graph_model == &m &&
-      w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == tags &&
-      w.graph_fp32_reduce == w.fp32_reduce) {
+      w.graph_cos == cos && w.graph_sin == sin && w.graph_tags == sel &&
+      w.graph_fp32_reduce == w.fp32_reduce &&
+      w.graph_num_ref == num_ref && w.graph_num_temb == num_temb) {
     ++w.graph_stats.replays;
     launch_all();
   } else if (can_graph && w.warmed) {
@@ -1997,10 +2071,10 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
                                            cudaStreamCaptureModeRelaxed));
       const float* ccos = (r == 0) ? cos : w.cos_rep[r].f32();
       const float* ssin = (r == 0) ? sin : w.sin_rep[r].f32();
-      const int* ttags = (r == 0) ? tags : w.tags_rep[r].i32();
+      const int* ttags = (r == 0) ? sel : w.tags_rep[r].i32();
       run_dit_body_tp_n_rank(r, world, *rts[r], *m.ranks[r], *w.w[r], w.w,
                              w.slots, w.epoch[r].u32(), Nt, Ni, ccos, ssin,
-                             ttags, w.fp32_reduce);
+                             ttags, w.fp32_reduce, edit);
       H3_CUDA_CHECK(cudaStreamEndCapture(rts[r]->stream, &g));
       H3_CUDA_CHECK(cudaGraphInstantiate(&w.graphs[r], g, 0));
       H3_CUDA_CHECK(cudaGraphDestroy(g));
@@ -2010,8 +2084,10 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
     w.graph_model = &m;
     w.graph_cos = cos;
     w.graph_sin = sin;
-    w.graph_tags = tags;
+    w.graph_tags = sel;
     w.graph_fp32_reduce = w.fp32_reduce;
+    w.graph_num_ref = num_ref;
+    w.graph_num_temb = num_temb;
     launch_all();
   } else {
     std::vector<std::exception_ptr> ex(world, nullptr);
@@ -2022,10 +2098,10 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
         try {
           const float* ccos = (r == 0) ? cos : w.cos_rep[r].f32();
           const float* ssin = (r == 0) ? sin : w.sin_rep[r].f32();
-          const int* ttags = (r == 0) ? tags : w.tags_rep[r].i32();
+          const int* ttags = (r == 0) ? sel : w.tags_rep[r].i32();
           run_dit_body_tp_n_rank(r, world, *rts[r], *m.ranks[r], *w.w[r], w.w,
                                  w.slots, w.epoch[r].u32(), Nt, Ni, ccos, ssin,
-                                 ttags, w.fp32_reduce);
+                                 ttags, w.fp32_reduce, edit);
         } catch (...) {
           ex[r] = std::current_exception();
         }
@@ -2039,7 +2115,7 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
 
   H3_CUDA_CHECK(cudaSetDevice(rts[0]->device));
   gemm_f32(*rts[0], w.w[0]->packed_f32.f32(), m0.pdd_w[pdd_step].f32(),
-           m0.pdd_b[pdd_step].f32(), velocity, Ni, kPatchDim, H);
+           m0.pdd_b[pdd_step].f32(), velocity, Ntgt, kPatchDim, H);
 }
 
 }  // namespace umminfer::h3

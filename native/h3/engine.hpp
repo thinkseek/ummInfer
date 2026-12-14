@@ -156,6 +156,10 @@ struct H3Params {
   // Non-empty wins over dit_gpu2.
   std::vector<int> dit_gpus;
   int warmup_runs = 0;    // optional warm runs before timed measurement
+  // Edit/reference-image conditioning. ref_images holds decoded-container
+  // bytes (PNG/JPEG); ref_image_bytes is the single-image convenience field.
+  std::string ref_image_bytes;
+  std::vector<std::string> ref_images;
 };
 
 struct H3Timings {
@@ -164,6 +168,7 @@ struct H3Timings {
   long denoise_ms = 0;
   long vae_ms = 0;
   long total_ms = 0;
+  int dit_evals = 0;  // actual DiT forward evaluations (TeaCache/skip aware)
   size_t peak_bytes = 0;
 };
 
@@ -185,6 +190,19 @@ class H3ResidentEngine {
 
   std::string generate_png(const std::string& prompt, int width, int height,
                            uint64_t seed, H3Timings* t = nullptr);
+
+  // Reference-image edit (`edit`/I2I). ref_bytes are encoded PNG/JPEG bytes
+  // (one or more references; the first is used for the NS-06 slot edit).
+  // Fail-closed on corrupt or unsupported image bytes.
+  // eval_steps optionally selects which of the 6 PDD steps run a full DiT
+  // forward; omitted steps reuse the last velocity (TeaCache-family step
+  // reuse). nullptr selects the calibrated fast edit schedule {0,2,5}; pass
+  // {0..5} for the exact six-evaluation reference trajectory.
+  std::string generate_edit_png(const std::string& prompt,
+                                const std::vector<std::string>& ref_bytes,
+                                int width, int height, uint64_t seed,
+                                H3Timings* t = nullptr,
+                                const std::vector<int>* eval_steps = nullptr);
 
   // P3b .cubin live hot-reload (ZERO weight reload):
   // Drain active GPU stream(s), verify SHA-256 and all required extern "C"

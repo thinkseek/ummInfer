@@ -102,4 +102,14 @@ if(UMM_H3_CUDA)
     CUDA_ARCHITECTURES 90a
     CUDA_STANDARD 20)
   add_test(NAME h3_dit_vae_parity COMMAND h3_dit_vae_parity)
+
+  # W122-2 reference-image edit gate (VAE encoder / edit DiT step-0 parity /
+  # real 1024^2 e2e + latency / P3b cubin hot-reload cos=1). Not a ctest on
+  # CI: requires real weights + SM90 GPUs; run manually on the Hopper host.
+  add_executable(h3_image_edit_sm90
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_h3_image_edit_sm90.cu)
+  target_link_libraries(h3_image_edit_sm90 PRIVATE umm_h3_cuda)
+  set_target_properties(h3_image_edit_sm90 PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20)
 endif()

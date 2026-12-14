@@ -18,8 +18,10 @@
 #include "umminfer/native/hot_reload_abi.hpp"
 #endif
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace umminfer::h3 {
@@ -38,6 +40,107 @@ constexpr int kDitTimeHidden = 5376;
 constexpr int kDitFreqDim = 256;
 constexpr int kDitModality = 3;
 constexpr float kDitEps = 1e-5f;
+
+// ---- Edit packed layout (host math, mirrors build_image_packed_sequence) ----
+// Sequence is [text rows | reference rows | target rows]. Text rows carry the
+// MiniMax per-row tags (label/prompt = 1, Qwen vision-block rows = 0); every
+// image row carries tag 0. The reference and target frames each get their own
+// aspect-normalized 32-scaled spatial grid and a distinct rotary time slot.
+struct EditLayout {
+  int num_text = 0;
+  int num_ref_rows = 0;
+  int num_tgt_rows = 0;
+  int ref_lh = 0, ref_lw = 0;
+  int tgt_lh = 0, tgt_lw = 0;
+  int seq_len = 0;
+  std::vector<double> position_ids;  // [seq_len, 3]
+  std::vector<int> token_tags;        // [seq_len]
+  // Per-row timestep group: 0 = target level (text + target rows),
+  // 1 = reference augmentation level (reference rows).
+  std::vector<int> timestep_group;    // [seq_len]
+  // adaln selector = timestep_group * 3 + token_tags (the checkpoint contract).
+  std::vector<int> adaln_idx;         // [seq_len]
+};
+
+// np.linspace(start, stop, num, endpoint=False) in float64, as layout.cpp does.
+inline std::vector<double> edit_spatial_grid(int dim, int patch,
+                                             double sqrt_area) {
+  const int num = dim / patch;
+  const double ratio = static_cast<double>(dim) / sqrt_area;
+  const double left = (1.0 - ratio) / 2.0;
+  const double step = ratio / static_cast<double>(num);
+  std::vector<double> grid(num);
+  for (int i = 0; i < num; ++i) grid[i] = (left + i * step) * 32.0;
+  return grid;
+}
+
+inline EditLayout build_edit_layout(
+    const std::vector<int>& text_row_tags,
+    const std::vector<std::pair<int, int>>& ref_latent_hw,
+    int tgt_lh, int tgt_lw) {
+  const int Nt = static_cast<int>(text_row_tags.size());
+  EditLayout L;
+  L.num_text = Nt;
+  L.tgt_lh = tgt_lh;
+  L.tgt_lw = tgt_lw;
+  L.ref_lh = ref_latent_hw.empty() ? 0 : ref_latent_hw[0].first;
+  L.ref_lw = ref_latent_hw.empty() ? 0 : ref_latent_hw[0].second;
+  for (auto [h, w] : ref_latent_hw)
+    L.num_ref_rows += (h / 2) * (w / 2);
+  L.num_tgt_rows = (tgt_lh / 2) * (tgt_lw / 2);
+  L.seq_len = Nt + L.num_ref_rows + L.num_tgt_rows;
+  L.position_ids.assign(static_cast<size_t>(L.seq_len) * 3, 0.0);
+  L.token_tags.assign(L.seq_len, 0);
+  L.timestep_group.assign(L.seq_len, 0);
+
+  for (int i = 0; i < Nt; ++i) {
+    L.position_ids[static_cast<size_t>(i) * 3] = static_cast<double>(i);
+    L.token_tags[i] = text_row_tags[i];
+  }
+
+  int cursor = Nt;
+  double rotary_time = static_cast<double>(Nt);
+  for (auto [h, w] : ref_latent_hw) {
+    const int n = (h / 2) * (w / 2);
+    const double sa = std::sqrt(static_cast<double>(h) * w);
+    const std::vector<double> hg = edit_spatial_grid(h, 2, sa);
+    const std::vector<double> wg = edit_spatial_grid(w, 2, sa);
+    for (int r = 0; r < n; ++r) {
+      const int i = r / (w / 2);
+      const int j = r % (w / 2);
+      const int seq = cursor + r;
+      double* p = L.position_ids.data() + static_cast<size_t>(seq) * 3;
+      p[0] = rotary_time;
+      p[1] = hg[i];
+      p[2] = wg[j];
+      L.token_tags[seq] = 0;
+      L.timestep_group[seq] = 1;
+    }
+    cursor += n;
+    rotary_time += 1.0;
+  }
+  {
+    const int gh = tgt_lh / 2, gw = tgt_lw / 2;
+    const double sa = std::sqrt(static_cast<double>(tgt_lh) * tgt_lw);
+    const std::vector<double> hg = edit_spatial_grid(tgt_lh, 2, sa);
+    const std::vector<double> wg = edit_spatial_grid(tgt_lw, 2, sa);
+    for (int r = 0; r < L.num_tgt_rows; ++r) {
+      const int i = r / gw;
+      const int j = r % gw;
+      const int seq = cursor + r;
+      double* p = L.position_ids.data() + static_cast<size_t>(seq) * 3;
+      p[0] = rotary_time;
+      p[1] = hg[i];
+      p[2] = wg[j];
+      L.token_tags[seq] = 0;
+      L.timestep_group[seq] = 0;
+    }
+  }
+  L.adaln_idx.resize(L.seq_len);
+  for (int s = 0; s < L.seq_len; ++s)
+    L.adaln_idx[s] = L.timestep_group[s] * kDitModality + L.token_tags[s];
+  return L;
+}
 
 struct DitBlockW {
   DeviceBuf norm1, norm2;
@@ -77,6 +180,8 @@ struct DitWorkspace {
   const float* graph_cos = nullptr;
   const float* graph_sin = nullptr;
   const int* graph_tags = nullptr;
+  int graph_num_ref = -1;
+  int graph_num_temb = -1;
 
   DeviceBuf img_emb_f32, img_emb, txt_emb;
   DeviceBuf r_normed, r_q, r_k, r_v, r_wide, r_attn, r_fused, r_ff;
@@ -127,15 +232,28 @@ struct H3DiT {
 // Loads the full transformer from transformer_diffusers/.
 std::unique_ptr<H3DiT> load_dit(WeightStore& ws, bool fp8);
 
+// Edit conditioning for the [text | reference | target] packed layout. Null
+// means T2I: one timestep, `tags` is the AdaLN selector and every image row is
+// a target. For edit, `temb` holds num_temb rows [target_t, ref_aug_t] and
+// `adaln_idx` is the per-row timestep_group*3 + tag selector.
+struct DitEditCtx {
+  int num_ref = 0;
+  int num_temb = 1;
+  const int* adaln_idx = nullptr;
+};
+
 // One denoise forward. All pointers are device buffers on the DiT GPU.
 // When reuse_refined_text is true (steps 1..5 of a multi-step denoise with a
 // persistent DitWorkspace), skips recomputing the constant text refiner.
+// On return `velocity` holds num_target rows (== num_img for T2I; num_img -
+// edit->num_ref for edit), each kPatchDim F32.
 void dit_forward(H3Runtime& rt, const H3DiT& m, const float* image_rows,
                  const Bf16* text_rows, int num_txt, int num_img,
                  const float* temb, const float* cos, const float* sin,
                  const int* tags, int pdd_step, float* velocity,
                  DitWorkspace* ws = nullptr, bool reuse_refined_text = false,
-                 uint64_t logic_gen = 1, uint64_t layout_epoch = 1);
+                 uint64_t logic_gen = 1, uint64_t layout_epoch = 1,
+                 const DitEditCtx* edit = nullptr);
 
 // ---- Dual-GPU NVLink Tensor-Parallel (TP=2) DiT ---------------------------
 struct H3DiTTp2 {
@@ -198,7 +316,8 @@ void dit_forward_tp2(H3Runtime& rt0, H3Runtime& rt1, const H3DiTTp2& m,
                      const float* cos, const float* sin, const int* tags,
                      int pdd_step, float* velocity, DitWorkspaceTp2* ws = nullptr,
                      bool reuse_refined_text = false, uint64_t logic_gen = 1,
-                     uint64_t layout_epoch = 1);
+                     uint64_t layout_epoch = 1,
+                     const DitEditCtx* edit = nullptr);
 
 // ============================================================================
 // Generalized NVLink Tensor-Parallel DiT (TP=N, N = 1/2/4).
@@ -253,6 +372,8 @@ struct DitWorkspaceTp {
   const float* graph_sin = nullptr;
   const int* graph_tags = nullptr;
   bool graph_fp32_reduce = false;  // key: captured graph depends on fp32_reduce
+  int graph_num_ref = -1;
+  int graph_num_temb = -1;
 
   DitWorkspaceTp() = default;
   ~DitWorkspaceTp();
@@ -278,6 +399,7 @@ void dit_forward_tp(std::vector<H3Runtime*> rts, const DitTp& m,
                     const float* cos, const float* sin, const int* tags,
                     int pdd_step, float* velocity, DitWorkspaceTp* ws = nullptr,
                     bool reuse_refined_text = false, uint64_t logic_gen = 1,
-                    uint64_t layout_epoch = 1);
+                    uint64_t layout_epoch = 1,
+                    const DitEditCtx* edit = nullptr);
 
 }  // namespace umminfer::h3
