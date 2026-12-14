@@ -12,6 +12,11 @@
 #include <cstring>
 #include <vector>
 
+// Declaration-only: the STB implementation is provided by
+// native/common/image_preprocess_common.cpp (stage links umm_native_common;
+// the standalone h3_video target compiles that TU into umm_h3_video_cuda).
+#include "common/stb_image.h"
+
 namespace umminfer::h3_video {
 namespace {
 
@@ -974,6 +979,370 @@ std::vector<float> video_vae_decode(H3Runtime& rt, const H3VideoVae& m,
 
   if (out_frames) *out_frames = keep_frames;
   return out;
+}
+
+// ============================================================================
+// First-frame FL2VA encoder (AutoencoderKLMiniMaxH3 Encoder3d).
+// ============================================================================
+namespace {
+
+__global__ void slice_enc_tap2_kernel(const float* __restrict__ raw,
+                                     float* __restrict__ dst, int oc, int ic) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = oc * ic * 9;
+  if (idx >= total) return;
+  const int k = idx % 9;
+  const int ci = (idx / 9) % ic;
+  const int co = idx / (9 * ic);
+  dst[idx] = raw[((static_cast<size_t>(co) * ic + ci) * 3 + 2) * 9 + k];
+}
+
+__device__ int enc_reflect_coord(int x, int n) {
+  if (n <= 1) return 0;
+  if (x < 0) x = -x;
+  if (x >= n) x = 2 * (n - 1) - x;
+  return x;
+}
+
+// Direct FP32 2D convolution for the collapsed T=1 causal conv3d. Reflect
+// padding is folded with the exact PyTorch F.pad(reflect) index mapping.
+// w layout: [OC, IC*kh*kw].
+__global__ void enc_conv2d_kernel(
+    const float* __restrict__ in, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ out,
+    int C, int H, int W, int OC, int OH, int OW, int kh, int kw,
+    int sh, int sw, int pt, int pb, int pl, int pr) {
+  const int oid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = OC * OH * OW;
+  if (oid >= total) return;
+  const int ow = oid % OW;
+  const int tmp = oid / OW;
+  const int oh = tmp % OH;
+  const int oc = tmp / OH;
+  const int kk = kh * kw;
+  float acc = 0.0f;
+  for (int ic = 0; ic < C; ++ic) {
+    const size_t in_plane = static_cast<size_t>(ic) * H * W;
+    const size_t w_base = static_cast<size_t>(oc) * C * kk + ic * kk;
+    for (int a = 0; a < kh; ++a) {
+      int iy = oh * sh + a - pt;
+      if (iy < 0 || iy >= H) iy = enc_reflect_coord(iy, H);
+      for (int b = 0; b < kw; ++b) {
+        int ix = ow * sw + b - pl;
+        if (ix < 0 || ix >= W) ix = enc_reflect_coord(ix, W);
+        acc += in[in_plane + static_cast<size_t>(iy) * W + ix] *
+               w[w_base + a * kw + b];
+      }
+    }
+  }
+  if (bias != nullptr) acc += bias[oc];
+  out[(static_cast<size_t>(oc) * OH + oh) * OW + ow] = acc;
+}
+
+__global__ void enc_silu_kernel(float* x, size_t n) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float v = x[i];
+  x[i] = v / (1.0f + __expf(-v));
+}
+
+// Isolated GroupNorm: one block per (batch=1, group). Statistics over
+// Cg*H*W contiguous elements; gamma/beta indexed by channel.
+__global__ void enc_group_norm_kernel(const float* __restrict__ x,
+                                      const float* __restrict__ gamma,
+                                      const float* __restrict__ beta,
+                                      float* __restrict__ y, int C, int H,
+                                      int W, int groups, float eps) {
+  const int g = blockIdx.x;
+  const int cg = C / groups;
+  const size_t plane = static_cast<size_t>(H) * W;
+  const size_t cnt = static_cast<size_t>(cg) * plane;
+  const size_t base = static_cast<size_t>(g) * cg * plane;
+  __shared__ float red[256];
+  float sum = 0.0f, sumsq = 0.0f;
+  for (size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const float v = x[base + i];
+    sum += v;
+    sumsq += v * v;
+  }
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float mean = red[0] / static_cast<float>(cnt);
+  __syncthreads();
+  sum = 0.0f;
+  for (size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const float d = x[base + i] - mean;
+    sum += d * d;
+  }
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float var = red[0] / static_cast<float>(cnt);
+  const float inv = 1.0f / sqrtf(var + eps);
+  for (size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const size_t local = i;
+    const int c = g * cg + static_cast<int>(local / plane);
+    const float v = x[base + i];
+    y[base + i] = (v - mean) * inv * gamma[c] + beta[c];
+  }
+}
+
+__global__ void enc_add_kernel(float* __restrict__ y,
+                               const float* __restrict__ a,
+                               const float* __restrict__ b, size_t n) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  y[i] = a[i] + b[i];
+}
+
+int enc_conv_out_size(int in, int k, int s, int pad_total) {
+  return (in + pad_total - k) / s + 1;
+}
+
+DeviceBuf enc_conv_forward(H3Runtime& rt, const VideoEncConvW& c,
+                           const DeviceBuf& in, int H, int W, int sh, int sw,
+                           int pt, int pb, int pl, int pr) {
+  const int oh = enc_conv_out_size(H, c.kh, sh, pt + pb);
+  const int ow = enc_conv_out_size(W, c.kw, sw, pl + pr);
+  DeviceBuf out({c.oc, oh, ow}, DType::kF32);
+  const int total = c.oc * oh * ow;
+  const int threads = 256;
+  const int blocks = (total + threads - 1) / threads;
+  enc_conv2d_kernel<<<blocks, threads, 0, rt.stream>>>(
+      in.f32(), c.w.f32(), c.b.f32(), out.f32(), c.ic, H, W, c.oc, oh, ow,
+      c.kh, c.kw, sh, sw, pt, pb, pl, pr);
+  return out;
+}
+
+DeviceBuf enc_gn_silu(H3Runtime& rt, const VideoEncGNW& gn,
+                      const DeviceBuf& in, int H, int W) {
+  DeviceBuf y({gn.ch, H, W}, DType::kF32);
+  const int groups = 32;
+  enc_group_norm_kernel<<<groups, 256, 0, rt.stream>>>(
+      in.f32(), gn.w.f32(), gn.b.f32(), y.f32(), gn.ch, H, W, groups,
+      1e-6f);
+  const size_t n = static_cast<size_t>(gn.ch) * H * W;
+  const int tb = 256;
+  enc_silu_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(y.f32(), n);
+  return y;
+}
+
+DeviceBuf enc_add(H3Runtime& rt, const DeviceBuf& a, const DeviceBuf& b) {
+  DeviceBuf y(a.shape, DType::kF32);
+  const size_t n = static_cast<size_t>(a.numel);
+  const int tb = 256;
+  enc_add_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(y.f32(), a.f32(),
+                                                         b.f32(), n);
+  return y;
+}
+
+VideoEncConvW load_enc_conv(H3Runtime& rt, WeightStore& ws,
+                            const std::string& key, int kh, int kw) {
+  VideoEncConvW c;
+  c.kh = kh;
+  c.kw = kw;
+  c.b = ws.load_f32(key + ".bias");
+  DeviceBuf raw = ws.load_f32(key + ".weight");
+  c.oc = static_cast<int>(raw.shape[0]);
+  c.ic = static_cast<int>(raw.shape[1]);
+  if (kh == 3) {
+    c.w = DeviceBuf({c.oc, c.ic * kh * kw}, DType::kF32);
+    const int total = c.oc * c.ic * kh * kw;
+    slice_enc_tap2_kernel<<<(total + 255) / 256, 256, 0, rt.stream>>>(
+        raw.f32(), c.w.f32(), c.oc, c.ic);
+  } else {
+    c.w = std::move(raw);  // [OC, IC, 1, 1, 1] is contiguous [OC, IC]
+  }
+  return c;
+}
+
+VideoEncGNW load_enc_gn(WeightStore& ws, const std::string& key) {
+  VideoEncGNW gn;
+  gn.w = ws.load_f32(key + ".weight");
+  gn.b = ws.load_f32(key + ".bias");
+  gn.ch = static_cast<int>(gn.w.numel);
+  return gn;
+}
+
+}  // namespace
+
+std::unique_ptr<H3VideoEncoder> load_video_encoder(H3Runtime& rt,
+                                                   WeightStore& ws) {
+  auto m = std::make_unique<H3VideoEncoder>();
+  m->conv_in = load_enc_conv(rt, ws, "encoder.conv_in", 3, 3);
+  m->blocks.resize(6);
+  for (int i = 0; i < 6; ++i) {
+    auto& blk = m->blocks[i];
+    const std::string bp = "encoder.down_blocks." + std::to_string(i) + ".";
+    blk.res.resize(2);
+    for (int j = 0; j < 2; ++j) {
+      auto& rs = blk.res[j];
+      const std::string rp = bp + "resnets." + std::to_string(j) + ".";
+      rs.norm1 = load_enc_gn(ws, rp + "norm1");
+      rs.conv1 = load_enc_conv(rt, ws, rp + "conv1", 3, 3);
+      rs.norm2 = load_enc_gn(ws, rp + "norm2");
+      rs.conv2 = load_enc_conv(rt, ws, rp + "conv2", 3, 3);
+      if (ws.contains(rp + "conv_shortcut.weight")) {
+        rs.has_shortcut = true;
+        rs.shortcut = load_enc_conv(rt, ws, rp + "conv_shortcut", 1, 1);
+      }
+    }
+    const std::string dp = bp + "downsamplers.0.conv";
+    if (ws.contains(dp + ".weight")) {
+      blk.has_down = true;
+      blk.down = load_enc_conv(rt, ws, dp, 3, 3);
+    }
+  }
+  m->norm_out = load_enc_gn(ws, "encoder.norm_out");
+  m->conv_out = load_enc_conv(rt, ws, "encoder.conv_out", 3, 3);
+  m->quant = load_enc_conv(rt, ws, "quant_conv", 1, 1);
+  rt.sync();
+  return m;
+}
+
+std::vector<uint8_t> prepare_first_frame_rgb8(const std::string& encoded, int W,
+                                             int H) {
+  if (W <= 0 || H <= 0 || encoded.empty()) {
+    throw std::runtime_error("prepare_first_frame_rgb8: bad dimensions/bytes");
+  }
+  int sw = 0, sh = 0, comp = 0;
+  unsigned char* rgb = stbi_load_from_memory(
+      reinterpret_cast<const stbi_uc*>(encoded.data()),
+      static_cast<int>(encoded.size()), &sw, &sh, &comp, 3);
+  if (rgb == nullptr) {
+    throw std::runtime_error("cannot decode first-frame image (PNG/JPEG)");
+  }
+
+  // Center-cover crop to the target aspect ratio (integer rounding).
+  const double dst_ar = static_cast<double>(W) / H;
+  const double src_ar = static_cast<double>(sw) / sh;
+  int cw, ch;
+  if (src_ar > dst_ar) {
+    ch = sh;
+    cw = static_cast<int>(std::llround(static_cast<double>(sh) * dst_ar));
+  } else {
+    cw = sw;
+    ch = static_cast<int>(std::llround(static_cast<double>(sw) / dst_ar));
+  }
+  cw = std::max(1, std::min(cw, sw));
+  ch = std::max(1, std::min(ch, sh));
+  const int x0 = (sw - cw) / 2;
+  const int y0 = (sh - ch) / 2;
+
+  std::vector<uint8_t> out(static_cast<size_t>(H) * W * 3);
+  // Half-pixel-centre bilinear resize of the crop.
+  for (int y = 0; y < H; ++y) {
+    float fy = (static_cast<float>(y) + 0.5f) *
+                   static_cast<float>(ch) / static_cast<float>(H) -
+               0.5f;
+    int y0i = static_cast<int>(std::floor(fy));
+    float wy = fy - y0i;
+    int ya = std::max(0, std::min(ch - 1, y0i));
+    int yb = std::max(0, std::min(ch - 1, y0i + 1));
+    for (int x = 0; x < W; ++x) {
+      float fx = (static_cast<float>(x) + 0.5f) *
+                     static_cast<float>(cw) / static_cast<float>(W) -
+                 0.5f;
+      int x0i = static_cast<int>(std::floor(fx));
+      float wx = fx - x0i;
+      int xa = std::max(0, std::min(cw - 1, x0i));
+      int xb = std::max(0, std::min(cw - 1, x0i + 1));
+      for (int c = 0; c < 3; ++c) {
+        auto px = [&](int yy, int xx) -> float {
+          return static_cast<float>(
+              rgb[(static_cast<size_t>(y0 + yy) * sw + (x0 + xx)) * 3 + c]);
+        };
+        const float v00 = px(ya, xa), v01 = px(ya, xb);
+        const float v10 = px(yb, xa), v11 = px(yb, xb);
+        const float top = v00 * (1.0f - wx) + v01 * wx;
+        const float bot = v10 * (1.0f - wx) + v11 * wx;
+        const float v = top * (1.0f - wy) + bot * wy;
+        out[(static_cast<size_t>(y) * W + x) * 3 + c] =
+            static_cast<uint8_t>(std::max(0.0f, std::min(255.0f, v + 0.5f)));
+      }
+    }
+  }
+  stbi_image_free(rgb);
+  return out;
+}
+
+std::vector<float> prepare_first_frame_chw(const std::string& encoded, int W,
+                                           int H) {
+  static const float kMean[3] = {0.485f, 0.456f, 0.406f};
+  static const float kStd[3] = {0.229f, 0.224f, 0.225f};
+  const std::vector<uint8_t> rgb = prepare_first_frame_rgb8(encoded, W, H);
+  std::vector<float> out(static_cast<size_t>(3) * H * W);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      for (int c = 0; c < 3; ++c) {
+        const float v = static_cast<float>(rgb[(static_cast<size_t>(y) * W + x) * 3 + c]);
+        out[(static_cast<size_t>(c) * H + y) * W + x] =
+            (v / 255.0f - kMean[c]) / kStd[c];
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<float> video_vae_encode_first_frame(
+    H3Runtime& rt, const H3VideoEncoder& m, const float* chw_norm, int H,
+    int W) {
+  if (H % 16 != 0 || W % 16 != 0) {
+    throw std::invalid_argument(
+        "first-frame H/W must be multiples of 16 for the encoder");
+  }
+  H3_CUDA_CHECK(cudaSetDevice(rt.device));
+  DeviceBuf x({3, H, W}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpyAsync(x.data, chw_norm, x.bytes(),
+                                cudaMemcpyHostToDevice, rt.stream));
+
+  // conv_in: reflect pad 1 on all sides, 3x3 stride 1.
+  x = enc_conv_forward(rt, m.conv_in, x, H, W, 1, 1, 1, 1, 1, 1);
+  H = x.shape[1];
+  W = x.shape[2];
+
+  for (const VideoEncBlockW& blk : m.blocks) {
+    for (const VideoEncResnetW& rs : blk.res) {
+      DeviceBuf h = enc_gn_silu(rt, rs.norm1, x, H, W);
+      h = enc_conv_forward(rt, rs.conv1, h, H, W, 1, 1, 1, 1, 1, 1);
+      h = enc_gn_silu(rt, rs.norm2, h, H, W);
+      h = enc_conv_forward(rt, rs.conv2, h, H, W, 1, 1, 1, 1, 1, 1);
+      if (rs.has_shortcut) {
+        DeviceBuf sc =
+            enc_conv_forward(rt, rs.shortcut, x, H, W, 1, 1, 0, 0, 0, 0);
+        x = enc_add(rt, sc, h);
+      } else {
+        x = enc_add(rt, x, h);
+      }
+    }
+    if (blk.has_down) {
+      // Asymmetric reflect pad bottom/right by 1, then 3x3 stride 2.
+      x = enc_conv_forward(rt, blk.down, x, H, W, blk.sstride, blk.sstride,
+                           0, 1, 0, 1);
+      H = static_cast<int>(x.shape[1]);
+      W = static_cast<int>(x.shape[2]);
+    }
+  }
+
+  DeviceBuf h = enc_gn_silu(rt, m.norm_out, x, H, W);
+  h = enc_conv_forward(rt, m.conv_out, h, H, W, 1, 1, 1, 1, 1, 1);
+  h = enc_conv_forward(rt, m.quant, h, H, W, 1, 1, 0, 0, 0, 0);
+
+  const int lh = H, lw = W;
+  const size_t out_n = static_cast<size_t>(24) * lh * lw;
+  std::vector<float> host(out_n);
+  // quant output is [48,1,lh,lw] (T collapsed); mean is the first 24 ch.
+  H3_CUDA_CHECK(cudaMemcpyAsync(host.data(), h.f32(), out_n * sizeof(float),
+                                cudaMemcpyDeviceToHost, rt.stream));
+  rt.sync();
+  return host;
 }
 
 }  // namespace umminfer::h3_video

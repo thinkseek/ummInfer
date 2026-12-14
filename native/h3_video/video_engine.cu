@@ -343,6 +343,115 @@ class PromptEmbedLruCache {
 // Shared 3-modality denoising loop with optional TeaCache step-delta reuse and
 // optional Dual-GPU NVLink TP=2 execution.
 // Returns the number of actual DiT forward evaluations executed.
+
+// FL2VA anchor augmentation level: the released model noises keyframes to
+// t = 0.999 (just short of clean) and pins that timestep for every step.
+constexpr float kCondNoiseAug = 0.999f;
+
+void verify_anchor_integrity(const H3VideoParams& p) {
+  if (p.anchor_explicit && p.first_frame_bytes.empty()) {
+    throw std::runtime_error(
+        "anchor_explicit=true requires non-empty first_frame image bytes");
+  }
+  if (!p.anchor_sha256.empty()) {
+    if (p.first_frame_bytes.empty()) {
+      throw std::runtime_error(
+          "anchor_sha256 provided but first_frame image bytes are empty");
+    }
+    const std::string digest = cubin_sha256_hex(p.first_frame_bytes);
+    if (digest != p.anchor_sha256) {
+      throw std::runtime_error("first_frame anchor_sha256 mismatch");
+    }
+  }
+}
+
+// Per-row timestep/modality tables in the DiT's physical packed order
+// [text | audio | video], where the video segment is
+// [cond rows (I2V only) | generated rows]. For I2V the cond block is one
+// latent frame duplicated from the generated frame-0 coordinates; full
+// attention plus per-row RoPE makes this permutation equivalent to the
+// reference [text | cond | audio | video] scatter layout.
+struct RuntimeTables {
+  int S = 0;
+  int num_cond = 0;
+  int num_t = 2;  // 2 = {video, audio}; 3 adds the pinned cond level
+  std::vector<float> pos_f;
+  std::vector<int> ts_h;
+  std::vector<int> adaln_h;
+};
+
+RuntimeTables build_runtime_tables(const VideoPackedLayout& L, int Nt,
+                                   bool i2v) {
+  RuntimeTables T;
+  const int Na = L.num_audio_rows;
+  const int Nv = L.num_video_rows;
+  const int rpf = L.rows_per_frame;
+  T.num_cond = i2v ? rpf : 0;
+  T.num_t = i2v ? 3 : 2;
+  T.S = L.seq_len + T.num_cond;
+  T.pos_f.assign(static_cast<size_t>(T.S) * 3, 0.0f);
+  T.ts_h.assign(T.S, 0);
+  T.adaln_h.assign(T.S, 0);
+
+  auto copy_row = [&](int dst, int src) {
+    for (int c = 0; c < 3; ++c) {
+      T.pos_f[static_cast<size_t>(dst) * 3 + c] =
+          static_cast<float>(L.position_ids[static_cast<size_t>(src) * 3 + c]);
+    }
+  };
+
+  int dst = 0;
+  // text + audio rows keep their order and coordinates.
+  for (int src = 0; src < Nt + Na; ++src) copy_row(dst++, src);
+  // cond block = generated frame 0 grid (first rpf video rows).
+  const int gen_start = Nt + Na;
+  if (i2v) {
+    for (int r = 0; r < rpf; ++r) copy_row(dst++, gen_start + r);
+  }
+  // generated video rows.
+  for (int r = 0; r < Nv; ++r) copy_row(dst++, gen_start + r);
+  if (dst != T.S) throw std::runtime_error("build_runtime_tables row mismatch");
+
+  const int cond_begin = Nt + Na;
+  const int cond_end = cond_begin + T.num_cond;
+  for (int r = 0; r < T.S; ++r) {
+    const int tag = [&] {
+      // Recover the modality tag from the source layout mapping.
+      if (r < Nt) return kTextTag;
+      if (r < Nt + Na) return kAudioTag;
+      return kVideoTag;
+    }();
+    int t_idx;
+    if (tag == kAudioTag) {
+      t_idx = 1;
+    } else if (i2v && r >= cond_begin && r < cond_end) {
+      t_idx = 2;
+    } else {
+      t_idx = 0;  // text and generated video inherit the video timestep
+    }
+    T.ts_h[r] = t_idx;
+    T.adaln_h[r] = t_idx * kDitModality + tag;
+  }
+  return T;
+}
+
+// z = t*z + (1-t)*noise in place (FL2VA anchor noise augmentation).
+__global__ void cond_aug_kernel(float* z, const float* noise, float t,
+                                size_t n) {
+  const size_t i =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  z[i] = t * z[i] + (1.0f - t) * noise[i];
+}
+
+void apply_cond_aug(H3Runtime& rt, float* z, const float* noise, float t,
+                    size_t n) {
+  const int tb = 256;
+  cond_aug_kernel<<<(n + tb - 1) / tb, tb, 0, rt.stream>>>(z, noise, t, n);
+}
+
+// Returns the number of actual DiT forward evaluations executed.
+
 int run_dit_denoise_loop(
     H3Runtime& rt, const H3VideoDiT& dit, VideoDitWorkspace* dit_work,
     const FlowSchedule& v_sched, const FlowSchedule& a_sched,
@@ -350,14 +459,14 @@ int run_dit_denoise_loop(
     const float* sin_d, const int* adaln_idx_d, const int* ts_idx_d,
     float* v_rows_d, float* a_rows_d, float* v_vel_d, float* a_vel_d,
     float* sin_emb_d, float* temb_hid_d, float* temb_d,
-    float teacache_thresh, H3Runtime* rt2 = nullptr,
+    float teacache_thresh, int num_t, int cond_rows = 0,
+    H3Runtime* rt2 = nullptr,
     const H3VideoDiT* dit2 = nullptr, VideoDitWorkspace* dit_work2 = nullptr,
     const float* cos_d2 = nullptr, const float* sin_d2 = nullptr,
     const int* adaln_idx_d2 = nullptr, uint64_t active_logic_gen = 1,
     uint64_t active_layout_epoch = 1, VideoDitTp* tp_n = nullptr,
     VideoDitWorkspaceTp* tp_ws = nullptr,
     std::vector<H3Runtime*>* rts_n = nullptr) {
-  constexpr int kNumT = 2;
   const int num_denoise_steps = static_cast<int>(
       std::min(v_sched.timesteps.size(), a_sched.timesteps.size()));
 
@@ -367,7 +476,7 @@ int run_dit_denoise_loop(
   DeviceBuf l1_sums_d;
   if (use_teacache) {
     H3_CUDA_CHECK(cudaSetDevice(rt.device));
-    temb_prev_d = DeviceBuf({kNumT, kDitTimeDim}, DType::kF32);
+    temb_prev_d = DeviceBuf({num_t, kDitTimeDim}, DType::kF32);
     l1_sums_d = DeviceBuf({2}, DType::kF32);
   }
 
@@ -380,18 +489,21 @@ int run_dit_denoise_loop(
     H3_CUDA_CHECK(cudaSetDevice(rt.device));
     const float tv = v_sched.timesteps[step];
     const float ta = a_sched.timesteps[step];
+    const float tc = std::max(tv, kCondNoiseAug);
+    std::vector<float> raw_t{tv, ta};
+    if (num_t >= 3) raw_t.push_back(tc);
     const std::vector<float> te_in =
-        sinusoidal_time_embed(std::vector<float>{tv, ta}, kDitFreqDim);
+        sinusoidal_time_embed(raw_t, kDitFreqDim);
     H3_CUDA_CHECK(cudaMemcpyAsync(
         sin_emb_d, te_in.data(),
-        static_cast<size_t>(kNumT) * kDitFreqDim * sizeof(float),
+        static_cast<size_t>(num_t) * kDitFreqDim * sizeof(float),
         cudaMemcpyHostToDevice, rt.stream));
-    video_dit_time_embed(rt, dit, sin_emb_d, kNumT, temb_hid_d, temb_d);
+    video_dit_time_embed(rt, dit, sin_emb_d, num_t, temb_hid_d, temb_d);
 
     bool skip_dit = false;
     if (use_teacache && step >= 2 && step < num_denoise_steps - 2) {
       l1_diff_and_norm_f32(temb_d, temb_prev_d.f32(), l1_sums_d.f32(),
-                           static_cast<size_t>(kNumT) * kDitTimeDim, rt.stream);
+                           static_cast<size_t>(num_t) * kDitTimeDim, rt.stream);
       float host_sums[2] = {0.0f, 0.0f};
       H3_CUDA_CHECK(cudaMemcpyAsync(host_sums, l1_sums_d.data,
                                     2 * sizeof(float), cudaMemcpyDeviceToHost,
@@ -413,17 +525,17 @@ int run_dit_denoise_loop(
         }
         video_dit_forward_tpN(
             *rts_n, *tp_n, v_rows_d, a_rows_d, refined_text_d, Nt, Na, Nv,
-            temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, v_vel_d,
+            temb_d, num_t, cos_d, sin_d, adaln_idx_d, ts_idx_d, v_vel_d,
             a_vel_d, tp_ws, active_logic_gen, active_layout_epoch);
       } else if (use_tp2) {
         video_dit_forward_tp2(
             rt, *rt2, dit, *dit2, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
-            Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d, ts_idx_d, cos_d2,
+            Nv, temb_d, num_t, cos_d, sin_d, adaln_idx_d, ts_idx_d, cos_d2,
             sin_d2, adaln_idx_d2, v_vel_d, a_vel_d, *dit_work, *dit_work2,
             active_logic_gen, active_layout_epoch);
       } else {
         video_dit_forward(rt, dit, v_rows_d, a_rows_d, refined_text_d, Nt, Na,
-                          Nv, temb_d, kNumT, cos_d, sin_d, adaln_idx_d,
+                          Nv, temb_d, num_t, cos_d, sin_d, adaln_idx_d,
                           ts_idx_d, v_vel_d, a_vel_d, dit_work,
                           active_logic_gen, active_layout_epoch);
       }
@@ -436,13 +548,20 @@ int run_dit_denoise_loop(
     if (use_teacache) {
       H3_CUDA_CHECK(cudaMemcpyAsync(
           temb_prev_d.data, temb_d,
-          static_cast<size_t>(kNumT) * kDitTimeDim * sizeof(float),
+          static_cast<size_t>(num_t) * kDitTimeDim * sizeof(float),
           cudaMemcpyDeviceToDevice, rt.stream));
     }
 
-    euler_blend_step_f32(v_rows_d, v_vel_d, tv, v_sched.sigmas[step],
+    // Conditioning rows are pinned and never stepped; only the generated
+    // suffix of the video segment follows the video schedule.
+    const int gen_rows = Nv - cond_rows;
+    float* vx = v_rows_d + static_cast<size_t>(cond_rows) * kVideoPatchDim;
+    const float* vvel =
+        v_vel_d + static_cast<size_t>(cond_rows) * kVideoPatchDim;
+    euler_blend_step_f32(vx, vvel, tv, v_sched.sigmas[step],
                          v_sched.sigmas[step + 1],
-                         static_cast<size_t>(Nv) * kVideoPatchDim, rt.stream);
+                         static_cast<size_t>(gen_rows) * kVideoPatchDim,
+                         rt.stream);
     euler_blend_step_f32(a_rows_d, a_vel_d, ta, a_sched.sigmas[step],
                          a_sched.sigmas[step + 1],
                          static_cast<size_t>(Na) * kAudioLatentChannels,
@@ -468,6 +587,13 @@ void write_video_and_audio_outputs(const H3VideoParams& p,
   if (!p.out_mp4_path.empty()) {
     const std::vector<uint8_t> rgb24 = video_imagenet_to_rgb24(
         decoded_video_cthw.data(), decoded_frames, p.height, p.width);
+    if (const char* raw_path = std::getenv("UMM_H3_VIDEO_DUMP_RAW")) {
+      if (raw_path[0] != '\0') {
+        std::ofstream raw(raw_path, std::ios::binary);
+        if (raw) raw.write(reinterpret_cast<const char*>(rgb24.data()),
+                           static_cast<std::streamsize>(rgb24.size()));
+      }
+    }
     mux_rgb24_and_wav_to_mp4(rgb24.data(), decoded_frames, p.height, p.width,
                              kVideoFps, wav_path, p.out_mp4_path);
     if (!keep_wav) {
@@ -508,7 +634,15 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
   if (p.steps < 2) {
     throw std::invalid_argument("steps must be >= 2");
   }
-
+  verify_anchor_integrity(p);
+  if (!p.first_frame_bytes.empty()) {
+    // The production/stage path uses H3VideoResidentEngine, which owns the
+    // resident encoder + I2V layout. Keep the one-shot entry T2V-only so its
+    // historical path stays byte-identical.
+    throw std::runtime_error(
+        "run_h3_video (one-shot) is T2V-only; use H3VideoResidentEngine for "
+        "first-frame FL2VA");
+  }
   const bool use_fp8 = env_flag_enabled("UMM_H3_VIDEO_FP8", p.fp8);
   const bool use_fp8_vae = env_flag_enabled("UMM_H3_VIDEO_FP8_VAE", use_fp8);
   const float teacache_thresh = resolve_teacache_thresh(p.teacache_thresh);
@@ -767,6 +901,7 @@ void run_h3_video(const H3VideoParams& p, H3VideoTimings* tm) {
           static_cast<const int*>(ts_idx_d.data), v_rows_d.f32(),
           a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
           temb_hid_d.f32(), temb_d.f32(), teacache_thresh,
+          /*num_t=*/2, /*cond_rows=*/0,
           /*rt2=*/nullptr, /*dit2=*/nullptr, /*dit_work2=*/nullptr,
           /*cos_d2=*/nullptr, /*sin_d2=*/nullptr,
           /*adaln_idx_d2=*/nullptr, /*active_logic_gen=*/1,
@@ -916,8 +1051,13 @@ struct H3VideoResidentEngine::Impl {
   std::unique_ptr<WeightStore> avae_ws;
   std::unique_ptr<H3AudioVae> avae;
 
+  // Resident FP32 first-frame encoder for FL2VA I2V (loaded on first I2V).
+  std::unique_ptr<WeightStore> venc_ws;
+  std::unique_ptr<H3VideoEncoder> venc;
+
   // Resident device normalization stats
   DeviceBuf v_mean_d, v_std_d, a_mean_d, a_std_d;
+  std::vector<float> v_mean_host, v_std_host;  // mirrors v_mean_d for encoder
 
   // Persistent workspaces + CUDA Graphs across requests
   std::unique_ptr<VideoDitWorkspace> dit_work;
@@ -928,6 +1068,7 @@ struct H3VideoResidentEngine::Impl {
 
   // Persistent layout tables so CUDA Graph pointer checks stay valid across requests
   int layout_nt = 0, layout_w = 0, layout_h = 0, layout_frames = 0;
+  bool layout_i2v = false;
   VideoPackedLayout cached_layout;
   DeviceBuf ts_idx_d, adaln_idx_d, cos_d, sin_d;
   DeviceBuf adaln_idx_d2, cos_d2, sin_d2;
@@ -1487,36 +1628,27 @@ struct H3VideoResidentEngine::Impl {
     if (load_ms_out) *load_ms_out += elapsed_ms(t0);
   }
 
-  void ensure_layout(int nt, int width, int height, int aligned_frames) {
+  void ensure_layout(int nt, int width, int height, int aligned_frames,
+                     bool i2v) {
     if (layout_nt == nt && layout_w == width && layout_h == height &&
-        layout_frames == aligned_frames) {
+        layout_frames == aligned_frames && layout_i2v == i2v) {
       return;
     }
     H3_CUDA_CHECK(cudaSetDevice(gpu));
     cached_layout = build_t2va_layout(nt, height, width, aligned_frames);
-    const int S = cached_layout.seq_len;
-    std::vector<float> pos_f(static_cast<size_t>(S) * 3);
-    for (size_t i = 0; i < pos_f.size(); ++i) {
-      pos_f[i] = static_cast<float>(cached_layout.position_ids[i]);
-    }
-    const RotaryTable dit_rot = build_dit_rotary(pos_f, S, 16, 10000.0f);
-
-    std::vector<int> ts_h(S, 0), adaln_h(S, 0);
-    for (int r = 0; r < S; ++r) {
-      const int tag = cached_layout.token_tags[r];
-      const int t_idx = (tag == kAudioTag) ? 1 : 0;
-      ts_h[r] = t_idx;
-      adaln_h[r] = t_idx * kDitModality + tag;
-    }
+    const RuntimeTables rt = build_runtime_tables(cached_layout, nt, i2v);
+    const int S = rt.S;
+    const RotaryTable dit_rot =
+        build_dit_rotary(rt.pos_f, S, 16, 10000.0f);
 
     ts_idx_d = DeviceBuf({S}, DType::kF32);
     adaln_idx_d = DeviceBuf({S}, DType::kF32);
     cos_d = DeviceBuf({S, 96}, DType::kF32);
     sin_d = DeviceBuf({S, 96}, DType::kF32);
-    H3_CUDA_CHECK(cudaMemcpy(ts_idx_d.data, ts_h.data(), S * sizeof(int),
+    H3_CUDA_CHECK(cudaMemcpy(ts_idx_d.data, rt.ts_h.data(), S * sizeof(int),
                              cudaMemcpyHostToDevice));
-    H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d.data, adaln_h.data(), S * sizeof(int),
-                             cudaMemcpyHostToDevice));
+    H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d.data, rt.adaln_h.data(),
+                             S * sizeof(int), cudaMemcpyHostToDevice));
     H3_CUDA_CHECK(cudaMemcpy(cos_d.data, dit_rot.cos.data(),
                              dit_rot.cos.size() * sizeof(float),
                              cudaMemcpyHostToDevice));
@@ -1529,7 +1661,7 @@ struct H3VideoResidentEngine::Impl {
       adaln_idx_d2 = DeviceBuf({S}, DType::kI32);
       cos_d2 = DeviceBuf({S, 96}, DType::kF32);
       sin_d2 = DeviceBuf({S, 96}, DType::kF32);
-      H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d2.data, adaln_h.data(),
+      H3_CUDA_CHECK(cudaMemcpy(adaln_idx_d2.data, rt.adaln_h.data(),
                                S * sizeof(int), cudaMemcpyHostToDevice));
       H3_CUDA_CHECK(cudaMemcpy(cos_d2.data, dit_rot.cos.data(),
                                dit_rot.cos.size() * sizeof(float),
@@ -1544,6 +1676,17 @@ struct H3VideoResidentEngine::Impl {
     layout_w = width;
     layout_h = height;
     layout_frames = aligned_frames;
+    layout_i2v = i2v;
+  }
+
+  void ensure_encoder_loaded(long* load_ms_out = nullptr) {
+    if (venc) return;
+    auto t0 = Clock::now();
+    H3_CUDA_CHECK(cudaSetDevice(gpu));
+    venc_ws = std::make_unique<WeightStore>(*rt, model_dir + "/vae");
+    venc = load_video_encoder(*rt, *venc_ws);
+    rt->sync();
+    if (load_ms_out) *load_ms_out += elapsed_ms(t0);
   }
 
   // Encodes a batch of prompts with Qwen3VL and populates prompt_cache.
@@ -1726,6 +1869,8 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
 
   m.v_mean_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
   m.v_std_d = DeviceBuf({kVideoLatentChannels}, DType::kF32);
+  m.v_mean_host = vae_mean;
+  m.v_std_host = vae_std;
   H3_CUDA_CHECK(cudaMemcpy(m.v_mean_d.data, vae_mean.data(),
                            kVideoLatentChannels * sizeof(float),
                            cudaMemcpyHostToDevice));
@@ -1814,6 +1959,17 @@ void H3VideoResidentEngine::preencode_prompts(
   m.ensure_dit_loaded();
 }
 
+void H3VideoResidentEngine::test_seed_prompt_embedding(
+    const std::string& prompt, const uint16_t* hidden_bf16, int num_tokens) {
+  Impl& m = *impl_;
+  CachedPromptEmbed entry;
+  entry.num_tokens = num_tokens;
+  entry.hidden_bf16.assign(hidden_bf16,
+                            hidden_bf16 + static_cast<size_t>(num_tokens) *
+                                              kTeHidden);
+  m.prompt_cache.put(prompt, std::move(entry));
+}
+
 void H3VideoResidentEngine::generate(const H3VideoParams& p,
                                      H3VideoTimings* tm) {
   const auto t_total0 = Clock::now();
@@ -1827,6 +1983,11 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
 
   const float teacache_thresh = resolve_teacache_thresh(p.teacache_thresh);
   const int aligned_frames = align_num_frames(p.frames);
+
+  // Fail-closed anchor integrity before any model work.
+  verify_anchor_integrity(p);
+  const bool i2v = !p.first_frame_bytes.empty();
+  long vae_encode_ms = 0;
 
   long load_ms = 0;
   long text_encode_ms = 0;
@@ -1853,15 +2014,39 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   sample_vram();
 
   const int Nt = cached->num_tokens;
-  m.ensure_layout(Nt, p.width, p.height, aligned_frames);
+  m.ensure_layout(Nt, p.width, p.height, aligned_frames, i2v);
   const VideoPackedLayout& layout = m.cached_layout;
   const int lf = layout.num_latent_frames;
   const int lh = layout.latent_h;
   const int lw = layout.latent_w;
   const int Na_per_ch = layout.num_audio_latents;
   const int Na = layout.num_audio_rows;
-  const int Nv = layout.num_video_rows;
-  const int S = layout.seq_len;
+  const int Nv_gen = layout.num_video_rows;
+  const int Ncond = i2v ? layout.rows_per_frame : 0;
+  const int Nv = Nv_gen + Ncond;  // video segment handed to the DiT
+  const int num_t = i2v ? 3 : 2;
+  const int S = layout.seq_len + Ncond;
+
+  // FL2VA first-frame anchor: decode/crop/resize -> FP32 encoder -> normalize
+  // with latents_mean/std -> patchify -> pin at t=0.999 noise augmentation.
+  std::vector<float> cond_rows_host;
+  if (i2v) {
+    auto t_enc0 = Clock::now();
+    m.ensure_encoder_loaded(&load_ms);
+    std::vector<float> chw =
+        prepare_first_frame_chw(p.first_frame_bytes, p.width, p.height);
+    std::vector<float> cond_cthw = video_vae_encode_first_frame(
+        *m.rt, *m.venc, chw.data(), p.height, p.width);
+    // cond_cthw is [24, 1, lh, lw] contiguous.
+    std::vector<float> normed(cond_cthw.size());
+    for (size_t i = 0; i < cond_cthw.size(); ++i) {
+      const int c = static_cast<int>(i / static_cast<size_t>(lh * lw));
+      normed[i] = (cond_cthw[i] - m.v_mean_host[c]) / m.v_std_host[c];
+    }
+    cond_rows_host = patchify_video_latents_host(normed, kVideoLatentChannels,
+                                                1, lh, lw);
+    vae_encode_ms = elapsed_ms(t_enc0);
+  }
 
   const FlowSchedule v_sched = build_flow_schedule(p.steps, kVideoFlowShift);
   const FlowSchedule a_sched = build_flow_schedule(p.steps, kAudioFlowShift);
@@ -1871,7 +2056,6 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   std::vector<float> init_vid_host, init_aud_host;
   load_optional_init_latents(p, lf, lh, lw, Na, init_vid_host, init_aud_host);
 
-  constexpr int kNumT = 2;
   DeviceBuf text_raw_d({Nt, kTeHidden}, DType::kBF16);
   H3_CUDA_CHECK(cudaMemcpyAsync(
       text_raw_d.data, cached->hidden_bf16.data(),
@@ -1886,20 +2070,38 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   DeviceBuf a_vel_d({Na, kAudioLatentChannels}, DType::kF32);
   DeviceBuf a_planar_d({kAudioChannels, kAudioLatentChannels, Na_per_ch},
                        DType::kF32);
-  DeviceBuf sin_emb_d({kNumT, kDitFreqDim}, DType::kF32);
-  DeviceBuf temb_hid_d({kNumT, kDitTimeHidden}, DType::kF32);
-  DeviceBuf temb_d({kNumT, kDitTimeDim}, DType::kF32);
+  DeviceBuf sin_emb_d({num_t, kDitFreqDim}, DType::kF32);
+  DeviceBuf temb_hid_d({num_t, kDitTimeHidden}, DType::kF32);
+  DeviceBuf temb_d({num_t, kDitTimeDim}, DType::kF32);
+
+  // Anchor rows live in the prefix of v_rows_d and are never stepped.
+  DeviceBuf cond_noise_d;
+  if (i2v) {
+    const size_t cond_elems = static_cast<size_t>(Ncond) * kVideoPatchDim;
+    DeviceBuf cond_z_d({Ncond, kVideoPatchDim}, DType::kF32);
+    cond_noise_d = DeviceBuf({Ncond, kVideoPatchDim}, DType::kF32);
+    H3_CUDA_CHECK(cudaMemcpyAsync(cond_z_d.data, cond_rows_host.data(),
+                                  cond_elems * sizeof(float),
+                                  cudaMemcpyHostToDevice, m.rt->stream));
+    randn_f32_philox(cond_noise_d.f32(), p.seed ^ 0x9e3779b97f4a7c15ULL,
+                     cond_elems, m.rt->stream);
+    apply_cond_aug(*m.rt, cond_z_d.f32(), cond_noise_d.f32(), kCondNoiseAug,
+                   cond_elems);
+    H3_CUDA_CHECK(cudaMemcpyAsync(v_rows_d.data, cond_z_d.data,
+                                  cond_elems * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, m.rt->stream));
+  }
 
   if (m.tp_n) {
     if (!m.dit_ws_tp) m.dit_ws_tp = std::make_unique<VideoDitWorkspaceTp>();
-    m.dit_ws_tp->ensure(m.tp_gpus, Nt, Na, Nv, kNumT, m.dit_tp->fp8);
+    m.dit_ws_tp->ensure(m.tp_gpus, Nt, Na, Nv, num_t, m.dit_tp->fp8);
   } else {
     if (!m.dit_work) m.dit_work = std::make_unique<VideoDitWorkspace>();
-    m.dit_work->ensure(m.gpu, Nt, Na, Nv, kNumT, m.dit->fp8,
+    m.dit_work->ensure(m.gpu, Nt, Na, Nv, num_t, m.dit->fp8,
                        m.tp2 ? 2 : 1);
     if (m.tp2) {
       if (!m.dit_work2) m.dit_work2 = std::make_unique<VideoDitWorkspace>();
-      m.dit_work2->ensure(m.dit_gpu2, Nt, Na, Nv, kNumT, m.dit2->fp8, 2);
+      m.dit_work2->ensure(m.dit_gpu2, Nt, Na, Nv, num_t, m.dit2->fp8, 2);
       H3_CUDA_CHECK(cudaSetDevice(m.gpu));
     }
   }
@@ -1924,7 +2126,9 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
                        static_cast<size_t>(kVideoLatentChannels) * lf * lh * lw,
                        m.rt->stream);
     }
-    patchify_video_3d_f32(v_latent_d.f32(), v_rows_d.f32(),
+    patchify_video_3d_f32(v_latent_d.f32(),
+                          v_rows_d.f32() +
+                              static_cast<size_t>(Ncond) * kVideoPatchDim,
                           kVideoLatentChannels, lf, lh, lw, m.rt->stream);
 
     if (!init_aud_host.empty()) {
@@ -1957,7 +2161,7 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
         m.sin_d.f32(), static_cast<const int*>(m.adaln_idx_d.data),
         static_cast<const int*>(m.ts_idx_d.data), v_rows_d.f32(),
         a_rows_d.f32(), v_vel_d.f32(), a_vel_d.f32(), sin_emb_d.f32(),
-        temb_hid_d.f32(), temb_d.f32(), teacache_thresh,
+        temb_hid_d.f32(), temb_d.f32(), teacache_thresh, num_t, Ncond,
         m.tp2 ? m.rt2.get() : nullptr, m.tp2 ? m.dit2.get() : nullptr,
         m.tp2 ? m.dit_work2.get() : nullptr,
         m.tp2 ? m.cos_d2.f32() : nullptr, m.tp2 ? m.sin_d2.f32() : nullptr,
@@ -1976,8 +2180,9 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
   }
 
   H3_CUDA_CHECK(cudaSetDevice(m.gpu));
-  unpatchify_video_3d_f32(v_rows_d.f32(), v_latent_d.f32(),
-                          kVideoLatentChannels, lf, lh, lw, m.rt->stream);
+  unpatchify_video_3d_f32(
+      v_rows_d.f32() + static_cast<size_t>(Ncond) * kVideoPatchDim,
+      v_latent_d.f32(), kVideoLatentChannels, lf, lh, lw, m.rt->stream);
   latent_denorm_f32(v_latent_d.f32(), m.v_mean_d.f32(), m.v_std_d.f32(),
                     kVideoLatentChannels, lf * lh * lw, m.rt->stream);
   unpack_denorm_audio_rows_f32(a_rows_d.f32(), a_planar_d.f32(),
@@ -2118,6 +2323,7 @@ void H3VideoResidentEngine::generate(const H3VideoParams& p,
     tm->text_encode_ms = text_encode_ms;
     tm->dit_ms = dit_ms;
     tm->video_vae_ms = video_vae_ms;
+    tm->vae_encode_ms = vae_encode_ms;
     tm->audio_vae_ms = audio_vae_ms;
     tm->mux_ms = mux_ms;
     tm->total_ms = elapsed_ms(t_total0);
