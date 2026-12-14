@@ -398,6 +398,13 @@ struct Engine::Impl {
   // Prefill MoE uses the device-grouped expert GEMMs for m > 8 (text and
   // multimodal). Decode m=1 and MTP verify m<=8 always use the grouped path.
   bool moe_grouped_prefill_ = false;
+  // W126-2: exact NVFP4->BF16 pre-scale expansion + cuBLAS grouped TC prefill.
+  bool moe_tc_prefill_ = false;
+  void* bf16_expand_arena_ = nullptr;
+  dev_bf16* tc_gather_ = nullptr;  // [cap*8, H]
+  float* tc_y_ = nullptr;          // [cap*8, 2I] F32
+  dev_bf16* tc_inter_ = nullptr;   // [cap*8, I]
+  float* tc_z_ = nullptr;          // [cap*8, H] F32
   float* logits_f32_ = nullptr;
 
   int cur_pos_ = 0;
@@ -664,6 +671,11 @@ struct Engine::Impl {
     use_fp8_lmhead_ =
         !force_bf16_dense && !env_flag("UMM_INKLING2_BF16_LMHEAD", false) &&
         env_flag("UMM_INKLING2_FP8_LMHEAD", true);
+    // W126-2: exact NVFP4->BF16 pre-scale + grouped TensorCore prefill MoE.
+    // The FP8-E4M3 expansion variant was measured slower on m=1/m=4 (doubled
+    // bytes); the winning form folds block scales into exact BF16 weights and
+    // only serves dense m >= 160 prefill.
+    moe_tc_prefill_ = env_flag("UMM_INKLING2_MOE_TC_PREFILL", true);
 
     INK_CUDA_CHECK(cudaSetDevice(gpu_));
     INK_CUDA_CHECK(
@@ -769,6 +781,7 @@ struct Engine::Impl {
     cf(mtp_arena_);
     cf(fp8_weight_arena_);
     cf(weight_arena_);
+    cf(bf16_expand_arena_);
     cf(d_argmax_);
     cf(d_anchor_pos_);
     cf(d_mtp_ctx_len_);
@@ -1071,6 +1084,55 @@ struct Engine::Impl {
       }
     }
 
+    // W126-2: optional exact NVFP4 -> BF16 (code*block_scale) expansion for the
+    // 20 NVFP4 MoE layers, consumed by the cuBLAS grouped TensorCore prefill
+    // path. Each expanded product is exactly representable in BF16 (at most 5
+    // significand bits). Skipped when the env flag is off or free VRAM is low.
+    if (moe_tc_prefill_) {
+      constexpr int kNvfp4Layers = 20;
+      const size_t w13_bytes =
+          static_cast<size_t>(kExperts) * (2 * kMoeInter) * kHidden *
+          sizeof(dev_bf16);
+      const size_t w2_bytes =
+          static_cast<size_t>(kExperts) * kHidden * kMoeInter *
+          sizeof(dev_bf16);
+      const size_t layer_bytes = w13_bytes + w2_bytes;
+      const size_t total_bytes = layer_bytes * kNvfp4Layers;
+      size_t free_bytes = 0, total_bytes_dev = 0;
+      INK_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes_dev));
+      if (free_bytes >= total_bytes + (16ull << 30)) {
+        INK_CUDA_CHECK(cudaMalloc(&bf16_expand_arena_, total_bytes));
+        char* abase = static_cast<char*>(bf16_expand_arena_);
+        for (int i = 0; i < kNvfp4Layers; ++i) {
+          ExpertWeights& ex = lw_[i].experts;
+          ex.w13_bf16_ps =
+              reinterpret_cast<dev_bf16*>(abase + i * layer_bytes);
+          ex.w2_bf16_ps = reinterpret_cast<dev_bf16*>(
+              abase + i * layer_bytes + w13_bytes);
+          launch_expand_nvfp4_prescaled_bf16(
+              ex.w13, ex.w13_scale, ex.w13_bf16_ps,
+              kExperts * (2 * kMoeInter), /*packed_bytes=*/kMoeInter,
+              /*scale_blocks=*/kMoeInter / 8, stream_);
+          launch_expand_nvfp4_prescaled_bf16(
+              ex.w2, ex.w2_scale, ex.w2_bf16_ps, kExperts * kHidden,
+              /*packed_bytes=*/kMoeInter / 2, /*scale_blocks=*/kMoeInter / 16,
+              stream_);
+        }
+        fprintf(stderr,
+                "[w126-2] NVFP4->BF16 pre-scale arena %.1f GiB enabled "
+                "(free %.1f GiB)\n",
+                total_bytes / (1024.0 * 1024 * 1024),
+                free_bytes / (1024.0 * 1024 * 1024));
+      } else {
+        fprintf(stderr,
+                "[w126-2] BF16 pre-scale skipped: need %.1f GiB, free %.1f "
+                "GiB\n",
+                total_bytes / (1024.0 * 1024 * 1024),
+                free_bytes / (1024.0 * 1024 * 1024));
+        moe_tc_prefill_ = false;
+      }
+    }
+
     // Optional MTP weights + folded Markov output head.
     if (enable_mtp_) {
       const auto& mtpf = store.mtp();
@@ -1336,6 +1398,10 @@ struct Engine::Impl {
     cf(moe_inter_);
     cf(moe_partial_);
     cf(moe_out_);
+    cf(tc_gather_);
+    cf(tc_y_);
+    cf(tc_inter_);
+    cf(tc_z_);
     cf(mtp_taps_);
     cf(mtp_mix_tmp_);
     cf(mtp_kv_tmp_);
@@ -1386,6 +1452,17 @@ struct Engine::Impl {
     INK_CUDA_CHECK(
         cudaMalloc(&moe_partial_, M * kTopK * kHidden * sizeof(float)));
     INK_CUDA_CHECK(cudaMalloc(&moe_out_, M * kHidden * sizeof(dev_bf16)));
+    if (moe_tc_prefill_) {
+      const size_t tc_rows = M * kTopK;
+      INK_CUDA_CHECK(cudaMalloc(&tc_gather_,
+                                tc_rows * kHidden * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&tc_y_,
+                                tc_rows * (2 * kMoeInter) * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(&tc_inter_,
+                                tc_rows * kMoeInter * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(
+          cudaMalloc(&tc_z_, tc_rows * kHidden * sizeof(float)));
+    }
     if (enable_mtp_) {
       INK_CUDA_CHECK(cudaMalloc(&mtp_taps_, M * 4 * kHidden * sizeof(dev_bf16)));
       INK_CUDA_CHECK(cudaMalloc(&mtp_mix_tmp_, M * kHidden * sizeof(dev_bf16)));
@@ -1964,7 +2041,19 @@ struct Engine::Impl {
       // thread per channel looping over all m tokens (only 2304 threads),
       // which is latency-bound at m~500.
       const bool fused_tail = (m <= kMtpBlockSize);
-      if (lw.experts.nvfp4) {
+      // Per-expert cuBLAS calls only win once counts are dense (A/B sweep on
+      // H20: m=102 -> 0.93x, m=141 -> 1.09x, m=188 -> 1.23x, m=540 -> 1.74x).
+      const bool use_tc_prefill =
+          moe_tc_prefill_ && !tp_enabled_ && m >= 160 &&
+          lw.experts.nvfp4 && lw.experts.w13_bf16_ps != nullptr;
+      if (lw.experts.nvfp4 && use_tc_prefill) {
+        launch_moe_grouped_bf16tc_nvfp4(
+            cublas_, mlp_in_, topk_idx_, topk_w_, lw.experts.w13_bf16_ps,
+            lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2_bf16_ps,
+            lw.experts.w2_amax, lw.experts.w2_denom, moe_g_expert_id_,
+            moe_g_cnt_, moe_g_off_, moe_g_pairs_, moe_g_num_uniq_, tc_gather_,
+            tc_y_, tc_inter_, tc_z_, moe_partial_, m, m * kTopK, stream_);
+      } else if (lw.experts.nvfp4) {
         launch_moe_grouped_nvfp4_sconv_res(
             mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
             lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2,

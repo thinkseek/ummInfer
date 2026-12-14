@@ -549,6 +549,23 @@ void launch_moe_grouped_mxfp8_sconv_res(
     dev_bf16* moe_inter_scratch, float* moe_partial_scratch,
     dev_bf16* h_cur_out, int m, cudaStream_t st, bool fuse_tail = true);
 
+// W126-2: load-time exact NVFP4->BF16 (code*block_scale) expansion.
+void launch_expand_nvfp4_prescaled_bf16(const uint8_t* pack,
+                                         const uint8_t* scale, dev_bf16* out,
+                                         int expert_rows, int packed_bytes,
+                                         int scale_blocks, cudaStream_t st);
+
+// W126-2: cuBLAS grouped TensorCore prefill MoE for m >= 32. Writes
+// moe_partial_ in the flat-pair layout; the caller runs the reduce/sconv tail.
+void launch_moe_grouped_bf16tc_nvfp4(
+    cublasHandle_t cublas, const dev_bf16* mlp_in, const int* topk_idx,
+    const float* topk_w, const dev_bf16* w13_ps, const float* w13_amax,
+    const float* w13_denom, const dev_bf16* w2_ps, const float* w2_amax,
+    const float* w2_denom, int* g_expert_id, int* g_cnt, int* g_off,
+    int* g_pairs, int* g_num_uniq, dev_bf16* tc_gather, float* tc_y,
+    dev_bf16* tc_inter, float* tc_z, float* moe_partial, int m, int total,
+    cudaStream_t st);
+
 // ---- MTP (3-Layer Markov DSpark) Primitives -------------------------------
 
 // MixRMSNorm over 4 target taps:

@@ -27,6 +27,10 @@ struct ExpertWeights {
   const float* w13_denom = nullptr;      // NVFP4 only [1]
   const float* w2_amax = nullptr;
   const float* w2_denom = nullptr;
+  // W126-2: optional load-time exact BF16 expansion code*block_scale for the
+  // cuBLAS grouped TensorCore prefill path (NVFP4 layers only).
+  dev_bf16* w13_bf16_ps = nullptr;  // [128,2304,2304]
+  dev_bf16* w2_bf16_ps = nullptr;   // [128,2304,1152]
 };
 
 struct LayerWeights {
