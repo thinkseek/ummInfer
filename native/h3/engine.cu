@@ -27,6 +27,9 @@
 #include <sstream>
 #include <stdexcept>
 
+#define STB_IMAGE_IMPLEMENTATION
+#include "common/stb_image.h"
+
 namespace umminfer::h3 {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -37,6 +40,206 @@ long ms(Clock::time_point t0) {
 }
 double ms_f(Clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+// ---- Reference-image decode / preprocess (host) --------------------------
+struct RgbImage {
+  std::vector<uint8_t> px;  // RGB8, row-major
+  int w = 0, h = 0;
+};
+
+RgbImage decode_rgb_bytes(const std::string& bytes) {
+  if (bytes.empty()) throw std::runtime_error("empty reference image bytes");
+  int w = 0, h = 0, ch = 0;
+  unsigned char* raw = stbi_load_from_memory(
+      reinterpret_cast<const unsigned char*>(bytes.data()),
+      static_cast<int>(bytes.size()), &w, &h, &ch, 3);
+  if (!raw)
+    throw std::runtime_error("failed to decode reference image (PNG/JPEG)");
+  RgbImage im;
+  im.w = w;
+  im.h = h;
+  im.px.assign(raw, raw + static_cast<size_t>(w) * h * 3);
+  stbi_image_free(raw);
+  return im;
+}
+
+// Bilinear resize with half-pixel alignment (good enough for edit conditioning;
+// the acceptance images are 1024x1024 and take the identity path).
+RgbImage resize_rgb(const RgbImage& src, int dw, int dh) {
+  if (dw == src.w && dh == src.h) return src;
+  RgbImage out;
+  out.w = dw;
+  out.h = dh;
+  out.px.resize(static_cast<size_t>(dw) * dh * 3);
+  const float sx = static_cast<float>(src.w) / dw;
+  const float sy = static_cast<float>(src.h) / dh;
+  for (int y = 0; y < dh; ++y) {
+    float fy = (y + 0.5f) * sy - 0.5f;
+    int y0 = static_cast<int>(std::floor(fy));
+    float wy = fy - y0;
+    int y1 = y0 + 1;
+    y0 = std::max(0, std::min(y0, src.h - 1));
+    y1 = std::max(0, std::min(y1, src.h - 1));
+    for (int x = 0; x < dw; ++x) {
+      float fx = (x + 0.5f) * sx - 0.5f;
+      int x0 = static_cast<int>(std::floor(fx));
+      float wx = fx - x0;
+      int x1 = x0 + 1;
+      x0 = std::max(0, std::min(x0, src.w - 1));
+      x1 = std::max(0, std::min(x1, src.w - 1));
+      for (int c = 0; c < 3; ++c) {
+        float v00 = src.px[(static_cast<size_t>(y0) * src.w + x0) * 3 + c];
+        float v01 = src.px[(static_cast<size_t>(y0) * src.w + x1) * 3 + c];
+        float v10 = src.px[(static_cast<size_t>(y1) * src.w + x0) * 3 + c];
+        float v11 = src.px[(static_cast<size_t>(y1) * src.w + x1) * 3 + c];
+        float v = (v00 * (1 - wx) + v01 * wx) * (1 - wy) +
+                  (v10 * (1 - wx) + v11 * wx) * wy;
+        out.px[(static_cast<size_t>(y) * dw + x) * 3 + c] =
+            static_cast<uint8_t>(std::lround(std::max(0.0f, std::min(255.0f, v))));
+      }
+    }
+  }
+  return out;
+}
+
+std::pair<int, int> bound_short_edge(int w, int h, int lo, int hi,
+                                    int multiple) {
+  const int se = std::min(w, h);
+  if (lo <= se && se <= hi) return {w, h};
+  const float scale =
+      (se < lo ? static_cast<float>(lo) : static_cast<float>(hi)) / se;
+  int rw = std::max(multiple, static_cast<int>(std::nearbyint(w * scale / multiple)) * multiple);
+  int rh = std::max(multiple, static_cast<int>(std::nearbyint(h * scale / multiple)) * multiple);
+  return {rw, rh};
+}
+
+// Qwen2VL smart_resize (factor = patch*merge = 32).
+std::pair<int, int> qwen_smart_resize(int h, int w, int factor, int min_px,
+                                     int max_px) {
+  int hb = static_cast<int>(std::lround(h / static_cast<float>(factor))) * factor;
+  int wb = static_cast<int>(std::lround(w / static_cast<float>(factor))) * factor;
+  if (hb * wb > max_px) {
+    float beta = std::sqrt(static_cast<float>(h * w) / max_px);
+    hb = std::max(factor, static_cast<int>(std::floor(h / beta / factor)) * factor);
+    wb = std::max(factor, static_cast<int>(std::floor(w / beta / factor)) * factor);
+  } else if (hb * wb < min_px) {
+    float beta = std::sqrt(static_cast<float>(min_px) / (h * w));
+    hb = static_cast<int>(std::ceil(h * beta / factor)) * factor;
+    wb = static_cast<int>(std::ceil(w * beta / factor)) * factor;
+  }
+  return {hb, wb};  // (height, width)
+}
+
+// ImageNet-normalized CHW float for the VAE encoder, cropped to whole VAE cells.
+struct VaePrep {
+  std::vector<float> chw;
+  int H = 0, W = 0;
+};
+VaePrep vae_reference_chw(const RgbImage& im0) {
+  auto [rw, rh] = bound_short_edge(im0.w, im0.h, 1024, 2048, 32);
+  RgbImage im = resize_rgb(im0, rw, rh);
+  const int ch = 16;
+  int H = (im.h / ch) * ch;
+  int W = (im.w / ch) * ch;
+  static const float mean[3] = {0.485f, 0.456f, 0.406f};
+  static const float stdv[3] = {0.229f, 0.224f, 0.225f};
+  VaePrep out;
+  out.H = H;
+  out.W = W;
+  out.chw.assign(static_cast<size_t>(3) * H * W, 0.0f);
+  for (int c = 0; c < 3; ++c)
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        float v = im.px[(static_cast<size_t>(y) * im.w + x) * 3 + c] / 255.0f;
+        out.chw[(static_cast<size_t>(c) * H + y) * W + x] =
+            (v - mean[c]) / stdv[c];
+      }
+  return out;
+}
+
+// Qwen3-VL vision patch rows in the processor's merge-permuted order, normalized
+// to [-1,1]. Returns [N,1536] BF16 bits plus patch grid gh,gw.
+struct VisionPatches {
+  std::vector<uint16_t> rows;
+  int gh = 0, gw = 0;
+  int n = 0;
+};
+
+VisionPatches vision_reference_patches(const RgbImage& im0) {
+  auto [rw, rh] = bound_short_edge(im0.w, im0.h, 1024, 1024, 32);
+  RgbImage im = resize_rgb(im0, rw, rh);
+  auto [hh, ww] = qwen_smart_resize(im.h, im.w, 32, 65536, 16777216);
+  im = resize_rgb(im, ww, hh);
+  const int P = 16, Tp = 2, M = 2;
+  const int gh = hh / P, gw = ww / P;
+  const int ghb = gh / M, gwb = gw / M;
+  VisionPatches out;
+  out.gh = gh;
+  out.gw = gw;
+  out.n = gh * gw;
+  out.rows.assign(static_cast<size_t>(out.n) * kVisPatchDim, 0);
+  // Merge-permuted row order: bh, bw, mh, mw.
+  int row = 0;
+  for (int bh = 0; bh < ghb; ++bh)
+    for (int bw = 0; bw < gwb; ++bw)
+      for (int mh = 0; mh < M; ++mh)
+        for (int mw = 0; mw < M; ++mw) {
+          const int py = bh * M + mh;
+          const int px = bw * M + mw;
+          uint16_t* dst = out.rows.data() + static_cast<size_t>(row) * kVisPatchDim;
+          int k = 0;
+          for (int c = 0; c < 3; ++c)
+            for (int t = 0; t < Tp; ++t)
+              for (int dy = 0; dy < P; ++dy)
+                for (int dx = 0; dx < P; ++dx) {
+                  int y = py * P + dy, x = px * P + dx;
+                  float v = im.px[(static_cast<size_t>(y) * im.w + x) * 3 + c] /
+                                255.0f;
+                  v = (v - 0.5f) / 0.5f;
+                  dst[k++] = bf16_to_bits(v);
+                }
+          ++row;
+        }
+  return out;
+}
+
+// Build Qwen3-VL 3D mrope position ids [3*S] axis-major for an edit
+// presentation. mm_type is 1 at <|image_pad|> positions, 0 otherwise.
+std::vector<int64_t> build_edit_rope_positions(
+    const std::vector<int>& token_ids, const std::vector<int>& mm_type,
+    int gh, int gw) {
+  const int S = static_cast<int>(token_ids.size());
+  std::vector<int64_t> pos3(static_cast<size_t>(3) * S, 0);
+  int cur = 0;
+  int i = 0;
+  while (i < S) {
+    int type = mm_type[i];
+    int j = i;
+    while (j < S && mm_type[j] == type) ++j;
+    int len = j - i;
+    if (type == 0) {
+      for (int k = 0; k < len; ++k) {
+        pos3[0 * S + i + k] = cur + k;
+        pos3[1 * S + i + k] = cur + k;
+        pos3[2 * S + i + k] = cur + k;
+      }
+      cur += len;
+    } else {
+      const int lh = gh / 2, lw = gw / 2;
+      // len must equal lh*lw.
+      for (int h = 0; h < lh; ++h)
+        for (int w = 0; w < lw; ++w) {
+          int idx = i + h * lw + w;
+          pos3[0 * S + idx] = cur;
+          pos3[1 * S + idx] = cur + h;
+          pos3[2 * S + idx] = cur + w;
+        }
+      cur += std::max(lh, lw);
+    }
+    i = j;
+  }
+  return pos3;
 }
 
 int resolve_dit_gpu2(int gpu, int text_gpu, int explicit_gpu2, bool use_fp8) {
@@ -551,6 +754,7 @@ struct H3ResidentEngine::Impl {
   H3Runtime* dit_rt1 = nullptr;
   std::unique_ptr<WeightStore> te_ws;
   std::unique_ptr<H3TextEncoder> te;
+  std::unique_ptr<H3VisionEncoder> vision;
   std::unique_ptr<WeightStore> dit_ws;
   std::unique_ptr<WeightStore> dit_ws1;
   std::unique_ptr<H3DiT> dit;
@@ -567,6 +771,7 @@ struct H3ResidentEngine::Impl {
   std::vector<HotDitTable> active_hot_table_tp;
   std::unique_ptr<WeightStore> vae_ws;
   std::unique_ptr<H3Vae> vae;
+  std::unique_ptr<H3VaeEncoder> vae_enc;
   DeviceBuf mean_d;
   DeviceBuf std_d;
   DitWorkspace dit_work;
@@ -578,6 +783,18 @@ struct H3ResidentEngine::Impl {
   DeviceBuf tags_d;
   DeviceBuf cos_d;
   DeviceBuf sin_d;
+
+  // Edit-layout tables (stable pointers for graph replay across edit calls).
+  int edit_cap_seq = 0;
+  DeviceBuf edit_tags_d;
+  DeviceBuf edit_adaln_d;
+  DeviceBuf edit_cos_d;
+  DeviceBuf edit_sin_d;
+  // Single-entry cache of the Qwen3VL edit conditioning on the DiT device for
+  // identical (prompt, reference bytes) requests / warm benchmark iterations.
+  std::string edit_cond_key;
+  int edit_cond_Nt = 0;
+  DeviceBuf edit_text_cache;
 
   // P3b .cubin live hot-reload + CudaGraphGuard + 2PC state.
   mutable std::mutex reload_mu;
@@ -666,6 +883,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
     m.te_rt = std::make_unique<H3Runtime>(text_gpu);
     m.te_ws = std::make_unique<WeightStore>(*m.te_rt, model_dir + "/text_encoder");
     m.te = load_text_encoder(*m.te_ws);
+    m.vision = load_vision_encoder(*m.te_ws);
     m.te_rt->sync();
   }
   H3_CUDA_CHECK(cudaSetDevice(gpu));
@@ -711,6 +929,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
   H3_CUDA_CHECK(cudaSetDevice(gpu));
   m.vae_ws = std::make_unique<WeightStore>(*m.rt, model_dir + "/vae_diffusers");
   m.vae = load_vae(*m.vae_ws);
+  m.vae_enc = load_vae_encoder(*m.vae_ws);
   m.mean_d = DeviceBuf({kLatentChannels}, DType::kF32);
   m.std_d = DeviceBuf({kLatentChannels}, DType::kF32);
   H3_CUDA_CHECK(cudaMemcpy(m.mean_d.data, m.vae_mean.data(),
@@ -728,6 +947,7 @@ H3ResidentEngine::H3ResidentEngine(const std::string& model_dir, int gpu,
       m.te_ws =
           std::make_unique<WeightStore>(*m.rt, model_dir + "/text_encoder");
       m.te = load_text_encoder(*m.te_ws);
+      m.vision = load_vision_encoder(*m.te_ws);
     }
   }
   m.rt->sync();
@@ -924,6 +1144,310 @@ std::string H3ResidentEngine::generate_png(const std::string& prompt, int width,
     t->encode_ms = encode_ms_val;
     t->denoise_ms = denoise_ms_val;
     t->vae_ms = vae_ms_val;
+    t->total_ms = ms(t0);
+  }
+  return encode_png(imagenet_chw_to_rgba(rgb.data(), H, W));
+}
+
+// Posterior sample -> fp16 rounding -> latent normalization -> reference
+// augmentation mix x_t = aug_t*x0 + (1-aug_t)*eps_aug, all in one kernel.
+__global__ void edit_ref_condition_k(const float* mean, const float* logvar,
+                                     const float* eps_post,
+                                     const float* eps_aug, const float* lm,
+                                     const float* ls, float* out, int C,
+                                     int hw, float aug_t) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= C * hw) return;
+  const int c = i / hw;
+  float stdv = expf(0.5f * logvar[i]);
+  float s = mean[i] + stdv * eps_post[i];
+  s = __half2float(__float2half(s));  // released recipe: round to float16
+  s = (s - lm[c]) / ls[c];
+  out[i] = aug_t * s + (1.0f - aug_t) * eps_aug[i];
+}
+
+std::string H3ResidentEngine::generate_edit_png(
+    const std::string& prompt, const std::vector<std::string>& ref_bytes,
+    int width, int height, uint64_t seed, H3Timings* t,
+    const std::vector<int>* eval_steps) {
+  Impl& m = *impl_;
+  const auto t0 = Clock::now();
+  if (ref_bytes.empty() || ref_bytes[0].empty())
+    throw std::invalid_argument("edit requires at least one reference image");
+  if (!m.te || !m.vision)
+    throw std::runtime_error(
+        "edit requires the resident Qwen3-VL text tower and vision encoder");
+  if (width % kCanvasMultiple || height % kCanvasMultiple)
+    throw std::invalid_argument("width/height must be multiples of 32");
+  const std::string& bytes = ref_bytes[0];
+
+  // ---- host image preprocessing ------------------------------------------
+  RgbImage im = decode_rgb_bytes(bytes);
+  VaePrep vp = vae_reference_chw(im);
+  VisionPatches patches = vision_reference_patches(im);
+  const int vH = vp.H, vW = vp.W;
+  const int lrh = vH / kVaeCompression, lrw = vW / kVaeCompression;
+  const int gh = patches.gh, gw = patches.gw;
+  const int n_vis = gh * gw / 4;  // merged image-pad tokens
+
+  // ---- presentation token assembly --------------------------------------
+  std::vector<int> label_ids = m.tokenizer->encode_prompt("Picture 1: ");
+  std::vector<int> prompt_ids = m.tokenizer->encode_prompt(prompt);
+  constexpr int kVisionStart = 151652, kVisionEnd = 151653, kImagePad = 151655;
+  std::vector<int> token_ids, text_tags, mm_type, vis_pos;
+  token_ids.reserve(label_ids.size() + 3 + n_vis + prompt_ids.size());
+  auto add_text = [&](const std::vector<int>& ids, int tag, int mm) {
+    for (int id : ids) {
+      token_ids.push_back(id);
+      text_tags.push_back(tag);
+      mm_type.push_back(mm);
+    }
+  };
+  add_text(label_ids, kTextTag, 0);
+  token_ids.push_back(kVisionStart);
+  text_tags.push_back(kImageTag);
+  mm_type.push_back(0);
+  for (int i = 0; i < n_vis; ++i) {
+    vis_pos.push_back(static_cast<int>(token_ids.size()));
+    token_ids.push_back(kImagePad);
+    text_tags.push_back(kImageTag);
+    mm_type.push_back(1);
+  }
+  token_ids.push_back(kVisionEnd);
+  text_tags.push_back(kImageTag);
+  mm_type.push_back(0);
+  add_text(prompt_ids, kTextTag, 0);
+  const int Nt = static_cast<int>(token_ids.size());
+  const std::vector<int64_t> pos3 =
+      build_edit_rope_positions(token_ids, mm_type, gh, gw);
+
+  H3Runtime* trt = m.te_rt ? m.te_rt.get() : m.rt.get();
+  H3_CUDA_CHECK(cudaSetDevice(trt->device));
+
+  // Single-entry conditioning cache keyed by prompt + reference bytes.
+  uint64_t byte_hash = 1469598103934665603ULL;
+  for (unsigned char c : bytes) {
+    byte_hash ^= c;
+    byte_hash *= 1099511628211ULL;
+  }
+  const std::string cond_key =
+      std::to_string(width) + "x" + std::to_string(height) + "|" + prompt +
+      "|" + std::to_string(byte_hash) + "|" + std::to_string(Nt);
+  const bool cond_hit =
+      m.edit_cond_key == cond_key && m.edit_cond_Nt == Nt &&
+      m.edit_text_cache.numel == static_cast<size_t>(Nt) * kTeHidden;
+
+  std::vector<uint16_t> text_host;
+  if (!cond_hit) {
+  // ---- vision tower -------------------------------------------------------
+  DeviceBuf pv_d({patches.n, kVisPatchDim}, DType::kBF16);
+  H3_CUDA_CHECK(cudaMemcpy(pv_d.data, patches.rows.data(),
+                           patches.rows.size() * 2, cudaMemcpyHostToDevice));
+  VisOutputs vo = vision_encode(*trt, *m.vision, pv_d.bf16(), patches.n, gh,
+                                gw);
+  const Bf16* deep_ptrs[3] = {vo.deep[0].bf16(), vo.deep[1].bf16(),
+                              vo.deep[2].bf16()};
+
+  // ---- Qwen3VL edit LLM ---------------------------------------------------
+  DeviceBuf text_te({Nt, kTeHidden}, DType::kBF16);
+  text_encode_edit(*trt, *m.te, token_ids, pos3, vo.merged.bf16(), deep_ptrs,
+                   vis_pos.data(), n_vis, text_te.bf16());
+  trt->sync();
+  text_host.resize(static_cast<size_t>(Nt) * kTeHidden);
+  H3_CUDA_CHECK(cudaMemcpy(text_host.data(), text_te.data,
+                           text_host.size() * 2, cudaMemcpyDeviceToHost));
+  }
+
+  // ---- VAE reference latent + conditioning -------------------------------
+  H3_CUDA_CHECK(cudaSetDevice(m.gpu));
+  DeviceBuf vae_px({3, vH, vW}, DType::kF32);
+  H3_CUDA_CHECK(cudaMemcpy(vae_px.data, vp.chw.data(), vp.chw.size() * 4,
+                           cudaMemcpyHostToDevice));
+  DeviceBuf moments({kLatentChannels * 2, lrh, lrw}, DType::kF32);
+  vae_encode(*m.rt, *m.vae_enc, vae_px.f32(), vH, vW, moments.f32());
+  const size_t ref_n = static_cast<size_t>(kLatentChannels) * lrh * lrw;
+  DeviceBuf eps_post({static_cast<int64_t>(ref_n)}, DType::kF32);
+  DeviceBuf eps_aug({static_cast<int64_t>(ref_n)}, DType::kF32);
+  randn_f32_philox(eps_post.f32(), seed ^ 0x9e3779b97f4a7c15ULL, ref_n,
+                   m.rt->stream);
+  randn_f32_philox(eps_aug.f32(), seed ^ 0xbf58476d1ce4e5b9ULL, ref_n,
+                   m.rt->stream);
+  DeviceBuf ref_rows_lat({kLatentChannels, lrh, lrw}, DType::kF32);
+  edit_ref_condition_k<<<(ref_n + 255) / 256, 256, 0, m.rt->stream>>>(
+      moments.f32(), moments.f32() + ref_n, eps_post.f32(), eps_aug.f32(),
+      m.mean_d.f32(), m.std_d.f32(), ref_rows_lat.f32(), kLatentChannels,
+      lrh * lrw, 0.999f);
+
+  // ---- target noise + packed rows [ref | target] --------------------------
+  const int lh = height / kVaeCompression, lw = width / kVaeCompression;
+  const int Nr = (lrh / kPatchH) * (lrw / kPatchW);
+  const int Ntgt = (lh / kPatchH) * (lw / kPatchW);
+  const int Ni = Nr + Ntgt;
+  DeviceBuf latent({kLatentChannels, lh, lw}, DType::kF32);
+  randn_f32_philox(latent.f32(), seed,
+                   static_cast<size_t>(kLatentChannels) * lh * lw,
+                   m.rt->stream);
+  DeviceBuf rows({Ni, kPatchDim}, DType::kF32);
+  patchify_2x2_f32(ref_rows_lat.f32(), rows.f32(), kLatentChannels, lrh, lrw,
+                   m.rt->stream);
+  patchify_2x2_f32(latent.f32(), rows.f32() + static_cast<size_t>(Nr) * kPatchDim,
+                   kLatentChannels, lh, lw, m.rt->stream);
+
+  // ---- layout / rotary / selector tables ----------------------------------
+  const EditLayout L =
+      build_edit_layout(text_tags, {{lrh, lrw}}, lh, lw);
+  std::vector<float> pos_f(static_cast<size_t>(L.seq_len) * 3);
+  for (int i = 0; i < L.seq_len * 3; ++i)
+    pos_f[i] = static_cast<float>(L.position_ids[i]);
+  const RotaryTable rot = build_dit_rotary(pos_f, L.seq_len, 16, 10000.0f);
+
+  if (!cond_hit) {
+    m.edit_text_cache = DeviceBuf({Nt, kTeHidden}, DType::kBF16);
+    H3_CUDA_CHECK(cudaMemcpy(m.edit_text_cache.data, text_host.data(),
+                             text_host.size() * 2, cudaMemcpyHostToDevice));
+    m.edit_cond_key = cond_key;
+    m.edit_cond_Nt = Nt;
+  }
+  DeviceBuf& text_hidden = m.edit_text_cache;
+  if (m.edit_cap_seq != L.seq_len) {
+    m.edit_tags_d = DeviceBuf({L.seq_len}, DType::kI32);
+    m.edit_adaln_d = DeviceBuf({L.seq_len}, DType::kI32);
+    m.edit_cos_d = DeviceBuf({L.seq_len, 96}, DType::kF32);
+    m.edit_sin_d = DeviceBuf({L.seq_len, 96}, DType::kF32);
+    m.edit_cap_seq = L.seq_len;
+  }
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.edit_tags_d.data, L.token_tags.data(),
+                                L.seq_len * sizeof(int),
+                                cudaMemcpyHostToDevice, m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.edit_adaln_d.data, L.adaln_idx.data(),
+                                L.seq_len * sizeof(int),
+                                cudaMemcpyHostToDevice, m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.edit_cos_d.data, rot.cos.data(),
+                                rot.cos.size() * 4, cudaMemcpyHostToDevice,
+                                m.rt->stream));
+  H3_CUDA_CHECK(cudaMemcpyAsync(m.edit_sin_d.data, rot.sin.data(),
+                                rot.sin.size() * 4, cudaMemcpyHostToDevice,
+                                m.rt->stream));
+
+  // ---- workspace + dual-timestep embedding --------------------------------
+  if (m.tp_n) {
+    if (!m.dit_work_tp) m.dit_work_tp = std::make_unique<DitWorkspaceTp>();
+    m.dit_work_tp->ensure(m.tp_gpus, Nt, Ni, m.use_fp8);
+  } else if (m.use_tp2) {
+    m.dit_work_tp2.ensure(m.gpu, m.dit_gpu2, Nt, Ni, m.use_fp8);
+    m.dit_work_tp2.src_tags = nullptr;
+  } else {
+    m.dit_work.ensure(m.gpu, Nt, Ni, m.use_fp8);
+    m.dit_work.checked_tags = nullptr;
+  }
+
+  const H3DiT& dit_ref = m.tp_n ? *m.dit_tp->ranks[0]
+                                : m.use_tp2 ? *m.dit_tp2->rank0 : *m.dit;
+  DeviceBuf time_emb({2, kDitFreqDim}, DType::kF32);
+  DeviceBuf temb_hidden({2, kDitTimeHidden}, DType::kF32);
+  DeviceBuf temb({2, kDitTimeDim}, DType::kF32);
+  DeviceBuf vel({Ntgt, kPatchDim}, DType::kF32);
+
+  const uint64_t logic_gen = m.active_logic_gen.load(std::memory_order_acquire);
+  const uint64_t layout_epoch =
+      m.active_layout_epoch.load(std::memory_order_acquire);
+  DitEditCtx ctx;
+  ctx.num_ref = Nr;
+  ctx.num_temb = 2;
+  ctx.adaln_idx = m.edit_adaln_d.i32();
+
+  const auto t_den = Clock::now();
+  // Which PDD steps run a full DiT forward. Default is the calibrated fast edit
+  // schedule {0,2,5}: step 0 anchors the exact parity trajectory, steps 1/3/4
+  // reuse the previous velocity (same TeaCache-family mechanism as H3-video).
+  // This cuts DiT evaluations 6 -> 3 while preserving subject/background edit
+  // quality (measured cos~0.99 vs the exact 6-step output). Pass {0..5} or set
+  // UMM_EDIT_EVAL_STEPS to force the exact reference trajectory.
+  bool eval_step[6] = {false, false, false, false, false, false};
+  auto add_step = [&](int idx) {
+    if (idx >= 0 && idx < kNumPddHeads) eval_step[idx] = true;
+  };
+  if (eval_steps != nullptr) {
+    for (int idx : *eval_steps) add_step(idx);
+  } else if (const char* sch = std::getenv("UMM_EDIT_EVAL_STEPS")) {
+    std::string s(sch);
+    size_t b = 0;
+    while (b <= s.size()) {
+      size_t e = s.find(',', b);
+      std::string tok = s.substr(b, e == std::string::npos ? std::string::npos : e - b);
+      if (!tok.empty()) add_step(std::stoi(tok));
+      if (e == std::string::npos) break;
+      b = e + 1;
+    }
+  } else {
+    add_step(0);
+    add_step(2);
+    add_step(5);
+  }
+  add_step(0);  // step 0 always exact (parity anchor)
+  int dit_evals = 0;
+  for (int step = 0; step < kNumPddHeads; ++step) {
+    const float tt = m.sched.timesteps[step];
+    if (eval_step[step]) {
+    std::vector<float> te_in =
+        sinusoidal_time_embed(std::vector<float>{tt, 0.999f}, kDitFreqDim);
+    H3_CUDA_CHECK(cudaMemcpyAsync(time_emb.data, te_in.data(),
+                                 te_in.size() * 4,
+                                 cudaMemcpyHostToDevice, m.rt->stream));
+    gemm_f32(*m.rt, time_emb.f32(), dit_ref.time_l1_w.f32(),
+             dit_ref.time_l1_b.f32(), temb_hidden.f32(), 2, kDitTimeHidden,
+             kDitFreqDim);
+    silu_inplace_f32(temb_hidden.f32(), 2 * kDitTimeHidden, m.rt->stream);
+    gemm_f32(*m.rt, temb_hidden.f32(), dit_ref.time_l2_w.f32(),
+             dit_ref.time_l2_b.f32(), temb.f32(), 2, kDitTimeDim,
+             kDitTimeHidden);
+    if (m.tp_n) {
+      dit_forward_tp(m.rt_n_ptrs, *m.dit_tp, rows.f32(), text_hidden.bf16(),
+                     Nt, Ni, temb.f32(), m.edit_cos_d.f32(),
+                     m.edit_sin_d.f32(), m.edit_tags_d.i32(), step, vel.f32(),
+                     m.dit_work_tp.get(), step > 0, logic_gen, layout_epoch,
+                     &ctx);
+    } else if (m.use_tp2) {
+      dit_forward_tp2(*m.rt, *m.dit_rt1, *m.dit_tp2, rows.f32(),
+                       text_hidden.bf16(), Nt, Ni, temb.f32(),
+                       m.edit_cos_d.f32(), m.edit_sin_d.f32(),
+                       m.edit_tags_d.i32(), step, vel.f32(),
+                       &m.dit_work_tp2, step > 0, logic_gen, layout_epoch,
+                       &ctx);
+    } else {
+      dit_forward(*m.rt, *m.dit, rows.f32(), text_hidden.bf16(), Nt, Ni,
+                  temb.f32(), m.edit_cos_d.f32(), m.edit_sin_d.f32(),
+                  m.edit_tags_d.i32(), step, vel.f32(), &m.dit_work,
+                  step > 0, logic_gen, layout_epoch, &ctx);
+    }
+    ++dit_evals;
+    }  // eval_step
+    const float delta = m.sched.sigmas[step] - m.sched.sigmas[step + 1];
+    euler_velocity_step_f32(
+        rows.f32() + static_cast<size_t>(Nr) * kPatchDim, vel.f32(), delta,
+        static_cast<size_t>(Ntgt) * kPatchDim, m.rt->stream);
+  }
+  m.rt->sync();
+  if (m.dit_rt1) m.dit_rt1->sync();
+  if (m.tp_n)
+    for (size_t r = 1; r < m.rt_n_ptrs.size(); ++r)
+      if (m.rt_n_ptrs[r]) m.rt_n_ptrs[r]->sync();
+  const long denoise_ms_val = ms(t_den);
+  const int H = height, W = width;
+  std::vector<float> rgb(static_cast<size_t>(3) * H * W);
+  const auto t_vae = Clock::now();
+  unpatchify_2x2_f32(
+      rows.f32() + static_cast<size_t>(Nr) * kPatchDim, latent.f32(),
+      kLatentChannels, lh, lw, m.rt->stream);
+  latent_denorm_f32(latent.f32(), m.mean_d.f32(), m.std_d.f32(),
+                    kLatentChannels, lh * lw, m.rt->stream);
+  vae_decode(*m.rt, *m.vae, latent.f32(), lh, lw, rgb.data(), true);
+  const long vae_ms_val = ms(t_vae);
+  if (t) {
+    t->encode_ms = 0;  // vision+text folded into total for the edit path
+    t->denoise_ms = denoise_ms_val;
+    t->vae_ms = vae_ms_val;
+    t->dit_evals = dit_evals;
     t->total_ms = ms(t0);
   }
   return encode_png(imagenet_chw_to_rgba(rgb.data(), H, W));

@@ -509,4 +509,269 @@ void vae_decode(H3Runtime& rt, const H3Vae& m, const float* latents,
   rt.sync();
 }
 
+// ============================================================================
+// Reference encoder: causal 3D CNN reduced to FP32 2D reflect convs for the
+// single-image (T=1) case. See vae.hpp for the temporal-slice reasoning.
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ int enc_reflect_idx(int x, int n) {
+  int guard = 0;
+  while ((x < 0 || x >= n) && guard++ < 8) {
+    if (x < 0) x = -x;
+    else x = 2 * (n - 1) - x;
+  }
+  return x;
+}
+
+// src [OC, IC, kT, kH, kW] -> dst [OC, IC*kH*kW] selecting temporal slice kt.
+__global__ void enc_extract_slice_k(const float* __restrict__ src,
+                                    float* __restrict__ dst, int OC, int IC,
+                                    int kT, int kHW, int kt) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = OC * IC * kHW;
+  if (i >= total) return;
+  const int khw = i % kHW;
+  const int q = i / kHW;
+  const int ic = q % IC;
+  const int oc = q / IC;
+  dst[i] = src[((oc * IC + ic) * kT + kt) * kHW + khw];
+}
+
+// im2col for one 2D conv. col is [OH*OW, IC*kH*kW] row-major; K order is
+// (ic, kh, kw), matching the extracted weight flattening.
+__global__ void enc_im2col_k(const float* __restrict__ x,
+                             float* __restrict__ col, int C, int H, int W,
+                             int OH, int OW, int kh, int kw, int sh, int sw,
+                             int pt, int pl, int K) {
+  const long total = static_cast<long>(OH) * OW * K;
+  for (long idx = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
+       idx < total; idx += static_cast<long>(gridDim.x) * blockDim.x) {
+    const int k = static_cast<int>(idx % K);
+    const int pos = static_cast<int>(idx / K);
+    const int ow = pos % OW;
+    const int oh = pos / OW;
+    const int kwl = k % kw;
+    const int q = k / kw;
+    const int khl = q % kh;
+    const int ic = q / kh;
+    const int ih = enc_reflect_idx(oh * sh + khl - pt, H);
+    const int iw = enc_reflect_idx(ow * sw + kwl - pl, W);
+    col[idx] = x[(static_cast<size_t>(ic) * H + ih) * W + iw];
+  }
+}
+
+__global__ void enc_add_bias_k(float* __restrict__ y,
+                                const float* __restrict__ b, int OC,
+                                int npix) {
+  const int oc = blockIdx.y;
+  const float bv = b[oc];
+  float* row = y + static_cast<size_t>(oc) * npix;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < npix;
+       i += gridDim.x * blockDim.x)
+    row[i] += bv;
+}
+
+__global__ void enc_add_inplace_k(float* __restrict__ y,
+                                  const float* __restrict__ r, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += gridDim.x * blockDim.x)
+    y[i] += r[i];
+}
+
+// One block per (batch=1, group). FP32 statistics, affine in FP32.
+__global__ void enc_group_norm_k(const float* __restrict__ x,
+                                 const float* __restrict__ w,
+                                 const float* __restrict__ b,
+                                 float* __restrict__ y, int C, int H, int W,
+                                 int G, float eps) {
+  const int g = blockIdx.x;
+  const int cpg = C / G;
+  const int hw = H * W;
+  const int n = cpg * hw;
+  float sum = 0.0f, sq = 0.0f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int c = g * cpg + i / hw;
+    const float v = x[static_cast<size_t>(c) * hw + (i % hw)];
+    sum += v;
+    sq += v * v;
+  }
+  __shared__ float rs[256];
+  rs[threadIdx.x] = sum;
+  __shared__ float rq[256];
+  rq[threadIdx.x] = sq;
+  __syncthreads();
+  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+    if (threadIdx.x < off) {
+      rs[threadIdx.x] += rs[threadIdx.x + off];
+      rq[threadIdx.x] += rq[threadIdx.x + off];
+    }
+    __syncthreads();
+  }
+  __shared__ float inv;
+  if (threadIdx.x == 0) {
+    const float mean = rs[0] / n;
+    const float var = rq[0] / n - mean * mean;
+    inv = rsqrtf(var + eps);
+  }
+  __syncthreads();
+  const float mean = rs[0] / n;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int c = g * cpg + i / hw;
+    const int p = i % hw;
+    const float v = x[static_cast<size_t>(c) * hw + p];
+    y[static_cast<size_t>(c) * hw + p] = (v - mean) * inv * w[c] + b[c];
+  }
+}
+
+VaeEncConvW enc_load_conv(WeightStore& ws, const std::string& wp,
+                          const std::string& bp, int kt, int kT, int kh,
+                          int kw) {
+  VaeEncConvW c;
+  DeviceBuf full = ws.load_f32(wp);
+  c.oc = static_cast<int>(full.shape[0]);
+  c.ic = static_cast<int>(full.shape[1]);
+  c.kh = kh;
+  c.kw = kw;
+  const int kHW = kh * kw;
+  c.w = DeviceBuf({c.oc, c.ic * kHW}, DType::kF32);
+  const int total = c.oc * c.ic * kHW;
+  const int threads = 256;
+  const int blocks = (total + threads - 1) / threads;
+  enc_extract_slice_k<<<blocks, threads>>>(full.f32(), c.w.f32(), c.oc, c.ic,
+                                          kT, kHW, kt);
+  c.b = ws.load_f32(bp);
+  return c;
+}
+
+// Reflect-padded 2D convolution. Returns [OC, OH, OW] F32.
+DeviceBuf enc_conv(H3Runtime& rt, const VaeEncConvW& c, const float* x,
+                   int C, int H, int W, int stride, int pt, int pb, int pl,
+                   int pr) {
+  cudaStream_t s = rt.stream;
+  const int kh = c.kh, kw = c.kw;
+  const int OH = (H + pt + pb - kh) / stride + 1;
+  const int OW = (W + pl + pr - kw) / stride + 1;
+  const int K = c.ic * kh * kw;
+  const int npix = OH * OW;
+  DeviceBuf col({npix, K}, DType::kF32);
+  const int threads = 256;
+  const long total = static_cast<long>(npix) * K;
+  const int blocks = static_cast<int>(std::min<long>(
+      (total + threads - 1) / threads, 4096));
+  enc_im2col_k<<<blocks, threads, 0, s>>>(x, col.f32(), C, H, W, OH, OW, kh,
+                                          kw, stride, stride, pt, pl, K);
+  DeviceBuf y({c.oc, npix}, DType::kF32);
+  gemm_f32(rt, c.w.f32(), col.f32(), nullptr, y.f32(), c.oc, npix, K);
+  dim3 bias_grid((npix + 255) / 256, c.oc);
+  enc_add_bias_k<<<bias_grid, 256, 0, s>>>(y.f32(), c.b.f32(), c.oc, npix);
+  return y;
+}
+
+void enc_group_norm(H3Runtime& rt, const DeviceBuf& x, DeviceBuf& y,
+                    const DeviceBuf& w, const DeviceBuf& b, int C, int H,
+                    int W) {
+  enc_group_norm_k<<<32, 256, 0, rt.stream>>>(
+      x.f32(), w.f32(), b.f32(), y.f32(), C, H, W, 32, 1e-6f);
+}
+
+}  // namespace
+
+std::unique_ptr<H3VaeEncoder> load_vae_encoder(WeightStore& ws) {
+  auto m = std::make_unique<H3VaeEncoder>();
+  auto load3 = [&](const std::string& p, int kt, int kT, int kh, int kw) {
+    return enc_load_conv(ws, p + ".weight", p + ".bias", kt, kT, kh, kw);
+  };
+  m->conv_in = load3("encoder.conv_in", 2, 3, 3, 3);
+  const int ch[6] = {128, 256, 256, 512, 512, 1024};
+  const int spatial_ds[6] = {2, 2, 2, 2, 1, 1};
+  const int temporal_ds[6] = {1, 2, 2, 1, 1, 1};
+  m->blocks.resize(6);
+  m->downs.resize(6);
+  int in_ch = 128;  // conv_in output = block0 in
+  for (int i = 0; i < 6; ++i) {
+    const int out_ch = ch[i];
+    m->blocks[i].resize(2);
+    for (int r = 0; r < 2; ++r) {
+      VaeEncResnetW& rb = m->blocks[i][r];
+      const int cin = (r == 0) ? in_ch : out_ch;
+      const std::string bp =
+          "encoder.down_blocks." + std::to_string(i) + ".resnets." +
+          std::to_string(r) + ".";
+      rb.n1_w = ws.load_f32(bp + "norm1.weight");
+      rb.n1_b = ws.load_f32(bp + "norm1.bias");
+      rb.n2_w = ws.load_f32(bp + "norm2.weight");
+      rb.n2_b = ws.load_f32(bp + "norm2.bias");
+      rb.conv1 = load3(bp + "conv1", 2, 3, 3, 3);
+      rb.conv2 = load3(bp + "conv2", 2, 3, 3, 3);
+      if (cin != out_ch) {
+        rb.has_shortcut = true;
+        rb.shortcut = load3(bp + "conv_shortcut", 0, 1, 1, 1);
+      }
+    }
+    if (spatial_ds[i] * temporal_ds[i] > 1) {
+      const std::string dp = "encoder.down_blocks." + std::to_string(i) +
+                             ".downsamplers.0.conv";
+      m->downs[i] =
+          std::make_unique<VaeEncConvW>(load3(dp, 2, 3, 3, 3));
+    }
+    in_ch = out_ch;
+  }
+  m->norm_out_w = ws.load_f32("encoder.norm_out.weight");
+  m->norm_out_b = ws.load_f32("encoder.norm_out.bias");
+  m->conv_out = load3("encoder.conv_out", 2, 3, 3, 3);
+  m->quant_conv = load3("quant_conv", 0, 1, 1, 1);
+  return m;
+}
+
+void vae_encode(H3Runtime& rt, const H3VaeEncoder& m, const float* rgb_chw,
+                int H, int W, float* moments_out) {
+  cudaStream_t s = rt.stream;
+  DeviceBuf x = enc_conv(rt, m.conv_in, rgb_chw, 3, H, W, 1, 1, 1, 1, 1);
+  int C = 128, h = H, w = W;
+  const int ch[6] = {128, 256, 256, 512, 512, 1024};
+  for (int i = 0; i < 6; ++i) {
+    for (int r = 0; r < 2; ++r) {
+      const VaeEncResnetW& rb = m.blocks[i][r];
+      DeviceBuf gn1({C, h, w}, DType::kF32);
+      enc_group_norm(rt, x, gn1, rb.n1_w, rb.n1_b, C, h, w);
+      silu_inplace_f32(gn1.f32(), C * h * w, s);
+      DeviceBuf c1 = enc_conv(rt, rb.conv1, gn1.f32(), C, h, w, 1, 1, 1, 1, 1);
+      DeviceBuf gn2({ch[i], h, w}, DType::kF32);
+      enc_group_norm(rt, c1, gn2, rb.n2_w, rb.n2_b, ch[i], h, w);
+      silu_inplace_f32(gn2.f32(), ch[i] * h * w, s);
+      DeviceBuf c2 = enc_conv(rt, rb.conv2, gn2.f32(), ch[i], h, w, 1, 1, 1, 1,
+                              1);
+      DeviceBuf residual;
+      if (rb.has_shortcut) {
+        residual = enc_conv(rt, rb.shortcut, x.f32(), C, h, w, 1, 0, 0, 0, 0);
+      } else {
+        residual = DeviceBuf({ch[i], h, w}, DType::kF32);
+        H3_CUDA_CHECK(cudaMemcpyAsync(residual.data, x.data,
+                                      residual.bytes(),
+                                      cudaMemcpyDeviceToDevice, s));
+      }
+      enc_add_inplace_k<<<(ch[i] * h * w + 255) / 256, 256, 0, s>>>(
+          c2.f32(), residual.f32(), ch[i] * h * w);
+      x = std::move(c2);
+      C = ch[i];
+    }
+    if (m.downs[i]) {
+      DeviceBuf d = enc_conv(rt, *m.downs[i], x.f32(), C, h, w, 2, 0, 1, 0, 1);
+      h = (h + 1 - 3) / 2 + 1;
+      w = (w + 1 - 3) / 2 + 1;
+      x = std::move(d);
+    }
+  }
+  DeviceBuf gn_out({C, h, w}, DType::kF32);
+  enc_group_norm(rt, x, gn_out, m.norm_out_w, m.norm_out_b, C, h, w);
+  silu_inplace_f32(gn_out.f32(), C * h * w, s);
+  DeviceBuf cout = enc_conv(rt, m.conv_out, gn_out.f32(), C, h, w, 1, 1, 1, 1,
+                            1);
+  DeviceBuf q = enc_conv(rt, m.quant_conv, cout.f32(), 48, h, w, 1, 0, 0, 0, 0);
+  H3_CUDA_CHECK(cudaMemcpyAsync(moments_out, q.data, q.bytes(),
+                                cudaMemcpyDeviceToDevice, s));
+  rt.sync();
+}
+
 }  // namespace umminfer::h3
