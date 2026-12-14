@@ -215,6 +215,8 @@ int main(int argc, char** argv) {
         (static_cast<double>(res.mtp_rounds) * ink::kMtpDraftTokens);
     std::printf(" mtp_rounds=%d mtp_accept_rate=%.3f mtp_avg_commit=%.2f",
                 res.mtp_rounds, accept_rate, avg_commit);
+    if (res.mtp_fallback_round != 0)
+      std::printf(" mtp_fallback_round=%d", res.mtp_fallback_round);
   }
   std::printf("\n--- OUTPUT ---\n%s\n",
               tok.decode(res.ids, /*skip_special=*/false).c_str());

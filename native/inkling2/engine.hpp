@@ -68,6 +68,8 @@ struct GenResult {
   int decode_steps = 0;
   int mtp_rounds = 0;
   int mtp_accepted = 0;
+  // Nonzero = MTP gate retired speculation at this round and fell back to m=1.
+  int mtp_fallback_round = 0;
   size_t peak_bytes = 0;
   int prefix_cache_hit_tokens = 0;
   double vision_ms = 0.0;
