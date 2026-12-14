@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "h3/engine.hpp"
+#include "h3_media_inputs.hpp"
 #include "kernel_reload_server.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
@@ -84,41 +85,6 @@ ImageWork parse_h3_image_work(const Value& work, int default_w, int default_h) {
     out.height = h;
   }
   return out;
-}
-
-// Parse optional edit reference image(s) from inputs.image / inputs.images.
-// A string is a data: URL or raw base64; a binary value is raw PNG/JPEG bytes.
-// Fail closed on corrupt/unsupported payloads.
-std::vector<std::string> parse_h3_ref_images(const Value& work) {
-  const Value* inputs_ptr = work.find("inputs");
-  const Value& inputs =
-      (inputs_ptr != nullptr && inputs_ptr->is_map()) ? *inputs_ptr : work;
-  std::vector<std::string> refs;
-  auto append_one = [&](const Value& v) {
-    if (v.is_str()) {
-      const std::string s = v.as_str();
-      if (s.empty()) throw ProtocolError("h3-image inputs.image is empty");
-      refs.push_back(s.rfind("data:", 0) == 0 ? load_image_bytes(s)
-                                            : base64_decode(s));
-    } else if (v.is_bin()) {
-      std::string bytes = v.as_bin();
-      if (bytes.empty()) throw ProtocolError("h3-image inputs.image is empty");
-      refs.push_back(std::move(bytes));
-    } else {
-      throw ProtocolError("h3-image inputs.image must be a string or binary");
-    }
-  };
-  if (const Value* image = inputs.find("image");
-      image != nullptr && !image->is_nil()) {
-    append_one(*image);
-  }
-  if (const Value* images = inputs.find("images");
-      images != nullptr && !images->is_nil()) {
-    if (!images->is_array())
-      throw ProtocolError("h3-image inputs.images must be an array");
-    for (const Value& v : images->as_array()) append_one(v);
-  }
-  return refs;
 }
 
 }  // namespace
