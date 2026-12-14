@@ -4617,21 +4617,31 @@ __global__ void __launch_bounds__(128, 8) moe_w13_swiglu_nvfp4_turbo_m1_kernel(
 
   float acc_g = 0.0f;
   float acc_u = 0.0f;
-#pragma unroll 3
+  // W125-1: software-pipeline the next block's weight/scale loads. The FP
+  // expressions and the acc association are unchanged, so outputs are
+  // bit-identical; only load scheduling is explicit.
+  uint2 pg = __ldcs(wg + hlane);
+  uint2 pu = __ldcs(wu + hlane);
+  uint16_t sp = static_cast<uint16_t>(__ldg(sg + hlane)) |
+                (static_cast<uint16_t>(__ldg(su + hlane)) << 8);
+  float2 bsp = __half22float2(e4m3x2_to_half2(sp));
+#pragma unroll 9
   for (int iter = 0; iter < 9; ++iter) {
     const int b = hlane + iter * 16;  // 0..143
-    const uint2 pg = __ldcs(wg + b);
-    const uint2 pu = __ldcs(wu + b);
-    const uint16_t sp = static_cast<uint16_t>(__ldg(sg + b)) |
-                        (static_cast<uint16_t>(__ldg(su + b)) << 8);
-    const float2 bsp = __half22float2(e4m3x2_to_half2(sp));
-
     const uint4 xq0 = s_x_u4[0][b];
     const uint4 xq1 = s_x_u4[1][b];
     const __half2* hx0 = reinterpret_cast<const __half2*>(&xq0);
     const __half2* hx1 = reinterpret_cast<const __half2*>(&xq1);
     acc_g += (nvfp4_dot8_f32(pg.x, hx0) + nvfp4_dot8_f32(pg.y, hx1)) * bsp.x;
     acc_u += (nvfp4_dot8_f32(pu.x, hx0) + nvfp4_dot8_f32(pu.y, hx1)) * bsp.y;
+    if (iter + 1 < 9) {
+      const int bn = b + 16;
+      pg = __ldcs(wg + bn);
+      pu = __ldcs(wu + bn);
+      sp = static_cast<uint16_t>(__ldg(sg + bn)) |
+           (static_cast<uint16_t>(__ldg(su + bn)) << 8);
+      bsp = __half22float2(e4m3x2_to_half2(sp));
+    }
   }
 
   acc_g = halfwarp_sum(acc_g) * outer;
