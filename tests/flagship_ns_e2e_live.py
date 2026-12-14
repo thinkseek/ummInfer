@@ -550,7 +550,8 @@ class Media:
         self.ffprobe = shutil.which(ffprobe) or ffprobe
 
     def run(self, args, timeout=300, check=True):
-        proc = subprocess.run(args, capture_output=True, timeout=timeout)
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=timeout)
         if check and proc.returncode != 0:
             raise RuntimeError("command failed %s: %s"
                                % (args[0], proc.stderr.decode("utf-8", "replace")[-800:]))
@@ -571,24 +572,40 @@ class Media:
 
     def raw_frame(self, path, width, height, select=None, cover=False,
                   timeout=180):
-        vf = "scale=%d:%d" % (width, height)
+        scale_vf = "scale=%d:%d" % (width, height)
         if cover:
-            vf = ("scale=%d:%d:force_original_aspect_ratio=increase,"
-                  "crop=%d:%d" % (width, height, width, height))
-        if select is not None:
-            vf = "select=eq(n\\,%d),%s" % (select, vf)
-        args = [self.ffmpeg, "-v", "error"]
+            scale_vf = ("scale=%d:%d:force_original_aspect_ratio=increase,"
+                        "crop=%d:%d" % (width, height, width, height))
+        args = [self.ffmpeg, "-nostdin", "-v", "error"]
         if select is None:
-            args += ["-i", str(path), "-frames:v", "1"]
-        else:
-            args += ["-i", str(path), "-vf", vf, "-vsync", "vfr",
-                     "-frames:v", "1"]
-            proc = self.run(args + ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                            timeout=timeout)
-            return proc.stdout
-        args += ["-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-        proc = self.run(args, timeout=timeout)
-        return proc.stdout
+            args += ["-i", str(path), "-frames:v", "1", "-vf", scale_vf,
+                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+            return self.run(args, timeout=timeout).stdout
+        vf = "select=eq(n\\,%d),%s" % (select, scale_vf)
+        frame_bytes = width * height * 3
+        try:
+            proc = self.run(
+                args + ["-i", str(path), "-vf", vf, "-vsync", "0",
+                        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt",
+                        "rgb24", "-"],
+                timeout=timeout,
+            )
+            if len(proc.stdout) == frame_bytes:
+                return proc.stdout
+        except RuntimeError:
+            pass
+        # Fallback when select drops the terminal frame or header nb_frames
+        # exceeds decoded frames: decode stream and slice requested index.
+        proc = self.run(
+            args + ["-i", str(path), "-vf", scale_vf,
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            timeout=timeout,
+        )
+        n_frames = len(proc.stdout) // frame_bytes
+        if n_frames <= 0:
+            raise RuntimeError("no video frames decoded from %s" % path)
+        idx = min(max(select, 0), n_frames - 1)
+        return proc.stdout[idx * frame_bytes:(idx + 1) * frame_bytes]
 
     def frame_count(self, path):
         info, v, _ = self.video_streams(path)
