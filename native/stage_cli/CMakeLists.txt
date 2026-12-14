@@ -173,6 +173,21 @@ target_compile_definitions(inkling2_p3c_stage_test PRIVATE
 target_link_libraries(inkling2_p3c_stage_test PRIVATE umm_stage_common)
 add_test(NAME inkling2_p3c_stage_test COMMAND inkling2_p3c_stage_test)
 
+# NS-05 multi-frame video_url wiring for Inkling-2: host-only checks of the
+# frame_selection mapping, raw-frame -> ImageInput conversion, N-placeholder
+# chat rendering, and a real bounded FFmpeg decode of a synthetic MP4. No CUDA.
+add_executable(inkling2_video_input_test
+  inkling2_video_input_test.cpp
+  ${NATIVE_DIR}/qwen38/video_input.cpp
+  ${NATIVE_DIR}/qwen38/video_sampling.cpp
+  ${NATIVE_DIR}/qwen38/image_preprocess.cpp
+  ${NATIVE_DIR}/common/image_preprocess_common.cpp
+)
+target_include_directories(inkling2_video_input_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${NATIVE_DIR} ${NATIVE_DIR}/inkling2)
+target_link_libraries(inkling2_video_input_test PRIVATE umm_stage_common)
+add_test(NAME inkling2_video_input_test COMMAND inkling2_video_input_test)
+
 # ---- Video (host contract-stub always available; CUDA kernels when UMM_STAGE_CUDA=ON) ----
 add_executable(umm-native-stage-video
   main.cpp video_stage.cpp
@@ -433,6 +448,11 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/inkling2_vision/vision_encoder.cu
     ${NATIVE_DIR}/kv_cache/tiered_kv_cache.cpp
     ${NATIVE_DIR}/kv_cache/fused_indexer.cu
+    # NS-05: shared bounded FFmpeg frame extractor (uniform/temporal) plus its
+    # Qwen preprocessing dependency; zero duplicate decoder code.
+    ${NATIVE_DIR}/qwen38/video_input.cpp
+    ${NATIVE_DIR}/qwen38/video_sampling.cpp
+    ${NATIVE_DIR}/qwen38/image_preprocess.cpp
   )
   target_include_directories(umm-native-stage-inkling2 PRIVATE
     ${NATIVE_DIR} ${NATIVE_DIR}/inkling2 ${NATIVE_DIR}/inkling2_vision
@@ -441,7 +461,7 @@ if(UMM_STAGE_CUDA)
     UMM_KV_CACHE_CUDA=1 UMM_INKLING2_HAS_VISION=1
     UMM_INKLING2_HAS_FUSED_INDEXER=1)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
-    umm_stage_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)
 
   # ---- Flagship MiniMax-H3 Video+Audio (100% Pure C++/CUDA) ----

@@ -47,6 +47,26 @@ struct DecodedVideo {
   size_t decoded_frame_count = 0;
 };
 
+// One selected frame as tightly packed RGB24 HWC bytes. The dimensions match
+// the shared bounded decoder's scaled output; consumers own any further resize.
+struct VideoFrame {
+  std::vector<uint8_t> rgb;
+  int width = 0;
+  int height = 0;
+  double timestamp_seconds = 0.0;
+  int64_t source_frame_index = -1;
+};
+
+// Raw-frame result of the same probe/decode/frame_selection pipeline used by
+// decode_video_bytes, minus Qwen temporal-2 patch packing.
+struct DecodedVideoFrames {
+  std::vector<VideoFrame> frames;
+  size_t decoded_frame_count = 0;
+  bool source_indices_exact = false;
+  bool has_nominal_timestamps = true;
+  std::vector<size_t> selected_frame_indices;
+};
+
 // Applies temporal selection to an already decoded, bounded candidate list.
 // Empty lists, malformed RGB buffers, and non-finite timestamps are rejected;
 // non-monotonic finite timestamps are retained in decode order.
@@ -67,5 +87,11 @@ DecodedVideo decode_video_bytes(std::string_view bytes,
 DecodedVideo decode_video_bytes_profiled(std::string_view bytes,
                                          const VideoFrameSelection& options,
                                          VideoDecodeProfile* profile);
+
+// Raw-frame variant of decode_video_bytes: identical bounded FFmpeg probe,
+// uniform/temporal selection and output caps, returning the selected RGB24
+// frames in chronological order instead of Qwen temporal-2 packed patches.
+DecodedVideoFrames decode_video_frames_bytes(
+    std::string_view bytes, const VideoFrameSelection& options = {});
 
 }  // namespace umminfer::qwen38

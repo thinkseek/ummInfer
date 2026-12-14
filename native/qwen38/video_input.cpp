@@ -40,6 +40,14 @@ DecodedVideo preprocess_temporal_candidates_impl(
     const std::vector<VideoCandidate>& candidates, int src_h, int src_w,
     const VideoFrameSelection& options, VideoDecodeProfile* profile);
 
+void set_selected_content_digests(
+    DecodedVideo* out, const std::vector<std::vector<uint8_t>>& frames);
+
+struct FrameBundle;
+FrameBundle select_temporal_bundle(
+    const std::vector<VideoCandidate>& candidates, int src_h, int src_w,
+    const VideoFrameSelection& options, VideoDecodeProfile* profile);
+
 struct TempFileGuard {
   std::filesystem::path path;
   ~TempFileGuard() {
@@ -122,6 +130,50 @@ struct VideoProbe {
   int64_t frame_count = 0;  // zero when the container does not declare it
   double average_fps = 0.0;
 };
+
+// Selected frames plus the metadata the packed DecodedVideo assembly needs.
+// Every frame shares dst_h/dst_w (the single bounded FFmpeg scale target).
+struct FrameBundle {
+  std::vector<VideoFrame> frames;
+  int dst_h = 0;
+  int dst_w = 0;
+  size_t decoded_frame_count = 0;
+  bool source_indices_exact = false;
+  bool has_nominal_timestamps = true;
+  std::vector<size_t> selected_frame_indices;
+};
+
+// Common packed-output assembly. The frame bytes are the exact scaled RGB24
+// bytes the historical paths fed to preprocess_video_frames, so the packed
+// result stays byte-identical to the pre-refactor implementation. The bundle
+// is consumed by value so its RGB buffers move into the packing vector
+// instead of being deep-copied a second time.
+DecodedVideo pack_frame_bundle(FrameBundle bundle,
+                               VideoDecodeProfile* profile) {
+  DecodedVideo out;
+  out.decoded_frame_count = bundle.decoded_frame_count;
+  out.source_indices_exact = bundle.source_indices_exact;
+  out.has_nominal_timestamps = bundle.has_nominal_timestamps;
+  out.selected_frame_indices = std::move(bundle.selected_frame_indices);
+  out.selected_source_frame_indices.reserve(bundle.frames.size());
+  out.selected_frame_timestamps.reserve(bundle.frames.size());
+  std::vector<std::vector<uint8_t>> raw_frames;
+  raw_frames.reserve(bundle.frames.size());
+  for (VideoFrame& frame : bundle.frames) {
+    out.selected_source_frame_indices.push_back(frame.source_frame_index);
+    out.selected_frame_timestamps.push_back(frame.timestamp_seconds);
+    raw_frames.push_back(std::move(frame.rgb));
+  }
+  const auto fingerprint_started = profile_started(profile);
+  set_selected_content_digests(&out, raw_frames);
+  if (profile) profile->content_fingerprint_ms = profile_ms(fingerprint_started);
+  const auto pack_started = profile_started(profile);
+  out.preprocessed = preprocess_video_frames(
+      raw_frames, bundle.dst_h, bundle.dst_w, kVideoMinPixels,
+      kVideoMaxFramePixels, kVideoMaxTotalPatches);
+  if (profile) profile->temporal_pack_ms = profile_ms(pack_started);
+  return out;
+}
 
 VideoProbe probe_video(const std::filesystem::path& path) {
   const std::string probe = run_capture(
@@ -246,10 +298,10 @@ std::vector<std::vector<uint8_t>> split_rgb_frames(const std::string& raw,
   return frames;
 }
 
-DecodedVideo decode_uniform(const std::filesystem::path& path,
-                            const VideoProbe& probe,
-                            const VideoFrameSelection& options,
-                            VideoDecodeProfile* profile) {
+FrameBundle extract_uniform_frames(const std::filesystem::path& path,
+                                   const VideoProbe& probe,
+                                   const VideoFrameSelection& options,
+                                   VideoDecodeProfile* profile) {
   const int target_frames = options.max_frames;
   int dst_h = 0, dst_w = 0;
   target_dimensions(probe, &dst_h, &dst_w);
@@ -278,28 +330,36 @@ DecodedVideo decode_uniform(const std::filesystem::path& path,
       split_rgb_frames(raw, dst_h, dst_w);
   if (profile) profile->rgb_split_ms = profile_ms(split_started);
 
-  DecodedVideo out;
-  const auto fingerprint_started = profile_started(profile);
-  set_selected_content_digests(&out, frames);
-  if (profile) profile->content_fingerprint_ms = profile_ms(fingerprint_started);
-  const auto pack_started = profile_started(profile);
-  out.preprocessed = preprocess_video_frames(
-      frames, dst_h, dst_w, kVideoMinPixels, kVideoMaxFramePixels,
-      kVideoMaxTotalPatches);
-  if (profile) profile->temporal_pack_ms = profile_ms(pack_started);
-  out.decoded_frame_count = frames.size();
-  out.selected_frame_indices.reserve(frames.size());
-  out.selected_source_frame_indices.reserve(frames.size());
-  out.selected_frame_timestamps.reserve(frames.size());
+  FrameBundle bundle;
+  bundle.dst_h = dst_h;
+  bundle.dst_w = dst_w;
+  bundle.decoded_frame_count = frames.size();
+  bundle.frames.reserve(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
-    out.selected_frame_indices.push_back(i);
+    VideoFrame frame;
+    frame.rgb = std::move(frames[i]);
+    frame.width = dst_w;
+    frame.height = dst_h;
     // The historical fps filter does not expose source n/PTS without changing
     // its decode command. Keep its exact pixels and report honest nominal
     // positions rather than pretending these are source frame numbers.
-    out.selected_source_frame_indices.push_back(static_cast<int64_t>(i));
-    out.selected_frame_timestamps.push_back(
-        probe.duration * static_cast<double>(i) / static_cast<double>(frames.size()));
+    frame.source_frame_index = static_cast<int64_t>(i);
+    frame.timestamp_seconds =
+        probe.duration * static_cast<double>(i) /
+        static_cast<double>(frames.size());
+    bundle.frames.push_back(std::move(frame));
+    bundle.selected_frame_indices.push_back(i);
   }
+  return bundle;
+}
+
+DecodedVideo decode_uniform(const std::filesystem::path& path,
+                            const VideoProbe& probe,
+                            const VideoFrameSelection& options,
+                            VideoDecodeProfile* profile) {
+  FrameBundle bundle =
+      extract_uniform_frames(path, probe, options, profile);
+  DecodedVideo out = pack_frame_bundle(std::move(bundle), profile);
   const int slices = out.preprocessed.grid_t;
   out.timestamps.reserve(static_cast<size_t>(slices));
   for (int s = 0; s < slices; ++s) {
@@ -312,10 +372,9 @@ DecodedVideo decode_uniform(const std::filesystem::path& path,
   return out;
 }
 
-DecodedVideo decode_uniform_explicit_source(const std::filesystem::path& path,
-                                            const VideoProbe& probe,
-                                            const VideoFrameSelection& options,
-                                            VideoDecodeProfile* profile) {
+FrameBundle extract_uniform_explicit_source_frames(
+    const std::filesystem::path& path, const VideoProbe& probe,
+    const VideoFrameSelection& options, VideoDecodeProfile* profile) {
   // Non-default budgets select exact rounded source indices with first/last
   // anchors. select preserves source PTS, and repeated/static content cannot
   // make the source-index binding ambiguous. The default eight-frame path above
@@ -357,42 +416,53 @@ DecodedVideo decode_uniform_explicit_source(const std::filesystem::path& path,
   const std::vector<double> source_timestamps =
       parse_showinfo_timestamps(read_metadata(metadata_guard.path));
 
-  DecodedVideo out;
-  out.decoded_frame_count = frames.size();
-  out.source_indices_exact = true;
-  out.has_nominal_timestamps = false;
-  const auto fingerprint_started = profile_started(profile);
-  set_selected_content_digests(&out, frames);
-  if (profile) profile->content_fingerprint_ms = profile_ms(fingerprint_started);
-  const auto pack_started = profile_started(profile);
-  out.preprocessed = preprocess_video_frames(
-      frames, dst_h, dst_w, kVideoMinPixels, kVideoMaxFramePixels,
-      kVideoMaxTotalPatches);
-  if (profile) profile->temporal_pack_ms = profile_ms(pack_started);
+  FrameBundle bundle;
+  bundle.dst_h = dst_h;
+  bundle.dst_w = dst_w;
+  bundle.decoded_frame_count = frames.size();
+  bundle.source_indices_exact = true;
+  bundle.has_nominal_timestamps = false;
+  bundle.frames.reserve(frames.size());
   for (size_t i = 0; i < frames.size(); ++i) {
-    out.selected_frame_indices.push_back(i);
-    out.selected_source_frame_indices.push_back(source_indices[i]);
     double timestamp = probe.duration * static_cast<double>(source_indices[i]) /
                        static_cast<double>(std::max<int64_t>(1, source_count - 1));
     if (i < source_timestamps.size() && std::isfinite(source_timestamps[i])) {
       timestamp = source_timestamps[i];
     } else {
-      out.has_nominal_timestamps = true;
+      bundle.has_nominal_timestamps = true;
     }
-    out.selected_frame_timestamps.push_back(timestamp);
+    VideoFrame frame;
+    frame.rgb = std::move(frames[i]);
+    frame.width = dst_w;
+    frame.height = dst_h;
+    frame.source_frame_index = source_indices[i];
+    frame.timestamp_seconds = timestamp;
+    bundle.frames.push_back(std::move(frame));
+    bundle.selected_frame_indices.push_back(i);
   }
+  return bundle;
+}
+
+DecodedVideo decode_uniform_explicit_source(const std::filesystem::path& path,
+                                            const VideoProbe& probe,
+                                            const VideoFrameSelection& options,
+                                            VideoDecodeProfile* profile) {
+  FrameBundle bundle =
+      extract_uniform_explicit_source_frames(path, probe, options, profile);
+  DecodedVideo out = pack_frame_bundle(std::move(bundle), profile);
   out.timestamps.reserve(static_cast<size_t>(out.preprocessed.grid_t));
   for (int slice = 0; slice < out.preprocessed.grid_t; ++slice) {
-    const size_t pair_first = std::min(static_cast<size_t>(slice * 2), frames.size() - 1);
+    const size_t pair_first = std::min(static_cast<size_t>(slice * 2),
+                                       out.selected_frame_timestamps.size() - 1);
     out.timestamps.push_back(out.selected_frame_timestamps[pair_first]);
   }
   return out;
 }
 
-DecodedVideo decode_temporal(const std::filesystem::path& path,
-                             const VideoProbe& probe,
-                             const VideoFrameSelection& options,
-                             VideoDecodeProfile* profile) {
+FrameBundle extract_temporal_frames(const std::filesystem::path& path,
+                                    const VideoProbe& probe,
+                                    const VideoFrameSelection& options,
+                                    VideoDecodeProfile* profile) {
   int dst_h = 0, dst_w = 0;
   target_dimensions(probe, &dst_h, &dst_w);
   int64_t source_frames = probe.frame_count;
@@ -467,18 +537,34 @@ DecodedVideo decode_temporal(const std::filesystem::path& path,
                                      : -1;
     candidates.push_back(VideoCandidate{std::move(frames[i]), timestamp, source_index});
   }
-  DecodedVideo out = preprocess_temporal_candidates_impl(candidates, dst_h, dst_w, options, profile);
-  out.source_indices_exact = preserve_source_pts;
-  out.has_nominal_timestamps = has_nominal_timestamps;
+  FrameBundle bundle =
+      select_temporal_bundle(candidates, dst_h, dst_w, options, profile);
+  bundle.source_indices_exact = preserve_source_pts;
+  bundle.has_nominal_timestamps = has_nominal_timestamps;
+  return bundle;
+}
+
+DecodedVideo decode_temporal(const std::filesystem::path& path,
+                             const VideoProbe& probe,
+                             const VideoFrameSelection& options,
+                             VideoDecodeProfile* profile) {
+  FrameBundle bundle = extract_temporal_frames(path, probe, options, profile);
+  DecodedVideo out = pack_frame_bundle(std::move(bundle), profile);
+  out.timestamps.reserve(static_cast<size_t>(out.preprocessed.grid_t));
+  for (int slice = 0; slice < out.preprocessed.grid_t; ++slice) {
+    const size_t pair_first = std::min(static_cast<size_t>(slice * 2),
+                                       out.selected_frame_timestamps.size() - 1);
+    out.timestamps.push_back(out.selected_frame_timestamps[pair_first]);
+  }
   return out;
 }
 
-DecodedVideo preprocess_temporal_candidates_impl(
+FrameBundle select_temporal_bundle(
     const std::vector<VideoCandidate>& candidates, int src_h, int src_w,
     const VideoFrameSelection& options, VideoDecodeProfile* profile) {
   validate_video_frame_selection(options);
   if (options.policy != VideoFramePolicy::kTemporal) {
-    throw std::invalid_argument("preprocess_temporal_candidates requires temporal policy");
+    throw std::invalid_argument("temporal selection requires temporal policy");
   }
   if (candidates.empty()) {
     throw std::invalid_argument("temporal selection requires at least one candidate");
@@ -497,35 +583,39 @@ DecodedVideo preprocess_temporal_candidates_impl(
     throw std::runtime_error("temporal selection violated the frame budget");
   }
 
-  std::vector<std::vector<uint8_t>> frames;
-  frames.reserve(selected.size());
+  FrameBundle bundle;
+  bundle.dst_h = src_h;
+  bundle.dst_w = src_w;
+  bundle.decoded_frame_count = candidates.size();
+  bundle.selected_frame_indices = selected;
+  bundle.frames.reserve(selected.size());
   const auto copy_started = profile_started(profile);
-  DecodedVideo out;
-  out.decoded_frame_count = candidates.size();
-  out.selected_frame_indices = selected;
-  out.selected_source_frame_indices.reserve(selected.size());
-  out.selected_frame_timestamps.reserve(selected.size());
   for (size_t index : selected) {
-    frames.push_back(candidates[index].rgb);
-    out.selected_source_frame_indices.push_back(
-        candidates[index].source_frame_index >= 0
-            ? candidates[index].source_frame_index
-            : static_cast<int64_t>(index));
-    out.selected_frame_timestamps.push_back(candidates[index].timestamp_seconds);
+    VideoFrame frame;
+    frame.rgb = candidates[index].rgb;
+    frame.width = src_w;
+    frame.height = src_h;
+    frame.source_frame_index = candidates[index].source_frame_index >= 0
+                                   ? candidates[index].source_frame_index
+                                   : static_cast<int64_t>(index);
+    frame.timestamp_seconds = candidates[index].timestamp_seconds;
+    bundle.frames.push_back(std::move(frame));
   }
   if (profile) profile->selection_copy_ms = profile_ms(copy_started);
-  const auto fingerprint_started = profile_started(profile);
-  set_selected_content_digests(&out, frames);
-  if (profile) profile->content_fingerprint_ms = profile_ms(fingerprint_started);
-  const auto pack_started = profile_started(profile);
-  out.preprocessed = preprocess_video_frames(
-      frames, src_h, src_w, kVideoMinPixels, kVideoMaxFramePixels,
-      kVideoMaxTotalPatches);
-  if (profile) profile->temporal_pack_ms = profile_ms(pack_started);
+  return bundle;
+}
+
+DecodedVideo preprocess_temporal_candidates_impl(
+    const std::vector<VideoCandidate>& candidates, int src_h, int src_w,
+    const VideoFrameSelection& options, VideoDecodeProfile* profile) {
+  FrameBundle bundle =
+      select_temporal_bundle(candidates, src_h, src_w, options, profile);
+  DecodedVideo out = pack_frame_bundle(std::move(bundle), profile);
   out.timestamps.reserve(static_cast<size_t>(out.preprocessed.grid_t));
   for (int slice = 0; slice < out.preprocessed.grid_t; ++slice) {
-    const size_t pair_first = std::min(static_cast<size_t>(slice * 2), frames.size() - 1);
-    out.timestamps.push_back(candidates[selected[pair_first]].timestamp_seconds);
+    const size_t pair_first = std::min(static_cast<size_t>(slice * 2),
+                                       out.selected_frame_timestamps.size() - 1);
+    out.timestamps.push_back(out.selected_frame_timestamps[pair_first]);
   }
   return out;
 }
@@ -575,6 +665,40 @@ DecodedVideo decode_video_bytes_profiled(std::string_view bytes,
 DecodedVideo decode_video_bytes(std::string_view bytes,
                                 const VideoFrameSelection& options) {
   return decode_video_bytes_profiled(bytes, options, nullptr);
+}
+
+DecodedVideoFrames decode_video_frames_bytes(
+    std::string_view bytes, const VideoFrameSelection& options) {
+  validate_video_frame_selection(options);
+  if (bytes.empty()) throw std::invalid_argument("video input is empty");
+  TempFileGuard guard;
+  guard.path = temp_media_path(".mp4");
+  {
+    std::ofstream f(guard.path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("failed to create temp file for video decode");
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!f) throw std::runtime_error("failed to write temp file for video decode");
+  }
+  const VideoProbe probe = probe_video(guard.path);
+  FrameBundle bundle;
+  if (options.policy == VideoFramePolicy::kUniform) {
+    if ((options.max_frames == 4 || options.max_frames == kVideoMaxFrameBudget) &&
+        probe.frame_count >= options.max_frames) {
+      bundle = extract_uniform_explicit_source_frames(guard.path, probe, options,
+                                                     nullptr);
+    } else {
+      bundle = extract_uniform_frames(guard.path, probe, options, nullptr);
+    }
+  } else {
+    bundle = extract_temporal_frames(guard.path, probe, options, nullptr);
+  }
+  DecodedVideoFrames out;
+  out.frames = std::move(bundle.frames);
+  out.decoded_frame_count = bundle.decoded_frame_count;
+  out.source_indices_exact = bundle.source_indices_exact;
+  out.has_nominal_timestamps = bundle.has_nominal_timestamps;
+  out.selected_frame_indices = std::move(bundle.selected_frame_indices);
+  return out;
 }
 
 }  // namespace umminfer::qwen38

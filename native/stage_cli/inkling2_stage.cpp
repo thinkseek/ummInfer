@@ -11,6 +11,12 @@
 #include <stdexcept>
 #include <string>
 
+// Host-safe headers (no CUDA dependency) so the zero-CUDA video input test can
+// pull the mapping/conversion helpers through UMM_INKLING2_FLAG_PARSE_ONLY.
+#include "inkling2/engine.hpp"
+#include "qwen38/video_input.hpp"
+#include "stage_common.hpp"
+
 // The standalone host test includes this translation unit with
 // UMM_INKLING2_FLAG_PARSE_ONLY to compile the real parse_stage_flag on a
 // machine without CUDA. Everything below needs the CUDA toolchain.
@@ -33,14 +39,11 @@
 #include <thread>
 #include <vector>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_PNG
-#define STBI_ONLY_BMP
-#define STBI_NO_THREAD_LOCALS
+// stb_image declarations only. The single STB_IMAGE_IMPLEMENTATION for this
+// binary is owned by umm_native_common's image_preprocess_common.cpp (same
+// JPEG/PNG/BMP feature set), which also supplies smart_resize for video decode.
 #include "common/stb_image.h"
 
-#include "inkling2/engine.hpp"
 #include "inkling2/inkling2_logic_plugin.hpp"
 // The stage target does not compile inkling2_logic_plugin.cpp yet. Include the
 // implementation here so the binary links today with zero CMake edits. When
@@ -155,6 +158,95 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
   return false;
 }
 
+// Map the shared frame_selection wire spec onto the bounded Qwen3.8 extractor.
+// The parser already validates policy vocabulary and the 4/8/16 budget, so the
+// extractor only sees a legal selection.
+qwen38::VideoFrameSelection inkling_video_selection(
+    const VideoFrameSelectionWork& selection) {
+  qwen38::VideoFrameSelection out;
+  out.policy = selection.temporal ? qwen38::VideoFramePolicy::kTemporal
+                                  : qwen38::VideoFramePolicy::kUniform;
+  out.max_frames = selection.max_frames;
+  out.motion_threshold = selection.motion_threshold;
+  out.scene_threshold = selection.scene_threshold;
+  return out;
+}
+
+// Convert the extractor's raw selected RGB24 frames into Inkling ImageInputs.
+// Frame order is chronological decode order; the chat renderer emits one image
+// placeholder per frame in the same order.
+std::vector<inkling2::ImageInput> inkling_images_from_video_frames(
+    const qwen38::DecodedVideoFrames& decoded) {
+  std::vector<inkling2::ImageInput> images;
+  images.reserve(decoded.frames.size());
+  for (const qwen38::VideoFrame& frame : decoded.frames) {
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.rgb.size() !=
+            static_cast<size_t>(frame.width) *
+                static_cast<size_t>(frame.height) * 3u) {
+      throw ProtocolError("inkling2 video frame has invalid RGB dimensions");
+    }
+    inkling2::ImageInput image;
+    image.width = frame.width;
+    image.height = frame.height;
+    image.rgb_hwc = frame.rgb;
+    images.push_back(std::move(image));
+  }
+  if (images.empty()) {
+    throw ProtocolError("inkling2 video decode produced zero frames");
+  }
+  return images;
+}
+
+// Build the Inkling chat messages for one request. visual_count is the number
+// of decoded frames/images; each becomes one image part and therefore one
+// <|unused_200054|> placeholder after render_chat. Host-testable with no CUDA.
+std::vector<inkling2::ChatMessage> build_inkling_messages(
+    const OmniWork& input, size_t visual_count) {
+  std::vector<inkling2::ChatMessage> out;
+  out.reserve(input.messages.size() + 1);
+  bool any_marked = false;
+  for (const auto& msg : input.messages) {
+    if (msg.has_image || msg.has_video) {
+      any_marked = true;
+      break;
+    }
+  }
+  size_t visuals_left = visual_count;
+  for (size_t i = 0; i < input.messages.size(); ++i) {
+    const auto& msg = input.messages[i];
+    inkling2::ChatMessage cm;
+    cm.role = msg.role;
+    const bool marked = msg.has_image || msg.has_video;
+    // The parser permits at most one image or one video per turn, so all
+    // frames land on the single marked turn. Without an explicit part mark
+    // (shorthand top-level URL), attach to the final message.
+    const bool attach_visual =
+        visuals_left > 0 &&
+        (marked || (!any_marked && i + 1 == input.messages.size()));
+    if (attach_visual) {
+      for (size_t k = 0; k < visuals_left; ++k) {
+        cm.parts.push_back(inkling2::ChatPart{"image", ""});
+      }
+      visuals_left = 0;
+    }
+    if (!msg.text.empty() || !attach_visual) {
+      cm.parts.push_back(inkling2::ChatPart{"text", msg.text});
+    }
+    out.push_back(std::move(cm));
+  }
+  if (out.empty()) {
+    inkling2::ChatMessage cm;
+    cm.role = "user";
+    for (size_t k = 0; k < visual_count; ++k) {
+      cm.parts.push_back(inkling2::ChatPart{"image", ""});
+    }
+    cm.parts.push_back(inkling2::ChatPart{"text", input.text});
+    out.push_back(std::move(cm));
+  }
+  return out;
+}
+
 }  // namespace umminfer::stage
 
 #ifndef UMM_INKLING2_FLAG_PARSE_ONLY
@@ -204,44 +296,6 @@ void require_inkling2_paths(const std::string& model_dir, bool enable_mtp) {
                                (root / "mtp.safetensors").string() + "'");
     }
   }
-}
-
-std::vector<inkling2::ChatMessage> to_inkling_messages(const OmniWork& input,
-                                                       bool has_image) {
-  std::vector<inkling2::ChatMessage> out;
-  out.reserve(input.messages.size() + 1);
-  bool any_marked = false;
-  for (const auto& msg : input.messages) {
-    if (msg.has_image) {
-      any_marked = true;
-      break;
-    }
-  }
-  for (size_t i = 0; i < input.messages.size(); ++i) {
-    const auto& msg = input.messages[i];
-    inkling2::ChatMessage cm;
-    cm.role = msg.role;
-    const bool attach_image =
-        has_image &&
-        (msg.has_image || (!any_marked && i + 1 == input.messages.size()));
-    if (attach_image) {
-      cm.parts.push_back(inkling2::ChatPart{"image", ""});
-    }
-    if (!msg.text.empty() || !attach_image) {
-      cm.parts.push_back(inkling2::ChatPart{"text", msg.text});
-    }
-    out.push_back(std::move(cm));
-  }
-  if (out.empty()) {
-    inkling2::ChatMessage cm;
-    cm.role = "user";
-    if (has_image) {
-      cm.parts.push_back(inkling2::ChatPart{"image", ""});
-    }
-    cm.parts.push_back(inkling2::ChatPart{"text", input.text});
-    out.push_back(std::move(cm));
-  }
-  return out;
 }
 
 // Export full 16-token prefix pages from Engine's L1 paged pool into the
@@ -901,12 +955,36 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         resolve_max_new_tokens(params, default_tokens, max_seq);
 
     std::vector<inkling2::ImageInput> images;
-    if (!input.image_url.empty()) {
+    double video_decode_ms = 0.0;
+    int video_frames = 0;
+    if (!input.video_url.empty()) {
+      // NS-05: shared bounded FFmpeg extractor (uniform/temporal selection,
+      // 4/8/16 budgets) -> one Inkling ImageInput per selected frame. The
+      // parser already rejects image_url + video_url in one turn.
+      const auto t_video = std::chrono::steady_clock::now();
+      const std::string video_bytes = load_video_bytes(input.video_url);
+      const qwen38::VideoFrameSelection selection =
+          inkling_video_selection(input.frame_selection);
+      const qwen38::DecodedVideoFrames decoded =
+          qwen38::decode_video_frames_bytes(video_bytes, selection);
+      images = inkling_images_from_video_frames(decoded);
+      video_frames = static_cast<int>(images.size());
+      video_decode_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_video)
+              .count();
+      std::cerr << "inkling2 video input frames=" << video_frames
+                << " policy="
+                << (input.frame_selection.temporal ? "temporal" : "uniform")
+                << " max_frames=" << input.frame_selection.max_frames
+                << " decode_ms=" << std::fixed << std::setprecision(2)
+                << video_decode_ms << "\n";
+    } else if (!input.image_url.empty()) {
       images.push_back(decode_inkling_image(input.image_url));
     }
     const bool has_image = !images.empty();
     const std::vector<inkling2::ChatMessage> messages =
-        to_inkling_messages(input, has_image);
+        build_inkling_messages(input, images.size());
     std::vector<int> prompt_ids = tokenizer->render_chat(messages, effort);
     const int tok_model = tokenizer->id_of("<|message_model|>");
     const int tok_text = tokenizer->id_of("<|content_text|>");
@@ -1051,6 +1129,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               << " vision_tokens=" << gen.vision_tokens
               << " vision_ms=" << std::fixed << std::setprecision(2)
               << gen.vision_ms
+              << (video_frames > 0
+                      ? (" video_frames=" + std::to_string(video_frames) +
+                         " video_decode_ms=" +
+                         std::to_string(video_decode_ms))
+                      : std::string())
               << " prefix_hit_tokens=" << gen.prefix_cache_hit_tokens
               << " tiered_hits=" << preload_res.l1_hits << "/"
               << preload_res.l2_hits << "/" << preload_res.l3_hits
