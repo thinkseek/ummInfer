@@ -104,10 +104,13 @@ const cublasLtMatmulAlgo_t* lookup_or_query_algo(
         break;
       }
     }
-    // Benchmark top heuristic candidates (min-of-5) when outside CUDA Graph capture.
+    // Benchmark top heuristic candidates (min-of-5) when outside CUDA Graph capture
+    // and outside multi-GPU TP collective bodies (where a mid-stream sync can
+    // deadlock against in-flight GPU P2P barriers).
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool can_bench =
-        autotune && best_idx >= 0 && returned > 1 && a_ptr && b_ptr && c_ptr &&
+        autotune && !rt.in_tp_collective && best_idx >= 0 && returned > 1 &&
+        a_ptr && b_ptr && c_ptr &&
         (cudaStreamIsCapturing(rt.stream, &cap_st) == cudaSuccess) &&
         (cap_st == cudaStreamCaptureStatusNone);
     if (can_bench) {

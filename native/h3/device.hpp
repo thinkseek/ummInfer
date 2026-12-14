@@ -95,12 +95,28 @@ struct H3Runtime {
   void* algo_cache = nullptr;     // opaque heuristic cache
   int device = 0;
   int sm_count = 78;
+  // Set while multi-GPU TP rank kernels with in-stream P2P barriers are being
+  // enqueued on `stream`. Forbids mid-stream cudaStreamSynchronize/autotune
+  // calls that could deadlock against peer ranks behind an earlier barrier.
+  bool in_tp_collective = false;
 
   explicit H3Runtime(int gpu_id);
   ~H3Runtime();
   H3Runtime(const H3Runtime&) = delete;
   H3Runtime& operator=(const H3Runtime&) = delete;
   void sync() const;
+};
+
+struct ScopedTpCollective {
+  H3Runtime& rt;
+  bool prev;
+  explicit ScopedTpCollective(H3Runtime& r)
+      : rt(r), prev(r.in_tp_collective) {
+    rt.in_tp_collective = true;
+  }
+  ~ScopedTpCollective() { rt.in_tp_collective = prev; }
+  ScopedTpCollective(const ScopedTpCollective&) = delete;
+  ScopedTpCollective& operator=(const ScopedTpCollective&) = delete;
 };
 
 // Row-major GEMMs, PyTorch weight layout w[n,k] fed transposed:

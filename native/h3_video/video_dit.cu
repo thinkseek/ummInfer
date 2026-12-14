@@ -202,6 +202,7 @@ void run_video_dit_body_tp2_rank(
     VideoDitWorkspace& peer_w, int rank, int Nt, int Na, int Nv, int num_t,
     const float* cos, const float* sin, const int* adaln_indices,
     const int* ts_indices) {
+  h3::ScopedTpCollective tp_guard(rt);
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   cudaStream_t s = rt.stream;
   const int H = kDitHidden;
@@ -1461,6 +1462,7 @@ void run_video_dit_body_tp_n_rank(
     std::vector<DeviceBuf>& slots, uint32_t* my_epoch, int Nt, int Na, int Nv,
     int num_t, const float* cos, const float* sin, const int* adaln_indices,
     const int* ts_indices) {
+  h3::ScopedTpCollective tp_guard(rt);
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   cudaStream_t s = rt.stream;
   const int H = kDitHidden;

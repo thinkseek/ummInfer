@@ -580,6 +580,7 @@ void run_dit_body_tp2_rank(int rank, H3Runtime& rt, const H3DiT& m,
                            uint32_t* my_slots, uint32_t* peer_slots,
                            uint32_t* my_epoch, int Nt, int Ni, const float* cos,
                            const float* sin, const int* tags) {
+  ScopedTpCollective tp_guard(rt);
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   cudaStream_t s = rt.stream;
   constexpr int H = kDitHidden;
@@ -1647,6 +1648,7 @@ void run_dit_body_tp_n_rank(int rank, int world, H3Runtime& rt,
                              const float* cos, const float* sin,
                              const int* tags, bool fp32_red,
                              const DitEditCtx* edit = nullptr) {
+  ScopedTpCollective tp_guard(rt);
   H3_CUDA_CHECK(cudaSetDevice(rt.device));
   cudaStream_t s = rt.stream;
   constexpr int H = kDitHidden;
