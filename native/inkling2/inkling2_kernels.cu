@@ -7335,6 +7335,171 @@ void launch_moe_grouped_mxfp8_sconv_res(
   }
 }
 
+// ---- W126-2: load-time NVFP4 -> exact BF16 (code*block_scale) expansion and
+// cuBLAS TensorCore prefill MoE path (dense m >= 160; see engine threshold).
+// m<=8 MTP verify and m=1 decode stay on the bit-exact LOP3 kernels above. --
+
+__device__ __constant__ float kE2M1TcValues[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+// One block per expert-row; each thread handles one 16-weight scale block.
+// BF16 product code*e4m3_scale is exact (product has <=6 significand bits and
+// BF16 carries 8).
+__global__ void expand_nvfp4_prescaled_bf16_kernel(
+    const uint8_t* __restrict__ pack, const uint8_t* __restrict__ scale,
+    dev_bf16* __restrict__ out, int packed_bytes, int scale_blocks) {
+  const int row = blockIdx.x;
+  const size_t pbase = static_cast<size_t>(row) * packed_bytes;
+  const size_t sbase = static_cast<size_t>(row) * scale_blocks;
+  const int out_cols = packed_bytes * 2;
+  dev_bf16* orow = out + static_cast<size_t>(row) * out_cols;
+  for (int b = threadIdx.x; b < scale_blocks; b += blockDim.x) {
+    const float bs = decode_e4m3_device(scale[sbase + b]);
+    const uint8_t* pp = pack + pbase + b * 8;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const uint8_t byte = pp[n];
+      orow[b * 16 + 2 * n] =
+          __float2bfloat16(kE2M1TcValues[byte & 0x0Fu] * bs);
+      orow[b * 16 + 2 * n + 1] =
+          __float2bfloat16(kE2M1TcValues[byte >> 4] * bs);
+    }
+  }
+}
+
+void launch_expand_nvfp4_prescaled_bf16(const uint8_t* pack,
+                                         const uint8_t* scale, dev_bf16* out,
+                                         int expert_rows, int packed_bytes,
+                                         int scale_blocks, cudaStream_t st) {
+  expand_nvfp4_prescaled_bf16_kernel<<<expert_rows, 128, 0, st>>>(
+      pack, scale, out, packed_bytes, scale_blocks);
+}
+
+// Gather per-token activations into compact per-expert group rows. Compact
+// row c is g_pairs[c]; pair = token*8 + slot.
+__global__ void gather_compact_rows_kernel(const dev_bf16* __restrict__ mlp_in,
+                                           const int* __restrict__ g_pairs,
+                                           int total, int H,
+                                           dev_bf16* __restrict__ gather) {
+  const int c = blockIdx.x;
+  if (c >= total) return;
+  const int tok = g_pairs[c] >> 3;
+  const dev_bf16* src = mlp_in + static_cast<size_t>(tok) * H;
+  dev_bf16* dst = gather + static_cast<size_t>(c) * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = src[i];
+}
+
+// W13 post-GEMM: apply per-expert outer (amax/denom), the exact BF16 round
+// point, then the same softcapped-SwiGLU as the NVFP4 kernels.
+__global__ void w13_activate_compact_kernel(
+    const float* __restrict__ y, const int* __restrict__ g_pairs,
+    const int* __restrict__ topk_idx, const float* __restrict__ amax,
+    const float* __restrict__ denom, int total, int I,
+    dev_bf16* __restrict__ inter) {
+  const int c = blockIdx.x;
+  if (c >= total) return;
+  const int e = topk_idx[g_pairs[c]];
+  const float outer = amax[e] / (*denom);
+  // w13 rows are interleaved: column 2*j = gate j, 2*j+1 = up j.
+  const float* yc = y + static_cast<size_t>(c) * (2 * I);
+  dev_bf16* out = inter + static_cast<size_t>(c) * I;
+  for (int j = threadIdx.x; j < I; j += blockDim.x) {
+    const float gd = bf_to_f(f_to_bf(yc[2 * j] * outer));
+    const float ud = bf_to_f(f_to_bf(yc[2 * j + 1] * outer));
+    const float cap_g = tanhf(gd * 0.25f) * 4.0f;
+    const float sig_g = 1.0f / (1.0f + expf(-gd));
+    const float cap_u = tanhf(ud * 0.04f) * 25.0f;
+    out[j] = f_to_bf(cap_g * sig_g * cap_u);
+  }
+}
+
+// W2 post-GEMM: outer scale + BF16 round + router weight into the flat-pair
+// partial layout consumed by moe_reduce_topk_kernel.
+__global__ void w2_epilogue_compact_kernel(
+    const float* __restrict__ z, const int* __restrict__ g_pairs,
+    const int* __restrict__ topk_idx, const float* __restrict__ topk_w,
+    const float* __restrict__ amax, const float* __restrict__ denom,
+    int total, int H, float* __restrict__ partial) {
+  const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t n = static_cast<size_t>(total) * H;
+  if (gid >= n) return;
+  const int c = static_cast<int>(gid / H);
+  const int d = static_cast<int>(gid % H);
+  const int p = g_pairs[c];
+  const int e = topk_idx[p];
+  float a = z[gid] * (amax[e] / (*denom));
+  a = bf_to_f(f_to_bf(a));
+  partial[static_cast<size_t>(p) * H + d] = a * topk_w[p];
+}
+
+void launch_moe_grouped_bf16tc_nvfp4(
+    cublasHandle_t cublas, const dev_bf16* mlp_in, const int* topk_idx,
+    const float* topk_w, const dev_bf16* w13_ps, const float* w13_amax,
+    const float* w13_denom, const dev_bf16* w2_ps, const float* w2_amax,
+    const float* w2_denom, int* g_expert_id, int* g_cnt, int* g_off,
+    int* g_pairs, int* g_num_uniq, dev_bf16* tc_gather, float* tc_y,
+    dev_bf16* tc_inter, float* tc_z, float* moe_partial, int m, int total,
+    cudaStream_t st) {
+  constexpr int kH = 2304;
+  constexpr int kI = 1152;
+  constexpr int kE = 128;
+  launch_moe_grouping(topk_idx, g_expert_id, g_cnt, g_off, g_pairs,
+                      g_num_uniq, m, st);
+
+  gather_compact_rows_kernel<<<total, 256, 0, st>>>(mlp_in, g_pairs, total, kH,
+                                                     tc_gather);
+
+  int h_id[kE], h_cnt[kE], h_off[kE], h_nu = 0;
+  cudaMemcpyAsync(h_id, g_expert_id, sizeof(int) * kE, cudaMemcpyDeviceToHost,
+                  st);
+  cudaMemcpyAsync(h_cnt, g_cnt, sizeof(int) * kE, cudaMemcpyDeviceToHost, st);
+  cudaMemcpyAsync(h_off, g_off, sizeof(int) * kE, cudaMemcpyDeviceToHost, st);
+  cudaMemcpyAsync(&h_nu, g_num_uniq, sizeof(int), cudaMemcpyDeviceToHost, st);
+  cudaStreamSynchronize(st);
+
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  // Per-expert BF16 TensorCore GEMMs. Compact group rows keep each call
+  // contiguous; counts are ~32 at m=512 so launch overhead is small relative
+  // to the dequant-bound CUDA-core kernels.
+  for (int u = 0; u < h_nu; ++u) {
+    const int e = h_id[u];
+    const int cnt = h_cnt[u];
+    const int off = h_off[e];
+    const dev_bf16* w13e =
+        w13_ps + static_cast<size_t>(e) * (2 * kI) * kH;
+    const dev_bf16* xe = tc_gather + static_cast<size_t>(off) * kH;
+    float* ye = tc_y + static_cast<size_t>(off) * (2 * kI);
+    INK_CUBLAS_CHECK(cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * kI, cnt, kH, &alpha, w13e,
+        CUDA_R_16BF, kH, xe, CUDA_R_16BF, kH, &beta, ye, CUDA_R_32F, 2 * kI,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+
+  w13_activate_compact_kernel<<<total, 256, 0, st>>>(
+      tc_y, g_pairs, topk_idx, w13_amax, w13_denom, total, kI, tc_inter);
+
+  for (int u = 0; u < h_nu; ++u) {
+    const int e = h_id[u];
+    const int cnt = h_cnt[u];
+    const int off = h_off[e];
+    const dev_bf16* w2e = w2_ps + static_cast<size_t>(e) * kH * kI;
+    const dev_bf16* ie = tc_inter + static_cast<size_t>(off) * kI;
+    float* ze = tc_z + static_cast<size_t>(off) * kH;
+    INK_CUBLAS_CHECK(cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N, kH, cnt, kI, &alpha, w2e,
+        CUDA_R_16BF, kI, ie, CUDA_R_16BF, kI, &beta, ze, CUDA_R_32F, kH,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+
+  const size_t ep_total = static_cast<size_t>(total) * kH;
+  const int ep_blocks = static_cast<int>((ep_total + 255) / 256);
+  w2_epilogue_compact_kernel<<<ep_blocks, 256, 0, st>>>(
+      tc_z, g_pairs, topk_idx, topk_w, w2_amax, w2_denom, total, kH,
+      moe_partial);
+}
+
 void launch_mtp_mix_rmsnorm(const dev_bf16* taps, const dev_bf16* alpha_row,
                             const dev_bf16* gamma, dev_bf16* out, int N, int H,
                             cudaStream_t st, float eps) {
