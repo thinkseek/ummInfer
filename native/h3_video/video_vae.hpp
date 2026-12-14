@@ -185,6 +185,18 @@ struct H3VideoEncoder {
   VideoEncGNW norm_out;
   VideoEncConvW conv_out;
   VideoEncConvW quant;  // 1x1 [48,48]
+  // Reusable im2col scratch for the GEMM conv path. Stream ordering makes a
+  // single buffer safe across consecutive convs; high-water-mark growth keeps
+  // the large (~648 MiB at 512x288) allocation off the per-request hot path.
+  DeviceBuf col_scratch;
+  size_t col_cap_floats = 0;
+  // Bump arena for conv outputs / GroupNorm / add temporaries. Blocks persist
+  // across calls and are reset at the start of each encode (the previous call
+  // is fully synced before return), removing dozens of cudaMalloc/cudaFree
+  // calls and their sync bubbles from the TP=4 hot path.
+  std::vector<DeviceBuf> arena_blocks;
+  size_t arena_blk = 0;
+  size_t arena_off_bytes = 0;
 };
 
 // Loads encoder.* + quant_conv weights from the VAE component directory.
@@ -205,7 +217,6 @@ std::vector<float> prepare_first_frame_chw(const std::string& encoded, int W,
 // [24, 1, H/16, W/16] on host (first 24 channels of quant_conv output).
 // `chw_norm` is [3, H, W] ImageNet-normalized float32.
 std::vector<float> video_vae_encode_first_frame(
-    H3Runtime& rt, const H3VideoEncoder& m, const float* chw_norm, int H,
-    int W);
+    H3Runtime& rt, H3VideoEncoder& m, const float* chw_norm, int H, int W);
 
 }  // namespace umminfer::h3_video
