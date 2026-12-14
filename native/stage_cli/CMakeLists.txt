@@ -34,6 +34,29 @@ find_library(ZMQ_LIBRARY NAMES zmq REQUIRED)
 find_path(MSGPACK_INCLUDE_DIR msgpack.h REQUIRED)
 find_library(MSGPACK_LIBRARY NAMES msgpackc REQUIRED)
 
+# Optional in-process FFmpeg (libav*) fast path for qwen38 video decode. When
+# all libraries are present, video_input.cpp decodes uniform frames inside the
+# stage (no ffprobe/ffmpeg fork); the subprocess pipeline stays as fallback.
+find_path(UMM_LIBAV_INCLUDE_DIR NAMES libavformat/avformat.h
+  HINTS /usr/include/x86_64-linux-gnu /usr/local/include /opt/homebrew/include)
+find_library(UMM_AVFORMAT_LIBRARY NAMES avformat)
+find_library(UMM_AVCODEC_LIBRARY NAMES avcodec)
+find_library(UMM_AVUTIL_LIBRARY NAMES avutil)
+find_library(UMM_AVFILTER_LIBRARY NAMES avfilter)
+find_library(UMM_SWSCALE_LIBRARY NAMES swscale)
+add_library(umm_video_native INTERFACE)
+if(UMM_LIBAV_INCLUDE_DIR AND UMM_AVFORMAT_LIBRARY AND UMM_AVCODEC_LIBRARY
+   AND UMM_AVUTIL_LIBRARY AND UMM_AVFILTER_LIBRARY AND UMM_SWSCALE_LIBRARY)
+  target_compile_definitions(umm_video_native INTERFACE UMM_HAVE_LIBAV=1)
+  target_include_directories(umm_video_native INTERFACE ${UMM_LIBAV_INCLUDE_DIR})
+  target_link_libraries(umm_video_native INTERFACE
+    ${UMM_AVFORMAT_LIBRARY} ${UMM_AVCODEC_LIBRARY} ${UMM_AVUTIL_LIBRARY}
+    ${UMM_AVFILTER_LIBRARY} ${UMM_SWSCALE_LIBRARY})
+  message(STATUS "UMM video: in-process libav decode enabled")
+else()
+  message(STATUS "UMM video: libav dev libraries not found; ffmpeg subprocess fallback only")
+endif()
+
 # The Stage/Coordinator subset of the C++ runtime: no HTTP, no client library.
 add_library(umm_stage_core STATIC
   ${UMM_ROOT}/src/util/codec.cpp
@@ -185,7 +208,7 @@ add_executable(inkling2_video_input_test
 )
 target_include_directories(inkling2_video_input_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${NATIVE_DIR} ${NATIVE_DIR}/inkling2)
-target_link_libraries(inkling2_video_input_test PRIVATE umm_stage_common)
+target_link_libraries(inkling2_video_input_test PRIVATE umm_stage_common umm_video_native)
 add_test(NAME inkling2_video_input_test COMMAND inkling2_video_input_test)
 
 # ---- Video (host contract-stub always available; CUDA kernels when UMM_STAGE_CUDA=ON) ----
@@ -299,7 +322,7 @@ if(UMM_STAGE_CUDA)
   )
   target_include_directories(umm-native-stage-qwen38 PRIVATE ${NATIVE_DIR})
   target_compile_definitions(umm-native-stage-qwen38 PRIVATE UMM_NATIVE_REQUEST_ALLOCATOR=1)
-  target_link_libraries(umm-native-stage-qwen38 PRIVATE umm_stage_common umm_native_common CUDA::cudart)
+  target_link_libraries(umm-native-stage-qwen38 PRIVATE umm_stage_common umm_native_common umm_video_native CUDA::cudart)
   set_target_properties(umm-native-stage-qwen38 PROPERTIES CUDA_ARCHITECTURES 90)
 
   # ---- TTS ----
@@ -461,7 +484,7 @@ if(UMM_STAGE_CUDA)
     UMM_KV_CACHE_CUDA=1 UMM_INKLING2_HAS_VISION=1
     UMM_INKLING2_HAS_FUSED_INDEXER=1)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
-    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    umm_stage_common umm_native_common umm_video_native CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)
 
   # ---- Flagship MiniMax-H3 Video+Audio (100% Pure C++/CUDA) ----
