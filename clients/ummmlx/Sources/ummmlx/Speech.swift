@@ -71,6 +71,12 @@ final class AppleSpeechTranscriber: NSObject, SpeechTranscribing, @unchecked Sen
         super.init()
     }
 
+    /// True only when `locale` has an Apple on-device recognition model.
+    /// Constructing `SFSpeechRecognizer` here does not request authorization.
+    static func isOnDeviceAvailable(locale: Locale = Locale(identifier: "en-US")) -> Bool {
+        SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition == true
+    }
+
     func transcribeMicrophone() -> AsyncThrowingStream<SpeechUpdate, Error> {
         let (stream, generation) = makeStream()
         let setup = Task { [weak self] in

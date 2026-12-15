@@ -94,6 +94,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     }
     AbortTracker tracker(aborted);
     const TtsWork input = parse_tts_work(work);
+    const SamplingParams sp = parse_sampling_params(bound_request_params());
+    const native::TtsSamplingParams sampling{sp.temperature, sp.top_p, sp.seed};
     std::string voice = input.voice.empty() ? "vivian" : input.voice;
     int speaker = 0;
     std::vector<float> request_embedding;
@@ -176,11 +178,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                     ? engine->synthesize_clone(text_ids, language, *clone_embedding,
                                                request_max_frames,
                                                [&tracker] { return tracker(); },
-                                               &timings, stream_sink)
+                                               &timings, stream_sink, sampling)
                     : engine->synthesize(text_ids, language, speaker,
                                          request_max_frames,
                                          [&tracker] { return tracker(); },
-                                         &timings, stream_sink);
+                                         &timings, stream_sink, sampling);
     } catch (const native::RequestAborted& error) {
       log_stage_abort("tts", nullptr, req_id, error.what(), tracker, started);
       throw RequestAborted(error.what());

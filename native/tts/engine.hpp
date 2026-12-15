@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,6 +16,156 @@
 #include "umminfer/native/hot_reload_abi.hpp"
 
 namespace umminfer::native {
+
+// Sampling knobs for the TTS talker c0 (codebook 0) selection. The defaults
+// select deterministic greedy argmax, so a default-constructed request runs the
+// exact legacy path bit for bit. CP codes 1..15 always stay greedy.
+struct TtsSamplingParams {
+  float temperature = 0.0f;
+  float top_p = 1.0f;
+  uint64_t seed = 0;
+};
+
+// SplitMix64 mixing finalizer. Used once to expand a user seed into the
+// xorshift64* state. Pure and host-only.
+inline uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+// Deterministic host-side top-p (nucleus) sampler for the c0 codec head.
+// One instance owns one RNG stream per synthesis call, so successive frames
+// draw successive values. No CUDA calls; header-only so host tests can include
+// engine.hpp directly.
+class TtsTopPSampler {
+ public:
+  // seed == 0 is replaced by a fixed nonzero constant before mixing because
+  // zero is an absorbing xorshift state; the mixed state is guarded as well.
+  explicit TtsTopPSampler(uint64_t seed) {
+    constexpr uint64_t kZeroSeedSalt = 0x243f6a8885a308d3ULL;
+    state_ = splitmix64(seed != 0 ? seed : kZeroSeedSalt);
+    if (state_ == 0) state_ = kZeroSeedSalt;
+  }
+
+  // Draws one original logits index. temperature <= 0 or non-finite selects
+  // argmax; a degenerate probability vector also falls back to argmax.
+  int sample(const float* logits, int vocab, float temperature, float top_p) {
+    if (logits == nullptr || vocab <= 0) return 0;
+    const int greedy = argmax_index(logits, vocab);
+    if (!std::isfinite(temperature) || temperature <= 0.0f) return greedy;
+    if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
+
+    scratch_prob_.resize(static_cast<size_t>(vocab));
+    scratch_index_.resize(static_cast<size_t>(vocab));
+
+    const float inv_temp = 1.0f / temperature;
+    float max_scaled = -INFINITY;
+    for (int i = 0; i < vocab; ++i) {
+      const float z = logits[i];
+      // NaN is corruption; fall back to argmax. -INFINITY is the kernel's
+      // "forbidden token" sentinel (suppress/ban) and becomes zero probability
+      // below, so it must not abort the whole sampling step.
+      if (std::isnan(z)) return greedy;
+      if (std::isinf(z) && z > 0.0f) return greedy;
+      const float scaled = z * inv_temp;
+      scratch_prob_[i] = scaled;
+      if (scaled > max_scaled) max_scaled = scaled;
+    }
+    if (!std::isfinite(max_scaled)) return greedy;
+
+    float sum = 0.0f;
+    for (int i = 0; i < vocab; ++i) {
+      if (scratch_prob_[i] == -INFINITY) {
+        scratch_prob_[i] = 0.0f;
+        continue;
+      }
+      const float p = expf(scratch_prob_[i] - max_scaled);
+      if (!std::isfinite(p)) return greedy;
+      scratch_prob_[i] = p;
+      sum += p;
+    }
+    if (!std::isfinite(sum) || sum <= 0.0f) return greedy;
+
+    for (int i = 0; i < vocab; ++i) scratch_index_[i] = i;
+    std::sort(scratch_index_.begin(), scratch_index_.end(),
+              [this](int a, int b) {
+                const float pa = scratch_prob_[a];
+                const float pb = scratch_prob_[b];
+                if (pa != pb) return pa > pb;  // descending probability
+                return a < b;                  // ascending index tie-break
+              });
+
+    // Nucleus: keep through the first token whose cumulative mass reaches
+    // top_p. Zero-probability sentinel tokens never enter the nucleus.
+    int keep = 0;
+    float nucleus_sum = 0.0f;
+    if (top_p < 1.0f) {
+      float cumulative = 0.0f;
+      for (int n = 0; n < vocab; ++n) {
+        const float p = scratch_prob_[scratch_index_[n]];
+        if (p <= 0.0f) break;
+        cumulative += p;
+        ++keep;
+        if (cumulative >= top_p * sum) break;
+      }
+      nucleus_sum = cumulative;
+      if (keep == 0 || !(nucleus_sum > 0.0f) || !std::isfinite(nucleus_sum)) {
+        return scratch_index_[0];
+      }
+    } else {
+      // top_p == 1: keep every positive-probability token, excluding the
+      // zero-prob tail so the final fallback cannot pick a forbidden id.
+      for (int n = 0; n < vocab; ++n) {
+        if (scratch_prob_[scratch_index_[n]] <= 0.0f) break;
+        ++keep;
+      }
+      nucleus_sum = sum;
+      if (keep == 0) return scratch_index_[0];
+    }
+
+    // 53-bit uniform draw in [0, 1): top 53 bits of the next xorshift64* word
+    // times 2^-53.
+    const uint64_t rng_state = next_u64();
+    const double u = static_cast<double>(rng_state >> 11) *
+                     (1.0 / 9007199254740992.0);
+
+    // Walk the nucleus cumulative distribution, renormalized to its own mass.
+    double cumulative = 0.0;
+    for (int n = 0; n < keep; ++n) {
+      cumulative += static_cast<double>(scratch_prob_[scratch_index_[n]]) /
+                    static_cast<double>(nucleus_sum);
+      if (u < cumulative) return scratch_index_[n];
+    }
+    return scratch_index_[0];
+  }
+
+ private:
+  // Lowest-index argmax with strict '>', so NaN entries never win.
+  static int argmax_index(const float* logits, int vocab) {
+    int best = 0;
+    for (int i = 1; i < vocab; ++i) {
+      if (logits[i] > logits[best]) best = i;
+    }
+    return best;
+  }
+
+  // xorshift64* transition: updates the carried state with the three
+  // xor-shifts and returns the multiplied output word.
+  uint64_t next_u64() {
+    uint64_t x = state_;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state_ = x;
+    return x * 0x2545f4914f6cdd1dULL;
+  }
+
+  uint64_t state_;
+  std::vector<float> scratch_prob_;
+  std::vector<int> scratch_index_;
+};
 
 // P3b L3 native CUDA kernel hot-reload result (matches inkling2/qwen38 ABI).
 struct TtsKernelReloadResult {
@@ -76,7 +228,8 @@ class TtsEngine {
                                 int speaker_id, int max_frames,
                                 const AbortCheck& abort = {},
                                 SynthTimings* timings = nullptr,
-                                const StreamSink& on_chunk = {});
+                                const StreamSink& on_chunk = {},
+                                const TtsSamplingParams& sampling = {});
 
   // True when the loaded checkpoint is a Base voice-cloning model (x-vector).
   bool is_base() const;
@@ -87,7 +240,8 @@ class TtsEngine {
                                       const std::vector<float>& speaker_embedding,
                                       int max_frames, const AbortCheck& abort = {},
                                       SynthTimings* timings = nullptr,
-                                      const StreamSink& on_chunk = {});
+                                      const StreamSink& on_chunk = {},
+                                      const TtsSamplingParams& sampling = {});
 
   // P3b L3 live .cubin kernel hot-reload (ZERO weight reload).
   // Drains the active stream, validates SHA-256 and all required kernel symbols
@@ -111,7 +265,8 @@ class TtsEngine {
                                      int speaker_id,
                                      const std::vector<float>* speaker_embedding,
                                      int max_frames, const AbortCheck& abort,
-                                     SynthTimings* timings, const StreamSink& on_chunk);
+                                     SynthTimings* timings, const StreamSink& on_chunk,
+                                     const TtsSamplingParams& sampling);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

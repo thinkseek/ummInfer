@@ -439,6 +439,9 @@ final class ChatModel: ObservableObject {
     }
     @Published var partialTranscript = ""
     @Published private(set) var isListening = false
+    /// False hides the local Apple dictation control when the active locale has
+    /// no on-device speech model. Checked once at init; never prompts.
+    @Published private(set) var localDictationAvailable: Bool
     @Published private(set) var speechStatus = ""
     @Published private(set) var streamingAudioTurnID: UUID?
     @Published private(set) var isStreamingAudioPlaying = false
@@ -488,6 +491,7 @@ final class ChatModel: ObservableObject {
          audioStream: AudioStreamPlaying? = nil,
          realtime: RealtimeClient? = nil) {
         self.speech = speech
+        self.localDictationAvailable = AppleSpeechTranscriber.isOnDeviceAvailable()
         self.client = client ?? ChatClient()
         self.realtime = realtime ?? RealtimeClient()
         // Automation runs are silent by default so a gate run never makes noise.
