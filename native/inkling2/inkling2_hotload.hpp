@@ -343,9 +343,6 @@ class HotCubinModule {
 
   bool loaded() const noexcept { return module_ != nullptr; }
   const std::string& sha256() const noexcept { return sha256_; }
-  const std::string& source_path() const noexcept { return source_path_; }
-  size_t image_bytes() const noexcept { return image_bytes_; }
-  size_t symbol_count() const noexcept { return symbols_.size(); }
 
   CuFunctionHandle find_symbol(const std::string& name) const noexcept {
     const auto it = symbols_.find(name);

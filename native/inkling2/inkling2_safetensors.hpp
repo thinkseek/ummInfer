@@ -33,11 +33,6 @@ class SafetensorsFile {
   const StTensor& info(const std::string& name) const;
   // Pointer to a tensor's first byte inside the mapping.
   const void* host_ptr(const StTensor& t) const;
-  const std::unordered_map<std::string, StTensor>& tensors() const {
-    return tensors_;
-  }
-  // Element size for every dtype the Inkling checkpoint uses.
-  static size_t dtype_size(const std::string& dtype);
 
  private:
   int fd_ = -1;

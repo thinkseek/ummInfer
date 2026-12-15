@@ -25,7 +25,6 @@ using h3::H3Runtime;
 // for `device`. Call only after draining streams on `device`.
 void set_hot_video_kernel_table(int device,
                                 const HotVideoKernelTable* table) noexcept;
-bool hot_video_kernel_table_active(int device) noexcept;
 
 // ---- Hopper SM90 1x128 fine-grained groupwise FP8 kernels ------------------
 
@@ -257,35 +256,7 @@ void unpack_denorm_audio_rows_f32(const float* rows, float* planar,
                                   const float* mean, const float* stdv,
                                   int audio_ch, int na, int c, cudaStream_t s);
 
-// Q-tiled BF16 Tensor Core FlashAttention with exact FP32 online softmax for
-// arbitrary sequence lengths (100% CUDA Graph safe).
-// Workspace sizes required:
-//   scores_f32:    [heads * bq * bk] float
-//   probs_bf16:    [heads * bq * bk] Bf16
-//   acc_f32:       [bq * heads * head_dim] float
-//   tile_out_bf16: [bq * heads * head_dim] Bf16
-//   run_max_f32:   [heads * bq] float
-//   run_sum_f32:   [heads * bq] float
-//   alpha_f32:     [heads * bq] float
-void mha_attn_tiled_bf16(H3Runtime& rt, const Bf16* q, const Bf16* k,
-                         const Bf16* v, Bf16* out, float* scores_f32,
-                         Bf16* probs_bf16, float* acc_f32, Bf16* tile_out_bf16,
-                         float* run_max_f32, float* run_sum_f32,
-                         float* alpha_f32, int rows, int heads, int head_dim,
-                         int bq, int bk);
-
 // ---- 3D Video VAE kernels --------------------------------------------------
-
-// Extract 3D latent tile [C, nt, lh, lw] from [C, nt_full, lh_full, lw_full]
-// starting at (t0, y0, x0) into row-major BF16 tokens [nt*lh*lw, C].
-void crop_cthw_to_rows_bf16(const float* cthw, Bf16* rows, int c, int nt_full,
-                            int lh_full, int lw_full, int t0, int y0, int x0,
-                            int nt, int lh, int lw, cudaStream_t s);
-
-// Unpack BF16 patch rows [nt*lh*lw, 3 * pt * ps * ps] into F32 video
-// [3, nt*pt, lh*ps, lw*ps].
-void video_rows_bf16_to_cthw_f32(const Bf16* rows, float* cthw, int nt, int lh,
-                                 int lw, int pt, int ps, cudaStream_t s);
 
 // LayerNorm F32 -> BF16 output (for Video VAE norm_out -> BF16 proj_out).
 void layer_norm_f32_to_bf16(const float* x, const float* w, const float* bias,

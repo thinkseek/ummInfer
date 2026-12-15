@@ -57,46 +57,6 @@ inline void dequant_mxfp8_block32(const uint8_t* weights, uint8_t scale_byte,
   for (int i = 0; i < 32; ++i) out[i] = decode_e4m3fn(weights[i]) * scale;
 }
 
-// Full-tensor conveniences used by host tests and the loader checker.
-// Shapes follow the checkpoint: NVFP4 weight [E,R,P] packed (C=2P codes),
-// scale [E,R,P/8], amax [E], denominator scalar.
-inline std::vector<float> dequant_nvfp4(
-    const uint8_t* weight, const uint8_t* scale_bytes,
-    const float* amax, float denominator, int experts, int rows,
-    int packed_cols) {
-  const int cols = packed_cols * 2;
-  std::vector<float> out(static_cast<size_t>(experts) * rows * cols);
-  for (int e = 0; e < experts; ++e) {
-    const float outer = amax[e] / denominator;
-    for (int r = 0; r < rows; ++r) {
-      const size_t wbase = (static_cast<size_t>(e) * rows + r) * packed_cols;
-      const size_t sbase = (static_cast<size_t>(e) * rows + r) * (packed_cols / 8);
-      const size_t obase = (static_cast<size_t>(e) * rows + r) * cols;
-      for (int b = 0; b < packed_cols / 8; ++b) {
-        dequant_nvfp4_block16(weight + wbase + b * 8, scale_bytes[sbase + b],
-                              outer, out.data() + obase + b * 16);
-      }
-    }
-  }
-  return out;
-}
-
 // MXFP8 weight [E,R,C], UE8M0 scale [E,R,C/32].
-inline std::vector<float> dequant_mxfp8(const uint8_t* weight,
-                                        const uint8_t* scale_bytes, int experts,
-                                        int rows, int cols) {
-  std::vector<float> out(static_cast<size_t>(experts) * rows * cols);
-  for (int e = 0; e < experts; ++e) {
-    for (int r = 0; r < rows; ++r) {
-      const size_t base = (static_cast<size_t>(e) * rows + r) * cols;
-      const size_t sbase = (static_cast<size_t>(e) * rows + r) * (cols / 32);
-      for (int b = 0; b < cols / 32; ++b) {
-        dequant_mxfp8_block32(weight + base + b * 32, scale_bytes[sbase + b],
-                              out.data() + base + b * 32);
-      }
-    }
-  }
-  return out;
-}
 
 }  // namespace umminfer::inkling2

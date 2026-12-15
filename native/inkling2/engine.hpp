@@ -124,7 +124,6 @@ class Engine {
 
   bool vision_encoder_loaded() const;
 
-  void reset_cache();
   void clear_prefix_cache();
   double load_ms() const;
   size_t peak_bytes() const;
@@ -148,18 +147,10 @@ class Engine {
 
   KvPageGeometry kv_page_geometry() const;
 
-  // Export/import one 16-token KV page (K + V + optional FP8 K/V scales)
-  // between GPU L1 paged pool and caller-owned host buffer (e.g. L2 Pinned RAM
-  // or L3 NVMe staging in native/kv_cache).
+  // Export one 16-token KV page (K + V + optional FP8 K/V scales) to a
+  // caller-owned host buffer (e.g. L2 Pinned RAM or L3 NVMe staging).
   void export_kv_page(int slot, int logical_block, void* host_dst,
                       size_t dst_bytes) const;
-  void import_kv_page(int slot, int logical_block, const void* host_src,
-                      size_t src_bytes);
-
-  // Remap a logical block table entry in d_block_table_ to an arbitrary
-  // physical page ID in [0, total_l1_pages). CUDA-Graph safe (no recapture).
-  void set_block_table_entry(int slot, int logical_block, int32_t phys_page_id);
-  int32_t get_block_table_entry(int slot, int logical_block) const;
 
   // Proactively prefill and snapshot a prefix token sequence into the engine's
   // PrefixCache so subsequent generate() calls hit L1/L2 with near-zero TTFT.
@@ -192,10 +183,6 @@ class Engine {
   // Structured JSON status of P3b hot-reload state, CudaGraphGuard stats, and
   // weight residency.
   std::string hot_reload_status_json() const;
-
-  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
-  uint64_t bump_logic_generation();
-  uint64_t bump_layout_epoch();
 
   // Optional zero-NCCL NVSwitch TP=2/TP=4 acceleration for the 7-step Markov
   // MTP draft head. w_fold is vocabulary-sharded across tp_gpus; every other

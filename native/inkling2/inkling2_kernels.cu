@@ -37,8 +37,6 @@ __device__ __forceinline__ size_t paged_kv_pos(int pos, int kv_ring_mask,
   return (static_cast<size_t>(page_id) << 4) + (phys_pos & 15);
 }
 
-// (dot8_bf16_fp8 superseded by bank-conflict-free LDG.128 dot16_h2_u8 / dot16_h2_fp8)
-
 __device__ __forceinline__ float qwarp_sum(float v) {
   v += __shfl_down_sync(0xFFFFFFFFu, v, 4, 8);
   v += __shfl_down_sync(0xFFFFFFFFu, v, 2, 8);
@@ -203,25 +201,6 @@ __global__ void rmsnorm_f32_to_bf16_kernel(const float* __restrict__ x,
   }
 }
 
-__global__ void unweighted_rmsnorm_f32_kernel(const float* __restrict__ x,
-                                              float* __restrict__ y, int n,
-                                              float eps) {
-  const int row = blockIdx.x;
-  const float* xr = x + static_cast<size_t>(row) * n;
-  float* yr = y + static_cast<size_t>(row) * n;
-  __shared__ float shared[kBlock];
-  float sum = 0.0f;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) sum += xr[i] * xr[i];
-  shared[threadIdx.x] = sum;
-  __syncthreads();
-  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) shared[threadIdx.x] += shared[threadIdx.x + s];
-    __syncthreads();
-  }
-  const float scale = rsqrtf(shared[0] / static_cast<float>(n) + eps);
-  for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * scale;
-}
-
 __global__ void head_rmsnorm_kernel(const dev_bf16* __restrict__ x,
                                     dev_bf16* __restrict__ out, int d,
                                     float eps) {
@@ -369,20 +348,9 @@ __global__ void gemv_bf16_generic_kernel(const dev_bf16* __restrict__ x,
 
 // ---- Elementwise & Argmax -------------------------------------------------
 
-__global__ void add_f32_kernel(const float* a, const float* b, float* out,
-                               int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = a[i] + b[i];
-}
-
 __global__ void bf16_to_f32_kernel(const dev_bf16* x, float* out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = bf_to_f(x[i]);
-}
-
-__global__ void f32_to_bf16_kernel(const float* x, dev_bf16* out, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = f_to_bf(x[i]);
 }
 
 __global__ void add_bf16_to_f32_kernel(const dev_bf16* a, const dev_bf16* b,
@@ -403,15 +371,6 @@ __global__ void add_bf16_kernel(const dev_bf16* a, const dev_bf16* b,
   if (i < n) out[i] = f_to_bf(bf_to_f(a[i]) + bf_to_f(b[i]));
 }
 
-__global__ void silu_mul_f32_kernel(const float* gate, const float* up,
-                                    float* out, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float g = gate[i];
-    out[i] = (g / (1.0f + expf(-g))) * up[i];
-  }
-}
-
 __global__ void silu_mul_bf16_kernel(const dev_bf16* gate, const dev_bf16* up,
                                      dev_bf16* out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -419,17 +378,6 @@ __global__ void silu_mul_bf16_kernel(const dev_bf16* gate, const dev_bf16* up,
     const float g = bf_to_f(gate[i]);
     const float u = bf_to_f(up[i]);
     out[i] = f_to_bf((g / (1.0f + expf(-g))) * u);
-  }
-}
-
-__global__ void sigmoid_gate_mul_bf16_kernel(const dev_bf16* attn_out,
-                                             const dev_bf16* gate_raw,
-                                             dev_bf16* out, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float g = bf_to_f(gate_raw[i]);
-    const float sig = 1.0f / (1.0f + expf(-g));
-    out[i] = f_to_bf(bf_to_f(attn_out[i]) * sig);
   }
 }
 
@@ -710,31 +658,6 @@ __device__ __forceinline__ int pack4_s8(float a, float b, float c, float d,
 }
 
 // Fast vectorized row-wise FP8 E4M3 -> BF16 dequant (cols divisible by 8).
-__global__ void dequant_fp8_rowwise_to_bf16_kernel(
-    const uint8_t* __restrict__ src_fp8, const float* __restrict__ src_scale,
-    dev_bf16* __restrict__ dst, int rows, int cols) {
-  const int vec_cols = cols >> 3;
-  const int total_vec = rows * vec_cols;
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= total_vec) return;
-  const int row = idx / vec_cols;
-  const float sc = src_scale[row];
-  const uint2 vp = reinterpret_cast<const uint2*>(src_fp8)[idx];
-  const float2 w0 =
-      __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(vp.x & 0xFFFFu)));
-  const float2 w1 =
-      __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(vp.x >> 16)));
-  const float2 w2 =
-      __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(vp.y & 0xFFFFu)));
-  const float2 w3 =
-      __half22float2(e4m3x2_to_half2(static_cast<uint16_t>(vp.y >> 16)));
-  __nv_bfloat162 out2[4];
-  out2[0] = __floats2bfloat162_rn(w0.x * sc, w0.y * sc);
-  out2[1] = __floats2bfloat162_rn(w1.x * sc, w1.y * sc);
-  out2[2] = __floats2bfloat162_rn(w2.x * sc, w2.y * sc);
-  out2[3] = __floats2bfloat162_rn(w3.x * sc, w3.y * sc);
-  reinterpret_cast<uint4*>(dst)[idx] = *reinterpret_cast<const uint4*>(out2);
-}
 
 // SM90 LDG.128 (16 FP8 weights) + __hfma2 helper against 8 half2 activations.
 __device__ __forceinline__ float dot16_h2_fp8(const __half2* __restrict__ x8,
@@ -1349,65 +1272,6 @@ __global__ void unembed_softcap_fp8_batched_kernel(
     part_val[static_cast<size_t>(mi) * gridDim.x + blockIdx.x] = bv;
     part_idx[static_cast<size_t>(mi) * gridDim.x + blockIdx.x] = bi;
   }
-}
-
-__global__ void argmax_f32_kernel(const float* __restrict__ logits,
-                                  int* __restrict__ out_idx, int n) {
-  __shared__ float s_val[1024];
-  __shared__ int s_idx[1024];
-  float best_v = -FLT_MAX;
-  int best_i = 0;
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(logits);
-  if ((addr & 15u) == 0u) {
-    const int n4 = n >> 2;
-    const float4* l4 = reinterpret_cast<const float4*>(logits);
-    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-      const float4 v = l4[i];
-      const int base = i << 2;
-      if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
-      if (v.y > best_v || (v.y == best_v && base + 1 < best_i)) { best_v = v.y; best_i = base + 1; }
-      if (v.z > best_v || (v.z == best_v && base + 2 < best_i)) { best_v = v.z; best_i = base + 2; }
-      if (v.w > best_v || (v.w == best_v && base + 3 < best_i)) { best_v = v.w; best_i = base + 3; }
-    }
-    for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) {
-      const float v = logits[i];
-      if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
-    }
-  } else if ((addr & 7u) == 0u) {
-    const int n2 = n >> 1;
-    const float2* l2 = reinterpret_cast<const float2*>(logits);
-    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
-      const float2 v = l2[i];
-      const int base = i << 1;
-      if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
-      if (v.y > best_v || (v.y == best_v && base + 1 < best_i)) { best_v = v.y; best_i = base + 1; }
-    }
-    for (int i = (n2 << 1) + threadIdx.x; i < n; i += blockDim.x) {
-      const float v = logits[i];
-      if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
-    }
-  } else {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-      const float v = logits[i];
-      if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
-    }
-  }
-  s_val[threadIdx.x] = best_v;
-  s_idx[threadIdx.x] = best_i;
-  __syncthreads();
-  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) {
-      const float ov = s_val[threadIdx.x + s];
-      const int oi = s_idx[threadIdx.x + s];
-      if (ov > s_val[threadIdx.x] ||
-          (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
-        s_val[threadIdx.x] = ov;
-        s_idx[threadIdx.x] = oi;
-      }
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) *out_idx = s_idx[0];
 }
 
 __global__ void argmax_reduce_stage2_kernel(
@@ -5998,71 +5862,6 @@ __global__ void mtp_block_attention_kernel(
 
 // Markov RNN single step: 256 blocks (one per r in 0..R-1), 128 threads.
 // Double-buffered state_in -> state_out to avoid inter-block data races.
-__global__ void markov_rnn_step_kernel(
-    const dev_bf16* __restrict__ state_in, dev_bf16* __restrict__ state_out,
-    int prev_id, const dev_bf16* __restrict__ markov_w1,
-    const dev_bf16* __restrict__ hstep, const dev_bf16* __restrict__ f_rnn,
-    const dev_bf16* __restrict__ rnn_w, const dev_bf16* __restrict__ rnn_b,
-    dev_bf16* __restrict__ latent_out, int R, int H) {
-  const int r = blockIdx.x;
-  if (r >= R) return;
-  const int in_dim = 2 * R + 2 * H;  // 5120
-  const dev_bf16* e_prev = markov_w1 + static_cast<size_t>(prev_id) * R;
-  const dev_bf16* wg = rnn_w + static_cast<size_t>(r) * in_dim;
-  const dev_bf16* wc = rnn_w + static_cast<size_t>(R + r) * in_dim;
-  const dev_bf16* wo = rnn_w + static_cast<size_t>(2 * R + r) * in_dim;
-
-  float ag = 0.0f, ac = 0.0f, ao = 0.0f;
-  for (int i = threadIdx.x; i < in_dim; i += blockDim.x) {
-    float xv;
-    if (i < R) {
-      xv = bf_to_f(state_in[i]);
-    } else if (i < 2 * R) {
-      xv = bf_to_f(e_prev[i - R]);
-    } else if (i < 2 * R + H) {
-      xv = bf_to_f(hstep[i - 2 * R]);
-    } else {
-      xv = bf_to_f(f_rnn[i - 2 * R - H]);
-    }
-    ag += xv * bf_to_f(wg[i]);
-    ac += xv * bf_to_f(wc[i]);
-    ao += xv * bf_to_f(wo[i]);
-  }
-  ag = warp_sum(ag);
-  ac = warp_sum(ac);
-  ao = warp_sum(ao);
-  __shared__ float sg[4], sc[4], so[4];
-  if ((threadIdx.x & 31) == 0) {
-    sg[threadIdx.x >> 5] = ag;
-    sc[threadIdx.x >> 5] = ac;
-    so[threadIdx.x >> 5] = ao;
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    const float g_raw = sg[0] + sg[1] + sg[2] + sg[3] + bf_to_f(rnn_b[r]);
-    const float c_raw = sc[0] + sc[1] + sc[2] + sc[3] + bf_to_f(rnn_b[R + r]);
-    const float o_raw =
-        so[0] + so[1] + so[2] + so[3] + bf_to_f(rnn_b[2 * R + r]);
-    const float g = bf_to_f(f_to_bf(1.0f / (1.0f + expf(-g_raw))));
-    const float kept = bf_to_f(f_to_bf(g * bf_to_f(state_in[r])));
-    const float omg = bf_to_f(f_to_bf(1.0f - g));
-    const float cand = bf_to_f(f_to_bf(tanhf(c_raw)));
-    const float blend = bf_to_f(f_to_bf(omg * cand));
-    state_out[r] = f_to_bf(kept + blend);
-    latent_out[r] = f_to_bf(tanhf(o_raw));
-  }
-}
-
-__global__ void markov_combine_softcap_kernel(
-    const dev_bf16* __restrict__ z_base, const dev_bf16* __restrict__ bias_raw,
-    const dev_bf16* __restrict__ bfold, float* __restrict__ logits_out, int V,
-    float cap) {
-  const int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v >= V) return;
-  const float bias = bf_to_f(f_to_bf(bf_to_f(bfold[v]) + bf_to_f(bias_raw[v])));
-  const float sum_bf = bf_to_f(f_to_bf(bf_to_f(z_base[v]) + bias));
-  logits_out[v] = bf_to_f(f_to_bf(cap * tanhf(sum_bf / cap)));
-}
 
 // Vectorized zero-sync Markov RNN step reading prev_id from device pointer *d_prev_id.
 // Uses uint4 loads (8 BF16s/iter) -> ~6x faster than scalar loop!
@@ -6255,11 +6054,6 @@ void launch_rmsnorm_f32_to_bf16(const float* x, const dev_bf16* gamma,
   rmsnorm_f32_to_bf16_kernel<<<m, threads, 0, st>>>(x, gamma, y, n, eps);
 }
 
-void launch_unweighted_rmsnorm_f32(const float* x, float* y, int total, int n,
-                                   cudaStream_t st, float eps) {
-  unweighted_rmsnorm_f32_kernel<<<total / n, kBlock, 0, st>>>(x, y, n, eps);
-}
-
 void launch_head_rmsnorm(const dev_bf16* x, dev_bf16* out, int total_rows,
                          int d, cudaStream_t st, float eps) {
   const int thr = (d <= 128) ? 128 : kBlock;
@@ -6336,17 +6130,8 @@ void launch_linear_bf16_f32out(cublasHandle_t cublas, const dev_bf16* x,
       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
-void launch_add_f32(const float* a, const float* b, float* out, int n,
-                    cudaStream_t st) {
-  add_f32_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(a, b, out, n);
-}
-
 void launch_bf16_to_f32(const dev_bf16* x, float* out, int n, cudaStream_t st) {
   bf16_to_f32_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(x, out, n);
-}
-
-void launch_f32_to_bf16(const float* x, dev_bf16* out, int n, cudaStream_t st) {
-  f32_to_bf16_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(x, out, n);
 }
 
 void launch_add_bf16_to_f32(const dev_bf16* a, const dev_bf16* b, float* out,
@@ -6366,32 +6151,14 @@ void launch_add_bf16(const dev_bf16* a, const dev_bf16* b, dev_bf16* out,
   add_bf16_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(a, b, out, n);
 }
 
-void launch_silu_mul_f32(const float* gate, const float* up, float* out, int n,
-                         cudaStream_t st) {
-  silu_mul_f32_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(gate, up,
-                                                                    out, n);
-}
-
 void launch_silu_mul_bf16(const dev_bf16* gate, const dev_bf16* up,
                           dev_bf16* out, int n, cudaStream_t st) {
   silu_mul_bf16_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(gate, up,
                                                                      out, n);
 }
 
-void launch_sigmoid_gate_mul_bf16(const dev_bf16* attn_out,
-                                  const dev_bf16* gate_raw, dev_bf16* out,
-                                  int n, cudaStream_t st) {
-  sigmoid_gate_mul_bf16_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(
-      attn_out, gate_raw, out, n);
-}
-
 void launch_softcap_f32(float* x, int n, float cap, cudaStream_t st) {
   softcap_f32_kernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, st>>>(x, n, cap);
-}
-
-void launch_argmax_f32(const float* logits, int* out_idx, int n,
-                       cudaStream_t st) {
-  argmax_f32_kernel<<<1, 1024, 0, st>>>(logits, out_idx, n);
 }
 
 void launch_argmax_f32_batched(const float* logits, float* part_val,
@@ -6433,14 +6200,6 @@ void launch_quantize_bf16_to_fp8_rowwise(const dev_bf16* src, uint8_t* dst_fp8,
                                          cudaStream_t st) {
   quantize_bf16_to_fp8_rowwise_kernel<<<rows, 256, 0, st>>>(
       src, dst_fp8, dst_scale, rows, cols);
-}
-
-void launch_dequant_fp8_rowwise_to_bf16(const uint8_t* src_fp8,
-                                        const float* src_scale, dev_bf16* dst,
-                                        int rows, int cols, cudaStream_t st) {
-  const int total_vec = rows * (cols >> 3);
-  dequant_fp8_rowwise_to_bf16_kernel<<<(total_vec + 255) / 256, 256, 0, st>>>(
-      src_fp8, src_scale, dst, rows, cols);
 }
 
 void launch_quantize_bf16_to_u8_rowwise(const dev_bf16* src, uint8_t* dst_u8,
@@ -7556,17 +7315,6 @@ void launch_rope_neox_devpos(dev_bf16* x, int m, int heads, int head_dim,
                                                          d_base_pos, theta);
 }
 
-void launch_markov_rnn_step(const dev_bf16* state_in, dev_bf16* state_out,
-                            int prev_id, const dev_bf16* markov_w1,
-                            const dev_bf16* hstep, const dev_bf16* f_rnn,
-                            const dev_bf16* rnn_w, const dev_bf16* rnn_b,
-                            dev_bf16* latent_out, int R, int H,
-                            cudaStream_t st) {
-  markov_rnn_step_kernel<<<R, 128, 0, st>>>(state_in, state_out, prev_id,
-                                            markov_w1, hstep, f_rnn, rnn_w,
-                                            rnn_b, latent_out, R, H);
-}
-
 void launch_markov_rnn_step_devid(
     const dev_bf16* state_in, dev_bf16* state_out, const int* d_prev_id,
     const dev_bf16* markov_w1, const dev_bf16* hstep, const dev_bf16* f_rnn,
@@ -7608,14 +7356,6 @@ void launch_restore_conv_snaps_devlen(
       reinterpret_cast<float4*>(conv_mlp),
       reinterpret_cast<const float4*>(conv_mlp_snap), block_size, 0, kv_width,
       hidden, d_commit_len);
-}
-
-void launch_markov_combine_softcap(const dev_bf16* z_base,
-                                   const dev_bf16* bias_raw,
-                                   const dev_bf16* bfold, float* logits_out,
-                                   int V, float cap, cudaStream_t st) {
-  markov_combine_softcap_kernel<<<(V + kBlock - 1) / kBlock, kBlock, 0, st>>>(
-      z_base, bias_raw, bfold, logits_out, V, cap);
 }
 
 // ---- Device-side CUDA-graph MTP round (block_size=8) ---------------------

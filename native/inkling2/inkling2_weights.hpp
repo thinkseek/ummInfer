@@ -25,9 +25,7 @@ class ModelStore {
   bool has_mtp(const std::string& name) const { return mtp_->contains(name); }
 
   // Typed views into mmap storage. Throws on dtype/name mismatch.
-  const Bf16* bf16_main(const std::string& name) const;
   const float* f32_main(const std::string& name) const;
-  const uint8_t* bytes_main(const std::string& name) const;
   const Bf16* bf16_mtp(const std::string& name) const;
 
   // Dequantize one expert/row slice of an expert tensor for host parity

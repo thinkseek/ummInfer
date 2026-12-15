@@ -68,8 +68,6 @@ struct DeviceBuf {
   const int32_t* i32() const { return static_cast<const int32_t*>(data); }
   uint32_t* u32() { return static_cast<uint32_t*>(data); }
   const uint32_t* u32() const { return static_cast<const uint32_t*>(data); }
-  int8_t* i8() { return static_cast<int8_t*>(data); }
-  const int8_t* i8() const { return static_cast<const int8_t*>(data); }
 };
 
 // Host-side BF16 bit conversion (mirrors image2; __nv_bfloat16 has no .bits).

@@ -100,8 +100,6 @@ struct GlobalWeights {
   const float* attn_queries[23];   // index j=layer-1; null for layer 0
   const float* mlp_queries[24];    // index = layer
   const float* output_query = nullptr;       // [2304]
-  const float* cross_queries = nullptr;      // [24,2304]
-  const float* cross_kv_queries = nullptr;   // [24,2304]
   // Pre-restacked [12, 4, 2304] F32 message_input queries:
   // M[l,0]=cross_q[2l], M[l,1]=cross_kv[2l], M[l,2]=cross_kv[2l+1], M[l,3]=cross_q[2l+1].
   const float* message_queries = nullptr;    // [12, 4, 2304]

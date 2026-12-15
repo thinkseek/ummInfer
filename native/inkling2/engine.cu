@@ -2871,73 +2871,6 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
   }
 
-  void import_kv_page(int slot, int logical_block, const void* host_src,
-                      size_t src_bytes) {
-    validate_slot_block(slot, logical_block);
-    const auto g = kv_page_geometry();
-    if (!host_src || src_bytes < g.page_total_bytes) {
-      throw std::invalid_argument("import_kv_page buffer too small");
-    }
-    const int32_t phys =
-        h_block_table_[static_cast<size_t>(slot) * kv_layout_.block_table_stride +
-                       logical_block];
-    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
-    const size_t page_sc = static_cast<size_t>(kKvBlockSize) * kKVHeads;
-    const uint8_t* src = static_cast<const uint8_t*>(host_src);
-    INK_CUDA_CHECK(cudaSetDevice(gpu_));
-    if (!fp8_kv_) {
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          k_pool_ + static_cast<size_t>(phys) * page_elems, src, g.page_k_bytes,
-          cudaMemcpyHostToDevice, stream_));
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          v_pool_ + static_cast<size_t>(phys) * page_elems,
-          src + g.page_k_bytes, g.page_v_bytes, cudaMemcpyHostToDevice,
-          stream_));
-    } else {
-      size_t off = 0;
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          k_pool_fp8_ + static_cast<size_t>(phys) * page_elems, src + off,
-          g.page_k_bytes, cudaMemcpyHostToDevice, stream_));
-      off += g.page_k_bytes;
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          v_pool_fp8_ + static_cast<size_t>(phys) * page_elems, src + off,
-          g.page_v_bytes, cudaMemcpyHostToDevice, stream_));
-      off += g.page_v_bytes;
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          k_scale_pool_ + static_cast<size_t>(phys) * page_sc, src + off,
-          g.page_scale_bytes, cudaMemcpyHostToDevice, stream_));
-      off += g.page_scale_bytes;
-      INK_CUDA_CHECK(cudaMemcpyAsync(
-          v_scale_pool_ + static_cast<size_t>(phys) * page_sc, src + off,
-          g.page_scale_bytes, cudaMemcpyHostToDevice, stream_));
-    }
-    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-  }
-
-  void set_block_table_entry(int slot, int logical_block,
-                             int32_t phys_page_id) {
-    validate_slot_block(slot, logical_block);
-    if (phys_page_id < 0 || phys_page_id >= kv_layout_.total_pages) {
-      throw std::out_of_range("phys_page_id out of range");
-    }
-    const size_t idx =
-        static_cast<size_t>(slot) * kv_layout_.block_table_stride +
-        logical_block;
-    h_block_table_[idx] = phys_page_id;
-    INK_CUDA_CHECK(cudaSetDevice(gpu_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(d_block_table_ + idx, &h_block_table_[idx],
-                                   sizeof(int32_t), cudaMemcpyHostToDevice,
-                                   stream_));
-    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-  }
-
-  int32_t get_block_table_entry(int slot, int logical_block) const {
-    validate_slot_block(slot, logical_block);
-    return h_block_table_[static_cast<size_t>(slot) *
-                              kv_layout_.block_table_stride +
-                          logical_block];
-  }
-
   int preload_prefix(const std::vector<int>& prefix_ids, bool use_mtp) {
     if (use_mtp && !mw_.loaded) {
       throw std::runtime_error(
@@ -2971,10 +2904,6 @@ struct Engine::Impl {
 
   uint64_t bump_logic_generation() {
     return active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  }
-
-  uint64_t bump_layout_epoch() {
-    return active_layout_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
 
   Engine::KernelReloadResult reload_kernels_cubin(
@@ -3737,7 +3666,6 @@ bool Engine::vision_encoder_loaded() const {
   return impl_->vision_encoder_loaded();
 }
 
-void Engine::reset_cache() { impl_->reset_cache(); }
 void Engine::clear_prefix_cache() { impl_->clear_prefix_cache(); }
 double Engine::load_ms() const { return impl_->load_ms_; }
 size_t Engine::peak_bytes() const { return impl_->peak_bytes_; }
@@ -3748,17 +3676,6 @@ Engine::KvPageGeometry Engine::kv_page_geometry() const {
 void Engine::export_kv_page(int slot, int logical_block, void* host_dst,
                             size_t dst_bytes) const {
   impl_->export_kv_page(slot, logical_block, host_dst, dst_bytes);
-}
-void Engine::import_kv_page(int slot, int logical_block, const void* host_src,
-                            size_t src_bytes) {
-  impl_->import_kv_page(slot, logical_block, host_src, src_bytes);
-}
-void Engine::set_block_table_entry(int slot, int logical_block,
-                                   int32_t phys_page_id) {
-  impl_->set_block_table_entry(slot, logical_block, phys_page_id);
-}
-int32_t Engine::get_block_table_entry(int slot, int logical_block) const {
-  return impl_->get_block_table_entry(slot, logical_block);
 }
 int Engine::preload_prefix(const std::vector<int>& prefix_ids, bool use_mtp) {
   return impl_->preload_prefix(prefix_ids, use_mtp);
@@ -3774,14 +3691,6 @@ Engine::KernelReloadResult Engine::rollback_kernels_cubin() {
 std::string Engine::hot_reload_status_json() const {
   return impl_->hot_reload_status_json();
 }
-umminfer::native_hot_reload::CudaGraphGuardStats Engine::graph_guard_stats()
-    const {
-  return impl_->graph_guard_stats();
-}
-uint64_t Engine::bump_logic_generation() {
-  return impl_->bump_logic_generation();
-}
-uint64_t Engine::bump_layout_epoch() { return impl_->bump_layout_epoch(); }
 
 bool Engine::enable_tp_markov(const std::vector<int>& tp_gpus) {
   return impl_->enable_tp_markov(tp_gpus);

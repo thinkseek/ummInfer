@@ -110,8 +110,6 @@ void launch_rmsnorm_f32_to_bf16(const float* x, const dev_bf16* gamma,
                                 float eps = 1e-6f);
 
 // Parameterless RMSNorm (gamma = 1), fp32 in/out.
-void launch_unweighted_rmsnorm_f32(const float* x, float* y, int total,
-                                   int n, cudaStream_t st, float eps = 1e-6f);
 
 // Per-head unweighted RMSNorm over last d dims, BF16 in/out (for V).
 void launch_head_rmsnorm(const dev_bf16* x, dev_bf16* out, int total_rows,
@@ -140,10 +138,7 @@ void launch_gemv_bf16_f32out(const dev_bf16* x, const dev_bf16* w, float* out,
 
 // ---- Elementwise & Residual Helpers ---------------------------------------
 
-void launch_add_f32(const float* a, const float* b, float* out, int n,
-                    cudaStream_t st);
 void launch_bf16_to_f32(const dev_bf16* x, float* out, int n, cudaStream_t st);
-void launch_f32_to_bf16(const float* x, dev_bf16* out, int n, cudaStream_t st);
 // out_f32 = a_bf16 + b_bf16 (FP32)
 void launch_add_bf16_to_f32(const dev_bf16* a, const dev_bf16* b, float* out,
                             int n, cudaStream_t st);
@@ -153,20 +148,13 @@ void launch_add_f32_bf16_to_bf16(const float* a, const dev_bf16* b,
 // out_bf16 = bf16(a_bf16 + b_bf16)
 void launch_add_bf16(const dev_bf16* a, const dev_bf16* b, dev_bf16* out,
                      int n, cudaStream_t st);
-void launch_silu_mul_f32(const float* gate, const float* up, float* out, int n,
-                         cudaStream_t st);
 void launch_silu_mul_bf16(const dev_bf16* gate, const dev_bf16* up,
                           dev_bf16* out, int n, cudaStream_t st);
 // out_bf16 = bf16(attn_out.float() * sigmoid(gate_raw.float()))
-void launch_sigmoid_gate_mul_bf16(const dev_bf16* attn_out,
-                                  const dev_bf16* gate_raw, dev_bf16* out,
-                                  int n, cudaStream_t st);
 // tanh(x/c)*c softcap in place, fp32.
 void launch_softcap_f32(float* x, int n, float cap, cudaStream_t st);
 
 // Fast two-stage argmax over [n] FP32 -> single int32 on device (small-id tie break).
-void launch_argmax_f32(const float* logits, int* out_idx, int n,
-                       cudaStream_t st);
 
 // Fast two-stage batched argmax over [batch_m, n] FP32 -> [batch_m] int32 on device.
 // Requires part_val/part_idx capacity >= batch_m * 256.
@@ -186,9 +174,6 @@ void launch_unembed_softcap_argmax_m1(
 void launch_quantize_bf16_to_fp8_rowwise(const dev_bf16* src, uint8_t* dst_fp8,
                                          float* dst_scale, int rows, int cols,
                                          cudaStream_t st);
-void launch_dequant_fp8_rowwise_to_bf16(const uint8_t* src_fp8,
-                                        const float* src_scale, dev_bf16* dst,
-                                        int rows, int cols, cudaStream_t st);
 
 // Row-wise Biased-INT8 (u8 = round(w/scale) + 128, 7-bit mantissa precision)
 // quantization / dequantization for high-accuracy W8A16 dense projections.
@@ -650,12 +635,6 @@ void launch_mtp_block_attention(const dev_bf16* q, const dev_bf16* ctx_k,
 // Markov RNN single step (b=1):
 // x = cat([state_in(256), markov_w1[prev_id](256), hstep(2304), f_rnn(2304)])
 // u = x @ rnn_w^T + rnn_b -> [768]; split g,c,o -> write state_out, latent_out.
-void launch_markov_rnn_step(const dev_bf16* state_in, dev_bf16* state_out,
-                            int prev_id, const dev_bf16* markov_w1,
-                            const dev_bf16* hstep, const dev_bf16* f_rnn,
-                            const dev_bf16* rnn_w, const dev_bf16* rnn_b,
-                            dev_bf16* latent_out, int R, int H,
-                            cudaStream_t st);
 
 // Zero-sync vectorized Markov RNN single step reading prev_id from device pointer.
 void launch_markov_rnn_step_devid(
@@ -672,9 +651,5 @@ void launch_markov_wfold_combine_softcap_argmax(
 
 // Final Markov draft logits + greedy argmax:
 // l = softcap30(bf16(z_base + bf16(bfold + latent @ Wfold^T))) over V=200058.
-void launch_markov_combine_softcap(const dev_bf16* z_base,
-                                   const dev_bf16* bias_raw,
-                                   const dev_bf16* bfold, float* logits_out,
-                                   int V, float cap, cudaStream_t st);
 
 }  // namespace umminfer::inkling2

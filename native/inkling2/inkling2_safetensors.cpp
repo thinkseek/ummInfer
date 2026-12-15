@@ -20,16 +20,6 @@ uint64_t read_u64_le(const uint8_t* p) {
 }
 }  // namespace
 
-size_t SafetensorsFile::dtype_size(const std::string& dtype) {
-  if (dtype == "BF16" || dtype == "F16") return 2;
-  if (dtype == "F32" || dtype == "I32" || dtype == "U32") return 4;
-  if (dtype == "F64" || dtype == "I64" || dtype == "U64") return 8;
-  if (dtype == "U8" || dtype == "I8" || dtype == "BOOL" ||
-      dtype == "F8_E4M3" || dtype == "F8_E5M2")
-    return 1;
-  throw std::invalid_argument("unsupported safetensors dtype: " + dtype);
-}
-
 SafetensorsFile::SafetensorsFile(const std::string& path) {
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0) throw std::invalid_argument("cannot open " + path);

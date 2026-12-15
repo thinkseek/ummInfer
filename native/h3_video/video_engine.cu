@@ -1945,20 +1945,6 @@ H3VideoResidentEngine::H3VideoResidentEngine(const std::string& model_dir,
 
 H3VideoResidentEngine::~H3VideoResidentEngine() = default;
 
-void H3VideoResidentEngine::preencode_prompts(
-    const std::vector<std::string>& prompts) {
-  Impl& m = *impl_;
-  std::vector<std::string> missing;
-  missing.reserve(prompts.size());
-  for (const std::string& p : prompts) {
-    if (!m.prompt_cache.get(p)) missing.push_back(p);
-  }
-  if (!missing.empty()) {
-    m.encode_prompts_uncached(missing, nullptr, nullptr);
-  }
-  m.ensure_dit_loaded();
-}
-
 void H3VideoResidentEngine::test_seed_prompt_embedding(
     const std::string& prompt, const uint16_t* hidden_bf16, int num_tokens) {
   Impl& m = *impl_;
@@ -2348,21 +2334,6 @@ H3VideoKernelReloadResult H3VideoResidentEngine::rollback_kernels_cubin() {
 
 std::string H3VideoResidentEngine::hot_reload_status_json() const {
   return impl_->hot_reload_status_json();
-}
-
-umminfer::native_hot_reload::CudaGraphGuardStats
-H3VideoResidentEngine::graph_guard_stats() const {
-  std::lock_guard<std::mutex> lock(impl_->reload_mu_);
-  return impl_->graph_guard_stats_locked();
-}
-
-uint64_t H3VideoResidentEngine::bump_logic_generation() {
-  return impl_->active_logic_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-}
-
-uint64_t H3VideoResidentEngine::bump_layout_epoch() {
-  return impl_->active_layout_epoch_.fetch_add(1, std::memory_order_acq_rel) +
-         1;
 }
 
 }  // namespace umminfer::h3_video

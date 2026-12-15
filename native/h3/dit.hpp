@@ -50,7 +50,6 @@ struct EditLayout {
   int num_text = 0;
   int num_ref_rows = 0;
   int num_tgt_rows = 0;
-  int ref_lh = 0, ref_lw = 0;
   int tgt_lh = 0, tgt_lw = 0;
   int seq_len = 0;
   std::vector<double> position_ids;  // [seq_len, 3]
@@ -83,8 +82,6 @@ inline EditLayout build_edit_layout(
   L.num_text = Nt;
   L.tgt_lh = tgt_lh;
   L.tgt_lw = tgt_lw;
-  L.ref_lh = ref_latent_hw.empty() ? 0 : ref_latent_hw[0].first;
-  L.ref_lw = ref_latent_hw.empty() ? 0 : ref_latent_hw[0].second;
   for (auto [h, w] : ref_latent_hw)
     L.num_ref_rows += (h / 2) * (w / 2);
   L.num_tgt_rows = (tgt_lh / 2) * (tgt_lw / 2);
@@ -120,7 +117,7 @@ inline EditLayout build_edit_layout(
     rotary_time += 1.0;
   }
   {
-    const int gh = tgt_lh / 2, gw = tgt_lw / 2;
+    const int gw = tgt_lw / 2;
     const double sa = std::sqrt(static_cast<double>(tgt_lh) * tgt_lw);
     const std::vector<double> hg = edit_spatial_grid(tgt_lh, 2, sa);
     const std::vector<double> wg = edit_spatial_grid(tgt_lw, 2, sa);

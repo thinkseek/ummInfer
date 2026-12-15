@@ -13,21 +13,10 @@ ModelStore::ModelStore(const std::string& model_dir) {
   mtp_ = std::make_unique<SafetensorsFile>(model_dir + "/mtp.safetensors");
 }
 
-const Bf16* ModelStore::bf16_main(const std::string& name) const {
-  const auto& t = main_->info(name);
-  if (t.dtype != "BF16") throw std::invalid_argument("not BF16: " + name);
-  return static_cast<const Bf16*>(main_->host_ptr(t));
-}
-
 const float* ModelStore::f32_main(const std::string& name) const {
   const auto& t = main_->info(name);
   if (t.dtype != "F32") throw std::invalid_argument("not F32: " + name);
   return static_cast<const float*>(main_->host_ptr(t));
-}
-
-const uint8_t* ModelStore::bytes_main(const std::string& name) const {
-  const auto& t = main_->info(name);
-  return static_cast<const uint8_t*>(main_->host_ptr(t));
 }
 
 const Bf16* ModelStore::bf16_mtp(const std::string& name) const {

@@ -89,13 +89,6 @@ struct VideoDitWorkspace {
   DeviceBuf p2p_flags;
   cudaEvent_t sync_ev = nullptr;
 
-  // Attention scratch (full BMM for S <= 2048; Q-tiled BMM for S > 2048)
-  int attn_bq = 512;
-  int attn_bk = 1024;
-  DeviceBuf attn_scores_f32, attn_probs_bf16;
-  DeviceBuf attn_acc_f32, attn_tile_out_bf16;
-  DeviceBuf attn_run_max, attn_run_sum, attn_alpha;
-
   // Hopper FP8 rowwise quantization scratch
   DeviceBuf act_fp8, act_scales;
 

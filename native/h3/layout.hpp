@@ -39,7 +39,6 @@ struct PackedLayout {
 // Canvas rule: both sides round to a multiple of 32. With
 // min_generation_area == height*width (the CLI default) the scale is 1, so a
 // 1024x1024 request stays 1024x1024.
-int round_canvas_side(int side, int min_generation_area, int height, int width);
 
 // Build the [text | generated image] layout of a text2image request.
 PackedLayout build_text2image_layout(int num_text_tokens, int canvas_h,

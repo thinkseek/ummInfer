@@ -14,7 +14,6 @@ namespace umminfer::h3 {
 void set_hot_dit_table(const HotDitTable* table);
 void set_hot_dit_table_for_device(int device, const HotDitTable* table);
 void clear_hot_dit_tables();
-const HotDitTable* get_hot_dit_table();
 
 // ---- bias / residual / casts --------------------------------------------
 void bias_add_bf16(Bf16* y, const Bf16* bias, int rows, int dim,
@@ -24,20 +23,8 @@ void bias_add_f32(float* y, const float* bias, int rows, int dim,
 void add_residual_bf16(Bf16* y, const Bf16* r, int n, cudaStream_t s);
 void f32_to_bf16(const float* src, Bf16* dst, int n, cudaStream_t s);
 void bf16_to_f32(const Bf16* src, float* dst, int n, cudaStream_t s);
-// Per-tensor E4M3 quantization: scale = max(abs(x))/448, fp8 = x/scale.
-float quantize_fp8_per_tensor(const float* src, Fp8* dst, float* scale_dev,
-                              int n, cudaStream_t s);
-float quantize_fp8_per_tensor_bf16(const Bf16* src, Fp8* dst, float* scale_dev,
-                                   int n, cudaStream_t s);
-// Fully asynchronous per-tensor BF16 -> FP8 quantization (CUDA Graph safe:
-// zero host sync, zero allocations). partial_buf >= 256 floats on device.
-void quantize_fp8_per_tensor_bf16_async(const Bf16* src, Fp8* dst,
-                                        float* partial_buf, float* scale_dev,
-                                        int rows, int rows_pad, int cols,
-                                        cudaStream_t s);
 
 // ---- activations ----------------------------------------------------------
-void silu_inplace_bf16(Bf16* x, int n, cudaStream_t s);
 void silu_inplace_f32(float* x, int n, cudaStream_t s);
 void silu_mul_bf16(Bf16* out, const Bf16* gate, const Bf16* up, int n,
                    cudaStream_t s);
@@ -59,15 +46,9 @@ void rms_norm_bf16(const Bf16* x, const Bf16* w, Bf16* out, int rows, int dim,
 // PyTorch nn.RMSNorm: computes (x * rsqrt(mean(x^2)+eps) * w) in FP32 -> BF16.
 void rms_norm_f32mul_bf16(const Bf16* x, const Bf16* w, Bf16* out, int rows,
                           int dim, float eps, cudaStream_t s);
-// RMSNorm without affine (VAE q/k norm), fp32 stats.
-void rms_norm_noaffine_bf16(const Bf16* x, Bf16* out, int rows, int dim,
-                            float eps, cudaStream_t s);
 // F32 input + F32 weight RMSNorm -> BF16 output (VAE decoder blocks).
 void rms_norm_f32_to_bf16(const float* x, const float* w, Bf16* out, int rows,
                           int dim, float eps, cudaStream_t s);
-// LayerNorm with affine (VAE decoder norm_out).
-void layer_norm_f32(const float* x, const float* w, const float* bias,
-                    float* out, int rows, int dim, float eps, cudaStream_t s);
 
 // ---- Fused DiT Hopper kernels ---------------------------------------------
 // Per-row FP8 W8A16 & 128x128 blockwise FP8 weight quantizers + AdaLN GEMV.
@@ -117,11 +98,6 @@ void gated_residual_rms_norm_adaln_to_fp8_blk128(
     const int* indices, Fp8* fp8_out, float* scales_km, int rows, int rows_pad,
     int dim, int gate_chunk, int shift_chunk, int scale_chunk, float eps,
     cudaStream_t s, const Bf16* gate_table = nullptr);
-// Fused QK affine RMSNorm (head_dim=128) + pairwise RoPE in registers for both
-// q and k in one launch.
-void qk_norm_rope_bf16(Bf16* q, Bf16* k, const Bf16* norm_q, const Bf16* norm_k,
-                       const float* cos, const float* sin, int rows, int heads,
-                       int rotary_dim, float eps, cudaStream_t s);
 // Fused split of [rows, 3*inner] QKV -> q, k, v [rows, inner], with inline
 // per-head affine RMSNorm + RoPE on q and k.
 void split_qkv_norm_rope_bf16(const Bf16* qkv, Bf16* q, Bf16* k, Bf16* v,
@@ -144,23 +120,11 @@ void vae_scale_res_rms_norm_f32_to_bf16(float* residual, const Bf16* branch,
                                         cudaStream_t s);
 
 // ---- AdaLN modulation -----------------------------------------------------
-void adaln_modulate_gather(Bf16* out, const Bf16* normed, const Bf16* table,
-                           const int* indices, int rows, int dim,
-                           cudaStream_t s);
 void norm_out_modulate_bf16(Bf16* out, const Bf16* normed, const Bf16* table,
                             int rows, int dim, cudaStream_t s);
-void adaln_modulate_chunk(Bf16* out, const Bf16* normed, const Bf16* table,
-                          const int* indices, int rows, int dim,
-                          int shift_chunk, int scale_chunk, cudaStream_t s);
 void gated_residual_chunk(Bf16* residual, const Bf16* branch,
                           const Bf16* table, const int* indices, int rows,
                           int dim, int gate_chunk, cudaStream_t s);
-void gated_residual_gather(Bf16* residual, const Bf16* branch,
-                           const Bf16* gate_table, const int* indices,
-                           int rows, int dim, cudaStream_t s);
-void scale_residual_bf16(Bf16* residual, const Bf16* branch,
-                         const Bf16* scale, int rows, int dim,
-                         cudaStream_t s);
 void scale_residual_f32_bf16(float* residual, const Bf16* branch,
                              const float* scale, int rows, int dim,
                              cudaStream_t s);

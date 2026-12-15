@@ -117,8 +117,6 @@ void clear_hot_dit_tables() {
   }
 }
 
-const HotDitTable* get_hot_dit_table() { return current_hot_dit_table(); }
-
 // ---- bias / residual / casts --------------------------------------------
 __global__ void bias_add_k(Bf16* y, const Bf16* bias, int rows, int dim) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -169,141 +167,7 @@ void bf16_to_f32(const Bf16* src, float* dst, int n, cudaStream_t s) {
 // ---- FP8 per-tensor quantization -----------------------------------------
 constexpr float kFp8Max = 448.0f;
 
-template <typename T>
-__global__ void max_abs_k(const T* x, float* partial, int n) {
-  float local = 0.0f;
-  for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
-    float v;
-    if constexpr (std::is_same_v<T, float>)
-      v = x[i];
-    else
-      v = __bfloat162float(x[i]);
-    local = fmaxf(local, fabsf(v));
-  }
-  float m = block_max(local);
-  if (threadIdx.x == 0) partial[blockIdx.x] = m;
-}
-
-__global__ void max_abs_bf16_vec2_k(const __nv_bfloat162* __restrict__ x,
-                                    float* partial, int n2) {
-  float local = 0.0f;
-  for (int i = blockIdx.x * 256 + threadIdx.x; i < n2; i += gridDim.x * 256) {
-    float2 f = __bfloat1622float2(x[i]);
-    local = fmaxf(local, fmaxf(fabsf(f.x), fabsf(f.y)));
-  }
-  float m = block_max(local);
-  if (threadIdx.x == 0) partial[blockIdx.x] = m;
-}
-
-__global__ void finalize_scale_k(const float* partial, float* scale_out,
-                                 int blocks) {
-  float m = 0.0f;
-  for (int i = threadIdx.x; i < blocks; i += blockDim.x)
-    m = fmaxf(m, partial[i]);
-  for (int off = 16; off > 0; off >>= 1)
-    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, off));
-  if (threadIdx.x == 0) *scale_out = fmaxf(m / kFp8Max, 1e-12f);
-}
-
-__global__ void quant_f32_k(const float* src, Fp8* dst, const float* scale,
-                            int n) {
-  const float inv = 1.0f / (*scale);
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    __nv_fp8_storage_t q =
-        __nv_cvt_float_to_fp8(src[i] * inv, __NV_SATFINITE, __NV_E4M3);
-    dst[i] = *reinterpret_cast<Fp8*>(&q);
-  }
-}
-
-__global__ void quant_bf16_k(const Bf16* src, Fp8* dst, const float* scale,
-                             int n) {
-  const float inv = 1.0f / (*scale);
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(
-        __bfloat162float(src[i]) * inv, __NV_SATFINITE, __NV_E4M3);
-    dst[i] = *reinterpret_cast<Fp8*>(&q);
-  }
-}
-
-// Vectorized 2-element BF16 -> FP8 quantize + inline zero-padding of rows
-// [rows, rows_pad).
-__global__ void quant_bf16_padded_vec2_k(const __nv_bfloat162* __restrict__ src,
-                                         __nv_fp8x2_e4m3* __restrict__ dst,
-                                         const float* __restrict__ scale,
-                                         int n_valid2, int n_total2) {
-  const float inv = 1.0f / (*scale);
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_total2) return;
-  if (i < n_valid2) {
-    float2 f = __bfloat1622float2(src[i]);
-    f.x *= inv;
-    f.y *= inv;
-    __nv_fp8x2_storage_t q =
-        __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
-    dst[i] = *reinterpret_cast<__nv_fp8x2_e4m3*>(&q);
-  } else {
-    __nv_fp8x2_storage_t z = 0;
-    dst[i] = *reinterpret_cast<__nv_fp8x2_e4m3*>(&z);
-  }
-}
-
-template <typename T>
-static float quantize_impl(const T* src, Fp8* dst, float* scale_dev, int n,
-                           cudaStream_t s) {
-  const int blocks = std::min(256, std::max(1, (n + 255) / 256));
-  float* partial = nullptr;
-  H3_CUDA_CHECK(cudaMalloc(&partial, blocks * sizeof(float)));
-  max_abs_k<T><<<blocks, 256, 0, s>>>(src, partial, n);
-  finalize_scale_k<<<1, 32, 0, s>>>(partial, scale_dev, blocks);
-  if constexpr (std::is_same_v<T, float>)
-    quant_f32_k<<<(n + 255) / 256, 256, 0, s>>>(src, dst, scale_dev, n);
-  else
-    quant_bf16_k<<<(n + 255) / 256, 256, 0, s>>>(src, dst, scale_dev, n);
-  float host_scale = 0.0f;
-  H3_CUDA_CHECK(cudaMemcpyAsync(&host_scale, scale_dev, sizeof(float),
-                                cudaMemcpyDeviceToHost, s));
-  H3_CUDA_CHECK(cudaStreamSynchronize(s));
-  H3_CUDA_CHECK(cudaFree(partial));
-  return host_scale;
-}
-
-float quantize_fp8_per_tensor(const float* src, Fp8* dst, float* scale_dev,
-                              int n, cudaStream_t s) {
-  return quantize_impl(src, dst, scale_dev, n, s);
-}
-float quantize_fp8_per_tensor_bf16(const Bf16* src, Fp8* dst,
-                                   float* scale_dev, int n, cudaStream_t s) {
-  return quantize_impl(src, dst, scale_dev, n, s);
-}
-
-void quantize_fp8_per_tensor_bf16_async(const Bf16* src, Fp8* dst,
-                                        float* partial_buf, float* scale_dev,
-                                        int rows, int rows_pad, int cols,
-                                        cudaStream_t s) {
-  const int n_valid2 = (rows * cols) / 2;
-  const int n_total2 = (rows_pad * cols) / 2;
-  const int blocks = std::min(256, std::max(1, (n_valid2 + 255) / 256));
-  max_abs_bf16_vec2_k<<<blocks, 256, 0, s>>>(
-      reinterpret_cast<const __nv_bfloat162*>(src), partial_buf, n_valid2);
-  finalize_scale_k<<<1, 32, 0, s>>>(partial_buf, scale_dev, blocks);
-  quant_bf16_padded_vec2_k<<<(n_total2 + 255) / 256, 256, 0, s>>>(
-      reinterpret_cast<const __nv_bfloat162*>(src),
-      reinterpret_cast<__nv_fp8x2_e4m3*>(dst), scale_dev, n_valid2, n_total2);
-}
-
 // ---- activations ----------------------------------------------------------
-__global__ void silu_k(Bf16* x, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    float v = __bfloat162float(x[i]);
-    x[i] = __float2bfloat16(v / (1.0f + expf(-v)));
-  }
-}
-void silu_inplace_bf16(Bf16* x, int n, cudaStream_t s) {
-  silu_k<<<(n + 255) / 256, 256, 0, s>>>(x, n);
-}
 
 __global__ void silu_f32_k(float* x, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -501,10 +365,6 @@ void rms_norm_f32mul_bf16(const Bf16* x, const Bf16* w, Bf16* out, int rows,
                           int dim, float eps, cudaStream_t s) {
   rms_norm_k<false><<<rows, 256, 0, s>>>(x, w, out, dim, eps);
 }
-void rms_norm_noaffine_bf16(const Bf16* x, Bf16* out, int rows, int dim,
-                            float eps, cudaStream_t s) {
-  rms_norm_k<false><<<rows, 256, 0, s>>>(x, nullptr, out, dim, eps);
-}
 
 __global__ void rms_norm_f32_to_bf16_k(const float* x, const float* w,
                                        Bf16* out, int dim, float eps) {
@@ -528,34 +388,6 @@ __global__ void rms_norm_f32_to_bf16_k(const float* x, const float* w,
 void rms_norm_f32_to_bf16(const float* x, const float* w, Bf16* out, int rows,
                           int dim, float eps, cudaStream_t s) {
   rms_norm_f32_to_bf16_k<<<rows, 256, 0, s>>>(x, w, out, dim, eps);
-}
-
-__global__ void layer_norm_f32_k(const float* x, const float* w,
-                                 const float* bias, float* out, int dim,
-                                 float eps) {
-  const int row = blockIdx.x;
-  const size_t off = static_cast<size_t>(row) * dim;
-  float s = 0.0f;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) s += x[off + i];
-  float mean = block_sum(s) / dim;
-  __syncthreads();
-  float vs = 0.0f;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    float d = x[off + i] - mean;
-    vs += d * d;
-  }
-  float var = block_sum(vs) / dim;
-  __shared__ float inv;
-  if (threadIdx.x == 0) inv = rsqrtf(var + eps);
-  __syncthreads();
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    float v = (x[off + i] - mean) * inv;
-    out[off + i] = v * w[i] + bias[i];
-  }
-}
-void layer_norm_f32(const float* x, const float* w, const float* bias,
-                    float* out, int rows, int dim, float eps, cudaStream_t s) {
-  layer_norm_f32_k<<<rows, 256, 0, s>>>(x, w, bias, out, dim, eps);
 }
 
 // ---- Fused DiT Hopper kernels ---------------------------------------------
@@ -1221,36 +1053,6 @@ __device__ __forceinline__ void warp_norm128_rope_store(
   dst[lane + 96] = __float2bfloat16(v3);
 }
 
-__global__ void qk_norm_rope_k(Bf16* __restrict__ q, Bf16* __restrict__ k,
-                               const Bf16* __restrict__ norm_q,
-                               const Bf16* __restrict__ norm_k,
-                               const float* __restrict__ cos,
-                               const float* __restrict__ sin, int rows,
-                               int heads, int rotary_dim, float eps) {
-  const int lane = threadIdx.x & 31;
-  const int wid = threadIdx.x >> 5;
-  const int item = blockIdx.x * 4 + wid;
-  const int total_heads = rows * heads;
-  if (item >= 2 * total_heads) return;
-  const bool is_k = (item >= total_heads);
-  const int rh = is_k ? (item - total_heads) : item;
-  const int row = rh / heads;
-  Bf16* ptr = (is_k ? k : q) + static_cast<size_t>(rh) * 128;
-  const Bf16* nw = is_k ? norm_k : norm_q;
-  const float* cp = cos + static_cast<size_t>(row) * rotary_dim;
-  const float* sp = sin + static_cast<size_t>(row) * rotary_dim;
-  warp_norm128_rope_store(ptr, ptr, nw, cp, sp, rotary_dim, eps, lane);
-}
-
-void qk_norm_rope_bf16(Bf16* q, Bf16* k, const Bf16* norm_q, const Bf16* norm_k,
-                       const float* cos, const float* sin, int rows, int heads,
-                       int rotary_dim, float eps, cudaStream_t s) {
-  const int total_warps = 2 * rows * heads;
-  const int blocks = (total_warps + 3) / 4;
-  qk_norm_rope_k<<<blocks, 128, 0, s>>>(q, k, norm_q, norm_k, cos, sin, rows,
-                                        heads, rotary_dim, eps);
-}
-
 // Fused split of QKV [rows, 3*inner] -> q, k, v [rows, inner], with inline
 // QK RMSNorm + RoPE (128-dim heads).
 __global__ void split_qkv_norm_rope_k(
@@ -1416,25 +1218,6 @@ void vae_scale_res_rms_norm_f32_to_bf16(float* residual, const Bf16* branch,
 }
 
 // ---- AdaLN modulation -----------------------------------------------------
-__global__ void adaln_mod_k(Bf16* out, const Bf16* normed, const Bf16* table,
-                            const int* indices, int rows, int dim) {
-  const int row = blockIdx.y;
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= dim) return;
-  const size_t base = static_cast<size_t>(indices[row]) * 2 * dim;
-  float shift = __bfloat162float(table[base + j]);
-  float scale = __bfloat162float(table[base + dim + j]);
-  out[static_cast<size_t>(row) * dim + j] = __float2bfloat16(
-      __bfloat162float(normed[static_cast<size_t>(row) * dim + j]) *
-          (1.0f + scale) +
-      shift);
-}
-void adaln_modulate_gather(Bf16* out, const Bf16* normed, const Bf16* table,
-                           const int* indices, int rows, int dim,
-                           cudaStream_t s) {
-  dim3 grid((dim + 255) / 256, rows);
-  adaln_mod_k<<<grid, 256, 0, s>>>(out, normed, table, indices, rows, dim);
-}
 
 __global__ void norm_out_mod_k(Bf16* out, const Bf16* normed,
                                const Bf16* table, int rows, int dim) {
@@ -1454,41 +1237,6 @@ void norm_out_modulate_bf16(Bf16* out, const Bf16* normed, const Bf16* table,
   norm_out_mod_k<<<grid, 256, 0, s>>>(out, normed, table, rows, dim);
 }
 
-__global__ void gated_res_k(Bf16* residual, const Bf16* branch,
-                            const Bf16* gate, const int* indices, int rows,
-                            int dim) {
-  const int row = blockIdx.y;
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= dim) return;
-  float g = __bfloat162float(gate[static_cast<size_t>(indices[row]) * dim + j]);
-  size_t off = static_cast<size_t>(row) * dim + j;
-  residual[off] = __float2bfloat16(
-      __bfloat162float(residual[off]) + g * __bfloat162float(branch[off]));
-}
-void gated_residual_gather(Bf16* residual, const Bf16* branch,
-                           const Bf16* gate_table, const int* indices,
-                           int rows, int dim, cudaStream_t s) {
-  dim3 grid((dim + 255) / 256, rows);
-  gated_res_k<<<grid, 256, 0, s>>>(residual, branch, gate_table, indices, rows,
-                                   dim);
-}
-
-__global__ void scale_res_k(Bf16* residual, const Bf16* branch,
-                            const Bf16* scale, int rows, int dim) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= rows * dim) return;
-  int j = idx % dim;
-  residual[idx] = __float2bfloat16(
-      __bfloat162float(residual[idx]) +
-      __bfloat162float(branch[idx]) * __bfloat162float(scale[j]));
-}
-void scale_residual_bf16(Bf16* residual, const Bf16* branch,
-                         const Bf16* scale, int rows, int dim,
-                         cudaStream_t s) {
-  scale_res_k<<<(rows * dim + 255) / 256, 256, 0, s>>>(residual, branch,
-                                                         scale, rows, dim);
-}
-
 __global__ void scale_res_f32_bf16_k(float* residual, const Bf16* branch,
                                      const float* scale, int rows, int dim) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1501,29 +1249,6 @@ void scale_residual_f32_bf16(float* residual, const Bf16* branch,
                              cudaStream_t s) {
   scale_res_f32_bf16_k<<<(rows * dim + 255) / 256, 256, 0, s>>>(
       residual, branch, scale, rows, dim);
-}
-
-__global__ void adaln_chunk_k(Bf16* out, const Bf16* normed, const Bf16* table,
-                              const int* indices, int rows, int dim,
-                              int shift_c, int scale_c) {
-  const int row = blockIdx.y;
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= dim) return;
-  const size_t base = static_cast<size_t>(indices[row]) * 6 * dim;
-  float shift =
-      __bfloat162float(table[base + static_cast<size_t>(shift_c) * dim + j]);
-  float scale =
-      __bfloat162float(table[base + static_cast<size_t>(scale_c) * dim + j]);
-  size_t off = static_cast<size_t>(row) * dim + j;
-  out[off] = __float2bfloat16(
-      __bfloat162float(normed[off]) * (1.0f + scale) + shift);
-}
-void adaln_modulate_chunk(Bf16* out, const Bf16* normed, const Bf16* table,
-                          const int* indices, int rows, int dim,
-                          int shift_chunk, int scale_chunk, cudaStream_t s) {
-  dim3 grid((dim + 255) / 256, rows);
-  adaln_chunk_k<<<grid, 256, 0, s>>>(out, normed, table, indices, rows, dim,
-                                     shift_chunk, scale_chunk);
 }
 
 __global__ void gated_chunk_vec8_k(uint4* __restrict__ residual,

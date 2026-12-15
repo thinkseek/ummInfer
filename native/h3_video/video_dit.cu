@@ -422,15 +422,6 @@ void VideoDitWorkspace::ensure(int dev, int num_txt, int num_aud, int num_vid,
     p2p_flags = DeviceBuf();
   }
 
-  // Hopper SM90a WGMMA FA3 needs zero S^2 HBM scratch buffers.
-  attn_scores_f32 = DeviceBuf();
-  attn_probs_bf16 = DeviceBuf();
-  attn_acc_f32 = DeviceBuf();
-  attn_tile_out_bf16 = DeviceBuf();
-  attn_run_max = DeviceBuf();
-  attn_run_sum = DeviceBuf();
-  attn_alpha = DeviceBuf();
-
   if (fp8_mode) {
     const int max_in_cols = std::max({H, inner_tp, ffn_tp});
     act_fp8 = DeviceBuf({S_pad, max_in_cols}, DType::kFP8);
