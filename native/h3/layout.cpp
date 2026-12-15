@@ -24,17 +24,6 @@ std::vector<double> spatial_grid(int dim, int patch, double sqrt_area) {
 
 }  // namespace
 
-int round_canvas_side(int side, int min_generation_area, int height, int width) {
-  const double scale =
-      std::fmax(1.0, std::sqrt(static_cast<double>(min_generation_area) /
-                               (static_cast<double>(height) * width)));
-  // Python round() is banker's rounding; nearbyint honors the current
-  // round-to-nearest-even default mode.
-  const int rounded = static_cast<int>(
-      std::nearbyint(side * scale / kCanvasMultiple) * kCanvasMultiple);
-  return std::max(kCanvasMultiple, rounded);
-}
-
 PackedLayout build_text2image_layout(int num_text_tokens, int canvas_h,
                                      int canvas_w) {
   if (canvas_h % kCanvasMultiple || canvas_w % kCanvasMultiple)

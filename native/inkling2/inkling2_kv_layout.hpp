@@ -21,7 +21,6 @@ inline constexpr int kKvSwaWindow = 1024;
 inline constexpr int kKvBlockSize = 16;
 inline constexpr int kKvBlockShift = 4;
 inline constexpr int kKvBlockMask = kKvBlockSize - 1;  // 15
-inline constexpr int kKvMtpLayers = 3;
 inline constexpr int kKvEndMessageId = 200010;
 inline constexpr int kKvMessageUserId = 200000;
 inline constexpr int kKvPrefixMinTokens = 16;
@@ -69,10 +68,6 @@ inline constexpr int slot_ring_mask(int slot, int max_seq) noexcept {
                                                          : 0;
 }
 
-inline constexpr int ring_index(int pos, int ring_mask) noexcept {
-  return (ring_mask > 0) ? (pos & ring_mask) : pos;
-}
-
 inline constexpr int mtp_slot_capacity(int mtp_layer, int max_seq) noexcept {
   // MTP layers 0 and 2 are sliding (1024); layer 1 is full.
   return (mtp_layer == 1) ? max_seq : std::min(max_seq, kKvSwaWindow);
@@ -89,12 +84,10 @@ struct KvRingLayout {
   int block_table_stride = 0;  // max blocks per slot (full slot block count)
   int total_pages = 0;
   size_t total_positions = 0;  // total_pages * kKvBlockSize
-  std::array<int, kKvTotalSlots> slot_cap{};
   std::array<int, kKvTotalSlots> slot_blocks{};
   std::array<int, kKvTotalSlots> slot_mask{};
   std::array<int, kKvTotalSlots> swa_ordinal{};  // 0..39 for SWA, -1 for full
   std::array<int, kKvTotalSlots> slot_page_base{};
-  std::array<size_t, kKvTotalSlots> slot_pos_offset{};
 
   static KvRingLayout build(int max_seq) noexcept {
     KvRingLayout out;
@@ -104,11 +97,8 @@ struct KvRingLayout {
     int swa_idx = 0;
     for (int s = 0; s < kKvTotalSlots; ++s) {
       out.slot_page_base[s] = cur_page;
-      out.slot_pos_offset[s] =
-          static_cast<size_t>(cur_page) * static_cast<size_t>(kKvBlockSize);
       const int blocks = slot_kv_blocks(s, max_seq);
       out.slot_blocks[s] = blocks;
-      out.slot_cap[s] = blocks * kKvBlockSize;
       out.slot_mask[s] = slot_ring_mask(s, max_seq);
       if (is_full_slot(s)) {
         out.swa_ordinal[s] = -1;

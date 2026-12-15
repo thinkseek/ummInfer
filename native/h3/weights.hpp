@@ -56,7 +56,6 @@ class WeightStore {
   DeviceBuf load_f32_as_bf16(const std::string& key);
 
   // FP8 quantization of any source tensor; shape is carried through.
-  Fp8Weight load_fp8(const std::string& key);
 
   // Blockwise 128x128 FP8 quantization of a 2D BF16 weight [n_out, k].
   Fp8Blk128Weight load_fp8_blk128(const std::string& key);

@@ -103,9 +103,6 @@ class H3VideoResidentEngine {
   H3VideoResidentEngine(const H3VideoResidentEngine&) = delete;
   H3VideoResidentEngine& operator=(const H3VideoResidentEngine&) = delete;
 
-  // Pre-encodes and caches prompt embeddings in a single Qwen3VL pass.
-  void preencode_prompts(const std::vector<std::string>& prompts);
-
   // Test/parity seam: inject a raw Qwen3VL hidden-state [num_tokens, 5120]
   // BF16 embedding for `prompt` into the LRU cache. Used by the SM90 I2V
   // parity harness to feed reference FL2VA presentation embeddings.
@@ -129,10 +126,6 @@ class H3VideoResidentEngine {
   // Structured JSON status of P3b hot-reload state, CudaGraphGuard stats, and
   // weight residency.
   std::string hot_reload_status_json() const;
-
-  umminfer::native_hot_reload::CudaGraphGuardStats graph_guard_stats() const;
-  uint64_t bump_logic_generation();
-  uint64_t bump_layout_epoch();
 
  private:
   struct Impl;

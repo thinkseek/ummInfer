@@ -18,7 +18,6 @@ constexpr int kTeKvHeads = 8;
 constexpr int kTeHeadDim = 128;
 constexpr int kTeInter = 25600;
 constexpr int kTeLayersUsed = 50;  // output is hidden_states[50]
-constexpr int kTeVocab = 151936;
 constexpr float kTeEps = 1e-6f;
 
 struct TeLayerW {
@@ -46,8 +45,6 @@ constexpr int kVisHeads = 16;
 constexpr int kVisHeadDim = 72;
 constexpr int kVisInter = 4304;
 constexpr int kVisDepth = 27;
-constexpr int kVisPatch = 16;
-constexpr int kVisMerge = 2;
 constexpr int kVisPatchDim = 3 * 2 * 16 * 16;  // 1536
 constexpr int kVisOut = 5120;
 
