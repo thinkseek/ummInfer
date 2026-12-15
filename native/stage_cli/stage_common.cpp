@@ -870,4 +870,22 @@ Value video_result(std::string mp4_bytes, int width, int height, int fps,
   return Value(std::move(out));
 }
 
+int bounded_tts_max_frames(int max_frames, size_t total_text_tokens) {
+  if (max_frames <= 0) return 0;
+  // The TTS prompt wraps body text with 7 chat-template tokens; keep at least
+  // 120 frames (~9.6 s @ 12.5 Hz) for short replies and 20 frames/token
+  // (~1.6 s/token) for longer clauses (~4x slower than normal speech).
+  constexpr size_t kWrapperTokens = 7;
+  constexpr int64_t kMinCapFrames = 120;
+  constexpr int64_t kFramesPerBodyToken = 20;
+  const int64_t body_tokens =
+      total_text_tokens > kWrapperTokens
+          ? static_cast<int64_t>(total_text_tokens - kWrapperTokens)
+          : int64_t{1};
+  const int64_t proportional_cap =
+      std::max(kMinCapFrames, body_tokens * kFramesPerBodyToken);
+  return static_cast<int>(
+      std::min<int64_t>(static_cast<int64_t>(max_frames), proportional_cap));
+}
+
 }  // namespace umminfer::stage

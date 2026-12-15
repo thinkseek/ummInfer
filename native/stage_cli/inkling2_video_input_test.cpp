@@ -273,6 +273,18 @@ void test_message_rendering() {
   auto im = build_inkling_messages(img, 1);
   check(im[0].parts.size() == 1 && im[0].parts[0].type == "image",
         "empty-text image turn has no empty text part");
+
+  // Early realtime barge-in records an empty historical assistant turn; render
+  // it explicitly as [interrupted] so the LLM does not resurrect the cancelled
+  // topic on the next turn.
+  umminfer::stage::OmniWork barged;
+  barged.messages.push_back({"user", "tell me a long story", false, false});
+  barged.messages.push_back({"assistant", "", false, false});
+  barged.messages.push_back({"user", "stop and answer 2+3", false, false});
+  auto bm = build_inkling_messages(barged, 0);
+  check(bm.size() == 3 && bm[1].role == "assistant" &&
+            bm[1].parts.size() == 1 && bm[1].parts[0].text == "[interrupted]",
+        "empty historical assistant turn renders as [interrupted]");
 }
 
 void test_real_ffmpeg_decode() {

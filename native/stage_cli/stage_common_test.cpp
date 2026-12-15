@@ -370,6 +370,21 @@ void test_sampling_params() {
         "sampling: integer temperature accepted as a number");
 }
 
+void test_bounded_tts_max_frames() {
+  using umminfer::stage::bounded_tts_max_frames;
+  check(bounded_tts_max_frames(0, 20) == 0, "tts cap: zero max_frames stays 0");
+  check(bounded_tts_max_frames(8192, 8) == 120,
+        "tts cap: tiny 1-token body uses 120-frame minimum floor");
+  check(bounded_tts_max_frames(8192, 13) == 120,
+        "tts cap: 6-token body still uses 120-frame floor");
+  check(bounded_tts_max_frames(8192, 27) == 400,
+        "tts cap: 20-token body scales to 400 frames (32 s @ 12.5 Hz)");
+  check(bounded_tts_max_frames(200, 27) == 200,
+        "tts cap: explicit smaller CLI --max-frames wins");
+  check(bounded_tts_max_frames(8192, 600) == 8192,
+        "tts cap: long text clamps at configured max_frames");
+}
+
 void test_behavior_alignment_and_tokenizer_identity() {
   using umminfer::narrative_behavior_masks;
   using umminfer::obs::behavior_logprobs_value;
@@ -434,6 +449,7 @@ int main() {
   test_tts_work();
   test_tts_result();
   test_sampling_params();
+  test_bounded_tts_max_frames();
   test_behavior_alignment_and_tokenizer_identity();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);

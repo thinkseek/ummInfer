@@ -1178,6 +1178,7 @@ class RealtimeApi::Impl {
     if (session->playback_ack) inputs["realtime_playback_ack"] = Value(true);
     StagePayload payload;
     payload.request.inputs = Value(std::move(inputs));
+    payload.request.params["max_new_tokens"] = Value(session->max_tokens);
     payload.request.metadata["request_type"] = Value("chat");
     try {
       session->response_leg_error.clear();

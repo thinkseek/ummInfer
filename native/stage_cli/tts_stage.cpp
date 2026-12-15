@@ -168,14 +168,17 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     native::TtsEngine::SynthTimings timings;
     const auto stream_sink = input.stream ? native::TtsEngine::StreamSink(sink)
                                           : native::TtsEngine::StreamSink();
+    const int request_max_frames =
+        bounded_tts_max_frames(max_frames, text_ids.size());
     try {
       std::lock_guard<std::mutex> lock(*engine_mu);
       samples = is_base
                     ? engine->synthesize_clone(text_ids, language, *clone_embedding,
-                                               max_frames,
+                                               request_max_frames,
                                                [&tracker] { return tracker(); },
                                                &timings, stream_sink)
-                    : engine->synthesize(text_ids, language, speaker, max_frames,
+                    : engine->synthesize(text_ids, language, speaker,
+                                         request_max_frames,
                                          [&tracker] { return tracker(); },
                                          &timings, stream_sink);
     } catch (const native::RequestAborted& error) {

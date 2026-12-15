@@ -231,7 +231,15 @@ std::vector<inkling2::ChatMessage> build_inkling_messages(
       visuals_left = 0;
     }
     if (!msg.text.empty() || !attach_visual) {
-      cm.parts.push_back(inkling2::ChatPart{"text", msg.text});
+      // A realtime barge-in during the first clause records an empty assistant
+      // prefix in session history. Marking a historical empty assistant turn
+      // explicitly prevents the LLM from treating the interrupted user request
+      // as unanswered and resurrecting it on the next turn.
+      const bool interrupted_history =
+          msg.role == "assistant" && msg.text.empty() && !attach_visual &&
+          i + 1 < input.messages.size();
+      cm.parts.push_back(inkling2::ChatPart{
+          "text", interrupted_history ? "[interrupted]" : msg.text});
     }
     out.push_back(std::move(cm));
   }
