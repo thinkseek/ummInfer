@@ -1,0 +1,39 @@
+Fish ATD native port — notices
+==============================
+
+This directory is a clean-room C++20/CUDA implementation of the Fish Audio
+Realtime1-Mini-ATD streaming turn detector. It does not link or ship any
+Python inference code.
+
+Reused in-tree CUDA primitives
+-------------------------------
+The CUDA build compiles the verified Qwen3.5-family hybrid kernels from
+`../qwen38/qwen38_kernels.cu` (Apache-2.0, SPDX header retained):
+
+* zero-centered RMSNorm and fused residual+norm,
+* depthwise causal conv1d + SiLU split,
+* L2-normalized q/k and beta/decay,
+* the Gated DeltaNet recurrent state update,
+* gated RMSNorm,
+* partial rotary embedding fused with QK-norm / KV-cache append,
+* head_dim=256 gated GQA attention,
+* LayerNorm, bias add, residual add and exact-erf GELU helpers.
+
+Those kernels carry their own provenance note in `../qwen38/NOTICE`.
+
+The BF16 GEMM path uses CUDA cuBLAS (`CUBLAS_COMPUTE_32F`), matching the
+`native/minicpmo` usage pattern.
+
+Numerical specification
+-----------------------
+The port was written from the model's own reference scripts
+(`config.json`, `audio_mel.py`, `audio_encoder_fish_atd.py`,
+`decode_chain.py`, `streaming_engine.py`, `modeling_fish_atd.py`) and the
+official golden fixtures under the model `examples/` directory. The
+reference scripts are not copied into this module.
+
+`testdata/` contains the real `config.json` / `mel_calibration.json`, the
+three official `reference_chunks_*.jsonl` fixtures, and small PCM/mel
+golden arrays produced offline from `examples/sample_speech.wav` with the
+reference `audio_mel.py` (development-time numerical parity only; no Python
+runs in the serving path).
