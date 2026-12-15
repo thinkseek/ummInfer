@@ -10,6 +10,7 @@
 #include <iostream>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -132,6 +133,9 @@ struct TtsEngine::Impl {
   int* d_step_pos = nullptr;       // single device int holding current seq_len
   int* h_codes_pinned = nullptr;   // pinned host staging [16] for c0..c15
   float* logits = nullptr;
+  // Host staging for sampled c0 logits (codec_vocab floats). Empty/unused on
+  // the greedy path so default requests pay no extra traffic.
+  std::vector<float> sample_logits_host;
   float* d_inv = nullptr;
   Bf16* talker_kv = nullptr;
   Bf16* cp_kv = nullptr;
@@ -745,6 +749,7 @@ TtsEngine::TtsEngine(const std::string& model_dir, int gpu_id) {
            im.cp_attn, im.cp_gate, im.cp_up};
 
   UMM_CUDA_CHECK(request_cuda_malloc(&im.logits, cfg.codec_vocab * sizeof(float)));
+  im.sample_logits_host.resize(cfg.codec_vocab);
   UMM_CUDA_CHECK(request_cuda_malloc(&im.d_ids, W * sizeof(int)));
   UMM_CUDA_CHECK(request_cuda_malloc(&im.d_pos, W * sizeof(int)));
   UMM_CUDA_CHECK(request_cuda_malloc(&im.d_codes, cfg.code_groups * sizeof(int)));
@@ -930,19 +935,20 @@ std::vector<float> TtsEngine::synthesize(const std::vector<int>& text_ids,
                                          int max_frames,
                                          const AbortCheck& abort,
                                          SynthTimings* timings,
-                                         const StreamSink& on_chunk) {
+                                         const StreamSink& on_chunk,
+                                         const TtsSamplingParams& sampling) {
   if (impl_->cfg.is_base())
     throw std::invalid_argument(
         "Base models require synthesize_clone with a speaker embedding");
   return synthesize_impl(text_ids, language_id, speaker_id, nullptr, max_frames,
-                         abort, timings, on_chunk);
+                         abort, timings, on_chunk, sampling);
 }
 
 std::vector<float> TtsEngine::synthesize_clone(
     const std::vector<int>& text_ids, int language_id,
     const std::vector<float>& speaker_embedding, int max_frames,
     const AbortCheck& abort, SynthTimings* timings,
-    const StreamSink& on_chunk) {
+    const StreamSink& on_chunk, const TtsSamplingParams& sampling) {
   if (!impl_->cfg.is_base())
     throw std::invalid_argument("voice cloning requires a Base model");
   if (speaker_embedding.size() != static_cast<size_t>(impl_->cfg.hidden))
@@ -952,14 +958,14 @@ std::vector<float> TtsEngine::synthesize_clone(
     if (!std::isfinite(v))
       throw std::invalid_argument("speaker embedding contains non-finite data");
   return synthesize_impl(text_ids, language_id, -1, &speaker_embedding,
-                         max_frames, abort, timings, on_chunk);
+                         max_frames, abort, timings, on_chunk, sampling);
 }
 
 std::vector<float> TtsEngine::synthesize_impl(
     const std::vector<int>& text_ids, int language_id, int speaker_id,
     const std::vector<float>* speaker_embedding, int max_frames,
     const AbortCheck& abort, SynthTimings* timings,
-    const StreamSink& on_chunk) {
+    const StreamSink& on_chunk, const TtsSamplingParams& sampling) {
   Impl& im = *impl_;
   const TtsModelConfig& cfg = im.cfg;
   const int H = cfg.hidden, INTER = cfg.inter, HD = cfg.head_dim;
@@ -1041,6 +1047,22 @@ std::vector<float> TtsEngine::synthesize_impl(
   if (const char* e = std::getenv("UMM_TTS_RUN_BAN")) kRunBan = std::stoi(e);
   const char* dump_logits = std::getenv("UMM_TTS_DUMP_LOGITS");
 
+  // Host-side nucleus sampling for c0 only. With the default temperature 0 the
+  // sampler stays empty and select_c0 runs the exact legacy argmax line. A
+  // non-finite or non-positive temperature normalizes back to greedy; a top_p
+  // outside (0, 1] normalizes to 1. One sampler per synthesis gives one RNG
+  // stream across frames.
+  const bool sampling_enabled =
+      std::isfinite(sampling.temperature) && sampling.temperature > 0.0f;
+  const float sample_temperature =
+      sampling_enabled ? sampling.temperature : 0.0f;
+  float sample_top_p = sampling.top_p;
+  if (!std::isfinite(sample_top_p) || sample_top_p <= 0.0f ||
+      sample_top_p > 1.0f)
+    sample_top_p = 1.0f;
+  std::optional<TtsTopPSampler> c0_sampler;
+  if (sampling_enabled) c0_sampler.emplace(sampling.seed);
+
   // Reads final-normed talker state from im.cp_past (computed by prefill or by
   // the end of the graphed talker decode step) and writes winning c0 to
   // im.d_codes[0].
@@ -1060,7 +1082,21 @@ std::vector<float> TtsEngine::synthesize_impl(
                       std::ios::binary);
       f.write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
     }
-    argmax_f32_dev(im.logits, cfg.codec_vocab, im.d_codes, im.stream);
+    if (!c0_sampler.has_value()) {
+      argmax_f32_dev(im.logits, cfg.codec_vocab, im.d_codes, im.stream);
+      return;
+    }
+    // im.stream is a blocking stream and the synchronous cudaMemcpy runs on
+    // the legacy default stream, whose implicit synchronization waits for the
+    // head/penalty/suppress kernels above (same pattern as the logits dump).
+    UMM_CUDA_CHECK(cudaMemcpy(im.sample_logits_host.data(), im.logits,
+                              cfg.codec_vocab * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+    const int sampled = c0_sampler->sample(im.sample_logits_host.data(),
+                                           cfg.codec_vocab, sample_temperature,
+                                           sample_top_p);
+    UMM_CUDA_CHECK(cudaMemcpy(im.d_codes, &sampled, sizeof(int),
+                              cudaMemcpyHostToDevice));
   };
 
   auto run_predictor = [&]() {

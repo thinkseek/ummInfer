@@ -1069,18 +1069,38 @@ struct RootView: View {
                     .accessibilityLabel("Prompt")
                     .accessibilityIdentifier("prompt")
                 Button {
-                    model.isListening ? model.stopListening() : model.startListening()
+                    model.isLiveVoiceActive ? model.stopLiveVoice() : model.startLiveVoice()
                 } label: {
-                    Image(systemName: model.isListening
+                    Image(systemName: model.isLiveVoiceActive
                           ? "stop.circle.fill" : "mic.fill")
                         .font(.system(size: 15))
                         .frame(width: 26, height: 22)
                 }
                 .buttonStyle(.bordered)
-                .tint(model.isListening ? theme.danger : theme.accent)
-                .disabled(model.isRunning || model.isLiveVoiceActive)
-                .accessibilityLabel(model.isListening ? "Stop recording" : "Record")
+                .tint(model.isLiveVoiceActive ? theme.danger : theme.accent)
+                .disabled(model.isRunning)
+                .accessibilityLabel(model.isLiveVoiceActive
+                                   ? "Stop full-duplex voice"
+                                   : "Start full-duplex voice")
                 .accessibilityIdentifier("mic")
+                if model.localDictationAvailable {
+                    Button {
+                        model.isListening ? model.stopListening() : model.startListening()
+                    } label: {
+                        Image(systemName: model.isListening
+                              ? "stop.circle.fill" : "waveform")
+                            .font(.system(size: 14))
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(model.isListening ? theme.danger : theme.secondary)
+                    .disabled(model.isRunning || model.isLiveVoiceActive)
+                    .help("Apple on-device dictation (requires an on-device speech model)")
+                    .accessibilityLabel(model.isListening
+                                       ? "Stop Apple dictation"
+                                       : "Start Apple on-device dictation")
+                    .accessibilityIdentifier("local-dictation")
+                }
                 if model.isRunning {
                     Button("Stop") { model.stop() }
                         .buttonStyle(.borderedProminent)
@@ -1103,8 +1123,9 @@ struct RootView: View {
                 if model.isLiveVoiceActive {
                     Text("Live Voice streams 16 kHz PCM16 over WebSocket to the configured ummInfer server.")
                 } else {
-                    Text("⌘Return to send ·")
-                    Text("Voice uses Apple's on-device model; audio never leaves this Mac.")
+                    Text(model.localDictationAvailable
+                         ? "⌘Return to send · Mic starts server Full-Duplex Realtime at the configured endpoint · Waveform is Apple on-device dictation."
+                         : "⌘Return to send · Mic starts server Full-Duplex Realtime at the configured endpoint.")
                 }
             }
             .font(.system(size: theme.captionSize))

@@ -416,11 +416,19 @@
     background: var(--surface); border-top: 1px solid var(--line);
   }
   #prompt { flex: 1; resize: vertical; min-height: 38px; max-height: 160px; }
+  .live-studio-link {
+    padding: 6px 12px; border-radius: 999px; white-space: nowrap;
+    font-size: 12.5px; font-weight: 600; text-decoration: none;
+    color: #cdd8ff; background: rgba(99, 102, 241, 0.16);
+    border: 1px solid rgba(148, 163, 255, 0.38);
+  }
+  .live-studio-link:hover { background: rgba(99, 102, 241, 0.3); border-color: rgba(148, 163, 255, 0.7); }
 </style>
 </head>
 <body>
 <header>
   <h1>ummInfer</h1>
+  <a href="live.html" class="live-studio-link">Live Voice Studio</a>
   <span class="dot" id="dot"></span>
   <span id="status" role="status">Ready</span>
   <span class="chip" id="session" hidden></span>
