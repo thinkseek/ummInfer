@@ -2,6 +2,12 @@
 // Modular slice of the unified engine contract suite.
 #include "harness.hpp"
 
+#include <array>
+#include <cstring>
+#include <random>
+
+#include "umminfer/duplex/speaker_verifier.hpp"
+
 namespace umminfer {
 namespace uctest {
 
@@ -1372,7 +1378,432 @@ void run_realtime_transport_validity_lifecycle_subtest(
 }
 
 
+// ===========================================================================
+// W130-1: unified duplex speaker voiceprint + 300 ms pre-roll
+// ===========================================================================
+
+std::vector<int16_t> w130_formant_samples(float f0,
+                                         const std::array<float, 3>& formants,
+                                         double duration_s, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  const int count = static_cast<int>(16000.0 * duration_s);
+  std::vector<int16_t> out(static_cast<std::size_t>(count));
+  std::array<float, 64> phase{};
+  for (float& p : phase) {
+    p = (rng() % 1000) / 1000.0f * 6.2831853f;
+  }
+  for (int i = 0; i < count; ++i) {
+    const float t = static_cast<float>(i) / 16000.0f;
+    float sum = 0.0f;
+    const int harmonics = std::min(70, static_cast<int>(8000.0f / f0));
+    for (int h = 1; h <= harmonics; ++h) {
+      const float freq = h * f0;
+      float amp = 0.0f;
+      const float bandwidth[3] = {80.0f, 100.0f, 130.0f};
+      for (int j = 0; j < 3; ++j) {
+        const float d = (freq - formants[static_cast<std::size_t>(j)]) /
+                        bandwidth[j];
+        amp += std::exp(-d * d);
+      }
+      amp /= static_cast<float>(h);
+      sum += 0.9f * amp *
+             std::sin(6.2831853f * freq * t +
+                      phase[static_cast<std::size_t>(h % 64)]);
+    }
+    float envelope = 1.0f;
+    const int attack = 400;
+    const int release = 900;
+    if (i < attack) envelope = static_cast<float>(i) / attack;
+    if (i > count - release)
+      envelope = static_cast<float>(count - i) / release;
+    const float value = std::clamp(sum * envelope * 0.5f, -1.0f, 1.0f);
+    out[static_cast<std::size_t>(i)] =
+        static_cast<int16_t>(value * 30000.0f);
+  }
+  return out;
+}
+
+std::vector<int16_t> w130_noise_samples(double duration_s, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const int count = static_cast<int>(16000.0 * duration_s);
+  std::vector<int16_t> out(static_cast<std::size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    out[static_cast<std::size_t>(i)] =
+        static_cast<int16_t>(dist(rng) * 22000.0f);
+  }
+  return out;
+}
+
+std::string w130_pcm16_bytes(const std::vector<int16_t>& samples) {
+  std::string bytes(samples.size() * 2, '\0');
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const auto value = static_cast<uint16_t>(samples[i]);
+    bytes[i * 2] = static_cast<char>(value & 0xffu);
+    bytes[i * 2 + 1] = static_cast<char>((value >> 8) & 0xffu);
+  }
+  return bytes;
+}
+
+void run_w130_speaker_verifier_unit_subtest() {
+  using duplex::MfccSpeakerVerifier;
+  const std::array<float, 3> male = {620.0f, 1120.0f, 2500.0f};
+  const std::array<float, 3> female = {1000.0f, 1850.0f, 3200.0f};
+
+  const std::vector<int16_t> male_enroll =
+      w130_formant_samples(120.0f, male, 1.2, 101);
+  const std::vector<int16_t> male_same =
+      w130_formant_samples(120.0f, male, 1.1, 202);
+  const std::vector<int16_t> female_other =
+      w130_formant_samples(240.0f, female, 1.1, 404);
+  const std::vector<int16_t> noise = w130_noise_samples(1.2, 77);
+
+  MfccSpeakerVerifier verifier;
+  check(verifier.enroll(male_enroll.data(), male_enroll.size(), 16000),
+        "W130 male formant enrollment failed");
+  check(verifier.enrolled(), "W130 enrolled flag was not set");
+
+  const duplex::SpeakerMatch same =
+      verifier.verify(male_same.data(), male_same.size(), 16000);
+  const duplex::SpeakerMatch other =
+      verifier.verify(female_other.data(), female_other.size(), 16000);
+  const duplex::SpeakerMatch noise_match =
+      verifier.verify(noise.data(), noise.size(), 16000);
+  std::cout << "W130_SPEAKER same=" << same.score << " other=" << other.score
+            << " noise=" << noise_match.score
+            << " threshold=" << same.threshold << "\n";
+  check(same.score > 0.90f, "W130 same-speaker score did not exceed 0.90");
+  check(other.score < 0.65f,
+        "W130 different-speaker score did not fall below 0.65");
+  check(other.score < other.threshold && !other.accepted,
+        "W130 different speaker was accepted");
+  check(noise_match.score < noise_match.threshold && !noise_match.accepted,
+        "W130 white noise was accepted as the enrolled speaker");
+
+  const std::vector<int16_t> too_short =
+      w130_formant_samples(120.0f, male, 0.2, 9);
+  const std::vector<int16_t> silence(16000, 0);
+  MfccSpeakerVerifier rejected;
+  check(!rejected.enroll(too_short.data(), too_short.size(), 16000),
+        "W130 sub-0.4 s enrollment was accepted");
+  check(!rejected.enroll(silence.data(), silence.size(), 16000),
+        "W130 silent enrollment was accepted");
+  check(!rejected.enrolled(), "W130 failed enrollment reported enrolled");
+
+  verifier.set_threshold(0.0f);
+  check(verifier.threshold() >= 0.199f && verifier.threshold() <= 0.201f,
+        "W130 threshold was not clamped to the lower bound");
+  verifier.set_threshold(9.0f);
+  check(verifier.threshold() >= 0.979f && verifier.threshold() <= 0.981f,
+        "W130 threshold was not clamped to the upper bound");
+
+  verifier.clear();
+  check(!verifier.enrolled(), "W130 clear did not clear the voiceprint");
+  const duplex::SpeakerMatch after_clear =
+      verifier.verify(male_same.data(), male_same.size(), 16000);
+  check(!after_clear.accepted, "W130 verify after clear was accepted");
+}
+
+struct W130WsClient {
+  std::atomic<bool> cancel{false};
+  test_http::WebSocket ws;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<json> queue;
+  std::thread reader;
+
+  explicit W130WsClient(const std::string& url)
+      : ws(url, client::Milliseconds{5000}, &cancel),
+        reader([this] {
+          try {
+            ws.run([this](std::string_view message) {
+              json event = json::parse(message, nullptr, false);
+              if (event.is_discarded()) return;
+              {
+                std::lock_guard<std::mutex> lock(mu);
+                queue.push_back(std::move(event));
+              }
+              cv.notify_all();
+            });
+          } catch (...) {
+          }
+        }) {}
+  ~W130WsClient() {
+    cancel.store(true, std::memory_order_relaxed);
+    ws.close();
+    if (reader.joinable()) reader.join();
+  }
+  void send(const json& event) { ws.send_text(event.dump()); }
+  std::optional<json> wait_for(
+      const std::string& type,
+      const std::function<bool(const json&)>& predicate =
+          [](const json&) { return true; },
+      double timeout_s = 8.0) {
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(timeout_s));
+    std::unique_lock<std::mutex> lock(mu);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (queue.empty()) {
+        cv.wait_for(lock, std::chrono::milliseconds(20));
+        continue;
+      }
+      json event = std::move(queue.front());
+      queue.pop_front();
+      if (event.value("type", "") == type && predicate(event)) return event;
+    }
+    return std::nullopt;
+  }
+};
+
+void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
+                                               RealtimeApi& realtime) {
+  const std::string ws_url =
+      "ws://127.0.0.1:" + std::to_string(realtime.bound_port()) +
+      "/v1/realtime?intent=transcription&model=qwen3-unified";
+  const std::array<float, 3> male = {620.0f, 1120.0f, 2500.0f};
+  const std::array<float, 3> female = {1000.0f, 1850.0f, 3200.0f};
+  const std::string quiet(4800, '\0');
+
+  auto configure = [&](W130WsClient& client) {
+    client.send(json{{"type", "session.update"},
+                     {"session",
+                      {{"input_audio_format", "pcm16"},
+                       {"turn_detection",
+                        {{"type", "server_vad"}, {"silence_ms", 100}}}}}});
+    auto updated = client.wait_for("transcription_session.updated");
+    check(updated.has_value(), "W130 session.update was not acknowledged");
+  };
+  auto send_pcm = [&](W130WsClient& client, const std::string& pcm) {
+    client.send(json{{"type", "input_audio_buffer.append"},
+                     {"audio", util::base64_encode(pcm)}});
+  };
+  auto drain_asr = [&] {
+    for (int i = 0; i < 8; ++i) {
+      if (h.no_submit(h.asr_recv)) break;
+    }
+  };
+
+  // --- 300 ms pre-roll: a low-level 400 ms marker precedes the loud onset. ---
+  {
+    W130WsClient client(ws_url);
+    configure(client);
+
+    // 400 ms of a sub-VAD-floor deterministic marker (peak |sample| <= 24).
+    std::vector<int16_t> marker(6400);
+    const int16_t pattern[6] = {8, -8, 16, -16, 24, -24};
+    for (std::size_t i = 0; i < marker.size(); ++i) {
+      marker[i] = pattern[i % 6];
+    }
+    // 300 ms loud 440 Hz onset.
+    std::vector<int16_t> tone(4800);
+    for (int i = 0; i < 4800; ++i) {
+      tone[i] = static_cast<int16_t>(
+          6000.0 *
+          std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 16000.0));
+    }
+    const std::string payload = w130_pcm16_bytes(marker) +
+                                 w130_pcm16_bytes(tone) + quiet;
+    send_pcm(client, payload);
+
+    std::optional<SubmitMessage> final_request;
+    while (auto request = h.next_submit(h.asr_recv)) {
+      if (request->request_id.rfind("realtime-preview-", 0) == 0) {
+        h.complete(request->request_id, "asr", true, text_result("he"));
+        continue;
+      }
+      final_request = *request;
+      break;
+    }
+    check(final_request.has_value(),
+          "W130 pre-roll turn did not submit a final ASR request");
+    if (final_request) {
+      StagePayload asr_payload =
+          StagePayload::from_value(final_request->data);
+      const std::string got =
+          asr_payload.request.inputs.find("audio")->as_bin();
+      check(got.size() >= 2 && got.size() % 2 == 0,
+            "W130 pre-roll ASR payload is not aligned PCM16");
+      std::vector<int16_t> samples(got.size() / 2);
+      std::memcpy(samples.data(), got.data(), got.size());
+      std::size_t first_loud = samples.size();
+      for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (std::abs(static_cast<int>(samples[i])) > 1000) {
+          first_loud = i;
+          break;
+        }
+      }
+      // Onset is at sample 6400; the 300 ms window starts at sample 1760, so
+      // roughly 4640 low marker samples must precede the loud tone.
+      check(first_loud >= 4000,
+            "W130 pre-roll did not retain audio before VAD onset");
+      check(!samples.empty() &&
+                std::abs(static_cast<int>(samples.front())) < 200,
+            "W130 pre-roll slice did not start inside the pre-onset marker");
+      h.complete(final_request->request_id, "asr", true,
+                 text_result("preroll"));
+    }
+  }
+
+  // --- Speaker enrollment lock: bystander rejected, owner accepted. ---
+  {
+    W130WsClient client(ws_url);
+    configure(client);
+    drain_asr();
+
+    const std::string male_pcm =
+        w130_pcm16_bytes(w130_formant_samples(120.0f, male, 1.2, 101));
+    client.send(json{{"type", "input_audio_buffer.enroll_speaker"},
+                     {"audio", util::base64_encode(male_pcm)},
+                     {"threshold", 0.72}});
+    auto enrolled = client.wait_for("speaker.enrolled");
+    check(enrolled.has_value(), "W130 speaker.enrolled was not sent");
+    if (enrolled) {
+      const double threshold = enrolled->value("threshold", 0.0);
+      check(threshold > 0.719 && threshold < 0.721,
+            "W130 speaker.enrolled reported the wrong threshold");
+    }
+
+    // A distinct female bystander must be rejected with no ASR submission.
+    const std::string female_pcm =
+        w130_pcm16_bytes(w130_formant_samples(240.0f, female, 1.1, 404));
+    send_pcm(client, female_pcm + quiet);
+    auto rejected = client.wait_for("speaker.rejected");
+    check(rejected.has_value(), "W130 bystander utterance was not rejected");
+    if (rejected) {
+      const double score = rejected->value("score", 1.0);
+      const double threshold = rejected->value("threshold", 0.0);
+      check(score < threshold,
+            "W130 speaker.rejected score was not below threshold");
+      check(threshold > 0.719 && threshold < 0.721,
+            "W130 speaker.rejected carried the wrong threshold");
+      check(rejected->value("segment_id", int64_t{-1}) >= 0,
+            "W130 speaker.rejected missing segment_id");
+    }
+    check(h.no_submit(h.asr_recv),
+          "W130 rejected bystander turn reached the ASR stage");
+
+    // The enrolled owner passes and transcription.completed carries the score.
+    const std::string owner_pcm =
+        w130_pcm16_bytes(w130_formant_samples(120.0f, male, 1.0, 202));
+    send_pcm(client, owner_pcm + quiet);
+    std::optional<SubmitMessage> owner_asr;
+    while (auto request = h.next_submit(h.asr_recv)) {
+      if (request->request_id.rfind("realtime-preview-", 0) == 0) {
+        h.complete(request->request_id, "asr", true, text_result("he"));
+        continue;
+      }
+      owner_asr = *request;
+      break;
+    }
+    check(owner_asr.has_value(),
+          "W130 enrolled speaker did not submit ASR");
+    if (owner_asr) {
+      h.complete(owner_asr->request_id, "asr", true,
+                 text_result("owner speaking"));
+    }
+    auto completed = client.wait_for("transcription.completed");
+    check(completed.has_value(),
+          "W130 enrolled speaker did not complete transcription");
+    if (completed) {
+      check(completed->contains("speaker_score"),
+            "W130 transcription.completed omitted speaker_score");
+      const double speaker_score = completed->value("speaker_score", 0.0);
+      check(speaker_score >= 0.72,
+            "W130 speaker_score was below the acceptance threshold");
+    }
+
+    // Clearing restores the default wire shape (no speaker_score field).
+    client.send(json{{"type", "input_audio_buffer.enroll_speaker"},
+                     {"audio", nullptr}});
+    auto cleared = client.wait_for("speaker.cleared");
+    check(cleared.has_value(), "W130 speaker.cleared was not sent");
+
+    send_pcm(client, owner_pcm + quiet);
+    auto post_asr = h.next_submit(h.asr_recv);
+    check(post_asr.has_value(), "W130 post-clear turn did not submit ASR");
+    if (post_asr) {
+      h.complete(post_asr->request_id, "asr", true, text_result("again"));
+    }
+    auto post_completed = client.wait_for("transcription.completed");
+    check(post_completed.has_value(),
+          "W130 post-clear transcription did not complete");
+    if (post_completed) {
+      check(!post_completed->contains("speaker_score"),
+            "W130 cleared session still emitted speaker_score");
+    }
+  }
+  // A rejection inside one VAD batch must not invalidate later offsets or
+  // close the socket; a follow-up owner turn on a fresh message still works.
+  {
+    W130WsClient client(ws_url);
+    configure(client);
+    drain_asr();
+    const std::string male_pcm =
+        w130_pcm16_bytes(w130_formant_samples(120.0f, male, 1.2, 101));
+    client.send(json{{"type", "input_audio_buffer.enroll_speaker"},
+                     {"audio", util::base64_encode(male_pcm)}});
+    check(client.wait_for("speaker.enrolled").has_value(),
+          "W130 batch recovery: enrollment failed");
+
+    const std::string female_burst =
+        w130_pcm16_bytes(w130_formant_samples(240.0f, female, 0.6, 404));
+    const std::string male_burst =
+        w130_pcm16_bytes(w130_formant_samples(120.0f, male, 0.6, 202));
+    const std::string gap(3840, '\0');  // 120 ms, > 100 ms endpoint
+    send_pcm(client, female_burst + gap + male_burst);
+    check(client.wait_for("speaker.rejected").has_value(),
+          "W130 batch recovery: first bystander turn not rejected");
+    check(h.no_submit(h.asr_recv),
+          "W130 batch recovery: rejected batch reached ASR");
+
+    // A new message with the owner must recover cleanly and be accepted.
+    send_pcm(client, male_burst + quiet);
+    auto owner_asr = h.next_submit(h.asr_recv);
+    check(owner_asr.has_value(),
+          "W130 batch recovery: owner turn after reset did not submit ASR");
+    if (owner_asr) {
+      h.complete(owner_asr->request_id, "asr", true,
+                 text_result("recovered owner"));
+    }
+    auto completed = client.wait_for("transcription.completed");
+    check(completed.has_value() && completed->contains("speaker_score"),
+          "W130 batch recovery: owner did not complete with a score");
+  }
+
+  // The legacy transcription.done path must honour the speaker lock too.
+  {
+    W130WsClient client(ws_url);
+    client.send(json{{"type", "session.update"},
+                     {"session",
+                      {{"input_audio_format", "pcm16"},
+                       {"turn_detection", nullptr}}}});
+    check(client.wait_for("transcription_session.updated").has_value(),
+          "W130 done-lock: session.update not acknowledged");
+    drain_asr();
+    const std::string male_pcm =
+        w130_pcm16_bytes(w130_formant_samples(120.0f, male, 1.2, 101));
+    client.send(json{{"type", "input_audio_buffer.enroll_speaker"},
+                     {"audio", util::base64_encode(male_pcm)}});
+    check(client.wait_for("speaker.enrolled").has_value(),
+          "W130 done-lock: enrollment failed");
+    const std::string female_pcm =
+        w130_pcm16_bytes(w130_formant_samples(240.0f, female, 1.0, 404));
+    send_pcm(client, female_pcm);
+    client.send(json{{"type", "transcription.done"}});
+    check(client.wait_for("speaker.rejected").has_value(),
+          "W130 done-lock: bystander transcription.done was not rejected");
+    check(h.no_submit(h.asr_recv),
+          "W130 done-lock: rejected done turn reached ASR");
+  }
+
+  std::cout << "W130_DUPLEX_WIRE preroll=PASS speaker_lock=PASS clear=PASS\n";
+}
+
+
 void test_realtime_spoken_audio_format_and_leg_error() {
+  run_w130_speaker_verifier_unit_subtest();
   Harness h("rtspoken");
   ApiConfig rt_config;
   rt_config.host = "127.0.0.1";
@@ -1397,6 +1828,7 @@ void test_realtime_spoken_audio_format_and_leg_error() {
   run_realtime_barge_in_playback_ack_wire_subtest(h, engine, realtime);
   run_realtime_early_warmup_wire_subtests(h, engine, realtime);
   run_realtime_transport_validity_lifecycle_subtest(h, engine, realtime);
+  run_w130_preroll_and_speaker_wire_subtest(h, realtime);
 
   realtime.stop();
   rt_thread.join();

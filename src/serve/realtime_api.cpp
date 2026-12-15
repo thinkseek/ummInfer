@@ -27,6 +27,7 @@
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
 #include "umminfer/audio/audio.hpp"
+#include "umminfer/duplex/speaker_verifier.hpp"
 #include "umminfer/pipeline/unified.hpp"
 #include "umminfer/util/codec.hpp"
 
@@ -48,6 +49,9 @@ constexpr size_t kMaxPreviewSpanBytes = 32000u * 15u;
 constexpr size_t kMaxRealtimeSessions = 64;
 constexpr size_t kMaxOutboundFrames = 1024;
 constexpr size_t kMaxRealtimeAudioDeltaPcmBytes = 256u << 10;
+// 300 ms of PCM16 mono 16 kHz = 9,600 bytes. On VAD onset the turn slice
+// starts this far before the onset frame so initial consonants are retained.
+constexpr size_t kPreRollBytes = 16000 * 2 * 300 / 1000;
 
 struct RealtimeSession {
   std::string incoming;
@@ -82,6 +86,12 @@ struct RealtimeSession {
   bool first_partial_logged = false;
   long long turn_started_ms = 0;
   long long last_interrupt_ms = 0;
+
+  // Optional wire-enrolled speaker lock. When enrolled, a turn is submitted to
+  // ASR only after its voiceprint matches; an unmatched turn is discarded.
+  duplex::MfccSpeakerVerifier speaker_verifier;
+  float last_speaker_score = 0.0f;
+  bool speaker_score_valid = false;
 
   // Spoken response. The realtime listener stays a pure ASR surface unless
   // session.update enables audio_output and a unified engine is attached.
@@ -546,6 +556,8 @@ class RealtimeApi::Impl {
            "transcription.done requires an accepted session and PCM16 audio");
       return;
     }
+    // The manual done path must honour the same speaker lock as VAD endpoint.
+    if (!enforce_speaker_lock(wsi, session)) return;
     submit_request(wsi, session, true);
   }
 
@@ -619,6 +631,7 @@ class RealtimeApi::Impl {
     session->partial_count = 0;
     session->speech_open = false;
     session->first_partial_logged = false;
+    session->speaker_score_valid = false;
     session->warmup_gate.reset();
     session->segment_id += 1;
     const size_t drop = std::min(session->final_committed, session->audio.size());
@@ -641,6 +654,9 @@ class RealtimeApi::Impl {
     if (!session->ready || session->close_after_write) return;
     if (!session->request_id.empty()) return;
     if (session->vad && !session->speech_open) return;
+    // A speaker lock must not speculate ASR on audio whose speaker is not yet
+    // verified; the endpoint gate is the only submission for a locked session.
+    if (session->speaker_verifier.enrolled()) return;
     const size_t turn_bytes = session->audio.size() - session->turn_audio_start;
     if (turn_bytes < kPreviewWindowBytes) return;
     if (session->audio.size() - session->committed_audio < kPreviewWindowBytes) {
@@ -677,16 +693,23 @@ class RealtimeApi::Impl {
     if (!session->request_id.empty()) {
       interrupt_request(session, "barge_in");
       session->segment_id += 1;
-      // Keep the whole onset frame: it is the first audio of the new turn.
-      session->turn_audio_start =
-          speech_offset >= session->vad->frame_bytes()
-              ? speech_offset - session->vad->frame_bytes()
-              : 0;
       session->committed_audio = session->audio.size();
       session->first_audio_at = Clock::now();
       session->have_first_audio = true;
       clear_preview(wsi, session);
     }
+    // A new onset starts a fresh turn: any score recorded for an earlier
+    // accepted turn must not attach to this one.
+    session->speaker_score_valid = false;
+    // Keep up to 300 ms of audio before the onset frame for both a fresh turn
+    // and a barge-in. The buffer start is the post-reset suffix, so erased
+    // previous-turn bytes cannot be reached; align down to a PCM16 boundary.
+    // Clamp to the current buffer: a prior rejection in the same VAD batch can
+    // have reset the buffer and invalidated pre-erase event coordinates.
+    const size_t onset = std::min(speech_offset, session->audio.size());
+    size_t preroll_start = onset >= kPreRollBytes ? onset - kPreRollBytes : 0;
+    preroll_start &= ~size_t{1};
+    session->turn_audio_start = preroll_start;
     session->speech_open = true;
     json started = {{"type", "input_audio_buffer.speech_started"},
                     {"segment_id", session->segment_id}};
@@ -696,15 +719,62 @@ class RealtimeApi::Impl {
     send(wsi, session, started);
   }
 
-  void on_speech_stopped(lws* wsi, RealtimeSession* session) {
+  // Applies the enrolled speaker lock at endpoint. Returns false after sending
+  // speaker.rejected and resetting the turn, so the caller submits no ASR and
+  // starts no response. With no enrolled print this is a no-op and the default
+  // path is unchanged.
+  bool enforce_speaker_lock(lws* wsi, RealtimeSession* session) {
+    if (!session->speaker_verifier.enrolled()) return true;
+    const size_t end = session->audio.size();
+    const size_t begin = std::min(session->turn_audio_start, end);
+    size_t bytes = end - begin;
+    bytes &= ~size_t{1};
+    std::vector<int16_t> samples(bytes / 2);
+    if (bytes != 0) {
+      std::memcpy(samples.data(), session->audio.data() + begin, bytes);
+    }
+    const duplex::SpeakerMatch match =
+        session->speaker_verifier.verify(samples.data(), samples.size(), 16000);
+    if (!match.accepted) {
+      if (!session->request_id.empty()) {
+        interrupt_request(session, "speaker_rejected");
+      }
+      // Retract any provisional transcript and drop a speculative warmup
+      // response so a rejected speaker leaves no text or response behind.
+      if (session->warmup_held) abort_warmup(session, "speaker_rejected");
+      clear_preview(wsi, session);
+      send(wsi, session,
+           {{"type", "speaker.rejected"},
+            {"segment_id", session->segment_id},
+            {"score", match.score},
+            {"threshold", match.threshold}});
+      // No final ASR was submitted, so final_committed is stale or zero. Set it
+      // to the whole buffer so reset_turn() drops this rejected turn cleanly.
+      session->final_committed = session->audio.size();
+      reset_turn(session);
+      return false;
+    }
+    session->last_speaker_score = match.score;
+    session->speaker_score_valid = true;
+    return true;
+  }
+
+  // Returns false when the turn was rejected and the buffer was reset; the
+  // caller must stop consuming further VAD events from the same chunk because
+  // their pre-reset offsets no longer address the retained buffer.
+  bool on_speech_stopped(lws* wsi, RealtimeSession* session) {
     session->speech_open = false;
     send(wsi, session, {{"type", "input_audio_buffer.speech_stopped"},
                         {"segment_id", session->segment_id},
                         {"audio_ms", static_cast<int64_t>(
                              (session->audio.size() - session->turn_audio_start) /
                              32)}});
+    // Speaker lock runs before the final ASR submission. A rejected turn is
+    // discarded and never reaches ASR or the VLM response.
+    if (!enforce_speaker_lock(wsi, session)) return false;
     // Endpoint: commit the turn without waiting for transcription.done.
     submit_request(wsi, session, true);
+    return true;
   }
 
   void append_audio(lws* wsi, RealtimeSession* session, const std::string& pcm) {
@@ -724,7 +794,9 @@ class RealtimeApi::Impl {
           on_speech_started(wsi, session, base + frame.bytes_consumed);
         } else if (frame.event ==
                    serve_detail::EnergyVad::Event::kSpeechStopped) {
-          on_speech_stopped(wsi, session);
+          // A rejected turn resets the buffer; later events in this same chunk
+          // carry stale offsets and must not start a ghost turn.
+          if (!on_speech_stopped(wsi, session)) break;
         }
       }
     }
@@ -980,6 +1052,48 @@ class RealtimeApi::Impl {
     if (final) reset_response_tracking(session);
   }
 
+  // Wire speaker enrollment/clear. A null audio field clears the print; a
+  // base64 PCM16 string enrolls it. Enrollment failure is reported as an event
+  // and never closes the socket.
+  void enroll_speaker(lws* wsi, RealtimeSession* session, const json& event) {
+    if (event.contains("threshold") && !event["threshold"].is_null()) {
+      const json& threshold = event["threshold"];
+      if (!threshold.is_number()) {
+        throw ProtocolError("enroll_speaker threshold must be a number");
+      }
+      session->speaker_verifier.set_threshold(
+          static_cast<float>(threshold.get<double>()));
+    }
+    if (!event.contains("audio") || event["audio"].is_null()) {
+      session->speaker_verifier.clear();
+      session->speaker_score_valid = false;
+      send(wsi, session, {{"type", "speaker.cleared"}});
+      return;
+    }
+    const json& audio = event["audio"];
+    if (!audio.is_string()) {
+      throw ProtocolError("enroll_speaker audio must be base64 PCM16 or null");
+    }
+    const std::string pcm = util::base64_decode(
+        audio.get_ref<const std::string&>(), kMaxMessageBytes,
+        /*require_nonempty=*/true);
+    if (pcm.empty() || pcm.size() % 2 != 0) {
+      throw ProtocolError("invalid PCM16 enrollment audio");
+    }
+    std::vector<int16_t> samples(pcm.size() / 2);
+    std::memcpy(samples.data(), pcm.data(), pcm.size() & ~size_t{1});
+    if (!session->speaker_verifier.enroll(samples.data(), samples.size(),
+                                         16000)) {
+      send(wsi, session,
+           {{"type", "speaker.enroll_failed"},
+            {"error", "enrollment requires at least 0.4 s of voiced PCM16 audio"}});
+      return;
+    }
+    send(wsi, session,
+         {{"type", "speaker.enrolled"},
+          {"threshold", session->speaker_verifier.threshold()}});
+  }
+
   void receive(lws* wsi, RealtimeSession* session, const void* data, size_t length) {
     if (session->close_after_write) return;
     if (length > kMaxMessageBytes - std::min(session->incoming.size(), kMaxMessageBytes)) {
@@ -1018,6 +1132,8 @@ class RealtimeApi::Impl {
             /*require_nonempty=*/true);
         if (pcm.empty() || pcm.size() % 2 != 0) throw ProtocolError("invalid PCM16 audio append");
         append_audio(wsi, session, pcm);
+      } else if (type == "input_audio_buffer.enroll_speaker") {
+        enroll_speaker(wsi, session, event);
       } else if (type == "output_audio_buffer.playback_ack") {
         acknowledge_playback(wsi, session, event);
       } else if (type == "transcription.done") {
@@ -1112,6 +1228,9 @@ class RealtimeApi::Impl {
         json completed = {{"type", "transcription.completed"},
                           {"text", text},
                           {"segment_id", session->segment_id}};
+        if (session->speaker_score_valid) {
+          completed["speaker_score"] = session->last_speaker_score;
+        }
         if (const auto metadata = live_generation_metadata(info->result)) {
           completed["generation_metadata"] = *metadata;
         }
