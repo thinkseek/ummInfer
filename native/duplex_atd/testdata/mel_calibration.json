@@ -1,0 +1,13 @@
+{
+  "sample_rate": 16000,
+  "n_fft": 400,
+  "win_length": 400,
+  "hop_length": 160,
+  "n_mels": 128,
+  "f_min": 0.0,
+  "f_max": 8000.0,
+  "center": false,
+  "floor": -6.558402478694916,
+  "norm_offset": 4.0,
+  "norm_scale": 4.0
+}
