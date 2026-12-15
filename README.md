@@ -51,6 +51,7 @@ All numbers below are empirically measured on NVIDIA Hopper (SM90) hardware with
 
 | Modality | Flagship Model | Native Backend | Verified SM90 Single-Stream Performance | Footprint & Hot-Reload |
 | --- | --- | --- | --- | --- |
+| **Full-Duplex Omni** | **MiniCPM-o 4.5** | `native/minicpmo` | **100% Pure C++/CUDA M1 (all 4 modules verified on SM90)**: `Qwen3-8B` (`cos 0.999994`, `118–121 tok/s`, `truncate_kv` rollback) · Streaming `Whisper` audio (`2.01–3.01 ms`/1s = **330–480× RT**, `cos 0.99995`) · `NaViT SigLIP2+Resampler` (`21.3 ms`/frame = **47 FPS**) · `TTS LM + CosyVoice2 Flow-DiT/HiFT` (`cos 1.000000 / 0.999999`, **`83 ms`/1s = 12× RT**, direct text-token input for pluggable external LLMs) | `15.25 GiB` LLM + `0.82 GiB` Audio + `8.5 GiB` TTS/Token2Wav · 4/4 CI host CTests |
 | **VLM** | **Inkling-2-Mini** | `native/inkling2` + `native/inkling2_vision` + `native/kv_cache` | **`281–296 tok/s`** (`m=1`, live short `302 tok/s`; **`1.66–1.73×`** vs same-H20 SGLang no-MTP `168–170 tok/s`, **`1.20–1.55×`** vs SGLang DSPARK-8) · **Grouped + BF16 TensorCore prefill `5.7–5.8×`** (`~500 tok: 1,082 → 189.6 ms`, `~1080 tok: 391 ms`; live NS-01 cold TTFT/TTFA **`583 ms`**; in-process `libav` 8f decode **`4.94–8.61 ms`**) · **NS-03 `40/40` (100%)** · **Full 5-modality `106/106` E2E PASS** | **`17.4 GiB`** weights (`55.4–57.7 GiB` w/ optional 38 GiB BF16 prefill arena, vs SGLang `82–87 GiB`) · P3b `.cubin` **`0.75 ms`** · P3c `.so` **`0.175 ms`** |
 | **Image** | **MiniMax-H3-Image** | `native/h3` | 1024×1024 6-step lossless: **`1.18 s`** (1-GPU) · **`0.67 s`** (`TP=2`) · **`0.43 s` DiT+VAE / `0.58 s` PNG wall** (`TP=4`, `PSNR 37.73 dB`, pixel-exact lossless PNG) · **Native I2I `edit`** (`1.45 s` TP=4, VAE enc `125.2 dB`, T2I byte-exact) | 1-GPU `48.3 GiB` · `TP=2` `19.2 GiB`/card · `h3-unified` saves **`46.9 GiB`** · P3b **`1.10 ms`** |
 | **Video + Audio** | **MiniMax-H3** | `native/h3_video` | 512×288 exact (`teacache=0.0`) + 32 kHz stereo: **`TP=4` + DP VideoVAE (`114.9 ms`, `2.53×`, bit-exact)**: 22f T2V **`1.33 s`** DiT+VAE (**`1.55 s`** mux) · **39f 20-step FL2VA I2V `3.05 s` wall** (`im2col+SGEMM` encoder **`82 ms`** `10.4×`, `PSNR 31.4 dB`, zero step-skipping) | 1-GPU `37.0 GiB` · `TP=2` `21.3 GiB`/card · `TP=4` `~9 GiB`/peer + `~2 GiB` VAE · P3b **`1.84 ms`** |
@@ -115,11 +116,11 @@ zig build test -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl
 # Offline Python contract suite (27 tests)
 python3 -I tools/run_offline_python_tests.py
 
-# Native flagship C++ host CTests (all 7 modules: h3, h3_video, inkling2, inkling2_vision, kv_cache, spec_decode, stage_cli)
-for mod in h3 h3_video inkling2 inkling2_vision kv_cache spec_decode stage_cli; do
+# Native flagship C++ host CTests (all 8 modules: h3, h3_video, inkling2, inkling2_vision, kv_cache, minicpmo, spec_decode, stage_cli)
+for mod in h3 h3_video inkling2 inkling2_vision kv_cache minicpmo spec_decode stage_cli; do
   cmake -S "native/${mod}" -B "build-host-${mod}" \
     -DUMM_H3_CUDA=OFF -DUMM_H3_VIDEO_CUDA=OFF -DUMM_INKLING2_CUDA=OFF \
-    -DUMM_INKLING2_VISION_CUDA=OFF -DUMM_SPEC_DECODE_CUDA=OFF -DUMM_STAGE_CUDA=OFF
+    -DUMM_INKLING2_VISION_CUDA=OFF -DUMM_MINICPMO_CUDA=OFF -DUMM_SPEC_DECODE_CUDA=OFF -DUMM_STAGE_CUDA=OFF
   cmake --build "build-host-${mod}" -j
   ctest --test-dir "build-host-${mod}" --output-on-failure
 done
