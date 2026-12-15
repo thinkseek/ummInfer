@@ -701,7 +701,32 @@
     };
   }
 
-  function sendNarrowTurnDetectionUpdate() {
+  // Session state is declared with the player below; these helpers use it.
+  function isSessionBusy() {
+    return session.turnActive || Boolean(session.activeResponseId) ||
+      player.sourcesCount() > 0;
+  }
+
+  // Full turn_detection update used when the server is idle.
+  function sendTurnDetectionUpdate(silenceMs, echoSuppression) {
+    const ws = session.ws;
+    if (!session.started || !ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify({
+      type: 'session.update',
+      session: {
+        turn_detection: {
+          type: 'server_vad',
+          silence_ms: clampSilence(silenceMs),
+          echo_suppression: Boolean(echoSuppression),
+        },
+      },
+    }));
+    return true;
+  }
+
+  // Echo toggle during an active response: replay the server-confirmed
+  // silence_ms so the narrow update stays accepted.
+  function sendEchoSuppressionUpdate() {
     const ws = session.ws;
     if (!session.started || !ws || ws.readyState !== WebSocket.OPEN) return;
     const payload = {
@@ -709,12 +734,22 @@
       session: {
         turn_detection: {
           type: 'server_vad',
-          silence_ms: clampSilence(dom.silenceMs.value),
+          silence_ms: session.negotiatedSilenceMs,
           echo_suppression: dom.echoSuppressionToggle.checked,
         },
       },
     };
     ws.send(JSON.stringify(payload));
+  }
+
+  // Apply a pending silence change once the response window closes.
+  function flushPendingSilence() {
+    if (session.pendingSilenceMs === null) return;
+    const value = session.pendingSilenceMs;
+    session.pendingSilenceMs = null;
+    settings.silenceMs = value;
+    if (typeof renderSilenceLabel === 'function') renderSilenceLabel();
+    sendTurnDetectionUpdate(value, dom.echoSuppressionToggle.checked);
   }
 
   // ================= shared AudioContext + capture =================
@@ -778,15 +813,66 @@
     return { audio };
   }
 
+  let captureGen = 0;
+
+  function stopStreamTracks(stream) {
+    if (stream) stream.getTracks().forEach((track) => { try { track.stop(); } catch { /* noop */ } });
+  }
+
+  // Tears down the published capture graph. Does not advance captureGen so a
+  // startCapture that already claimed its generation can call it safely.
+  function teardownCaptureGraph() {
+    capture.active = false;
+    const { stream, source, node, monitor } = capture;
+    if (node) {
+      try {
+        if (node.port) node.port.onmessage = null;
+        node.onaudioprocess = null;
+        node.disconnect();
+      } catch { /* already disconnected */ }
+    }
+    if (source) { try { source.disconnect(); } catch { /* noop */ } }
+    if (monitor) { try { monitor.disconnect(); } catch { /* noop */ } }
+    stopStreamTracks(stream);
+    capture.stream = null;
+    capture.source = null;
+    capture.node = null;
+    capture.monitor = null;
+    capture.kind = '';
+  }
+
+  // Device removal while this exact stream is live: release the mic and reset
+  // enrollment/session state instead of leaving a zombie connected UI.
+  function handleCaptureTrackEnded(stream) {
+    if (capture.stream !== stream) return; // a stale stream, already replaced
+    showError('Microphone track ended. The input device may have been disconnected.');
+    if (enroll.active) {
+      enroll.active = false;
+      enroll.chunks = [];
+      dom.enrollRecordButton.disabled = false;
+      setEnrollStatus('Recording interrupted: microphone lost.', 'error');
+    }
+    if (session.started) {
+      stopSession();
+    } else {
+      teardownCaptureGraph();
+      if (audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
+    }
+  }
+
   async function startCapture(deviceId) {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('Microphone requires localhost/127.0.0.1 or HTTPS.');
     }
-    stopCapture();
+    // A new capture generation invalidates any start still awaiting permission
+    // or the worklet module; stale continuations release their own stream.
+    const gen = ++captureGen;
+    teardownCaptureGraph();
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia(micConstraints(deviceId));
     } catch (error) {
+      if (gen !== captureGen) throw error;
       // The selected device can disappear between enumeration and open.
       if (deviceId) {
         settings.deviceId = '';
@@ -796,9 +882,11 @@
         throw error;
       }
     }
+    if (gen !== captureGen) { stopStreamTracks(stream); return 'stale'; }
 
     const ctx = ensureAudioContext();
     await ctx.resume().catch(() => {});
+    if (gen !== captureGen) { stopStreamTracks(stream); return 'stale'; }
     const source = ctx.createMediaStreamSource(stream);
     const monitor = ctx.createGain();
     monitor.gain.value = 0; // run the tap graph without mic feedback
@@ -807,12 +895,14 @@
     let kind = '';
     const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
     const workletUrl = URL.createObjectURL(blob);
+    let graphReady = false;
     try {
       // Preferred path: AudioWorklet loaded from the inline Blob URL.
       if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
         throw new Error('AudioWorklet unavailable');
       }
       await ctx.audioWorklet.addModule(workletUrl);
+      if (gen !== captureGen) throw new Error('stale capture');
       node = new AudioWorkletNode(ctx, 'live-pcm-tap');
       node.port.onmessage = (event) => {
         if (capture.active) handleCaptureFloat32(event.data, ctx.sampleRate);
@@ -821,7 +911,15 @@
       node.connect(monitor);
       monitor.connect(ctx.destination);
       kind = 'audioworklet';
+      graphReady = true;
     } catch (workletError) {
+      if (workletError && workletError.message === 'stale capture') {
+        URL.revokeObjectURL(workletUrl);
+        try { source.disconnect(); } catch { /* noop */ }
+        try { monitor.disconnect(); } catch { /* noop */ }
+        stopStreamTracks(stream);
+        return 'stale';
+      }
       // Fallback path: ScriptProcessorNode.
       if (node) { try { node.disconnect(); } catch { /* noop */ } }
       const proc = ctx.createScriptProcessor(2048, 1, 1);
@@ -835,8 +933,17 @@
       monitor.connect(ctx.destination);
       node = proc;
       kind = 'scriptprocessor';
+      graphReady = true;
     } finally {
       URL.revokeObjectURL(workletUrl);
+    }
+
+    if (gen !== captureGen || !graphReady) {
+      try { if (node) node.disconnect(); } catch { /* noop */ }
+      try { source.disconnect(); } catch { /* noop */ }
+      try { monitor.disconnect(); } catch { /* noop */ }
+      stopStreamTracks(stream);
+      return 'stale';
     }
 
     capture.active = true;
@@ -846,32 +953,15 @@
     capture.monitor = monitor;
     capture.kind = kind;
     stream.getAudioTracks().forEach((track) => {
-      track.addEventListener('ended', () => {
-        if (capture.stream === stream) showError('Microphone track ended.');
-      });
+      track.addEventListener('ended', () => handleCaptureTrackEnded(stream));
     });
     await refreshDevices(settings.deviceId);
     return kind;
   }
 
   function stopCapture() {
-    capture.active = false;
-    const { stream, source, node, monitor } = capture;
-    if (node) {
-      try {
-        if (node.port) node.port.onmessage = null;
-        node.onaudioprocess = null;
-        node.disconnect();
-      } catch { /* already disconnected */ }
-    }
-    if (source) { try { source.disconnect(); } catch { /* noop */ } }
-    if (monitor) { try { monitor.disconnect(); } catch { /* noop */ } }
-    if (stream) stream.getTracks().forEach((track) => { try { track.stop(); } catch { /* noop */ } });
-    capture.stream = null;
-    capture.source = null;
-    capture.node = null;
-    capture.monitor = null;
-    capture.kind = '';
+    captureGen += 1;
+    teardownCaptureGraph();
   }
 
   async function refreshDevices(selectedId) {
@@ -1212,6 +1302,12 @@
     bargeCount: 0,
     bargedIds: new Set(),
     cancelledIds: new Set(),
+    // Server-confirmed VAD silence; echo-only updates replay this value while
+    // a response is active because changed silence is rejected and closes WS.
+    negotiatedSilenceMs: 400,
+    // True from transcription.completed until final ack / cancel / failure.
+    turnActive: false,
+    pendingSilenceMs: null,
   };
 
   function sendPlaybackAck(responseId, textCursor) {
@@ -1316,11 +1412,15 @@
 
   // Stops every active source immediately, counts once per response, measures
   // event-timestamp -> stop() completion, and appends the [已打断] badge.
-  function performBargeInCut(event, receivedWallMs, force) {
-    const targetId = (event && (event.response_id || event.responseId))
+  function resolveBargeTargetId(event) {
+    return (event && (event.interrupted_response_id || event.response_id || event.responseId))
       || session.activeResponseId
       || player.responseId
       || '';
+  }
+
+  function performBargeInCut(event, receivedWallMs, force) {
+    const targetId = resolveBargeTargetId(event);
     if (!targetId) return null;
     if (session.bargedIds.has(targetId)) return { responseId: targetId, duplicate: true };
     const active = targetId === session.activeResponseId
@@ -1348,6 +1448,23 @@
       turn.interruptedBadge = addBadge(turn.badges, '[已打断]', 'badge-interrupted');
       turn.bubble.classList.remove('caret');
     }
+    setOrb('barge-in');
+    scheduleOrbRevert();
+    return { responseId: targetId, cancelMs };
+  }
+
+  // Speech-started has no response_id unless a response was interrupted. The
+  // optimistic cut is therefore limited to the currently audible player and
+  // never counts or badges: response.cancelled is the authoritative event.
+  function performOptimisticSpeechCut(event, receivedWallMs) {
+    if (player.sourcesCount() === 0) return null;
+    const targetId = (event && event.interrupted_response_id) || player.responseId;
+    if (!targetId) return null;
+    const startWall = eventWallTimestamp(event, receivedWallMs);
+    player.cancel(targetId);
+    if (player.sourcesCount() > 0) player.clearSources();
+    const cancelMs = Math.max(0, Math.round(Date.now() - startWall));
+    dom.hudCancelMs.textContent = `${cancelMs} ms`;
     setOrb('barge-in');
     scheduleOrbRevert();
     return { responseId: targetId, cancelMs };
@@ -1423,19 +1540,26 @@
 
     switch (event.type) {
       case 'transcription_session.updated': {
+        const negotiated = event.session && event.session.turn_detection;
+        if (negotiated && Number.isInteger(negotiated.silence_ms)) {
+          session.negotiatedSilenceMs = negotiated.silence_ms;
+        }
         if (event.session && event.session.audio_output &&
             event.session.audio_output.playback_ack === true) {
           session.ready = true;
           setConnection('Listening', true);
-          setOrb('listening');
+          // An echo-toggle ACK can arrive mid-response; never clobber the orb.
+          if (!isSessionBusy()) setOrb('listening');
         } else {
           showError('Server did not negotiate audio_output.playback_ack=true.');
         }
         break;
       }
       case 'input_audio_buffer.speech_started': {
-        // Immediate barge cut when the user starts talking over audio.
-        performBargeInCut(event, receivedWallMs, false);
+        // Optimistic local cut only while audio is actually scheduled. The
+        // authoritative count + [已打断] badge comes from response.cancelled
+        // (the server sends it before speech_started for a real barge-in).
+        performOptimisticSpeechCut(event, receivedWallMs);
         if (dom.orb.dataset.state !== 'barge-in') setOrb('listening');
         setConnection('Hearing you…', true);
         break;
@@ -1444,6 +1568,7 @@
         const text = typeof event.text === 'string' ? event.text.trim() : '';
         if (text) addUserTurn(text, extractScore(event));
         session.ttfaSince = performance.now();
+        session.turnActive = true;
         setConnection('Thinking…', true);
         setOrb('thinking');
         break;
@@ -1473,7 +1598,20 @@
         break;
       }
       case 'response.playback_ack':
-        // Cursor telemetry is owned by the player ACK path; server echo is informational.
+        // Cursor telemetry is owned by the player ACK path. The server echoes
+        // final=true for the committed terminal cursor; release the busy window
+        // and apply any deferred silence_ms change then.
+        if (event.final === true) {
+          session.turnActive = false;
+          if (responseId && session.activeResponseId === responseId) {
+            session.activeResponseId = '';
+          }
+          if (player.sourcesCount() === 0) {
+            setOrb('listening');
+            setConnection('Listening', true);
+          }
+          flushPendingSilence();
+        }
         break;
       case 'response.completed': {
         const turn = assistantTurns.get(responseId);
@@ -1504,7 +1642,9 @@
           }
           if (session.activeResponseId === targetId) session.activeResponseId = '';
         }
+        session.turnActive = false;
         setConnection('Interrupted · Listening', true);
+        flushPendingSilence();
         break;
       }
       case 'response.failed': {
@@ -1512,7 +1652,9 @@
         if (targetId) player.cancel(targetId);
         showError(`Realtime response failed: ${(event.error && (event.error.message || event.error)) || 'unknown error'}`);
         if (session.activeResponseId === targetId) session.activeResponseId = '';
+        session.turnActive = false;
         setOrb('listening');
+        flushPendingSilence();
         break;
       }
       case 'error': {
@@ -1536,6 +1678,8 @@
     session.ready = false;
     session.activeResponseId = '';
     session.ttfaSince = null;
+    session.turnActive = false;
+    session.pendingSilenceMs = null;
     session.bargedIds.clear();
     session.cancelledIds.clear();
     dom.startStopButton.setAttribute('aria-pressed', 'false');
@@ -1570,6 +1714,9 @@
     session.ready = false;
     session.activeResponseId = '';
     session.ttfaSince = null;
+    session.turnActive = false;
+    session.pendingSilenceMs = null;
+    session.negotiatedSilenceMs = clampSilence(settings.silenceMs);
     session.bargeCount = 0;
     session.bargedIds.clear();
     session.cancelledIds.clear();
@@ -1583,10 +1730,13 @@
 
     ensureAudioContext();
     try {
+      // A 'stale' return means a newer capture start owns the graph; it still
+      // feeds the shared session once published, so continue opening the WS.
       if (!capture.active) await startCapture(settings.deviceId);
       if (gen !== session.gen) { stopCapture(); return; }
       if (audioCtx.state === 'suspended') await audioCtx.resume();
     } catch (error) {
+      if (gen !== session.gen) return; // stale Start/Stop/Start must not reset the new run
       showError(`Microphone error: ${error.message || error}`);
       stopSession();
       return;
@@ -1828,22 +1978,35 @@
     settings.gate = Number(dom.noiseGateSlider.value);
     saveSettings();
   });
+  function renderSilenceLabel() {
+    const queued = session.pendingSilenceMs !== null;
+    dom.silenceMsValue.textContent =
+      `${clampSilence(dom.silenceMs.value)} ms${queued ? ' · applies after response' : ''}`;
+  }
   dom.silenceMs.addEventListener('input', () => {
-    const value = clampSilence(dom.silenceMs.value);
-    dom.silenceMsValue.textContent = `${value} ms`;
+    dom.silenceMsValue.textContent = `${clampSilence(dom.silenceMs.value)} ms`;
   });
   dom.silenceMs.addEventListener('change', () => {
-    settings.silenceMs = clampSilence(dom.silenceMs.value);
-    dom.silenceMs.value = String(settings.silenceMs);
-    dom.silenceMsValue.textContent = `${settings.silenceMs} ms`;
+    const value = clampSilence(dom.silenceMs.value);
+    dom.silenceMs.value = String(value);
+    settings.silenceMs = value;
     saveSettings();
-    sendNarrowTurnDetectionUpdate();
+    // The server rejects a changed silence_ms while a turn is active and closes
+    // the socket. Defer it until the final playback ACK / cancel / failure.
+    if (session.started && isSessionBusy()) {
+      session.pendingSilenceMs = value;
+      renderSilenceLabel();
+    } else {
+      session.pendingSilenceMs = null;
+      renderSilenceLabel();
+      sendTurnDetectionUpdate(value, dom.echoSuppressionToggle.checked);
+    }
   });
   dom.echoSuppressionToggle.addEventListener('change', () => {
     settings.echoSuppression = dom.echoSuppressionToggle.checked;
     saveSettings();
-    // Live narrow update carries the boolean explicitly.
-    sendNarrowTurnDetectionUpdate();
+    // Replays the server-confirmed silence, so the narrow active update is valid.
+    sendEchoSuppressionUpdate();
   });
   dom.audioInputSelect.addEventListener('change', async () => {
     settings.deviceId = dom.audioInputSelect.value;
