@@ -359,6 +359,27 @@ if(UMM_STAGE_CUDA)
     umm_stage_common ICU::uc ICU::i18n CUDA::cudart)
   set_target_properties(umm-native-stage-tts PROPERTIES CUDA_ARCHITECTURES 90)
 
+  # ---- MiniCPM-o 4.5 CosyVoice2 TTS (W130-2, pure C++/CUDA) ----
+  add_executable(umm-native-stage-minicpmo-tts
+    main.cpp minicpmo_tts_stage.cpp
+    ${NATIVE_DIR}/minicpmo/minicpmo_tokenizer.cpp
+    ${NATIVE_DIR}/minicpmo/minicpmo_tts.cu
+    ${NATIVE_DIR}/minicpmo/minicpmo_token2wav.cu
+    ${NATIVE_DIR}/minicpmo/minicpmo_duplex.cu
+    ${NATIVE_DIR}/minicpmo/minicpmo_llm.cu
+    ${NATIVE_DIR}/minicpmo/minicpmo_audio.cu
+    ${NATIVE_DIR}/minicpmo/minicpmo_vision.cu
+    ${NATIVE_DIR}/tts/wav_io.cpp
+  )
+  target_include_directories(umm-native-stage-minicpmo-tts PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/minicpmo ${NATIVE_DIR}/tts)
+  target_compile_definitions(umm-native-stage-minicpmo-tts PRIVATE
+    UMM_MINICPMO_DEFAULT_PROMPT="${CMAKE_CURRENT_SOURCE_DIR}/../minicpmo/assets/default_prompt.bin")
+  target_link_libraries(umm-native-stage-minicpmo-tts PRIVATE
+    umm_stage_common umm_native_common CUDA::cudart CUDA::cublas)
+  set_target_properties(umm-native-stage-minicpmo-tts PROPERTIES
+    CUDA_ARCHITECTURES 90a)
+
   # ---- Image (Qwen-Image-2512 + Qwen-Image-2.1) ----
   find_package(ZLIB REQUIRED)
   add_library(umm_image2512_backend OBJECT
