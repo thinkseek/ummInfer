@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-15T11:05:53Z",
+  "updated_at": "2026-12-15T11:54:46Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -2038,9 +2038,9 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "731740effc1f4299356ee4647a89f405b73a884580278c98fe139aea3c206432",
-      "size": 240896,
-      "normalized_sha256": "731740effc1f4299356ee4647a89f405b73a884580278c98fe139aea3c206432"
+      "sha256": "76ebecd5da507083c45e95b23c4e02ed41a759d64be66b33575170bf06157e61",
+      "size": 242438,
+      "normalized_sha256": "76ebecd5da507083c45e95b23c4e02ed41a759d64be66b33575170bf06157e61"
     },
     "docs/flux2-i2v-continuity.md": {
       "role": "index",
@@ -4200,15 +4200,15 @@
     },
     "native/stage_cli/inkling2_stage.cpp": {
       "role": "index",
-      "sha256": "508919d4b67c7995882632cdc372c371c2d6e81d5fcbba5c03099e044211ac20",
-      "size": 46133,
-      "normalized_sha256": "508919d4b67c7995882632cdc372c371c2d6e81d5fcbba5c03099e044211ac20"
+      "sha256": "252d7e6761684df101f50f62f2bace846d62f4d475ccc9998c3479715fe61d85",
+      "size": 46638,
+      "normalized_sha256": "252d7e6761684df101f50f62f2bace846d62f4d475ccc9998c3479715fe61d85"
     },
     "native/stage_cli/inkling2_video_input_test.cpp": {
       "role": "index",
-      "sha256": "d820c48c96dbefa0b8d9c6bef1404826e2cb1b5f375ed3c8a8ccfbdf0f062769",
-      "size": 12664,
-      "normalized_sha256": "d820c48c96dbefa0b8d9c6bef1404826e2cb1b5f375ed3c8a8ccfbdf0f062769"
+      "sha256": "f7ea2df2b7790214438629a1c8ced1128fa9f0951f0172a4d1cedfb0bc683900",
+      "size": 13355,
+      "normalized_sha256": "f7ea2df2b7790214438629a1c8ced1128fa9f0951f0172a4d1cedfb0bc683900"
     },
     "native/stage_cli/kernel_reload_server.hpp": {
       "role": "code",
@@ -4278,21 +4278,21 @@
     },
     "native/stage_cli/stage_common.cpp": {
       "role": "index",
-      "sha256": "3ae78911bfdb0aef610ea74350ee5e8897cdc159be5071b329728cabe4d618a1",
-      "size": 33036,
-      "normalized_sha256": "3ae78911bfdb0aef610ea74350ee5e8897cdc159be5071b329728cabe4d618a1"
+      "sha256": "8395162f96f557547d37cf9d313cda7de32beea972e3ce107405d1496943ffe2",
+      "size": 33863,
+      "normalized_sha256": "8395162f96f557547d37cf9d313cda7de32beea972e3ce107405d1496943ffe2"
     },
     "native/stage_cli/stage_common.hpp": {
       "role": "index",
-      "sha256": "bf5e07e05dc30165cfe48e42a2eba3f5a16897c1576efc6d98984464142fcb9d",
-      "size": 11243,
-      "normalized_sha256": "bf5e07e05dc30165cfe48e42a2eba3f5a16897c1576efc6d98984464142fcb9d"
+      "sha256": "e252b91905d75cbb96291eae5606dc505a06660c92c97d60d72accbb36641d9f",
+      "size": 11549,
+      "normalized_sha256": "e252b91905d75cbb96291eae5606dc505a06660c92c97d60d72accbb36641d9f"
     },
     "native/stage_cli/stage_common_test.cpp": {
       "role": "index",
-      "sha256": "802efc5fd6f3ba58ca44e8a351e3559c3e3148ca060c64b66814fe4ebfa084e6",
-      "size": 20054,
-      "normalized_sha256": "802efc5fd6f3ba58ca44e8a351e3559c3e3148ca060c64b66814fe4ebfa084e6"
+      "sha256": "012ae333ed003202a8f0802a177d3fa97861e771743f008b660ec8518f15d74b",
+      "size": 20827,
+      "normalized_sha256": "012ae333ed003202a8f0802a177d3fa97861e771743f008b660ec8518f15d74b"
     },
     "native/stage_cli/stage_flag_test.cpp": {
       "role": "index",
@@ -4314,9 +4314,9 @@
     },
     "native/stage_cli/tts_stage.cpp": {
       "role": "index",
-      "sha256": "c6c0113b936e5323a3521404e0d918081370dec92b22c991b389453807943417",
-      "size": 10070,
-      "normalized_sha256": "c6c0113b936e5323a3521404e0d918081370dec92b22c991b389453807943417"
+      "sha256": "0434d53865bcd603a4e7dd5adb24d1835c004260955b1793ebdc1415e939900f",
+      "size": 10223,
+      "normalized_sha256": "0434d53865bcd603a4e7dd5adb24d1835c004260955b1793ebdc1415e939900f"
     },
     "native/stage_cli/video_stage.cpp": {
       "role": "index",
@@ -5387,9 +5387,9 @@
     },
     "src/serve/realtime_api.cpp": {
       "role": "index",
-      "sha256": "c6d4cc0229b31903ade37a671117dfc742545a3d653092fa8e5ac80ea99c1765",
-      "size": 74476,
-      "normalized_sha256": "c6d4cc0229b31903ade37a671117dfc742545a3d653092fa8e5ac80ea99c1765"
+      "sha256": "5f576dda951045cb616f9524d7203be2c5cd2c3560daa419ffc86e23ce34d5b8",
+      "size": 74551,
+      "normalized_sha256": "5f576dda951045cb616f9524d7203be2c5cd2c3560daa419ffc86e23ce34d5b8"
     },
     "src/serve/upstream_proxy.cpp": {
       "role": "index",
@@ -6465,9 +6465,9 @@
     },
     "tests/unified_contract/domain_realtime.cpp": {
       "role": "index",
-      "sha256": "dec90d86fc409f48aa77405305ab333a0b20c26dd1c5f11613ed56b13dfe4d0e",
-      "size": 81619,
-      "normalized_sha256": "dec90d86fc409f48aa77405305ab333a0b20c26dd1c5f11613ed56b13dfe4d0e"
+      "sha256": "03309ab13ae40a062b07c7ac0c5cd41b4f6855b7856166389c4449aba8be5b3f",
+      "size": 82036,
+      "normalized_sha256": "03309ab13ae40a062b07c7ac0c5cd41b4f6855b7856166389c4449aba8be5b3f"
     },
     "tests/unified_contract/domain_session.cpp": {
       "role": "index",
