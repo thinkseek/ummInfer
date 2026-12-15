@@ -23,10 +23,10 @@ if(NOT nlohmann_json_FOUND)
   endif()
 endif()
 
-# Host library: shared mmap safetensors reader + Qwen BPE tokenizer. The
-# config parser is header-only (minicpmo_config.hpp).
+# Host library: shared safetensors readers + Qwen BPE tokenizer.
 add_library(minicpmo_host STATIC
   ${NATIVE_DIR}/common/safetensors_mmap.cpp
+  ${NATIVE_DIR}/common/safetensors_shard.cpp
   ${NATIVE_DIR}/common/qwen_bpe_tokenizer.cpp
 )
 target_include_directories(minicpmo_host PUBLIC
@@ -40,9 +40,18 @@ else()
 endif()
 
 enable_testing()
-add_executable(minicpmo_host_test test_minicpmo_host.cpp)
-target_link_libraries(minicpmo_host_test PRIVATE minicpmo_host)
-add_test(NAME minicpmo_host_test COMMAND minicpmo_host_test)
+foreach(t IN ITEMS
+    minicpmo_host_test:test_minicpmo_host.cpp
+    minicpmo_audio_host_test:test_minicpmo_audio_host.cpp
+    minicpmo_vision_host_test:test_minicpmo_vision_host.cpp
+    minicpmo_tts_host_test:test_minicpmo_tts_host.cpp)
+  string(REPLACE ":" ";" pair "${t}")
+  list(GET pair 0 tgt)
+  list(GET pair 1 src)
+  add_executable(${tgt} ${src})
+  target_link_libraries(${tgt} PRIVATE minicpmo_host)
+  add_test(NAME ${tgt} COMMAND ${tgt})
+endforeach()
 
 if(UMM_MINICPMO_CUDA)
   include(CheckLanguage)
@@ -56,7 +65,13 @@ if(UMM_MINICPMO_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
 
-  add_library(minicpmo_cuda STATIC minicpmo_llm.cu)
+  add_library(minicpmo_cuda STATIC
+    minicpmo_llm.cu
+    minicpmo_audio.cu
+    minicpmo_vision.cu
+    minicpmo_tts.cu
+    minicpmo_token2wav.cu
+  )
   target_link_libraries(minicpmo_cuda PUBLIC minicpmo_host CUDA::cudart CUDA::cublas)
   set_target_properties(minicpmo_cuda PROPERTIES
     CUDA_STANDARD 20

@@ -334,25 +334,6 @@ __global__ void timestep_freq_kernel(float tval, float* out, int B) {
   out[b * 256 + i + 128] = sinf(a);
 }
 
-// Apply adaLN modulate: y[b,t,c] = x*(1+scale[b,c]) + shift[b,c].
-__global__ void modulate_kernel(const float* x, const float* shift,
-                               const float* scale, float* y, int B, int T,
-                               int C) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= B * T * C) return;
-  int c = idx % C;
-  int b = (idx / C) % T;  // placeholder
-  int bb = idx / (T * C);
-  (void)b;
-  y[idx] = x[idx] * (1.0f + scale[bb * C + c]) + shift[bb * C + c];
-}
-
-// SiLU on a contiguous vector (alias for silu_kernel but named for clarity).
-__global__ void silu_inplace_kernel(float* x, size_t n) {
-  size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) { float v = x[i]; x[i] = v / (1.0f + expf(-v)); }
-}
-
 }  // namespace
 
 struct MinicpmoToken2Wav::Impl {
@@ -902,7 +883,6 @@ static void hift_resblock(Impl& I, Arena& A, float* x, int C, int T, int rb,
 // cache-overwritten by the caller). Returns clamped speech [1,Ls] in `out`.
 static float* hift_decode(Impl& I, Arena& A, const float* mel,
                           const float* src, int M, int Ls) {
-  const int H = 16;
   const float* w = I.dev_hann16;
   const float* tc = I.dev_tc;
   const float* ts = I.dev_ts;
@@ -1362,14 +1342,12 @@ __global__ void pack_channels_kernel(const float* x, const float* mu,
   int total = B * T * C;
   if (idx >= total) return;
   int c = idx % C, t = (idx / C) % T, b = idx / (C * T);
-  int off = 0;
   const float* src = nullptr;
   int ci = 0;
-  if (c < Cx) { src = x; ci = c; off = 0; }
-  else if (c < 2 * Cx) { src = mu; ci = c - Cx; off = Cx; }
-  else if (c < 3 * Cx) { src = spk; ci = c - 2 * Cx; off = 2 * Cx; }
-  else { src = cond; ci = c - 3 * Cx; off = 3 * Cx; }
-  (void)off;
+  if (c < Cx) { src = x; ci = c; }
+  else if (c < 2 * Cx) { src = mu; ci = c - Cx; }
+  else if (c < 3 * Cx) { src = spk; ci = c - 2 * Cx; }
+  else { src = cond; ci = c - 3 * Cx; }
   float v;
   if (c >= 2 * Cx && c < 3 * Cx) v = src[(size_t)b * Cx + ci];  // spk [B,Cx]
   else v = src[((size_t)b * Cx + ci) * T + t];
