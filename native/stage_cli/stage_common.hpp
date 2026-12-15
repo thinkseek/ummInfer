@@ -270,4 +270,9 @@ Value video_result(std::string mp4_bytes, int width, int height, int fps,
                    const std::string& backend, double denoise_ms = -1,
                    double encode_ms = -1);
 
+// Bounds a single TTS synthesis call's codec frame budget proportionally to
+// its tokenized text length so a missed EOS on a short clause cannot stall a
+// realtime turn for minutes while still giving slow natural speech ample room.
+int bounded_tts_max_frames(int max_frames, size_t total_text_tokens);
+
 }  // namespace umminfer::stage

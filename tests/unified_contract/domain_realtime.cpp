@@ -508,13 +508,15 @@ void run_realtime_barge_in_playback_ack_wire_subtest(
     client.send({{"type", "session.update"},
                  {"session",
                   {{"input_audio_format", "pcm16"},
+                   {"max_new_tokens", 177},
                    {"turn_detection",
                     {{"type", "server_vad"}, {"silence_ms", 100}}},
                    {"audio_output",
                     {{"voice", "vivian"}, {"playback_ack", true}}}}}});
     auto updated = wait_event(client, "transcription_session.updated");
     check(updated.has_value() &&
-              (*updated)["session"]["audio_output"]["playback_ack"] == true,
+              (*updated)["session"]["audio_output"]["playback_ack"] == true &&
+              (*updated)["session"]["max_new_tokens"] == 177,
           "realtime playback acknowledgement mode was not negotiated");
   };
   auto start_turn = [&](Client& client, const std::string& transcript)
@@ -555,6 +557,10 @@ void run_realtime_barge_in_playback_ack_wire_subtest(
     if (first_vlm) first_payload = StagePayload::from_value(first_vlm->data);
     check(prompt_roles(first_payload).size() == 1,
           "the first realtime prompt unexpectedly contained history");
+    check(first_payload.request.params.count("max_new_tokens") == 1 &&
+              first_payload.request.params.at("max_new_tokens").is_int() &&
+              first_payload.request.params.at("max_new_tokens").as_int() == 177,
+          "realtime VLM request did not forward session.update max_new_tokens");
     const std::string first_id = first_vlm ? first_vlm->request_id : "";
     const std::string answer =
         "First sentence. Second sentence. unplayed suffix";
