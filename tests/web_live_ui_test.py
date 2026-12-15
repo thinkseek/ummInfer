@@ -172,6 +172,32 @@ class LiveStudioUiTest(unittest.TestCase):
         self.assertIn("performBargeInCut", self.script)
         self.assertIn("Date.now() - startWall", self.script)
 
+    def test_barge_in_counts_only_from_authoritative_cancel(self) -> None:
+        # speech_started carries no response_id unless a response is interrupted;
+        # the optimistic cut must be gated on audible sources and must not count.
+        self.assertIn("interrupted_response_id", self.script)
+        self.assertIn("performOptimisticSpeechCut", self.script)
+        self.assertRegex(self.script, r"performOptimisticSpeechCut[\s\S]{0,400}sourcesCount\(\) === 0")
+        # The authoritative count/badge path stays on response.cancelled.
+        self.assertIn("case 'response.cancelled'", self.script)
+
+    def test_silence_change_deferred_during_active_response(self) -> None:
+        # The server rejects changed silence_ms while a turn is active and closes
+        # the socket; the client must negotiate, defer, and flush at idle.
+        self.assertIn("negotiatedSilenceMs", self.script)
+        self.assertIn("pendingSilenceMs", self.script)
+        self.assertIn("flushPendingSilence", self.script)
+        self.assertIn("isSessionBusy", self.script)
+        # Echo-only active updates replay the server-confirmed silence.
+        self.assertRegex(self.script,
+                         r"sendEchoSuppressionUpdate[\s\S]{0,300}silence_ms:\s*session\.negotiatedSilenceMs")
+
+    def test_capture_generation_guards_start_stop_race(self) -> None:
+        self.assertIn("captureGen", self.script)
+        self.assertIn("handleCaptureTrackEnded", self.script)
+        # Stale gUM continuations must release their own stream, not publish.
+        self.assertIn("return 'stale'", self.script)
+
     # ---- settings -------------------------------------------------------
     def test_silence_range_and_voices(self) -> None:
         tag = input_tag(self.html, "silenceMs")
