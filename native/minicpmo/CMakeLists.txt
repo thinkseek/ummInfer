@@ -23,11 +23,13 @@ if(NOT nlohmann_json_FOUND)
   endif()
 endif()
 
-# Host library: shared safetensors readers + Qwen BPE tokenizer.
+# Host library: shared safetensors readers + Qwen BPE tokenizer + the
+# MiniCPM-o tokenizer.json loader.
 add_library(minicpmo_host STATIC
   ${NATIVE_DIR}/common/safetensors_mmap.cpp
   ${NATIVE_DIR}/common/safetensors_shard.cpp
   ${NATIVE_DIR}/common/qwen_bpe_tokenizer.cpp
+  minicpmo_tokenizer.cpp
 )
 target_include_directories(minicpmo_host PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -44,7 +46,8 @@ foreach(t IN ITEMS
     minicpmo_host_test:test_minicpmo_host.cpp
     minicpmo_audio_host_test:test_minicpmo_audio_host.cpp
     minicpmo_vision_host_test:test_minicpmo_vision_host.cpp
-    minicpmo_tts_host_test:test_minicpmo_tts_host.cpp)
+    minicpmo_tts_host_test:test_minicpmo_tts_host.cpp
+    minicpmo_duplex_host_test:test_minicpmo_duplex_host.cpp)
   string(REPLACE ":" ";" pair "${t}")
   list(GET pair 0 tgt)
   list(GET pair 1 src)
@@ -71,6 +74,7 @@ if(UMM_MINICPMO_CUDA)
     minicpmo_vision.cu
     minicpmo_tts.cu
     minicpmo_token2wav.cu
+    minicpmo_duplex.cu
   )
   target_link_libraries(minicpmo_cuda PUBLIC minicpmo_host CUDA::cudart CUDA::cublas)
   set_target_properties(minicpmo_cuda PROPERTIES
@@ -80,6 +84,15 @@ if(UMM_MINICPMO_CUDA)
   add_executable(minicpmo_parity_bench minicpmo_parity_bench.cu)
   target_link_libraries(minicpmo_parity_bench PRIVATE minicpmo_cuda)
   set_target_properties(minicpmo_parity_bench PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+
+  # W130-2 tokenizer parity + Mode B voice synthesis/abort bench.
+  add_executable(minicpmo_duplex_bench minicpmo_duplex_bench.cu)
+  target_link_libraries(minicpmo_duplex_bench PRIVATE minicpmo_cuda)
+  target_compile_definitions(minicpmo_duplex_bench PRIVATE
+    UMM_MINICPMO_DEFAULT_PROMPT="${CMAKE_CURRENT_SOURCE_DIR}/assets/default_prompt.bin")
+  set_target_properties(minicpmo_duplex_bench PROPERTIES
     CUDA_STANDARD 20
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
