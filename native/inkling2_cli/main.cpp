@@ -53,6 +53,7 @@ void usage() {
       "  --max-tokens <N>        Max new tokens (default 64)\n"
       "  --effort <F>            Reasoning effort (default 0.9)\n"
       "  --gpu <id>              CUDA device index (default 0)\n"
+      "  --tp-gpus <csv>         Full-model NVSwitch TP=2/4 GPU list (e.g. 0,1,2,3)\n"
       "  --max-seq <N>           KV cache capacity (default 4096)\n"
       "  --mtp                   Enable 3-layer Markov MTP speculative decode\n"
       "  --no-graph              Disable CUDA Graph for m=1 decode\n"
@@ -127,6 +128,7 @@ int main(int argc, char** argv) {
   std::string prompt = "hi";
   std::string system_prompt;
   std::string parity_golden;
+  std::string tp_gpus_csv;
   int max_tokens = 64;
   float effort = 0.9f;
   int gpu = 0;
@@ -150,6 +152,7 @@ int main(int argc, char** argv) {
     else if (arg == "--max-tokens") max_tokens = std::stoi(next());
     else if (arg == "--effort") effort = std::stof(next());
     else if (arg == "--gpu") gpu = std::stoi(next());
+    else if (arg == "--tp-gpus") tp_gpus_csv = next();
     else if (arg == "--max-seq") max_seq = std::stoi(next());
     else if (arg == "--mtp") use_mtp = true;
     else if (arg == "--no-graph") use_graph = false;
@@ -171,12 +174,24 @@ int main(int argc, char** argv) {
   }
 
   ink::InklingTokenizer tok(model_dir);
-  ink::Engine eng(model_dir, gpu, max_seq, /*enable_mtp=*/use_mtp,
+  std::vector<int> tp_gpus;
+  if (!tp_gpus_csv.empty()) {
+    std::stringstream ss(tp_gpus_csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      if (!item.empty()) tp_gpus.push_back(std::stoi(item));
+    }
+  } else {
+    tp_gpus.push_back(gpu);
+  }
+  ink::Engine eng(model_dir, tp_gpus, max_seq, /*enable_mtp=*/use_mtp,
                   /*use_cuda_graph=*/use_graph);
-  std::printf("loaded model in %.1f ms (peak VRAM %.2f GiB, graph=%s, mtp=%s)\n",
-              eng.load_ms(),
-              static_cast<double>(eng.peak_bytes()) / (1024.0 * 1024.0 * 1024.0),
-              use_graph ? "on" : "off", use_mtp ? "on" : "off");
+  std::printf(
+      "loaded model in %.1f ms (peak VRAM %.2f GiB, tp=%d, graph=%s, mtp=%s)\n",
+      eng.load_ms(),
+      static_cast<double>(eng.peak_bytes()) / (1024.0 * 1024.0 * 1024.0),
+      eng.full_tp_world_size(), use_graph ? "on" : "off",
+      use_mtp ? "on" : "off");
 
   if (!parity_golden.empty()) {
     return run_parity(eng, parity_golden);
