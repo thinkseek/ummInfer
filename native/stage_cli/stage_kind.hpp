@@ -35,6 +35,8 @@ struct StageOptions {
   // Video only: W4 NS-02 schedule policy name ("legacy"|"boundary2"|"w4").
   std::string video_teacache_schedule;
   std::string default_ref_audio;  // TTS Base only: optional default 24 kHz WAV
+  float tts_default_temperature = 0.0f;  // TTS: fallback c0 temperature (0 = legacy greedy)
+  float tts_default_top_p = 1.0f;        // TTS: fallback c0 nucleus top_p in (0, 1]
   // Requests decoded together. 0 or 1 keeps the single-request executor.
   int batch_size = 0;
   // Opt-in post-load evidence for real online rollout. All three fields are

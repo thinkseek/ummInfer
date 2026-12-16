@@ -44,7 +44,7 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6d7ac035bc8ff9ddf23f889fbc45e7a662312519bc64af7dbad8fd190d2284cb",
+      "sha256": "7e7540261215d69e39b3be33194af6d8f18cfd8155d1bc301555e872021882b0",
       "size": 447294,
       "normalized_sha256": "6d7ac035bc8ff9ddf23f889fbc45e7a662312519bc64af7dbad8fd190d2284cb"
     },
@@ -2038,7 +2038,7 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "37a61a1bbba854e8a5ac1a06bd1441da2eda43255d751e229ee69b0f6d337543",
+      "sha256": "997eac01d904b84c70ac9c52e0c76cc3471bb33b75b23f5e3abe39eb6fdb87f6",
       "size": 246428,
       "normalized_sha256": "37a61a1bbba854e8a5ac1a06bd1441da2eda43255d751e229ee69b0f6d337543"
     },
@@ -2526,7 +2526,7 @@
     },
     "include/umminfer/serve/openai_api.hpp": {
       "role": "index",
-      "sha256": "374d076f0a2bdb35901237f24c050075e8053e46cb0d808f510d2203c09f2406",
+      "sha256": "76bc7625412fad391502430b24e9863c79310ed221f20a6db00e19cb2baeb2d1",
       "size": 6205,
       "normalized_sha256": "374d076f0a2bdb35901237f24c050075e8053e46cb0d808f510d2203c09f2406"
     },
@@ -4122,7 +4122,7 @@
     },
     "native/stage_cli/CMakeLists.txt": {
       "role": "index",
-      "sha256": "0173ea434209bb363266d557219000e7adbff787eee62aa4a5698c33954e3a57",
+      "sha256": "9f691545ab2461a047af16da9f101d946dda31bf747fa4b91694c7c9e6bbbc89",
       "size": 25043,
       "normalized_sha256": "0173ea434209bb363266d557219000e7adbff787eee62aa4a5698c33954e3a57"
     },
@@ -4200,7 +4200,7 @@
     },
     "native/stage_cli/inkling2_stage.cpp": {
       "role": "index",
-      "sha256": "252d7e6761684df101f50f62f2bace846d62f4d475ccc9998c3479715fe61d85",
+      "sha256": "497c1cdc476fe5e988b2edd91318fcde3c16d1c8703c994069f50193042353f5",
       "size": 46638,
       "normalized_sha256": "252d7e6761684df101f50f62f2bace846d62f4d475ccc9998c3479715fe61d85"
     },
@@ -4302,7 +4302,7 @@
     },
     "native/stage_cli/stage_kind.hpp": {
       "role": "index",
-      "sha256": "38ed54cc87fcb946fb892d46d9d97504de9362cf0b158a49ab1aa5274b5b98fb",
+      "sha256": "6eb2e5979cfdf67bc0fe7ae85ece7b2b63f918a3b527dec4782355bfaf8829b9",
       "size": 5718,
       "normalized_sha256": "38ed54cc87fcb946fb892d46d9d97504de9362cf0b158a49ab1aa5274b5b98fb"
     },
@@ -4314,7 +4314,7 @@
     },
     "native/stage_cli/tts_stage.cpp": {
       "role": "index",
-      "sha256": "1790a54bdba44440e9b4eb4d69fc0e61327b0da50b0fc74dc47b4ad40ae9e3a2",
+      "sha256": "699e4ab9f30bfcc5368dce719d6ab42a213ad73f6512f65272d217b18801b7c4",
       "size": 10401,
       "normalized_sha256": "1790a54bdba44440e9b4eb4d69fc0e61327b0da50b0fc74dc47b4ad40ae9e3a2"
     },
@@ -5216,7 +5216,7 @@
     },
     "src/main.cpp": {
       "role": "index",
-      "sha256": "ed3ad84e2aebd0aa14c78d0d05f84a88ecaac2ac740e33c5d817a30833499c84",
+      "sha256": "b6ed1304d7f0c0dc2b68d032c5a7aac424198360652e4ba5e7b235bdbebb015f",
       "size": 25301,
       "normalized_sha256": "ed3ad84e2aebd0aa14c78d0d05f84a88ecaac2ac740e33c5d817a30833499c84"
     },
@@ -5387,7 +5387,7 @@
     },
     "src/serve/realtime_api.cpp": {
       "role": "index",
-      "sha256": "f9d2d4d210ad5882a5f02abcb636bb3f3aef13c56d98e833bbfe993bf789b9cf",
+      "sha256": "d24cfa588510a7a24722081740dbae64bf4ac43ca23c162396f29f2e0de9f111",
       "size": 80447,
       "normalized_sha256": "f9d2d4d210ad5882a5f02abcb636bb3f3aef13c56d98e833bbfe993bf789b9cf"
     },
@@ -6465,7 +6465,7 @@
     },
     "tests/unified_contract/domain_realtime.cpp": {
       "role": "index",
-      "sha256": "7e80cde7c2e794f395fbdcb39dbde860d29a06b7b6fac8c8ef8ba83ec41bfd53",
+      "sha256": "a9f600c6c3bd84b46fa5ce13736a408e2b093cd8999f61f5802e1bd3c71067c1",
       "size": 99962,
       "normalized_sha256": "7e80cde7c2e794f395fbdcb39dbde860d29a06b7b6fac8c8ef8ba83ec41bfd53"
     },
@@ -6886,10 +6886,12 @@
     },
     "web/live.html": {
       "role": "index",
-      "sha256": "cefa49a1b8bb8bc467c4540b343aa11a7d26baf78aae38ed5ef42b0a793b36f4",
+      "sha256": "3571286a2c7c0c06bcf16f6a20dc7fd1d37a2e37190ef29ec1fa19109f636044",
       "size": 79731,
       "normalized_sha256": "cefa49a1b8bb8bc467c4540b343aa11a7d26baf78aae38ed5ef42b0a793b36f4"
-    }
+    },
+    "src/serve/atd_client.hpp": "1585cd10fabf82aa205c853986caa3d058c377220069a1cf3683c759706078f0",
+    "native/stage_cli/atd_stage_main.cpp": "7e2234fb5e07a4cdd95a8f90ee172a99155c72187aa763fa47046a8a6b8c5b55"
   },
   "managed_scope": {
     "version": "managed-scope-baseline/v1",

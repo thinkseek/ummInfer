@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "asr_common.hpp"
+#include "atd_client.hpp"
 #include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
@@ -52,6 +53,9 @@ constexpr size_t kMaxRealtimeAudioDeltaPcmBytes = 256u << 10;
 // 300 ms of PCM16 mono 16 kHz = 9,600 bytes. On VAD onset the turn slice
 // starts this far before the onset frame so initial consonants are retained.
 constexpr size_t kPreRollBytes = 16000 * 2 * 300 / 1000;
+// Bounded idle audio retention (2 s of 16 kHz PCM16) when Fish ATD drives turn
+// detection so an open idle session stays O(1) memory while keeping full pre-roll.
+constexpr size_t kAtdIdleKeepBytes = 16000 * 2 * 2;
 
 struct RealtimeSession {
   std::string incoming;
@@ -77,6 +81,12 @@ struct RealtimeSession {
   // on a normal turn, so erase(0, 0) kept everything).
   size_t final_committed = 0;
   size_t turn_audio_start = 0; // offset of the current turn in `audio`
+  // Monotonic byte count erased from the front of `audio`, so async Fish ATD
+  // chunk coordinates map cleanly back into `audio` across turn resets.
+  size_t audio_base_offset = 0;
+  std::string atd_pending_pcm;
+  bool atd_need_first_chunk = true;
+  uint64_t atd_generation = 0;
   int64_t segment_id = 0;      // increments per turn under server VAD
   int64_t partial_count = 0;
   bool speech_open = false;
@@ -172,13 +182,15 @@ bool valid_handshake(lws* wsi, const std::string& served_model,
 
 // The session.update reply must describe the configuration the server now
 // enforces, not echo fields that were ignored.
-json effective_session(const RealtimeSession& session) {
+json effective_session(const RealtimeSession& session,
+                       bool atd_enabled = false) {
   json turn = nullptr;
   if (session.vad) {
     turn = {{"type", "server_vad"}, {"silence_ms", session.vad->silence_ms()}};
     // Keep the default session.updated wire shape unchanged. The explicit
     // false value is the opt-in A/B baseline used by the live echo gate.
     if (!session.echo_suppression) turn["echo_suppression"] = false;
+    if (atd_enabled) turn["semantic_atd"] = true;
   }
   json effective = {{"input_audio_format", "pcm16"},
                     {"turn_detection", turn},
@@ -234,9 +246,24 @@ class RealtimeApi::Impl {
     if (config_.served_model_name.empty()) {
       config_.served_model_name = config_.model;
     }
+    if (!config_.atd_endpoint.empty()) {
+      atd_enabled_ = atd_client_.start(
+          config_.atd_endpoint, [this](serve_detail::AtdStepResult result) {
+            {
+              std::lock_guard<std::mutex> lock(atd_mu_);
+              if (atd_queue_.size() < 256) atd_queue_.push_back(std::move(result));
+            }
+            if (running_ && context_) lws_cancel_service(context_);
+          });
+      if (atd_enabled_) {
+        std::cerr << "realtime Fish ATD semantic turn detector enabled endpoint="
+                  << config_.atd_endpoint << "\n";
+      }
+    }
   }
 
   ~Impl() {
+    atd_client_.stop();
     if (context_) lws_context_destroy(context_);
   }
 
@@ -357,6 +384,7 @@ class RealtimeApi::Impl {
 
   void stop() {
     running_ = false;
+    atd_client_.stop();
     unified_cv_.notify_all();
     if (context_) lws_cancel_service(context_);
   }
@@ -476,6 +504,11 @@ class RealtimeApi::Impl {
   void established(lws* wsi, RealtimeSession* session) {
     new (session) RealtimeSession;
     session->unified_session = "realtime-" + std::to_string(++next_session_no_);
+    if (atd_enabled_) {
+      session->atd_generation = 1;
+      session->atd_need_first_chunk = true;
+      atd_client_.enqueue_reset(session->unified_session, session->atd_generation);
+    }
     sessions_.insert(wsi);
     active_session_count_.store(sessions_.size(), std::memory_order_relaxed);
   }
@@ -636,6 +669,7 @@ class RealtimeApi::Impl {
     session->segment_id += 1;
     const size_t drop = std::min(session->final_committed, session->audio.size());
     session->audio.erase(0, drop);
+    session->audio_base_offset += drop;
     session->final_committed = 0;
     session->turn_audio_start = 0;
     session->committed_audio = 0;
@@ -788,15 +822,50 @@ class RealtimeApi::Impl {
     }
     session->audio.append(pcm);
     if (session->vad) {
-      const size_t base = session->audio.size() - pcm.size();
-      for (const auto& frame : session->vad->push(pcm.data(), pcm.size())) {
-        if (frame.event == serve_detail::EnergyVad::Event::kSpeechStarted) {
-          on_speech_started(wsi, session, base + frame.bytes_consumed);
-        } else if (frame.event ==
-                   serve_detail::EnergyVad::Event::kSpeechStopped) {
-          // A rejected turn resets the buffer; later events in this same chunk
-          // carry stale offsets and must not start a ghost turn.
-          if (!on_speech_stopped(wsi, session)) break;
+      if (atd_enabled_) {
+        // Trim idle history while no turn or ASR is active so an always-on
+        // duplex session stays O(1) memory while retaining 2 s of pre-roll.
+        if (!session->speech_open && session->request_id.empty() &&
+            session->audio.size() > kAtdIdleKeepBytes) {
+          size_t drop = (session->audio.size() - kAtdIdleKeepBytes) & ~size_t{1};
+          session->audio.erase(0, drop);
+          session->audio_base_offset += drop;
+        }
+        session->atd_pending_pcm.append(pcm);
+        // A held speculative warmup has not emitted any wire audio yet, so ATD
+        // must still observe <|asst_idle|> while the user is finishing the turn.
+        const bool playing =
+            !session->response_request_id.empty() && !session->warmup_held;
+        size_t tail_remaining = session->atd_pending_pcm.size();
+        const size_t total_abs =
+            session->audio_base_offset + session->audio.size();
+        while (true) {
+          const size_t need = session->atd_need_first_chunk
+                                  ? serve_detail::kAtdFirstChunkBytes
+                                  : serve_detail::kAtdChunkBytes;
+          if (session->atd_pending_pcm.size() < need) break;
+          std::string chunk = session->atd_pending_pcm.substr(0, need);
+          session->atd_pending_pcm.erase(0, need);
+          session->atd_need_first_chunk = false;
+          tail_remaining -= need;
+          const size_t chunk_end_abs =
+              total_abs >= tail_remaining ? (total_abs - tail_remaining)
+                                          : total_abs;
+          atd_client_.enqueue_step(session->unified_session,
+                                   session->atd_generation, chunk_end_abs,
+                                   std::move(chunk), playing);
+        }
+      } else {
+        const size_t base = session->audio.size() - pcm.size();
+        for (const auto& frame : session->vad->push(pcm.data(), pcm.size())) {
+          if (frame.event == serve_detail::EnergyVad::Event::kSpeechStarted) {
+            on_speech_started(wsi, session, base + frame.bytes_consumed);
+          } else if (frame.event ==
+                     serve_detail::EnergyVad::Event::kSpeechStopped) {
+            // A rejected turn resets the buffer; later events in this same chunk
+            // carry stale offsets and must not start a ghost turn.
+            if (!on_speech_stopped(wsi, session)) break;
+          }
         }
       }
     }
@@ -847,7 +916,7 @@ class RealtimeApi::Impl {
       }
       send(wsi, session,
            {{"type", "transcription_session.updated"},
-            {"session", effective_session(*session)}});
+            {"session", effective_session(*session, atd_enabled_)}});
       return;
     }
     static const std::set<std::string> kAllowed = {
@@ -1001,7 +1070,7 @@ class RealtimeApi::Impl {
     session->ready = true;
     send(wsi, session,
          {{"type", "transcription_session.updated"},
-          {"session", effective_session(*session)}});
+          {"session", effective_session(*session, atd_enabled_)}});
   }
 
   void acknowledge_playback(lws* wsi, RealtimeSession* session,
@@ -1146,7 +1215,83 @@ class RealtimeApi::Impl {
     }
   }
 
+  void drain_atd() {
+    if (!atd_enabled_) return;
+    std::deque<serve_detail::AtdStepResult> batch;
+    {
+      std::lock_guard<std::mutex> lock(atd_mu_);
+      batch.swap(atd_queue_);
+    }
+    for (const auto& res : batch) {
+      for (lws* wsi : sessions_) {
+        auto* session = static_cast<RealtimeSession*>(lws_wsi_user(wsi));
+        if (!session || session->close_after_write ||
+            session->unified_session != res.session_id ||
+            session->atd_generation != res.generation || !session->vad) {
+          continue;
+        }
+        if (!res.ok) {
+          std::cerr << "realtime atd error session=" << res.session_id
+                    << " err=" << res.error << "\n";
+          if (res.need_reset) {
+            session->atd_generation += 1;
+            session->atd_pending_pcm.clear();
+            session->atd_need_first_chunk = true;
+            atd_client_.enqueue_reset(session->unified_session,
+                                      session->atd_generation);
+          }
+          break;
+        }
+        const std::string& tok = res.decoded_token;
+        if (tok != "<|background_user_silent|>") {
+          std::cerr << "realtime atd segment=" << session->segment_id
+                    << " token=" << tok << " raw=" << res.raw_token
+                    << " playing=" << (res.playing_when_sent ? 1 : 0)
+                    << " step_ms=" << res.step_ms << "\n";
+        }
+        const bool ai_active =
+            !session->response_request_id.empty() && !session->warmup_held;
+        const size_t chunk_end_rel =
+            res.chunk_end_abs > session->audio_base_offset
+                ? std::min(session->audio.size(),
+                           res.chunk_end_abs - session->audio_base_offset)
+                : session->audio.size();
+        size_t onset = chunk_end_rel >= serve_detail::kAtdChunkBytes
+                           ? (chunk_end_rel - serve_detail::kAtdChunkBytes)
+                           : 0;
+        onset &= ~size_t{1};
+        if (tok == "<|user_turn_taken|>") {
+          // Semantic turn onset / real user barge-in. Backchannels and
+          // third-party voices emit separate tokens and never enter here.
+          if (!session->speech_open) {
+            on_speech_started(wsi, session, onset);
+          }
+        } else if (tok == "<|user_turn_resumed|>" ||
+                   tok == "<|background_user_speak|>") {
+          // While idle, open the turn so early speech before <|user_turn_taken|>
+          // is captured immediately; while AI is speaking, wait for an explicit
+          // <|user_turn_taken|> so residual bleed cannot trigger false barge-in.
+          if (!session->speech_open && !ai_active) {
+            on_speech_started(wsi, session, onset);
+          }
+        } else if (tok == "<|user_turn_end|>") {
+          if (session->speech_open) {
+            on_speech_stopped(wsi, session);
+          }
+        }
+        // <|user_backchannel|>, <|background_third_party|>,
+        // <|user_turn_end_eager|>, and <|background_user_silent|> intentionally
+        // neither interrupt playback nor prematurely chop an active utterance.
+        if (session->speech_open) {
+          maybe_submit_preview(wsi, session);
+        }
+        break;
+      }
+    }
+  }
+
   void poll_sessions() {
+    drain_atd();
     drain_partials();
     drain_unified();
     const auto now = Clock::now();
@@ -1277,6 +1422,12 @@ class RealtimeApi::Impl {
     reset_response_tracking(session);
     Value::Map inputs;
     Value::Array messages;
+    if (!config_.realtime_system_prompt.empty()) {
+      Value::Map sys;
+      sys["role"] = Value("system");
+      sys["content"] = Value(config_.realtime_system_prompt);
+      messages.push_back(Value(std::move(sys)));
+    }
     Value::Map message;
     message["role"] = Value("user");
     message["content"] = Value(text);
@@ -1734,6 +1885,10 @@ class RealtimeApi::Impl {
   std::condition_variable unified_cv_;
   std::deque<UnifiedEvent> unified_queue_;
   std::set<std::string> unified_owned_;
+  bool atd_enabled_ = false;
+  serve_detail::AtdClient atd_client_;
+  std::mutex atd_mu_;
+  std::deque<serve_detail::AtdStepResult> atd_queue_;
   int bound_port_ = -1;
 };
 

@@ -1353,6 +1353,7 @@
     // True from transcription.completed until final ack / cancel / failure.
     turnActive: false,
     pendingSilenceMs: null,
+    semanticAtd: false,
   };
 
   function sendPlaybackAck(responseId, textCursor) {
@@ -1365,10 +1366,21 @@
     }));
   }
 
+  let playerWasPlaying = false;
+  let aiSpeechEndedAt = 0;
+  let aiBargeHoldUntil = 0;
+  const POST_SPEECH_ECHO_GUARD_MS = 450;
+
   const player = new RealtimePCMPlayer(
     () => audioCtx,
     sendPlaybackAck,
     (playing) => {
+      if (playerWasPlaying && !playing) {
+        aiSpeechEndedAt = performance.now();
+      } else if (playing) {
+        aiSpeechEndedAt = 0;
+      }
+      playerWasPlaying = playing;
       if (!session.started) return;
       if (playing) setOrb('speaking');
       else if (dom.orb.dataset.state === 'speaking') setOrb('listening');
@@ -1427,15 +1439,28 @@
     meterDisplay = Math.max(meterDisplay, level * 1.4);
 
     const sliderVal = Number(dom.noiseGateSlider.value) || 0;
-    const aiTalking = player.sourcesCount() > 0;
-    // When gate slider is 0 and AI is not speaking, stream 100% pure
-    // continuous anti-aliased 16 kHz PCM straight to server EchoRobustVad +
-    // server-side 300 ms pre-roll so zero soft syllables are ever muted.
-    if (sliderVal === 0 && !aiTalking) {
+    const now = performance.now();
+    const aiTalking = player.sourcesCount() > 0 ||
+      (aiSpeechEndedAt > 0 && (now - aiSpeechEndedAt) < POST_SPEECH_ECHO_GUARD_MS);
+    // Default (sliderVal === 0): stream an unbroken 16 kHz timeline so Fish ATD
+    // and server EchoRobustVad never stall. While AI audio is playing (plus the
+    // 450 ms acoustic tail), mute soft open-speaker echo to silence without
+    // dropping frames, while letting clear user barge-in speech pass through.
+    if (sliderVal === 0) {
       gateOpen = true;
       gateSilenceTailSamples = 0;
       preRoll.clear();
-      sendPcm16Samples(samples16);
+      if (!aiTalking) {
+        sendPcm16Samples(samples16);
+      } else {
+        const echoFloor = Math.max(0.055, gateNoiseFloor * 4.0);
+        if (level >= echoFloor) aiBargeHoldUntil = now + GATE_HANGOVER_MS;
+        if (now <= aiBargeHoldUntil) {
+          sendPcm16Samples(samples16);
+        } else {
+          sendPcm16Samples(new Float32Array(samples16.length));
+        }
+      }
       return;
     }
 
@@ -1444,7 +1469,6 @@
       gateNoiseFloor += (level - gateNoiseFloor) * 0.05;
       if (gateNoiseFloor < 1e-5) gateNoiseFloor = 1e-5;
     }
-    const now = performance.now();
     if (level >= threshold) gateLastLoudAt = now;
     const held = now - gateLastLoudAt < GATE_HANGOVER_MS;
     if (held) {
@@ -1620,6 +1644,7 @@
         if (negotiated && Number.isInteger(negotiated.silence_ms)) {
           session.negotiatedSilenceMs = negotiated.silence_ms;
         }
+        session.semanticAtd = Boolean(negotiated && negotiated.semantic_atd === true);
         if (event.session && event.session.audio_output &&
             event.session.audio_output.playback_ack === true) {
           const firstReady = !session.ready;
@@ -1632,7 +1657,7 @@
               threshold: ENROLL_THRESHOLD,
             }));
           }
-          setConnection('Listening', true);
+          setConnection(session.semanticAtd ? 'Listening · Fish ATD' : 'Listening', true);
           // An echo-toggle ACK can arrive mid-response; never clobber the orb.
           if (!isSessionBusy()) setOrb('listening');
         } else {
@@ -1765,6 +1790,10 @@
     session.ttfaSince = null;
     session.turnActive = false;
     session.pendingSilenceMs = null;
+    session.semanticAtd = false;
+    playerWasPlaying = false;
+    aiSpeechEndedAt = 0;
+    aiBargeHoldUntil = 0;
     session.bargedIds.clear();
     session.cancelledIds.clear();
     dom.startStopButton.setAttribute('aria-pressed', 'false');
@@ -1801,6 +1830,10 @@
     session.ttfaSince = null;
     session.turnActive = false;
     session.pendingSilenceMs = null;
+    session.semanticAtd = false;
+    playerWasPlaying = false;
+    aiSpeechEndedAt = 0;
+    aiBargeHoldUntil = 0;
     session.negotiatedSilenceMs = clampSilence(settings.silenceMs);
     session.bargeCount = 0;
     session.bargedIds.clear();

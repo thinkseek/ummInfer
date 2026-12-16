@@ -2,6 +2,9 @@
 // Modular slice of the unified engine contract suite.
 #include "harness.hpp"
 
+#include <unistd.h>
+#include <zmq.h>
+
 #include <array>
 #include <cstring>
 #include <random>
@@ -1834,6 +1837,189 @@ void test_realtime_spoken_audio_format_and_leg_error() {
   rt_thread.join();
   wait_until([&] { return engine.in_flight() == 0; },
              "realtime wire tests ended with requests in flight");
+
+  // W131: Fish ATD semantic turn-detection wire contract + realtime_system_prompt.
+  {
+    const std::string atd_ep =
+        "ipc:///tmp/umminfer-w131-atd-test-" + std::to_string(::getpid());
+    std::atomic<bool> atd_stop{false};
+    std::atomic<int> atd_step_idx{0};
+    // Scripted ATD token sequence across 6 chunks:
+    //   0: <|user_turn_taken|>         -> opens turn 0
+    //   1: <|user_turn_end|>           -> commits turn 0 -> ASR -> VLM(with system prompt)
+    //   2: <|user_backchannel|>        -> MUST NOT interrupt active response
+    //   3: <|background_third_party|>  -> MUST NOT interrupt active response
+    //   4: <|user_turn_taken|>         -> real semantic barge-in -> response.cancelled
+    //   5: <|user_turn_end|>           -> commits turn 1
+    const std::vector<std::string> script = {
+        "<|user_turn_taken|>",       "<|user_turn_end|>",
+        "<|user_backchannel|>",      "<|background_third_party|>",
+        "<|user_turn_taken|>",       "<|user_turn_end|>",
+    };
+    void* zctx = zmq_ctx_new();
+    void* zrep = zmq_socket(zctx, ZMQ_REP);
+    const int linger = 0;
+    const int rcvtimeo = 50;
+    zmq_setsockopt(zrep, ZMQ_LINGER, &linger, sizeof(linger));
+    zmq_setsockopt(zrep, ZMQ_RCVTIMEO, &rcvtimeo, sizeof(rcvtimeo));
+    check(zmq_bind(zrep, atd_ep.c_str()) == 0, "W131 mock ATD bind failed");
+
+    std::thread mock_atd([&] {
+      while (!atd_stop.load(std::memory_order_acquire)) {
+        zmq_msg_t msg;
+        zmq_msg_init(&msg);
+        if (zmq_msg_recv(&msg, zrep, 0) < 0) {
+          zmq_msg_close(&msg);
+          continue;
+        }
+        const std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
+                              zmq_msg_size(&msg));
+        zmq_msg_close(&msg);
+        const Value req = unpack(raw);
+        const std::string op =
+            req.is_map() && req.find("op") && req.find("op")->is_str()
+                ? req.find("op")->as_str()
+                : "";
+        Value::Map out;
+        out["ok"] = Value(true);
+        if (op == "step") {
+          const int idx = atd_step_idx.fetch_add(1, std::memory_order_relaxed);
+          const std::string tok =
+              idx < static_cast<int>(script.size())
+                  ? script[idx]
+                  : std::string("<|background_user_silent|>");
+          out["decoded_token"] = Value(tok);
+          out["raw_token"] = Value(tok);
+          out["step_ms"] = Value(14.2);
+        }
+        const std::string enc = pack(Value(std::move(out)));
+        zmq_send(zrep, enc.data(), enc.size(), 0);
+      }
+    });
+
+    Harness h2("w131-atd");
+    ApiConfig atd_cfg;
+    atd_cfg.port = 0;
+    atd_cfg.model = "omni";
+    atd_cfg.entry_stage = "asr";
+    atd_cfg.atd_endpoint = atd_ep;
+    atd_cfg.realtime_system_prompt = "VOICE_SYSTEM_PROMPT_W131";
+    UnifiedEngine eng2(h2.coordinator, realtime_history_config(h2));
+    RealtimeApi rt2(h2.coordinator, atd_cfg);
+    rt2.attach_unified(eng2);
+    eng2.on_event = [&](const UnifiedEvent& ev) { rt2.forward_event(ev); };
+    rt2.install_stream_sink();
+    check(rt2.bind(), "W131 ATD realtime server did not bind");
+    h2.start_pump();
+    std::thread rt2_thread([&] { rt2.listen(); });
+
+    const std::string ws_url2 =
+        "ws://127.0.0.1:" + std::to_string(rt2.bound_port()) +
+        "/v1/realtime?intent=transcription&model=omni";
+    {
+      W130WsClient client(ws_url2);
+      client.send(json{{"type", "session.update"},
+                       {"session",
+                        {{"input_audio_format", "pcm16"},
+                         {"turn_detection",
+                          {{"type", "server_vad"}, {"silence_ms", 400}}},
+                         {"audio_output",
+                          {{"voice", "vivian"}, {"playback_ack", true}}}}}});
+      auto updated = client.wait_for("transcription_session.updated");
+      check(updated.has_value() &&
+                (*updated)["session"]["turn_detection"].value("semantic_atd",
+                                                              false) == true,
+            "W131 session.updated did not report semantic_atd=true");
+
+      // Chunk 0 (5360 samples = 10720 bytes): <|user_turn_taken|>
+      // Chunk 1 (5120 samples = 10240 bytes): <|user_turn_end|>
+      const std::string c0(10720, '\x01');
+      const std::string c1(10240, '\x01');
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c0)}});
+      check(client.wait_for("input_audio_buffer.speech_started").has_value(),
+            "W131 ATD <|user_turn_taken|> did not emit speech_started");
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      check(client.wait_for("input_audio_buffer.speech_stopped").has_value(),
+            "W131 ATD <|user_turn_end|> did not emit speech_stopped");
+
+      // Complete final ASR (skip any previews) -> inspect VLM system prompt.
+      std::optional<SubmitMessage> final_asr;
+      while (auto req = h2.next_submit(h2.asr_recv)) {
+        if (req->request_id.rfind("realtime-preview-", 0) == 0) {
+          h2.complete(req->request_id, "asr", true, text_result("hi"));
+          continue;
+        }
+        final_asr = *req;
+        break;
+      }
+      check(final_asr.has_value(), "W131 ATD turn 0 did not submit ASR");
+      if (final_asr) {
+        h2.complete(final_asr->request_id, "asr", true, text_result("hello"));
+      }
+      auto vlm0 = h2.next_submit(h2.vlm_recv);
+      check(vlm0.has_value(), "W131 ATD turn 0 did not submit VLM");
+      if (vlm0) {
+        StagePayload vp = StagePayload::from_value(vlm0->data);
+        const Value* msgs = vp.request.inputs.find("messages");
+        check(msgs != nullptr && msgs->is_array() && msgs->as_array().size() >= 2,
+              "W131 VLM payload missing prepended system message");
+        if (msgs && msgs->is_array() && msgs->as_array().size() >= 2) {
+          auto msg_text = [](const Value& m) -> std::string {
+            const Value* c = m.find("content");
+            if (!c) return "";
+            if (c->is_str()) return c->as_str();
+            if (c->is_array() && !c->as_array().empty()) {
+              const Value* t = c->as_array()[0].find("text");
+              if (t && t->is_str()) return t->as_str();
+            }
+            return "";
+          };
+          const Value& m0 = msgs->as_array()[0];
+          const Value& m1 = msgs->as_array()[1];
+          check(m0.find("role")->as_str() == "system" &&
+                    msg_text(m0) == "VOICE_SYSTEM_PROMPT_W131",
+                "W131 realtime_system_prompt was not prepended verbatim");
+          check(m1.find("role")->as_str() == "user" && msg_text(m1) == "hello",
+                "W131 user turn did not follow system prompt");
+        }
+      }
+
+      // Chunks 2 & 3 while VLM0 is active: <|user_backchannel|> and
+      // <|background_third_party|> must NOT trigger response.cancelled.
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      wait_until([&] { return atd_step_idx.load() >= 4; },
+                 "W131 mock ATD did not process backchannel + third-party chunks");
+      check(!client.wait_for("response.cancelled", [](const json&) { return true; },
+                             0.25)
+                 .has_value(),
+            "W131 backchannel or third-party voice falsely cancelled active response");
+
+      // Chunk 4: <|user_turn_taken|> -> real semantic barge-in!
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      auto cancelled = client.wait_for("response.cancelled");
+      check(cancelled.has_value(),
+            "W131 ATD <|user_turn_taken|> did not barge in active response");
+      if (vlm0) h2.complete(vlm0->request_id, "vlm", false, Value{}, "aborted");
+    }
+
+    rt2.stop();
+    rt2_thread.join();
+    wait_until([&] { return eng2.in_flight() == 0; },
+               "W131 ATD test ended with requests in flight");
+    atd_stop.store(true, std::memory_order_release);
+    mock_atd.join();
+    zmq_close(zrep);
+    zmq_ctx_term(zctx);
+    std::cout << "W131_ATD_WIRE semantic_atd=PASS backchannel_no_barge=PASS "
+                 "third_party_no_barge=PASS turn_taken_barge=PASS "
+                 "system_prompt=PASS\n";
+  }
 }
 
 
