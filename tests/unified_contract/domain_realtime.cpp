@@ -2020,6 +2020,186 @@ void test_realtime_spoken_audio_format_and_leg_error() {
                  "third_party_no_barge=PASS turn_taken_barge=PASS "
                  "system_prompt=PASS\n";
   }
+
+  // W132: Audio Front-End wire contract (GTCRN clean_audio -> ASR, CAM++
+  // neural speaker enrollment/verification, pre-barge-in bystander rejection).
+  {
+    const std::string af_ep =
+        "ipc:///tmp/umminfer-w132-af-test-" + std::to_string(::getpid());
+    std::atomic<bool> af_stop{false};
+    std::atomic<int> af_step_idx{0};
+    void* zctx = zmq_ctx_new();
+    void* zrep = zmq_socket(zctx, ZMQ_REP);
+    const int linger = 0;
+    const int rcvtimeo = 50;
+    zmq_setsockopt(zrep, ZMQ_LINGER, &linger, sizeof(linger));
+    zmq_setsockopt(zrep, ZMQ_RCVTIMEO, &rcvtimeo, sizeof(rcvtimeo));
+    check(zmq_bind(zrep, af_ep.c_str()) == 0, "W132 mock AudioFront bind failed");
+
+    std::thread mock_af([&] {
+      while (!af_stop.load(std::memory_order_acquire)) {
+        zmq_msg_t msg;
+        zmq_msg_init(&msg);
+        if (zmq_msg_recv(&msg, zrep, 0) < 0) {
+          zmq_msg_close(&msg);
+          continue;
+        }
+        const std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
+                              zmq_msg_size(&msg));
+        zmq_msg_close(&msg);
+        const Value req = unpack(raw);
+        const std::string op =
+            req.is_map() && req.find("op") && req.find("op")->is_str()
+                ? req.find("op")->as_str()
+                : "";
+        Value::Map out;
+        out["ok"] = Value(true);
+        if (op == "health") {
+          out["denoise"] = Value(true);
+          out["neural_speaker"] = Value(true);
+          out["speaker_default_threshold"] = Value(0.50);
+        } else if (op == "enroll_speaker") {
+          out["threshold"] = Value(0.50);
+        } else if (op == "verify_speaker") {
+          out["accepted"] = Value(true);
+          out["score"] = Value(0.84);
+          out["threshold"] = Value(0.50);
+        } else if (op == "step") {
+          const int idx = af_step_idx.fetch_add(1, std::memory_order_relaxed);
+          const Value* audio_v = req.find("audio");
+          const size_t nbytes =
+              (audio_v && audio_v->is_bin()) ? audio_v->as_bin().size() : 10240;
+          // Distinct byte marker 0x2A proves GTCRN clean_audio reached ASR.
+          out["clean_audio"] = Value::bin(std::string(nbytes, '\x2A'));
+          out["denoise_ms"] = Value(1.2);
+          out["step_ms"] = Value(14.1);
+          if (idx == 0) {
+            out["decoded_token"] = Value("<|user_turn_taken|>");
+            out["raw_token"] = Value("<|user_turn_taken|>");
+          } else if (idx == 1) {
+            out["decoded_token"] = Value("<|user_turn_end|>");
+            out["raw_token"] = Value("<|user_turn_end|>");
+          } else if (idx == 2) {
+            // Bystander tries to barge in during active AI playback -> blocked!
+            out["decoded_token"] = Value("<|user_turn_taken|>");
+            out["raw_token"] = Value("<|user_turn_taken|>");
+            out["barge_in_rejected"] = Value(true);
+            out["speaker_score"] = Value(0.21);
+            out["speaker_threshold"] = Value(0.50);
+          } else if (idx == 3) {
+            // Enrolled owner barges in -> allowed!
+            out["decoded_token"] = Value("<|user_turn_taken|>");
+            out["raw_token"] = Value("<|user_turn_taken|>");
+            out["speaker_score"] = Value(0.86);
+            out["speaker_threshold"] = Value(0.50);
+          } else {
+            out["decoded_token"] = Value("<|background_user_silent|>");
+            out["raw_token"] = Value("<|background_user_silent|>");
+          }
+        }
+        const std::string enc = pack(Value(std::move(out)));
+        zmq_send(zrep, enc.data(), enc.size(), 0);
+      }
+    });
+
+    Harness h3("w132-af");
+    ApiConfig af_cfg;
+    af_cfg.port = 0;
+    af_cfg.model = "omni";
+    af_cfg.entry_stage = "asr";
+    af_cfg.atd_endpoint = af_ep;
+    UnifiedEngine eng3(h3.coordinator, realtime_history_config(h3));
+    RealtimeApi rt3(h3.coordinator, af_cfg);
+    rt3.attach_unified(eng3);
+    eng3.on_event = [&](const UnifiedEvent& ev) { rt3.forward_event(ev); };
+    rt3.install_stream_sink();
+    check(rt3.bind(), "W132 AudioFront realtime server did not bind");
+    h3.start_pump();
+    std::thread rt3_thread([&] { rt3.listen(); });
+
+    const std::string ws_url3 =
+        "ws://127.0.0.1:" + std::to_string(rt3.bound_port()) +
+        "/v1/realtime?intent=transcription&model=omni";
+    {
+      W130WsClient client(ws_url3);
+      client.send(json{{"type", "session.update"},
+                       {"session",
+                        {{"input_audio_format", "pcm16"},
+                         {"turn_detection",
+                          {{"type", "server_vad"}, {"silence_ms", 400}}},
+                         {"audio_output",
+                          {{"voice", "vivian"}, {"playback_ack", true}}}}}});
+      auto updated = client.wait_for("transcription_session.updated");
+      check(updated.has_value() &&
+                (*updated)["session"]["audio_front"].value("denoise", false) ==
+                    true &&
+                (*updated)["session"]["audio_front"].value("neural_speaker",
+                                                           false) == true,
+            "W132 session.updated missing audio_front capabilities");
+
+      // Enroll neural speaker (omit threshold -> server applies CAM++ 0.50).
+      client.send(json{{"type", "input_audio_buffer.enroll_speaker"},
+                       {"audio", util::base64_encode(std::string(16000, '\x11'))}});
+      auto enrolled = client.wait_for("speaker.enrolled");
+      check(enrolled.has_value() &&
+                enrolled->value("backend", "") == "campplus" &&
+                std::abs(enrolled->value("threshold", 0.0) - 0.50) < 1e-3,
+            "W132 neural speaker enrollment did not report campplus 0.50");
+
+      // Turn 0: send raw bytes filled with 0x01; verify ASR receives 0x2A clean_audio!
+      const std::string c0(10720, '\x01');
+      const std::string c1(10240, '\x01');
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c0)}});
+      check(client.wait_for("input_audio_buffer.speech_started").has_value(),
+            "W132 turn 0 speech_started missing");
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      check(client.wait_for("input_audio_buffer.speech_stopped").has_value(),
+            "W132 turn 0 speech_stopped missing");
+
+      auto asr0 = h3.next_submit(h3.asr_recv);
+      check(asr0.has_value(), "W132 turn 0 did not submit ASR");
+      if (asr0) {
+        StagePayload ap = StagePayload::from_value(asr0->data);
+        const std::string got = ap.request.inputs.find("audio")->as_bin();
+        check(!got.empty() && got[0] == '\x2A' && got.back() == '\x2A',
+              "W132 ASR did not receive GTCRN-denoised clean_audio");
+        h3.complete(asr0->request_id, "asr", true, text_result("denoised hi"));
+      }
+      auto vlm0 = h3.next_submit(h3.vlm_recv);
+      check(vlm0.has_value(), "W132 turn 0 did not start VLM");
+
+      // Chunk 2: bystander tries to barge in while VLM0 is active -> rejected!
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      auto rej = client.wait_for("speaker.rejected");
+      check(rej.has_value() && rej->value("reason", "") == "barge_in_blocked",
+            "W132 bystander barge-in did not emit speaker.rejected(barge_in_blocked)");
+      check(!client.wait_for("response.cancelled", [](const json&) { return true; },
+                             0.25)
+                 .has_value(),
+            "W132 blocked bystander barge-in still cancelled active response");
+
+      // Chunk 3: enrolled owner barges in -> cancels VLM0 cleanly!
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      check(client.wait_for("response.cancelled").has_value(),
+            "W132 enrolled owner barge-in did not cancel active response");
+      if (vlm0) h3.complete(vlm0->request_id, "vlm", false, Value{}, "aborted");
+    }
+
+    rt3.stop();
+    rt3_thread.join();
+    wait_until([&] { return eng3.in_flight() == 0; },
+               "W132 AudioFront test ended with requests in flight");
+    af_stop.store(true, std::memory_order_release);
+    mock_af.join();
+    zmq_close(zrep);
+    zmq_ctx_term(zctx);
+    std::cout << "W132_AUDIO_FRONT_WIRE denoise_to_asr=PASS campplus_enroll=PASS "
+                 "pre_barge_in_block=PASS owner_barge_in=PASS\n";
+  }
 }
 
 

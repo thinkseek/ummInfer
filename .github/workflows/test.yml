@@ -71,9 +71,10 @@ jobs:
 
       - name: Native flagship C++ host CTests
         run: |
-          for mod in duplex_atd h3 h3_video inkling2 inkling2_vision kv_cache minicpmo spec_decode stage_cli; do
+          for mod in audio_front duplex_atd h3 h3_video inkling2 inkling2_vision kv_cache minicpmo spec_decode stage_cli; do
             echo "=== CTest native/${mod} ==="
             cmake -S "native/${mod}" -B "/tmp/ci-build-${mod}" \
+              -DUMM_AUDIO_FRONT_CUDA=OFF \
               -DUMM_DUPLEX_ATD_CUDA=OFF \
               -DUMM_H3_CUDA=OFF \
               -DUMM_H3_VIDEO_CUDA=OFF \

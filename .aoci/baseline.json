@@ -17,7 +17,7 @@
       "size": 701,
       "normalized_sha256": "5c343b92f83cf2f5b9783eeb1848e532591b4548d0dac5820656d31fff430112"
     },
-    ".github/workflows/test.yml": "595e010e06a419cd8f19ddb63f562839112661d4830ad88d595720ea2bee37bd",
+    ".github/workflows/test.yml": "5abeb5a8e310310171b44271b24ac85440ff15554e8c1ea0d2608ca1d705a954",
     ".gitignore": {
       "role": "index",
       "sha256": "2d5256b9f453148ae3ada052c58a9bfb19d1aca9e2782ec887a42856b51b49bf",
@@ -44,7 +44,7 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "7e7540261215d69e39b3be33194af6d8f18cfd8155d1bc301555e872021882b0",
+      "sha256": "0868122606551f10f9a0b8c80b0ed3c40885573cb37396ea7a4207c21fd54d52",
       "size": 447294,
       "normalized_sha256": "6d7ac035bc8ff9ddf23f889fbc45e7a662312519bc64af7dbad8fd190d2284cb"
     },
@@ -2038,7 +2038,7 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "997eac01d904b84c70ac9c52e0c76cc3471bb33b75b23f5e3abe39eb6fdb87f6",
+      "sha256": "fc1f1b5523a001b94aa1b82d9a92f185ba13152186f9cac11c9ec6e0adb7eef4",
       "size": 246428,
       "normalized_sha256": "37a61a1bbba854e8a5ac1a06bd1441da2eda43255d751e229ee69b0f6d337543"
     },
@@ -4122,7 +4122,7 @@
     },
     "native/stage_cli/CMakeLists.txt": {
       "role": "index",
-      "sha256": "9f691545ab2461a047af16da9f101d946dda31bf747fa4b91694c7c9e6bbbc89",
+      "sha256": "ce1ca2ed64e30664bf883f6c2e415f7e2e46e2926702e6ae8ec6d567c9de3ea9",
       "size": 25043,
       "normalized_sha256": "0173ea434209bb363266d557219000e7adbff787eee62aa4a5698c33954e3a57"
     },
@@ -5387,7 +5387,7 @@
     },
     "src/serve/realtime_api.cpp": {
       "role": "index",
-      "sha256": "d24cfa588510a7a24722081740dbae64bf4ac43ca23c162396f29f2e0de9f111",
+      "sha256": "fe573ea693cbff48dd5fbcb741111f26c564a313e5c4208813990f6cbdda3548",
       "size": 80447,
       "normalized_sha256": "f9d2d4d210ad5882a5f02abcb636bb3f3aef13c56d98e833bbfe993bf789b9cf"
     },
@@ -6465,7 +6465,7 @@
     },
     "tests/unified_contract/domain_realtime.cpp": {
       "role": "index",
-      "sha256": "a9f600c6c3bd84b46fa5ce13736a408e2b093cd8999f61f5802e1bd3c71067c1",
+      "sha256": "0ea6886e04a7a8a1dacbeb5f52970f053fc2843da26cf86c410331ff03712421",
       "size": 99962,
       "normalized_sha256": "7e80cde7c2e794f395fbdcb39dbde860d29a06b7b6fac8c8ef8ba83ec41bfd53"
     },
@@ -6886,12 +6886,21 @@
     },
     "web/live.html": {
       "role": "index",
-      "sha256": "3571286a2c7c0c06bcf16f6a20dc7fd1d37a2e37190ef29ec1fa19109f636044",
+      "sha256": "b34be67304175dcd1012da7901fca7d9d619e5825d3f52b1cd22796b224c0169",
       "size": 79731,
       "normalized_sha256": "cefa49a1b8bb8bc467c4540b343aa11a7d26baf78aae38ed5ef42b0a793b36f4"
     },
-    "src/serve/atd_client.hpp": "1585cd10fabf82aa205c853986caa3d058c377220069a1cf3683c759706078f0",
-    "native/stage_cli/atd_stage_main.cpp": "7e2234fb5e07a4cdd95a8f90ee172a99155c72187aa763fa47046a8a6b8c5b55"
+    "src/serve/atd_client.hpp": "5eb2a56f278c20f56ebc983f74f5d413b0e8aa55661257484fb61a3911766617",
+    "native/stage_cli/atd_stage_main.cpp": "317e493a39dd0257a41fd77480639f1c0383b60384e99a68cf06982c90688d9c",
+    "native/audio_front/CMakeLists.txt": "871e87ec7db11d896a4f21ca4f71159d26d6f2c9a817733734d0b121646b4c7e",
+    "native/audio_front/safetensors_f32.hpp": "7e947860fc279fc40106c874a8abba6e2434f0a0b9939cc5f0ef6dd036034bcc",
+    "native/audio_front/kaldi_fbank.hpp": "171e81f7e6e75b643cfae955cbd47812345230ce819bd122d6add41fea613dcd",
+    "native/audio_front/gtcrn_denoiser.hpp": "9e366d8388b4ba2a87c59d86e23ad11737c999038b7fe86ca24890fa3321f750",
+    "native/audio_front/gtcrn_denoiser.cpp": "b571f821c35483fae07c73a583f60f09f7cdf6d0c7a489d9455d41937e77ba82",
+    "native/audio_front/campplus_verifier.hpp": "af8839c6a73e23ab607241d531651e01b5444581c638382a79d9c66d1b921317",
+    "native/audio_front/campplus_verifier.cu": "527176944fed5e70a842ab85a84ddf398d127dfa0611500c684b1521c38dd442",
+    "native/audio_front/test_audio_front_host.cpp": "c8c0f3de0cb774ab4009a8dbaf1ca72c3ffff2248f32488087617b852902d7bb",
+    "native/audio_front/audio_front_parity_bench.cu": "c108095e78d40bbebdabc1fd5ed7c35e9226ecdf597b4f5fb670106e3a045c6c"
   },
   "managed_scope": {
     "version": "managed-scope-baseline/v1",
