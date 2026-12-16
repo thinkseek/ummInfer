@@ -102,7 +102,7 @@ class LiveStudioUiTest(unittest.TestCase):
         self.assertIn('type="range"', tag)
         self.assertIn('min="0"', tag)
         self.assertIn('max="100"', tag)
-        self.assertIn('value="24"', tag, "gate default must be 24")
+        self.assertIn('value="0"', tag, "gate default must be 0 (continuous clean ASR stream)")
 
     def test_device_select(self) -> None:
         self.assertIn('id="audioInputSelect"', self.html)
