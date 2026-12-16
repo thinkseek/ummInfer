@@ -572,8 +572,8 @@
     if (resamplerState.fromRate !== fromRate || resamplerState.toRate !== toRate) {
       resamplerState.fromRate = fromRate;
       resamplerState.toRate = toRate;
-      resamplerState.tail = new Float32Array(halfTaps * 2);
-      resamplerState.phase = halfTaps;
+      resamplerState.tail = new Float32Array(halfTaps * 2 + 4);
+      resamplerState.phase = halfTaps + 2;
     }
     const prev = resamplerState.tail;
     const buf = new Float32Array(prev.length + samples.length);
@@ -581,7 +581,7 @@
     buf.set(samples, prev.length);
 
     const cutoff = Math.min(0.45, 0.45 * (toRate / fromRate));
-    const maxPos = buf.length - halfTaps - 1;
+    const maxPos = buf.length - halfTaps - 2;
     const estLen = Math.max(0, Math.floor((maxPos - resamplerState.phase) / ratio) + 1);
     const out = new Float32Array(estLen);
     let outIdx = 0;
@@ -592,6 +592,7 @@
       let wsum = 0;
       for (let k = -halfTaps; k <= halfTaps; k += 1) {
         const idx = center + k;
+        if (idx < 0 || idx >= buf.length) continue;
         const d = idx - pos;
         const x = 2 * cutoff * d;
         const sinc = Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
@@ -603,7 +604,7 @@
       out[outIdx++] = wsum > 1e-8 ? (acc / wsum) : 0;
       pos += ratio;
     }
-    const keep = halfTaps * 2;
+    const keep = halfTaps * 2 + 4;
     const drop = Math.max(0, buf.length - keep);
     resamplerState.tail = buf.slice(drop);
     resamplerState.phase = pos - drop;
