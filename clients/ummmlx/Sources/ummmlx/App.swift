@@ -119,6 +119,7 @@ struct RootView: View {
     @State private var automation: Automation?
     @State private var preview: GeneratedArtifact?
     @State private var showAdvanced = false
+    @StateObject private var sky = SkyLiveController()
     @FocusState private var promptFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
     private let isAutomation = ProcessInfo.processInfo.arguments.contains("--automation")
@@ -149,6 +150,9 @@ struct RootView: View {
         VStack(spacing: 0) {
             header
             settings
+            if sky.isActive {
+                SkyLivePanelView(sky: sky)
+            }
             Divider().overlay(theme.line)
             transcript
             if let error = model.error { errorBanner(error) }
@@ -209,6 +213,26 @@ struct RootView: View {
             .disabled(model.isRunning || model.isListening)
             .help("Opt-in full-duplex WebSocket voice session with server VAD, playback ack, and barge-in")
             .accessibilityIdentifier("live-voice")
+            Button {
+                if sky.isActive {
+                    sky.stop()
+                } else {
+                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: sky.isActive ? "eye.circle.fill" : "eye.circle")
+                        .accessibilityHidden(true)
+                    Text(sky.isActive ? "End Sky" : "Sky Live")
+                        .font(.system(size: theme.captionSize, weight: .medium))
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(sky.isActive ? theme.danger : .cyan)
+            .controlSize(.small)
+            .disabled(model.isRunning || model.isLiveVoiceActive)
+            .help("Real-time macOS computer control: live screen watching (PR #1 visual_shared KV) + voice/text input, text-only output")
+            .accessibilityIdentifier("sky-live")
             if model.isStreamingAudioPlaying {
                 HStack(spacing: 5) {
                     Image(systemName: "waveform")

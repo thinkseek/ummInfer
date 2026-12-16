@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit tests for ummInfer Sky native macOS computer-use wire & executor helpers.
+
+import Foundation
+import Testing
+@testable import ummmlx
+
+@Suite("SkyLiveTests")
+struct SkyLiveTests {
+    @Test("Build /v1/realtime WebSocket URL maps HTTP ports cleanly")
+    func buildWebSocketURL() {
+        let u1 = SkyRealtimeWire.buildWebSocketURL(
+            baseEndpoint: "http://127.0.0.1:30002",
+            model: "qwen3-unified"
+        )
+        #expect(u1?.absoluteString == "ws://127.0.0.1:30001/v1/realtime?intent=transcription&model=qwen3-unified")
+
+        let u2 = SkyRealtimeWire.buildWebSocketURL(
+            baseEndpoint: "http://127.0.0.1:43500",
+            model: "omni"
+        )
+        #expect(u2?.absoluteString == "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=omni")
+    }
+
+    @Test("Session update sets text-only audio_output=null and computer_use visual_shared budget")
+    func encodeSessionUpdateTextOnly() throws {
+        let raw = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: 1728,
+            screenHeight: 1117,
+            visualBudgetTokens: 4096,
+            maxSteps: 8
+        )
+        let obj = try #require(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(obj["type"] as? String == "session.update")
+        let sess = try #require(obj["session"] as? [String: Any])
+        #expect(sess["audio_output"] is NSNull)
+        let cu = try #require(sess["computer_use"] as? [String: Any])
+        #expect(cu["enabled"] as? Bool == true)
+        #expect(cu["visual_budget_tokens"] as? Int == 4096)
+        #expect(cu["screen_width"] as? Int == 1728)
+        #expect(cu["screen_height"] as? Int == 1117)
+    }
+
+    @Test("Parse typed Sky commands and macOS virtual keycodes")
+    func parseSkyCommandsAndKeycodes() {
+        let click = SkyParsedCommand.parse(from: [
+            "kind": "click",
+            "raw": "click 640,360 balanced",
+            "x": 640.0,
+            "y": 360.0,
+            "speed": "balanced",
+        ])
+        #expect(click?.kind == "click")
+        #expect(click?.x == 640.0)
+        #expect(click?.y == 360.0)
+
+        let annot = SkyParsedCommand.parse(from: [
+            "kind": "annotate",
+            "raw": "annotate circle 400,200,24 Target",
+            "shape": "circle",
+            "x": 400.0,
+            "y": 200.0,
+            "radius": 24.0,
+            "label": "Target",
+        ])
+        #expect(annot?.shape == "circle")
+        #expect(annot?.label == "Target")
+
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "return") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "escape") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "space") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "a") != nil)
+    }
+
+    @Test("Visual memory HUD summary formats PR #1 over_base_max=0")
+    func memoryHUDSummary() {
+        let hud = SkyVisualMemoryHUD(
+            framesIngested: 14,
+            curTokens: 3920,
+            budgetTokens: 4096,
+            compactions: 3,
+            evictedTokens: 1280,
+            overBaseMax: 0
+        )
+        #expect(hud.compactSummary.contains("visual_shared: 14f"))
+        #expect(hud.compactSummary.contains("3920/4096 tok"))
+        #expect(hud.compactSummary.contains("over=0"))
+    }
+}

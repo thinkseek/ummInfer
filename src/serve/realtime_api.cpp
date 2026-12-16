@@ -24,6 +24,8 @@
 
 #include "asr_common.hpp"
 #include "atd_client.hpp"
+#include "computer_dsl.hpp"
+#include "computer_safety.hpp"
 #include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
@@ -134,6 +136,24 @@ struct RealtimeSession {
   std::string warmup_eligible_text;
   std::deque<std::string> held_outbound;
   serve_detail::EarlyWarmupGate warmup_gate;
+
+  // Wave 133: Real-time Sky Computer-Use + PR #1 `visual_shared` live screen
+  // watching (text-first, zero TTS overhead when audio_output == false).
+  bool computer_use = false;
+  int visual_budget_tokens = 4096;
+  int max_computer_steps = 8;
+  int computer_step_count = 0;
+  serve_detail::ScreenContext screen_ctx;
+  std::string latest_screen_image_url;
+  bool latest_screen_dirty = false;
+  std::string visual_ingest_request_id;
+  bool visual_memory_active = false;
+  serve_detail::SkyTagStreamFilter sky_filter;
+  std::string pending_safety_check_id;
+  std::string pending_safety_response_id;
+  std::vector<serve_detail::SkyCommand> pending_safety_commands;
+  uint64_t next_sky_batch_no = 0;
+  std::string last_user_goal;
 };
 
 std::string header(lws* wsi, lws_token_indexes token) {
@@ -209,6 +229,15 @@ json effective_session(const RealtimeSession& session,
   if (atd_denoise || atd_neural_speaker) {
     effective["audio_front"] = {{"denoise", atd_denoise},
                                 {"neural_speaker", atd_neural_speaker}};
+  }
+  if (session.computer_use) {
+    effective["computer_use"] = {
+        {"enabled", true},
+        {"visual_memory", "visual_shared"},
+        {"visual_budget_tokens", session.visual_budget_tokens},
+        {"max_steps", session.max_computer_steps},
+        {"screen_width", session.screen_ctx.width},
+        {"screen_height", session.screen_ctx.height}};
   }
   return effective;
 }
@@ -538,6 +567,13 @@ class RealtimeApi::Impl {
       coordinator_.release(session->request_id);
     }
     cancel_and_release_response(session, "shutdown");
+    if (!session->visual_ingest_request_id.empty() && unified_ != nullptr) {
+      unified_->cancel(session->visual_ingest_request_id);
+      unified_->release(session->visual_ingest_request_id);
+      disown_unified_response(session->visual_ingest_request_id);
+      session->visual_ingest_request_id.clear();
+    }
+    session->visual_memory_active = false;
     sessions_.erase(wsi);
     active_session_count_.store(sessions_.size(), std::memory_order_relaxed);
     session->~RealtimeSession();
@@ -984,7 +1020,8 @@ class RealtimeApi::Impl {
       return;
     }
     static const std::set<std::string> kAllowed = {
-        "input_audio_format", "turn_detection", "max_new_tokens", "audio_output"};
+        "input_audio_format", "turn_detection", "max_new_tokens",
+        "audio_output", "computer_use"};
     for (auto it = settings.begin(); it != settings.end(); ++it) {
       // The stage never reads these, so accepting them would report a
       // configuration that is not in effect. Presence alone is rejected,
@@ -1117,11 +1154,59 @@ class RealtimeApi::Impl {
         !(apply_turn_detection ? vad_enabled : session->vad != nullptr)) {
       throw ProtocolError("audio_output requires turn_detection server_vad");
     }
+    bool computer_use = session->computer_use;
+    int visual_budget_tokens = session->visual_budget_tokens;
+    int max_computer_steps = session->max_computer_steps;
+    int screen_w = session->screen_ctx.width;
+    int screen_h = session->screen_ctx.height;
+    if (settings.contains("computer_use")) {
+      const json& cu = settings["computer_use"];
+      if (cu.is_boolean()) {
+        computer_use = cu.get<bool>();
+      } else if (cu.is_null()) {
+        computer_use = false;
+      } else if (cu.is_object()) {
+        computer_use = cu.value("enabled", true);
+        if (cu.contains("visual_budget_tokens")) {
+          if (!cu["visual_budget_tokens"].is_number_integer()) {
+            throw ProtocolError("computer_use visual_budget_tokens must be an integer");
+          }
+          visual_budget_tokens = std::clamp(
+              static_cast<int>(cu["visual_budget_tokens"].get<int64_t>()), 512,
+              16384);
+        }
+        if (cu.contains("max_steps")) {
+          if (!cu["max_steps"].is_number_integer()) {
+            throw ProtocolError("computer_use max_steps must be an integer");
+          }
+          max_computer_steps =
+              std::clamp(static_cast<int>(cu["max_steps"].get<int64_t>()), 1, 32);
+        }
+        if (cu.contains("screen_width") && cu["screen_width"].is_number_integer()) {
+          screen_w = std::clamp(
+              static_cast<int>(cu["screen_width"].get<int64_t>()), 320, 7680);
+        }
+        if (cu.contains("screen_height") && cu["screen_height"].is_number_integer()) {
+          screen_h = std::clamp(
+              static_cast<int>(cu["screen_height"].get<int64_t>()), 240, 4320);
+        }
+      } else {
+        throw ProtocolError("computer_use must be a boolean, null, or object");
+      }
+      if (computer_use && unified_ == nullptr) {
+        throw ProtocolError("computer_use requires an attached unified VLM engine");
+      }
+    }
     session->max_tokens = max_tokens;
     session->audio_output = audio_output;
     session->playback_ack = audio_output && playback_ack;
     session->echo_suppression = echo_suppression;
     session->voice = voice;
+    session->computer_use = computer_use;
+    session->visual_budget_tokens = visual_budget_tokens;
+    session->max_computer_steps = max_computer_steps;
+    session->screen_ctx.width = screen_w;
+    session->screen_ctx.height = screen_h;
     if (apply_turn_detection) {
       if (vad_enabled) {
         session->vad = std::make_unique<serve_detail::EchoRobustVad>(vad_config);
@@ -1297,6 +1382,16 @@ class RealtimeApi::Impl {
         enroll_speaker(wsi, session, event);
       } else if (type == "output_audio_buffer.playback_ack") {
         acknowledge_playback(wsi, session, event);
+      } else if (type == "input_screen_frame") {
+        handle_screen_frame(wsi, session, event);
+      } else if (type == "input_text") {
+        handle_input_text(wsi, session, event);
+      } else if (type == "computer.command.results") {
+        handle_computer_results(wsi, session, event);
+      } else if (type == "computer.safety.decision") {
+        handle_safety_decision(wsi, session, event);
+      } else if (type == "computer.interrupt") {
+        handle_computer_interrupt(wsi, session, event);
       } else if (type == "transcription.done") {
         submit_final(wsi, session);
       } else {
@@ -1535,17 +1630,280 @@ class RealtimeApi::Impl {
     }
   }
 
-  // Starts the VLM -> TTS turn for the transcript just completed. The audio
-  // arrives as audio.delta events through drain_unified().
+  static std::string format_screen_meta(const serve_detail::ScreenContext& ctx) {
+    std::ostringstream oss;
+    oss << "[Live screen frame #" << ctx.frame_seq << " " << ctx.width << "x"
+        << ctx.height << " cursor=(" << static_cast<int>(ctx.cursor_x) << ","
+        << static_cast<int>(ctx.cursor_y) << ")";
+    if (!ctx.front_app.empty()) oss << " app=" << ctx.front_app;
+    if (!ctx.window_title.empty()) oss << " title=\"" << ctx.window_title << "\"";
+    if (!ctx.focused_role.empty()) oss << " focus=" << ctx.focused_role;
+    if (ctx.secure_input) oss << " SECURE_INPUT=1";
+    oss << "]";
+    return oss.str();
+  }
+
+  static std::string normalize_image_data_url(const json& event) {
+    if (!event.contains("image") || !event["image"].is_string()) return {};
+    const std::string& raw = event["image"].get_ref<const std::string&>();
+    if (raw.empty()) return {};
+    if (raw.rfind("data:", 0) == 0) return raw;
+    const std::string mime = event.value("mime_type", std::string("image/jpeg"));
+    return "data:" + mime + ";base64," + raw;
+  }
+
+  static void update_screen_context_from_json(serve_detail::ScreenContext& ctx,
+                                              const json& event) {
+    if (event.contains("width") && event["width"].is_number_integer()) {
+      ctx.width = std::clamp(static_cast<int>(event["width"].get<int64_t>()),
+                             1, 16384);
+    }
+    if (event.contains("height") && event["height"].is_number_integer()) {
+      ctx.height = std::clamp(static_cast<int>(event["height"].get<int64_t>()),
+                              1, 16384);
+    }
+    if (event.contains("cursor_x") && event["cursor_x"].is_number()) {
+      ctx.cursor_x = event["cursor_x"].get<double>();
+    }
+    if (event.contains("cursor_y") && event["cursor_y"].is_number()) {
+      ctx.cursor_y = event["cursor_y"].get<double>();
+    }
+    if (event.contains("front_app") && event["front_app"].is_string()) {
+      ctx.front_app = event["front_app"].get<std::string>();
+    }
+    if (event.contains("window_title") && event["window_title"].is_string()) {
+      ctx.window_title = event["window_title"].get<std::string>();
+    }
+    if (event.contains("focused_role") && event["focused_role"].is_string()) {
+      ctx.focused_role = event["focused_role"].get<std::string>();
+    }
+    if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
+      ctx.secure_input = event["secure_input"].get<bool>();
+    }
+    if (event.contains("frame_seq") && event["frame_seq"].is_number_integer()) {
+      ctx.frame_seq = event["frame_seq"].get<int64_t>();
+    } else {
+      ctx.frame_seq += 1;
+    }
+  }
+
+  void submit_background_visual_ingest(RealtimeSession* session) {
+    if (unified_ == nullptr || !session->computer_use) return;
+    if (!session->visual_ingest_request_id.empty()) return;
+    if (!session->response_request_id.empty()) return;
+    if (!session->latest_screen_dirty || session->latest_screen_image_url.empty()) {
+      return;
+    }
+    Value::Map inputs;
+    Value::Array messages;
+    Value::Map user_msg;
+    user_msg["role"] = Value("user");
+    Value::Array parts;
+    Value::Map img_part;
+    img_part["type"] = Value("image_url");
+    Value::Map img_url;
+    img_url["url"] = Value(session->latest_screen_image_url);
+    img_part["image_url"] = Value(std::move(img_url));
+    parts.push_back(Value(std::move(img_part)));
+    Value::Map txt_part;
+    txt_part["type"] = Value("text");
+    txt_part["text"] = Value(format_screen_meta(session->screen_ctx));
+    parts.push_back(Value(std::move(txt_part)));
+    user_msg["content"] = Value(std::move(parts));
+    messages.push_back(Value(std::move(user_msg)));
+    inputs["messages"] = Value(std::move(messages));
+    Value::Array modalities;
+    modalities.push_back(Value("text"));
+    inputs["output_modalities"] = Value(std::move(modalities));
+    StagePayload payload;
+    payload.request.inputs = Value(std::move(inputs));
+    payload.request.params["max_new_tokens"] = Value(int64_t{1});
+    payload.request.params["visual_session_op"] = Value("append_frame");
+    payload.request.params["visual_session_id"] = Value(session->unified_session);
+    payload.request.params["visual_budget_tokens"] =
+        Value(static_cast<int64_t>(session->visual_budget_tokens));
+    payload.request.params["visual_system_prompt"] = Value(
+        serve_detail::default_sky_system_prompt(session->screen_ctx.width,
+                                                session->screen_ctx.height));
+    payload.request.metadata["request_type"] = Value("chat");
+    try {
+      session->visual_ingest_request_id = unified_->submit(std::move(payload));
+      own_unified_response(session->visual_ingest_request_id);
+      session->latest_screen_dirty = false;
+      session->visual_memory_active = true;
+    } catch (const std::exception& err) {
+      std::cerr << "realtime visual_ingest failed: " << err.what() << "\n";
+    }
+  }
+
+  void handle_screen_frame(lws* wsi, RealtimeSession* session,
+                           const json& event) {
+    if (!session->ready || !session->computer_use) {
+      throw ProtocolError(
+          "input_screen_frame requires session.update with computer_use=true");
+    }
+    const std::string data_url = normalize_image_data_url(event);
+    if (data_url.empty()) {
+      throw ProtocolError("input_screen_frame requires a non-empty image");
+    }
+    update_screen_context_from_json(session->screen_ctx, event);
+    session->latest_screen_image_url = data_url;
+    session->latest_screen_dirty = true;
+    submit_background_visual_ingest(session);
+    (void)wsi;
+  }
+
+  void handle_input_text(lws* wsi, RealtimeSession* session,
+                         const json& event) {
+    if (!session->ready) {
+      throw ProtocolError("input_text requires session.update first");
+    }
+    if (!event.contains("text") || !event["text"].is_string() ||
+        event["text"].get_ref<const std::string&>().empty()) {
+      throw ProtocolError("input_text requires a non-empty text string");
+    }
+    const std::string text = event["text"].get<std::string>();
+    session->last_user_goal = text;
+    session->computer_step_count = 0;
+    session->pending_safety_check_id.clear();
+    session->pending_safety_commands.clear();
+    session->segment_id += 1;
+    start_response(wsi, session, text);
+  }
+
+  void emit_sky_commands(lws* wsi, RealtimeSession* session,
+                         const std::string& response_id,
+                         const std::vector<serve_detail::SkyCommand>& cmds) {
+    json arr = json::array();
+    bool has_done = false;
+    for (const auto& c : cmds) {
+      arr.push_back(serve_detail::sky_command_to_json(c));
+      if (c.kind == serve_detail::SkyCommandKind::kDone) has_done = true;
+    }
+    session->next_sky_batch_no += 1;
+    session->computer_step_count += 1;
+    const std::string batch_id =
+        "sky-" + std::to_string(session->next_sky_batch_no);
+    send(wsi, session,
+         {{"type", "computer.commands"},
+          {"batch_id", batch_id},
+          {"response_id", response_id},
+          {"segment_id", session->response_segment},
+          {"step", session->computer_step_count},
+          {"max_steps", session->max_computer_steps},
+          {"has_done", has_done},
+          {"commands", arr}});
+  }
+
+  void handle_computer_results(lws* wsi, RealtimeSession* session,
+                               const json& event) {
+    if (!session->ready || !session->computer_use) {
+      throw ProtocolError(
+          "computer.command.results requires session.update with computer_use=true");
+    }
+    const std::string fresh_img = normalize_image_data_url(event);
+    if (!fresh_img.empty()) {
+      update_screen_context_from_json(session->screen_ctx, event);
+      session->latest_screen_image_url = fresh_img;
+      session->latest_screen_dirty = true;
+    }
+    if (event.value("aborted", false) || event.value("has_done", false)) {
+      return;
+    }
+    if (session->computer_step_count >= session->max_computer_steps) {
+      send(wsi, session,
+           {{"type", "computer.step_limit_reached"},
+            {"steps", session->computer_step_count},
+            {"max_steps", session->max_computer_steps}});
+      return;
+    }
+    std::ostringstream oss;
+    oss << "[Action results batch=" << event.value("batch_id", std::string(""))
+        << " step=" << session->computer_step_count << "/"
+        << session->max_computer_steps << "]";
+    if (event.contains("results") && event["results"].is_array()) {
+      for (const auto& r : event["results"]) {
+        oss << " #" << r.value("index", 0) << ":"
+            << (r.value("ok", true) ? "ok" : ("err=" + r.value("error", std::string("failed"))));
+      }
+    }
+    oss << "\n" << format_screen_meta(session->screen_ctx)
+        << "\nObserve the updated screen. Continue toward the user's goal ("
+        << session->last_user_goal
+        << ") or emit `<sky_cmd>done ...</sky_cmd>` if finished.";
+    start_response(wsi, session, oss.str());
+  }
+
+  void handle_safety_decision(lws* wsi, RealtimeSession* session,
+                              const json& event) {
+    if (!session->ready || !session->computer_use) {
+      throw ProtocolError(
+          "computer.safety.decision requires computer_use=true");
+    }
+    const std::string check_id = event.value("check_id", std::string(""));
+    const std::string decision = event.value("decision", std::string(""));
+    if (check_id.empty() || check_id != session->pending_safety_check_id) {
+      throw ProtocolError("unknown or expired safety check_id");
+    }
+    const bool allow = (decision == "allow" || decision == "approved");
+    const std::string resp_id = session->pending_safety_response_id;
+    auto cmds = std::move(session->pending_safety_commands);
+    session->pending_safety_check_id.clear();
+    session->pending_safety_response_id.clear();
+    session->pending_safety_commands.clear();
+    send(wsi, session,
+         {{"type", "computer.safety.finished"},
+          {"check_id", check_id},
+          {"response_id", resp_id},
+          {"outcome", allow ? "allowed" : "blocked"}});
+    if (allow && !cmds.empty()) {
+      emit_sky_commands(wsi, session, resp_id, cmds);
+    }
+  }
+
+  void handle_computer_interrupt(lws* wsi, RealtimeSession* session,
+                                 const json& event) {
+    const std::string reason =
+        event.value("reason", std::string("user_physical_input"));
+    barge_in_response(wsi, session);
+    if (!session->pending_safety_check_id.empty()) {
+      const std::string cid = session->pending_safety_check_id;
+      const std::string rid = session->pending_safety_response_id;
+      session->pending_safety_check_id.clear();
+      session->pending_safety_response_id.clear();
+      session->pending_safety_commands.clear();
+      send(wsi, session,
+           {{"type", "computer.safety.finished"},
+            {"check_id", cid},
+            {"response_id", rid},
+            {"outcome", "cancelled"}});
+    }
+    session->computer_step_count = 0;
+    send(wsi, session,
+         {{"type", "computer.interrupted"},
+          {"reason", reason},
+          {"segment_id", session->segment_id}});
+  }
+
+  // Starts the VLM (-> optional TTS) turn for the transcript or typed prompt.
+  // In Sky computer_use mode without audio_output, runs VLM text-only with
+  // zero TTS latency and queries the live PR #1 `visual_shared` KV memory!
   void start_response(lws* wsi, RealtimeSession* session,
                       const std::string& text) {
-    if (unified_ == nullptr || !session->audio_output || text.empty()) return;
+    if (unified_ == nullptr || (!session->audio_output && !session->computer_use) ||
+        text.empty()) {
+      return;
+    }
     barge_in_response(wsi, session);
     if (session->vad) session->vad->reset_reference();
     reset_response_tracking(session);
+    session->sky_filter.reset();
+    if (session->computer_use && session->computer_step_count == 0) {
+      session->last_user_goal = text;
+    }
     Value::Map inputs;
     Value::Array messages;
-    if (!config_.realtime_system_prompt.empty()) {
+    if (!session->computer_use && !config_.realtime_system_prompt.empty()) {
       Value::Map sys;
       sys["role"] = Value("system");
       sys["content"] = Value(config_.realtime_system_prompt);
@@ -1553,25 +1911,60 @@ class RealtimeApi::Impl {
     }
     Value::Map message;
     message["role"] = Value("user");
-    message["content"] = Value(text);
+    const bool attach_screen = session->computer_use &&
+                               session->latest_screen_dirty &&
+                               !session->latest_screen_image_url.empty();
+    if (attach_screen) {
+      Value::Array parts;
+      Value::Map img_part;
+      img_part["type"] = Value("image_url");
+      Value::Map img_url;
+      img_url["url"] = Value(session->latest_screen_image_url);
+      img_part["image_url"] = Value(std::move(img_url));
+      parts.push_back(Value(std::move(img_part)));
+      Value::Map txt_part;
+      txt_part["type"] = Value("text");
+      txt_part["text"] = Value(text);
+      parts.push_back(Value(std::move(txt_part)));
+      message["content"] = Value(std::move(parts));
+      session->latest_screen_dirty = false;
+    } else {
+      message["content"] = Value(text);
+    }
     messages.push_back(Value(std::move(message)));
     inputs["messages"] = Value(std::move(messages));
     Value::Array modalities;
     modalities.push_back(Value("text"));
-    modalities.push_back(Value("audio"));
+    if (session->audio_output) {
+      modalities.push_back(Value("audio"));
+      Value::Map audio;
+      audio["voice"] = Value(session->voice);
+      audio["stream"] = Value(true);
+      inputs["audio_options"] = Value(std::move(audio));
+    }
     inputs["output_modalities"] = Value(std::move(modalities));
-    Value::Map audio;
-    audio["voice"] = Value(session->voice);
-    audio["stream"] = Value(true);
-    inputs["audio_options"] = Value(std::move(audio));
     inputs["session_id"] = Value(session->unified_session);
-    if (unified_->history_enabled() && !session->unified_session.empty()) {
+    if (!session->computer_use && unified_->history_enabled() &&
+        !session->unified_session.empty()) {
       inputs["session_history"] = Value(true);
     }
     if (session->playback_ack) inputs["realtime_playback_ack"] = Value(true);
     StagePayload payload;
     payload.request.inputs = Value(std::move(inputs));
     payload.request.params["max_new_tokens"] = Value(session->max_tokens);
+    if (session->computer_use) {
+      payload.request.params["visual_session_op"] = Value("query");
+      payload.request.params["visual_session_id"] =
+          Value(session->unified_session);
+      payload.request.params["visual_budget_tokens"] =
+          Value(static_cast<int64_t>(session->visual_budget_tokens));
+      payload.request.params["visual_frame_meta"] =
+          Value(format_screen_meta(session->screen_ctx));
+      payload.request.params["visual_system_prompt"] = Value(
+          serve_detail::default_sky_system_prompt(session->screen_ctx.width,
+                                                  session->screen_ctx.height));
+      session->visual_memory_active = true;
+    }
     payload.request.metadata["request_type"] = Value("chat");
     try {
       session->response_leg_error.clear();
@@ -1690,6 +2083,31 @@ class RealtimeApi::Impl {
       bool matched = false;
       for (lws* wsi : sessions_) {
         auto* session = static_cast<RealtimeSession*>(lws_wsi_user(wsi));
+        if (session != nullptr &&
+            !session->visual_ingest_request_id.empty() &&
+            session->visual_ingest_request_id == event.request_id) {
+          matched = true;
+          if (terminal) {
+            if (event.kind == UnifiedEvent::Kind::kComplete &&
+                !session->close_after_write && !event.text.empty()) {
+              try {
+                json st = json::parse(event.text);
+                st["type"] = "screen.memory.updated";
+                send(wsi, session, st);
+              } catch (...) {
+              }
+            }
+            if (unified_ != nullptr) unified_->release(event.request_id);
+            disown_unified_response(event.request_id);
+            session->visual_ingest_request_id.clear();
+            // If another newer frame arrived while this ingest was running,
+            // immediately pipeline the next incremental frame!
+            if (!session->close_after_write && session->latest_screen_dirty) {
+              submit_background_visual_ingest(session);
+            }
+          }
+          break;
+        }
         if (session == nullptr ||
             session->response_request_id != event.request_id) {
           continue;
@@ -1749,17 +2167,22 @@ class RealtimeApi::Impl {
           case UnifiedEvent::Kind::kVlmDelta:
             session->response_deadline = Clock::now() + timeout_span;
             if (!event.text.empty()) {
-              session->response_text += event.text;
-              json delta = {{"type", "response.text.delta"},
-                            {"response_id", event.request_id},
-                            {"segment_id", segment},
-                            {"text", event.text}};
-              if (session->playback_ack) {
-                // Informational only: this cursor is not registered as a valid
-                // playback acknowledgement until audio carries it.
-                delta["text_cursor"] = session->response_text.size();
+              const std::string visible =
+                  session->computer_use ? session->sky_filter.feed(event.text)
+                                        : event.text;
+              if (!visible.empty()) {
+                session->response_text += visible;
+                json delta = {{"type", "response.text.delta"},
+                              {"response_id", event.request_id},
+                              {"segment_id", segment},
+                              {"text", visible}};
+                if (session->playback_ack) {
+                  // Informational only: this cursor is not registered as a valid
+                  // playback acknowledgement until audio carries it.
+                  delta["text_cursor"] = session->response_text.size();
+                }
+                send(wsi, session, delta);
               }
-              send(wsi, session, delta);
             }
             break;
           case UnifiedEvent::Kind::kArtifact: {
@@ -1865,8 +2288,34 @@ class RealtimeApi::Impl {
                                       : event.error;
             }
             break;
-          case UnifiedEvent::Kind::kComplete:
-            session->response_text = event.text;
+          case UnifiedEvent::Kind::kComplete: {
+            if (session->computer_use) {
+              // If the VLM stage did not stream deltas (e.g. non-streaming fake
+              // stage in contract tests), feed event.text now so tags parse identically.
+              if (session->response_text.empty() &&
+                  session->sky_filter.commands().empty() && !event.text.empty()) {
+                const std::string visible = session->sky_filter.feed(event.text);
+                if (!visible.empty()) {
+                  session->response_text += visible;
+                  send(wsi, session,
+                       {{"type", "response.text.delta"},
+                        {"response_id", event.request_id},
+                        {"segment_id", segment},
+                        {"text", visible}});
+                }
+              }
+              const std::string tail = session->sky_filter.finish();
+              if (!tail.empty()) {
+                session->response_text += tail;
+                send(wsi, session,
+                     {{"type", "response.text.delta"},
+                      {"response_id", event.request_id},
+                      {"segment_id", segment},
+                      {"text", tail}});
+              }
+            } else {
+              session->response_text = event.text;
+            }
             if (session->response_leg_error.empty() && event.legs.is_array()) {
               for (const Value& leg : event.legs.as_array()) {
                 if (!leg.is_map()) continue;
@@ -1891,32 +2340,57 @@ class RealtimeApi::Impl {
                                   {"error", session->response_leg_error}});
             } else {
               session->response_generation_complete = true;
-              json audio_done = {{"type", "audio.done"},
-                                 {"response_id", event.request_id},
-                                 {"segment_id", segment}};
+              // Wave 133: Server-side Guardian safety gate + typed action emission.
+              if (session->computer_use &&
+                  !session->sky_filter.commands().empty()) {
+                const auto& cmds = session->sky_filter.commands();
+                const auto verdict = serve_detail::evaluate_sky_batch_safety(
+                    cmds, session->screen_ctx, session->response_text);
+                if (verdict.decision ==
+                    serve_detail::GuardianDecision::kRequiresApproval) {
+                  session->next_sky_batch_no += 1;
+                  const std::string check_id =
+                      "guard-" + std::to_string(session->next_sky_batch_no);
+                  session->pending_safety_check_id = check_id;
+                  session->pending_safety_response_id = event.request_id;
+                  session->pending_safety_commands = cmds;
+                  json arr = json::array();
+                  for (const auto& c : cmds) {
+                    arr.push_back(serve_detail::sky_command_to_json(c));
+                  }
+                  send(wsi, session,
+                       {{"type", "computer.safety.started"},
+                        {"check_id", check_id},
+                        {"response_id", event.request_id},
+                        {"segment_id", segment},
+                        {"reason", verdict.reason},
+                        {"risky_index", verdict.risky_command_index},
+                        {"commands", arr}});
+                } else {
+                  emit_sky_commands(wsi, session, event.request_id, cmds);
+                }
+              }
               json completed = {{"type", "response.completed"},
                                 {"response_id", event.request_id},
                                 {"segment_id", segment}};
-              if (session->playback_ack) {
-                const size_t cursor = session->response_text.size();
-                session->response_issued_cursors.insert(cursor);
-                audio_done["text_cursor"] = cursor;
-                completed["text_cursor"] = cursor;
+              if (session->audio_output) {
+                json audio_done = {{"type", "audio.done"},
+                                   {"response_id", event.request_id},
+                                   {"segment_id", segment}};
+                if (session->playback_ack) {
+                  const size_t cursor = session->response_text.size();
+                  session->response_issued_cursors.insert(cursor);
+                  audio_done["text_cursor"] = cursor;
+                  completed["text_cursor"] = cursor;
+                }
+                send(wsi, session, audio_done);
               }
-              send(wsi, session, audio_done);
               send(wsi, session, completed);
             }
-            // Confirm once when generation completes in ACK mode so the normal
-            // idle window covers the client's final playback acknowledgement.
-            // This is not a per-poll refresh and does not extend an abandoned
-            // playback session indefinitely or change response_deadline.
             if (session->playback_ack) {
               session->response_deadline = Clock::now() + timeout_span;
               lws_validity_confirmed(wsi);
             }
-            // Ack mode retains the terminal record while the already emitted
-            // PCM is still playing. Its history is committed only by the final
-            // playback ack or by barge-in at the last acknowledged prefix.
             if (!session->playback_ack ||
                 !session->response_leg_error.empty()) {
               if (unified_ != nullptr) unified_->release(event.request_id);
@@ -1927,6 +2401,7 @@ class RealtimeApi::Impl {
               session->response_leg_error.clear();
             }
             break;
+          }
           case UnifiedEvent::Kind::kError:
             send(wsi, session, {{"type", "response.failed"},
                                 {"response_id", event.request_id},

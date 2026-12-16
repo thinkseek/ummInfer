@@ -195,6 +195,56 @@ class Engine {
   bool enable_tp_markov(const std::vector<int>& tp_gpus);
   int tp_markov_world_size() const;
 
+  // Wave 133: Continuous streaming visual KV memory (PR #1 `visual_shared` +
+  // opt-in `gate_vn` / `snorm_pow`, strict same-budget `over_base_max <= 0`).
+  // Incrementally prefills live screen/video frames into a persistent session
+  // KV cache and compacts full-attention KV slots in GPU memory under a fixed
+  // token budget, allowing zero-re-prefill queries over the live timeline.
+  struct StreamVisualMemoryConfig {
+    int budget_tokens = 4096;
+    int sink_tokens = 8;
+    int recent_window = 512;
+    float nonvis_scale = 0.0f;
+    float vnorm_pow = 1.0f;
+    float gate_pow = 1.0f;
+    float snorm_pow = 0.5f;
+    bool shared_all = true;
+    int sample_queries = 16;  // Sampled queries per frame for later-use scoring
+  };
+
+  struct StreamVisualMemoryStats {
+    std::string session_id;
+    int frames_ingested = 0;
+    int cur_tokens = 0;
+    int prefix_tokens = 0;
+    int budget_tokens = 0;
+    int compactions = 0;
+    int64_t evicted_tokens = 0;
+    int64_t over_base_max = 0;
+    double last_vision_ms = 0.0;
+    double last_prefill_ms = 0.0;
+    double last_compact_ms = 0.0;
+    double last_entropy_mass = 0.0;
+  };
+
+  StreamVisualMemoryStats stream_visual_reset(
+      const std::string& session_id, const std::vector<int>& system_prefix_ids,
+      const StreamVisualMemoryConfig& cfg);
+
+  StreamVisualMemoryStats stream_visual_append_frame(
+      const std::string& session_id, const std::vector<int>& frame_token_ids,
+      const ImageInput& frame_image);
+
+  GenResult stream_visual_query(const std::string& session_id,
+                                const std::vector<int>& query_token_ids,
+                                int max_new_tokens, bool use_mtp = false,
+                                TokenCallback on_token = nullptr,
+                                AbortCallback abort_cb = nullptr);
+
+  StreamVisualMemoryStats stream_visual_stats(
+      const std::string& session_id) const;
+  void stream_visual_drop(const std::string& session_id);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

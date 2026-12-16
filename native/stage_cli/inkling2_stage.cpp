@@ -835,6 +835,26 @@ class InklingControlServer {
                    {"cached_tokens", cached},
                    {"tiered_exported_pages", tiered_exported},
                    {"prompt_tokens", static_cast<int>(ids.size())}};
+        } else if (op == "visual_session_stats") {
+          const std::string sid = req.value("session_id", "");
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto st = engine_->stream_visual_stats(sid);
+          reply = {
+              {"status", st.session_id.empty() ? "not_found" : "ok"},
+              {"session_id", st.session_id},
+              {"frames_ingested", st.frames_ingested},
+              {"cur_tokens", st.cur_tokens},
+              {"prefix_tokens", st.prefix_tokens},
+              {"budget_tokens", st.budget_tokens},
+              {"compactions", st.compactions},
+              {"evicted_tokens", st.evicted_tokens},
+              {"over_base_max", st.over_base_max},
+              {"last_vision_ms", st.last_vision_ms},
+              {"last_prefill_ms", st.last_prefill_ms},
+              {"last_compact_ms", st.last_compact_ms},
+              {"last_entropy_mass", st.last_entropy_mass},
+              {"stage", "inkling2"},
+          };
         } else {
           reply = {{"status", "rejected"},
                    {"committed", false},
@@ -961,6 +981,245 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     const Value::Map& params = bound_request_params();
     const int max_new_tokens =
         resolve_max_new_tokens(params, default_tokens, max_seq);
+
+    // Wave 133: Continuous Streaming Visual KV Memory (PR #1 `visual_shared`)
+    // dispatched via strongly-typed `visual_session_op` param.
+    auto param_str = [&](const char* k, const std::string& def = "") -> std::string {
+      auto it = params.find(k);
+      if (it != params.end() && it->second.is_str()) return it->second.as_str();
+      return def;
+    };
+    auto param_int = [&](const char* k, int def) -> int {
+      auto it = params.find(k);
+      if (it != params.end() && it->second.is_int()) return static_cast<int>(it->second.as_int());
+      return def;
+    };
+    auto param_float = [&](const char* k, float def) -> float {
+      auto it = params.find(k);
+      if (it != params.end() && (it->second.is_float() || it->second.is_int())) {
+        return static_cast<float>(it->second.as_double());
+      }
+      return def;
+    };
+
+    const std::string vs_op = param_str("visual_session_op");
+    if (!vs_op.empty()) {
+      const std::string sid = param_str("visual_session_id", req_id);
+      auto make_vs_cfg = [&]() {
+        inkling2::Engine::StreamVisualMemoryConfig cfg;
+        cfg.budget_tokens = param_int("visual_budget_tokens",
+                                      std::min(4096, std::max(1024, max_seq - 1024)));
+        cfg.recent_window = param_int("visual_recent_window", 512);
+        cfg.sink_tokens = param_int("visual_sink_tokens", 8);
+        cfg.nonvis_scale = param_float("visual_nonvis_scale", 0.0f);
+        cfg.vnorm_pow = param_float("visual_vnorm_pow", 1.0f);
+        cfg.gate_pow = param_float("visual_gate_pow", 1.0f);
+        cfg.snorm_pow = param_float("visual_snorm_pow", 0.5f);
+        cfg.shared_all = true;
+        return cfg;
+      };
+      auto stats_to_json = [](const inkling2::Engine::StreamVisualMemoryStats& st) {
+        return nlohmann::json{
+            {"session_id", st.session_id},
+            {"frames_ingested", st.frames_ingested},
+            {"cur_tokens", st.cur_tokens},
+            {"prefix_tokens", st.prefix_tokens},
+            {"budget_tokens", st.budget_tokens},
+            {"compactions", st.compactions},
+            {"evicted_tokens", st.evicted_tokens},
+            {"over_base_max", st.over_base_max},
+            {"last_vision_ms", st.last_vision_ms},
+            {"last_prefill_ms", st.last_prefill_ms},
+            {"last_compact_ms", st.last_compact_ms},
+            {"last_entropy_mass", st.last_entropy_mass},
+        }.dump();
+      };
+      auto build_sys_ids = [&]() {
+        std::string sys = param_str("visual_system_prompt", input.text);
+        if (sys.empty()) {
+          for (const auto& m : input.messages) {
+            if (m.role == "system" && !m.text.empty()) {
+              sys = m.text;
+              break;
+            }
+          }
+        }
+        if (sys.empty()) {
+          sys = "You are a real-time macOS computer assistant watching the user's live screen.";
+        }
+        inkling2::ChatMessage cm;
+        cm.role = "system";
+        cm.parts.push_back(inkling2::ChatPart{"text", sys});
+        return tokenizer->render_chat({cm}, effort);
+      };
+      auto build_frame_ids = [&](const std::string& meta) {
+        std::string s = "<|message_user|><|content_image|><|unused_200054|><|end_message|>";
+        if (!meta.empty()) {
+          s += "<|message_user|><|content_text|>" + meta + "<|end_message|>";
+        }
+        return tokenizer->encode(s);
+      };
+
+      if (vs_op == "drop") {
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        engine->stream_visual_drop(sid);
+        return omni_result("{\"dropped\":true}", 0, 0.0, 0.0, "stop");
+      }
+
+      if (vs_op == "reset") {
+        const auto sys_ids = build_sys_ids();
+        const auto cfg = make_vs_cfg();
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        const auto st = engine->stream_visual_reset(sid, sys_ids, cfg);
+        std::cerr << "inkling2 visual_shared reset sid=" << sid
+                  << " prefix=" << st.prefix_tokens
+                  << " budget=" << st.budget_tokens
+                  << " prefill_ms=" << st.last_prefill_ms << "\n";
+        return omni_result(stats_to_json(st), 0, st.last_prefill_ms, 0.0, "stop");
+      }
+
+      if (vs_op == "append_frame") {
+        if (input.image_url.empty()) {
+          throw ProtocolError("visual_session_op=append_frame requires image_url");
+        }
+        const inkling2::ImageInput frame_img = decode_inkling_image(input.image_url);
+        const std::string meta = !input.text.empty()
+                                     ? input.text
+                                     : param_str("visual_frame_meta", "[Live screen frame]");
+        const auto frame_ids = build_frame_ids(meta);
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        if (engine->stream_visual_stats(sid).session_id.empty()) {
+          engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+        }
+        const auto st = engine->stream_visual_append_frame(sid, frame_ids, frame_img);
+        std::cerr << "inkling2 visual_shared append sid=" << sid
+                  << " frames=" << st.frames_ingested
+                  << " cur_tokens=" << st.cur_tokens << "/" << st.budget_tokens
+                  << " compactions=" << st.compactions
+                  << " evicted=" << st.evicted_tokens
+                  << " over_base_max=" << st.over_base_max
+                  << " vision_ms=" << std::fixed << std::setprecision(2) << st.last_vision_ms
+                  << " prefill_ms=" << st.last_prefill_ms
+                  << " compact_ms=" << st.last_compact_ms << "\n";
+        return omni_result(stats_to_json(st), 0, st.last_prefill_ms, 0.0, "stop");
+      }
+
+      if (vs_op == "query") {
+        // Optional simultaneous frame attachment before querying.
+        inkling2::ImageInput attached_img;
+        bool has_attached = false;
+        if (!input.image_url.empty()) {
+          attached_img = decode_inkling_image(input.image_url);
+          has_attached = true;
+        }
+        std::string qtext = input.text;
+        if (qtext.empty()) {
+          for (auto it = input.messages.rbegin(); it != input.messages.rend(); ++it) {
+            if (it->role == "user" && !it->text.empty()) {
+              qtext = it->text;
+              break;
+            }
+          }
+        }
+        if (qtext.empty()) qtext = "Describe what you see and take the next step.";
+        std::string qrendered = "<|message_user|><|content_text|>" + qtext + "<|end_message|>";
+        const int tok_model = tokenizer->id_of("<|message_model|>");
+        const int tok_text = tokenizer->id_of("<|content_text|>");
+        const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
+        const int tok_end_msg = tokenizer->id_of("<|end_message|>");
+        std::vector<int> q_ids = tokenizer->encode(qrendered);
+        if (effort == 0.0f && tok_model >= 0 && tok_text >= 0) {
+          q_ids.push_back(tok_model);
+          q_ids.push_back(tok_text);
+        }
+
+        std::string pending_utf8;
+        std::vector<int> visible_ids;
+        int thinking_tokens = 0;
+        bool in_thinking = false;
+        bool visible_cap_reached = false;
+        const StreamFn stream = bound_stream_fn();
+        auto emit_token = [&tokenizer, &pending_utf8, &visible_ids,
+                           &thinking_tokens, &in_thinking, &visible_cap_reached,
+                           &tracker, stream, req_id, tok_thinking, tok_text,
+                           tok_end_msg, max_new_tokens, effort](int id) -> bool {
+          if (tracker()) return false;
+          if (id == tok_thinking) {
+            in_thinking = true;
+          } else if (id == tok_text || id == tok_end_msg) {
+            in_thinking = false;
+          }
+          if (id == tok_thinking || id == tok_text || id == tok_end_msg ||
+              in_thinking) {
+            if (in_thinking && id != tok_thinking) ++thinking_tokens;
+            return true;
+          }
+          visible_ids.push_back(id);
+          pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
+          const size_t safe = utf8_complete_prefix(pending_utf8);
+          if (safe > 0) {
+            Value::Map chunk;
+            chunk["text"] = Value(pending_utf8.substr(0, safe));
+            Value value(std::move(chunk));
+            if (stream) {
+              stream(req_id, std::move(value));
+            } else {
+              emit_stage_stream(std::move(value));
+            }
+            pending_utf8.erase(0, safe);
+          }
+          if (effort > 0.0f &&
+              static_cast<int>(visible_ids.size()) >= max_new_tokens) {
+            visible_cap_reached = true;
+            return false;
+          }
+          return true;
+        };
+
+        constexpr int kThinkingTokenHeadroom = 384;
+        const int gen_max_tokens =
+            effort > 0.0f ? (max_new_tokens + kThinkingTokenHeadroom)
+                          : max_new_tokens;
+        inkling2::GenResult gen;
+        try {
+          std::lock_guard<std::mutex> lock(*engine_mu);
+          if (engine->stream_visual_stats(sid).session_id.empty()) {
+            engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+          }
+          if (has_attached) {
+            const std::string meta = param_str("visual_frame_meta", "[Latest screen frame]");
+            engine->stream_visual_append_frame(sid, build_frame_ids(meta), attached_img);
+          }
+          auto abort_cb = [&tracker]() { return tracker(); };
+          gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
+                                            /*use_mtp=*/false, emit_token,
+                                            abort_cb);
+        } catch (const inkling2::GenerationAborted& err) {
+          if (!visible_cap_reached || tracker()) {
+            throw RequestAborted(err.what());
+          }
+        }
+        if (tracker()) throw RequestAborted("aborted during visual_shared query");
+        const std::string text = tokenizer->decode(visible_ids, true);
+        const bool stopped_eos =
+            !gen.ids.empty() && gen.ids.back() == tokenizer->eos_id();
+        const double tok_s = gen.decode_ms > 0.0
+                                 ? gen.decode_steps * 1000.0 / gen.decode_ms
+                                 : 0.0;
+        std::cerr << "inkling2 visual_shared query sid=" << sid
+                  << " cached_visual_kv=" << gen.prefix_cache_hit_tokens
+                  << " query_tokens=" << gen.prefill_tokens
+                  << " prefill_ms=" << std::fixed << std::setprecision(2)
+                  << gen.prefill_ms
+                  << " visible_tokens=" << visible_ids.size()
+                  << " thinking_tokens=" << thinking_tokens
+                  << " decode_tok_s=" << tok_s << "\n";
+        return omni_result(text, static_cast<int>(gen.ids.size()),
+                           gen.prefill_ms, gen.decode_ms,
+                           stopped_eos ? "stop" : "length");
+      }
+      throw ProtocolError("unsupported visual_session_op: " + vs_op);
+    }
 
     std::vector<inkling2::ImageInput> images;
     double video_decode_ms = 0.0;

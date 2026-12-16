@@ -7570,4 +7570,385 @@ void launch_dflash_verify_accept_update(
       d_anchor_pos, max_drafts);
 }
 
+// ---- Wave 133: GPU-native PR #1 `visual_shared` scoring & compaction -------
+
+namespace {
+
+__device__ __forceinline__ float fp8_e4m3_to_f(uint8_t b) {
+  return __half2float(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+}
+
+template <bool kFp8>
+__global__ void visual_shared_score_kernel(
+    const dev_bf16* __restrict__ q_recent,
+    const dev_bf16* __restrict__ gate_recent,
+    const dev_bf16* __restrict__ k_pool_bf16,
+    const uint8_t* __restrict__ k_pool_fp8,
+    const float* __restrict__ k_scale_pool,
+    const int32_t* __restrict__ slot_bt, int q_heads, int kv_heads,
+    int head_dim, int n_queries, int prev_start, int nprev, float snorm_pow,
+    float gate_pow, float* __restrict__ out_kv_scores) {
+  const int qh = blockIdx.x;
+  const int qi = blockIdx.y;
+  if (qh >= q_heads || qi >= n_queries || nprev <= 0) return;
+
+  const int q_per_kv = q_heads / kv_heads;
+  const int kvh = qh / q_per_kv;
+  const int tid = threadIdx.x;  // 0..127 (head_dim == 128)
+  const int width = kv_heads * head_dim;
+  const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
+
+  const size_t q_off =
+      (static_cast<size_t>(qi) * q_heads + qh) * head_dim + tid;
+  const float q_val = (tid < head_dim) ? bf_to_f(q_recent[q_off]) : 0.0f;
+
+  // Optional PR #1 gate_vn query-gate weighting: mean(sigmoid(gate))^gate_pow.
+  float gate_scale = 1.0f;
+  if (gate_pow > 0.0f && gate_recent != nullptr) {
+    const float g_raw =
+        (tid < head_dim) ? bf_to_f(gate_recent[q_off]) : 0.0f;
+    const float g_sig = 1.0f / (1.0f + expf(-g_raw));
+    float g_sum = warp_sum(g_sig);
+    __shared__ float sg[4];
+    if ((tid & 31) == 0) sg[tid >> 5] = g_sum;
+    __syncthreads();
+    if (tid == 0) {
+      const float mean_g =
+          (sg[0] + sg[1] + sg[2] + sg[3]) / static_cast<float>(head_dim);
+      sg[0] = (gate_pow == 1.0f) ? fmaxf(mean_g, 0.0f)
+                                 : powf(fmaxf(mean_g, 1e-6f), gate_pow);
+    }
+    __syncthreads();
+    gate_scale = sg[0];
+  }
+
+  __shared__ float sdot[4];
+  // Pass 1: find max logit over [prev_start, prev_start + nprev) for stable softmax.
+  float max_logit = -1e30f;
+  for (int p = 0; p < nprev; ++p) {
+    const size_t ppos = paged_kv_pos(prev_start + p, 0, slot_bt);
+    const size_t k_idx = ppos * width + kvh * head_dim + tid;
+    float kv = 0.0f;
+    if (tid < head_dim) {
+      if constexpr (!kFp8) {
+        kv = bf_to_f(k_pool_bf16[k_idx]);
+      } else {
+        const float ks = k_scale_pool[ppos * kv_heads + kvh];
+        kv = fp8_e4m3_to_f(k_pool_fp8[k_idx]) * ks;
+      }
+    }
+    float prod = warp_sum(q_val * kv);
+    if ((tid & 31) == 0) sdot[tid >> 5] = prod;
+    __syncthreads();
+    if (tid == 0) {
+      const float logit = (sdot[0] + sdot[1] + sdot[2] + sdot[3]) * inv_sqrt_d;
+      if (logit > max_logit) max_logit = logit;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) sdot[0] = max_logit;
+  __syncthreads();
+  max_logit = sdot[0];
+
+  // Pass 2: sum exp(logit - max_logit) over the nprev window.
+  float exp_sum = 0.0f;
+  for (int p = 0; p < nprev; ++p) {
+    const size_t ppos = paged_kv_pos(prev_start + p, 0, slot_bt);
+    const size_t k_idx = ppos * width + kvh * head_dim + tid;
+    float kv = 0.0f;
+    if (tid < head_dim) {
+      if constexpr (!kFp8) {
+        kv = bf_to_f(k_pool_bf16[k_idx]);
+      } else {
+        const float ks = k_scale_pool[ppos * kv_heads + kvh];
+        kv = fp8_e4m3_to_f(k_pool_fp8[k_idx]) * ks;
+      }
+    }
+    float prod = warp_sum(q_val * kv);
+    if ((tid & 31) == 0) sdot[tid >> 5] = prod;
+    __syncthreads();
+    if (tid == 0) {
+      const float logit = (sdot[0] + sdot[1] + sdot[2] + sdot[3]) * inv_sqrt_d;
+      exp_sum += expf(logit - max_logit);
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    // True softmax over the nprev window sums to 1.0; apply optional snorm_pow
+    // scale factor cleanly on the unnormalized window mass when needed.
+    const float denom = fmaxf(exp_sum, 1e-12f);
+    const float inv_denom = 1.0f / denom;
+    // Notice: if snorm_pow > 0, dividing by (sub_mass)^snorm_pow where sub_mass
+    // is relative to nprev gives exact mass-balanced scaling across chunks.
+    const float snorm_scale =
+        (snorm_pow > 0.0f)
+            ? powf(fmaxf(denom / static_cast<float>(nprev), 1e-6f), -snorm_pow)
+            : 1.0f;
+    sdot[0] = inv_denom * gate_scale * snorm_scale;
+  }
+  __syncthreads();
+  const float final_scale = sdot[0];
+
+  // Pass 3: accumulate attention scores into out_kv_scores[kvh, p].
+  for (int p = 0; p < nprev; ++p) {
+    const size_t ppos = paged_kv_pos(prev_start + p, 0, slot_bt);
+    const size_t k_idx = ppos * width + kvh * head_dim + tid;
+    float kv = 0.0f;
+    if (tid < head_dim) {
+      if constexpr (!kFp8) {
+        kv = bf_to_f(k_pool_bf16[k_idx]);
+      } else {
+        const float ks = k_scale_pool[ppos * kv_heads + kvh];
+        kv = fp8_e4m3_to_f(k_pool_fp8[k_idx]) * ks;
+      }
+    }
+    float prod = warp_sum(q_val * kv);
+    if ((tid & 31) == 0) sdot[tid >> 5] = prod;
+    __syncthreads();
+    if (tid == 0) {
+      const float logit = (sdot[0] + sdot[1] + sdot[2] + sdot[3]) * inv_sqrt_d;
+      const float w = expf(logit - max_logit) * final_scale;
+      atomicAdd(&out_kv_scores[static_cast<size_t>(kvh) * nprev + p], w);
+    }
+    __syncthreads();
+  }
+}
+
+template <bool kFp8>
+__global__ void visual_shared_vnorms_kernel(
+    const dev_bf16* __restrict__ v_pool_bf16,
+    const uint8_t* __restrict__ v_pool_fp8,
+    const float* __restrict__ v_scale_pool,
+    const int32_t* __restrict__ slot_bt, int kv_heads, int head_dim,
+    int start_pos, int nf, float* __restrict__ out_vnorms) {
+  const int h = blockIdx.x;
+  const int i = blockIdx.y;
+  if (h >= kv_heads || i >= nf) return;
+  const int tid = threadIdx.x;
+  const int width = kv_heads * head_dim;
+  const size_t ppos = paged_kv_pos(start_pos + i, 0, slot_bt);
+  const size_t v_idx = ppos * width + h * head_dim + tid;
+  float vv = 0.0f;
+  if (tid < head_dim) {
+    if constexpr (!kFp8) {
+      vv = bf_to_f(v_pool_bf16[v_idx]);
+    } else {
+      const float vs = v_scale_pool[ppos * kv_heads + h];
+      vv = fp8_e4m3_to_f(v_pool_fp8[v_idx]) * vs;
+    }
+  }
+  float sq = warp_sum(vv * vv);
+  __shared__ float ssq[4];
+  if ((tid & 31) == 0) ssq[tid >> 5] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float nrm = sqrtf(fmaxf(ssq[0] + ssq[1] + ssq[2] + ssq[3], 0.0f));
+    out_vnorms[static_cast<size_t>(h) * nf + i] = fmaxf(nrm, 1e-3f);
+  }
+}
+
+__global__ void kv_gather_bf16_kernel(
+    const dev_bf16* __restrict__ k_pool, const dev_bf16* __restrict__ v_pool,
+    const int32_t* __restrict__ slot_bt, const int32_t* __restrict__ keep_cols,
+    int count, int kv_width, int ring_mask, int src_base_pos,
+    dev_bf16* __restrict__ k_scratch, dev_bf16* __restrict__ v_scratch) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count * kv_width) return;
+  const int i = idx / kv_width;
+  const int off = idx % kv_width;
+  const int src_pos = (keep_cols != nullptr) ? keep_cols[i] : (src_base_pos + i);
+  const size_t ppos = paged_kv_pos(src_pos, ring_mask, slot_bt);
+  k_scratch[idx] = k_pool[ppos * kv_width + off];
+  v_scratch[idx] = v_pool[ppos * kv_width + off];
+}
+
+__global__ void kv_scatter_bf16_kernel(
+    dev_bf16* __restrict__ k_pool, dev_bf16* __restrict__ v_pool,
+    const int32_t* __restrict__ slot_bt, int count, int kv_width, int ring_mask,
+    int dst_base_pos, const dev_bf16* __restrict__ k_scratch,
+    const dev_bf16* __restrict__ v_scratch) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count * kv_width) return;
+  const int i = idx / kv_width;
+  const int off = idx % kv_width;
+  const size_t ppos = paged_kv_pos(dst_base_pos + i, ring_mask, slot_bt);
+  k_pool[ppos * kv_width + off] = k_scratch[idx];
+  v_pool[ppos * kv_width + off] = v_scratch[idx];
+}
+
+__global__ void kv_gather_fp8_kernel(
+    const uint8_t* __restrict__ k_pool_fp8,
+    const float* __restrict__ k_scale_pool,
+    const uint8_t* __restrict__ v_pool_fp8,
+    const float* __restrict__ v_scale_pool,
+    const int32_t* __restrict__ slot_bt, const int32_t* __restrict__ keep_cols,
+    int count, int kv_heads, int head_dim, int ring_mask, int src_base_pos,
+    uint8_t* __restrict__ k_scratch_fp8, float* __restrict__ k_scale_scratch,
+    uint8_t* __restrict__ v_scratch_fp8, float* __restrict__ v_scale_scratch) {
+  const int width = kv_heads * head_dim;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count * width) return;
+  const int i = idx / width;
+  const int off = idx % width;
+  const int src_pos = (keep_cols != nullptr) ? keep_cols[i] : (src_base_pos + i);
+  const size_t ppos = paged_kv_pos(src_pos, ring_mask, slot_bt);
+  k_scratch_fp8[idx] = k_pool_fp8[ppos * width + off];
+  v_scratch_fp8[idx] = v_pool_fp8[ppos * width + off];
+  if ((off % head_dim) == 0) {
+    const int h = off / head_dim;
+    k_scale_scratch[static_cast<size_t>(i) * kv_heads + h] =
+        k_scale_pool[ppos * kv_heads + h];
+    v_scale_scratch[static_cast<size_t>(i) * kv_heads + h] =
+        v_scale_pool[ppos * kv_heads + h];
+  }
+}
+
+__global__ void kv_scatter_fp8_kernel(
+    uint8_t* __restrict__ k_pool_fp8, float* __restrict__ k_scale_pool,
+    uint8_t* __restrict__ v_pool_fp8, float* __restrict__ v_scale_pool,
+    const int32_t* __restrict__ slot_bt, int count, int kv_heads, int head_dim,
+    int ring_mask, int dst_base_pos,
+    const uint8_t* __restrict__ k_scratch_fp8,
+    const float* __restrict__ k_scale_scratch,
+    const uint8_t* __restrict__ v_scratch_fp8,
+    const float* __restrict__ v_scale_scratch) {
+  const int width = kv_heads * head_dim;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count * width) return;
+  const int i = idx / width;
+  const int off = idx % width;
+  const size_t ppos = paged_kv_pos(dst_base_pos + i, ring_mask, slot_bt);
+  k_pool_fp8[ppos * width + off] = k_scratch_fp8[idx];
+  v_pool_fp8[ppos * width + off] = v_scratch_fp8[idx];
+  if ((off % head_dim) == 0) {
+    const int h = off / head_dim;
+    k_scale_pool[ppos * kv_heads + h] =
+        k_scale_scratch[static_cast<size_t>(i) * kv_heads + h];
+    v_scale_pool[ppos * kv_heads + h] =
+        v_scale_scratch[static_cast<size_t>(i) * kv_heads + h];
+  }
+}
+
+}  // namespace
+
+void launch_visual_shared_score(
+    const dev_bf16* q_recent, const dev_bf16* gate_recent,
+    const dev_bf16* k_pool, const int32_t* slot_bt, int q_heads, int kv_heads,
+    int head_dim, int n_queries, int prev_start, int nprev, float snorm_pow,
+    float gate_pow, float* out_kv_scores, cudaStream_t st) {
+  if (n_queries <= 0 || nprev <= 0) return;
+  dim3 grid(q_heads, n_queries);
+  visual_shared_score_kernel<false><<<grid, 128, 0, st>>>(
+      q_recent, gate_recent, k_pool, nullptr, nullptr, slot_bt, q_heads,
+      kv_heads, head_dim, n_queries, prev_start, nprev, snorm_pow, gate_pow,
+      out_kv_scores);
+}
+
+void launch_visual_shared_score_fp8(
+    const dev_bf16* q_recent, const dev_bf16* gate_recent,
+    const uint8_t* k_pool_fp8, const float* k_scale_pool,
+    const int32_t* slot_bt, int q_heads, int kv_heads, int head_dim,
+    int n_queries, int prev_start, int nprev, float snorm_pow, float gate_pow,
+    float* out_kv_scores, cudaStream_t st) {
+  if (n_queries <= 0 || nprev <= 0) return;
+  dim3 grid(q_heads, n_queries);
+  visual_shared_score_kernel<true><<<grid, 128, 0, st>>>(
+      q_recent, gate_recent, nullptr, k_pool_fp8, k_scale_pool, slot_bt,
+      q_heads, kv_heads, head_dim, n_queries, prev_start, nprev, snorm_pow,
+      gate_pow, out_kv_scores);
+}
+
+void launch_visual_shared_vnorms(
+    const dev_bf16* v_pool, const int32_t* slot_bt, int kv_heads, int head_dim,
+    int start_pos, int nf, float* out_vnorms, cudaStream_t st) {
+  if (nf <= 0) return;
+  dim3 grid(kv_heads, nf);
+  visual_shared_vnorms_kernel<false><<<grid, 128, 0, st>>>(
+      v_pool, nullptr, nullptr, slot_bt, kv_heads, head_dim, start_pos, nf,
+      out_vnorms);
+}
+
+void launch_visual_shared_vnorms_fp8(
+    const uint8_t* v_pool_fp8, const float* v_scale_pool,
+    const int32_t* slot_bt, int kv_heads, int head_dim, int start_pos, int nf,
+    float* out_vnorms, cudaStream_t st) {
+  if (nf <= 0) return;
+  dim3 grid(kv_heads, nf);
+  visual_shared_vnorms_kernel<true><<<grid, 128, 0, st>>>(
+      nullptr, v_pool_fp8, v_scale_pool, slot_bt, kv_heads, head_dim, start_pos,
+      nf, out_vnorms);
+}
+
+void launch_kv_compact_full_slot(
+    dev_bf16* k_pool, dev_bf16* v_pool, const int32_t* slot_bt,
+    const int32_t* d_keep_cols, int keep_count, int kv_width,
+    dev_bf16* k_scratch, dev_bf16* v_scratch, cudaStream_t st) {
+  if (keep_count <= 0) return;
+  const int total = keep_count * kv_width;
+  const int blocks = (total + kBlock - 1) / kBlock;
+  kv_gather_bf16_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool, v_pool, slot_bt, d_keep_cols, keep_count, kv_width, 0, 0,
+      k_scratch, v_scratch);
+  kv_scatter_bf16_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool, v_pool, slot_bt, keep_count, kv_width, 0, 0, k_scratch,
+      v_scratch);
+}
+
+void launch_kv_compact_full_slot_fp8(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const int32_t* slot_bt, const int32_t* d_keep_cols,
+    int keep_count, int kv_heads, int head_dim, uint8_t* k_scratch_fp8,
+    float* k_scale_scratch, uint8_t* v_scratch_fp8, float* v_scale_scratch,
+    cudaStream_t st) {
+  if (keep_count <= 0) return;
+  const int total = keep_count * kv_heads * head_dim;
+  const int blocks = (total + kBlock - 1) / kBlock;
+  kv_gather_fp8_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool, slot_bt, d_keep_cols,
+      keep_count, kv_heads, head_dim, 0, 0, k_scratch_fp8, k_scale_scratch,
+      v_scratch_fp8, v_scale_scratch);
+  kv_scatter_fp8_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool, slot_bt, keep_count,
+      kv_heads, head_dim, 0, 0, k_scratch_fp8, k_scale_scratch, v_scratch_fp8,
+      v_scale_scratch);
+}
+
+void launch_kv_realign_swa_slot(
+    dev_bf16* k_pool, dev_bf16* v_pool, const int32_t* slot_bt, int old_len,
+    int new_len, int swa_window, int kv_ring_mask, int kv_width,
+    dev_bf16* k_scratch, dev_bf16* v_scratch, cudaStream_t st) {
+  const int w = (new_len < old_len ? new_len : old_len);
+  const int count = (w < swa_window ? w : swa_window);
+  if (count <= 0 || old_len == new_len) return;
+  const int total = count * kv_width;
+  const int blocks = (total + kBlock - 1) / kBlock;
+  kv_gather_bf16_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool, v_pool, slot_bt, nullptr, count, kv_width, kv_ring_mask,
+      old_len - count, k_scratch, v_scratch);
+  kv_scatter_bf16_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool, v_pool, slot_bt, count, kv_width, kv_ring_mask, new_len - count,
+      k_scratch, v_scratch);
+}
+
+void launch_kv_realign_swa_slot_fp8(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const int32_t* slot_bt, int old_len, int new_len,
+    int swa_window, int kv_ring_mask, int kv_heads, int head_dim,
+    uint8_t* k_scratch_fp8, float* k_scale_scratch, uint8_t* v_scratch_fp8,
+    float* v_scale_scratch, cudaStream_t st) {
+  const int w = (new_len < old_len ? new_len : old_len);
+  const int count = (w < swa_window ? w : swa_window);
+  if (count <= 0 || old_len == new_len) return;
+  const int total = count * kv_heads * head_dim;
+  const int blocks = (total + kBlock - 1) / kBlock;
+  kv_gather_fp8_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool, slot_bt, nullptr,
+      count, kv_heads, head_dim, kv_ring_mask, old_len - count, k_scratch_fp8,
+      k_scale_scratch, v_scratch_fp8, v_scale_scratch);
+  kv_scatter_fp8_kernel<<<blocks, kBlock, 0, st>>>(
+      k_pool_fp8, k_scale_pool, v_pool_fp8, v_scale_pool, slot_bt, count,
+      kv_heads, head_dim, kv_ring_mask, new_len - count, k_scratch_fp8,
+      k_scale_scratch, v_scratch_fp8, v_scale_scratch);
+}
+
 }  // namespace umminfer::inkling2
