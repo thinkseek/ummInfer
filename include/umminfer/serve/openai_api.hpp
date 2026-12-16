@@ -50,6 +50,13 @@ struct ApiConfig {
   // Opt-in static hosting of a directory (normally the repository `web/`) at
   // "/". Empty keeps the route absent, so a default deployment is unchanged.
   std::string web_root;
+  // Opt-in Fish Audio Realtime1-Mini ATD ZMQ REP endpoint (ipc://...) for
+  // semantic 320 ms turn detection in /v1/realtime. Empty keeps EchoRobustVad.
+  std::string atd_endpoint;
+  // Opt-in system prompt prepended to realtime spoken turns (e.g. spoken
+  // homophone correction & concise conversational style). Empty keeps legacy
+  // single-user-message payloads unchanged.
+  std::string realtime_system_prompt;
   // Trusted online-rollout server configuration. Empty disables the feature and
   // preserves the default response surface. A non-empty path is fully validated,
   // including native model evidence, before bind() can accept traffic.

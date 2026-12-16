@@ -3,6 +3,7 @@
 // is the audio artifact map the unified engine turns into kArtifact events.
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -32,6 +33,7 @@ const char* compiled_kind() { return "tts"; }
 
 const char* stage_usage_flags() {
   return "[--max-frames N] [--default-ref-audio PATH] "
+         "[--default-temperature F] [--default-top-p F] "
          "[--kernel-reload-endpoint EP] ";
 }
 
@@ -46,6 +48,16 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
       throw std::runtime_error("--default-ref-audio requires a path");
     }
     options.default_ref_audio = value;
+    return true;
+  }
+  if (key == "default-temperature") {
+    options.tts_default_temperature =
+        parse_stage_float_range(value, "--default-temperature", 0.0f, 2.0f);
+    return true;
+  }
+  if (key == "default-top-p") {
+    options.tts_default_top_p =
+        parse_stage_float_range(value, "--default-top-p", 0.01f, 1.0f);
     return true;
   }
   if (key == "kernel-reload-endpoint") {
@@ -74,6 +86,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   }
 
   const int gpu = options.gpu;
+  const float default_temperature = options.tts_default_temperature;
+  const float default_top_p = options.tts_default_top_p;
+  auto rng_seq = std::make_shared<std::atomic<uint64_t>>(
+      static_cast<uint64_t>(epoch_millis()));
   std::shared_ptr<StageKernelReloadServer<native::TtsEngine>> reload_server;
   if (!options.kernel_reload_endpoint.empty()) {
     reload_server =
@@ -83,8 +99,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
   }
 
   return [tokenizer, engine, engine_mu, reload_server, is_base,
-          default_embedding, max_frames, gpu](const Value& work,
-                                              const AbortCheck& aborted) {
+          default_embedding, max_frames, gpu, default_temperature,
+          default_top_p, rng_seq](const Value& work,
+                                  const AbortCheck& aborted) {
     const auto started = std::chrono::steady_clock::now();
     const std::string req_id = bound_request_id();
     // The compute function runs on the Stage scheduler thread, whose CUDA
@@ -94,8 +111,23 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     }
     AbortTracker tracker(aborted);
     const TtsWork input = parse_tts_work(work);
-    const SamplingParams sp = parse_sampling_params(bound_request_params());
-    const native::TtsSamplingParams sampling{sp.temperature, sp.top_p, sp.seed};
+    const Value::Map& req_params = bound_request_params();
+    const SamplingParams sp = parse_sampling_params(req_params);
+    const bool req_has_temp =
+        req_params.find("temperature") != req_params.end() &&
+        !req_params.at("temperature").is_nil();
+    const bool req_has_top_p =
+        req_params.find("top_p") != req_params.end() &&
+        !req_params.at("top_p").is_nil();
+    const float eff_temp = req_has_temp ? sp.temperature : default_temperature;
+    const float eff_top_p = req_has_top_p ? sp.top_p : default_top_p;
+    const uint64_t eff_seed =
+        sp.has_seed
+            ? sp.seed
+            : (eff_temp > 0.0f
+                   ? rng_seq->fetch_add(1, std::memory_order_relaxed) + 1
+                   : 0ULL);
+    const native::TtsSamplingParams sampling{eff_temp, eff_top_p, eff_seed};
     std::string voice = input.voice.empty() ? "vivian" : input.voice;
     int speaker = 0;
     std::vector<float> request_embedding;

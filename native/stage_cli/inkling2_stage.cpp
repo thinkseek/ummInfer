@@ -1029,13 +1029,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     // mutex, so a retired vtable cannot be dlclosed mid-callback.
     std::string pending_utf8;
     std::vector<int> visible_ids;
+    int thinking_tokens = 0;
     bool in_thinking = false;
+    bool visible_cap_reached = false;
     const inkling2::InklingLogicPluginV1* active_plugin = nullptr;
     uint32_t plugin_stop_reason = 0;
     const StreamFn stream = bound_stream_fn();
-    auto emit_token = [&tokenizer, &pending_utf8, &visible_ids, &in_thinking,
+    auto emit_token = [&tokenizer, &pending_utf8, &visible_ids,
+                       &thinking_tokens, &in_thinking, &visible_cap_reached,
                        &active_plugin, &tracker, stream, req_id, tok_thinking,
-                       tok_text, tok_end_msg](int id) -> bool {
+                       tok_text, tok_end_msg, max_new_tokens, effort](int id) -> bool {
       if (tracker()) return false;
       // Host-owned channel state transitions.
       if (id == tok_thinking) {
@@ -1060,7 +1063,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       }
       const bool host_filtered = id == tok_thinking || id == tok_text ||
                                  id == tok_end_msg || in_thinking;
-      if (host_filtered || plugin_filtered) return true;
+      if (host_filtered || plugin_filtered) {
+        if (in_thinking && id != tok_thinking) ++thinking_tokens;
+        return true;
+      }
       visible_ids.push_back(id);
       pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
       const size_t safe = utf8_complete_prefix(pending_utf8);
@@ -1075,8 +1081,25 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         }
         pending_utf8.erase(0, safe);
       }
+      // When effort > 0 grants thinking headroom, still respect the caller's
+      // max_new_tokens cap on visible response tokens.
+      if (effort > 0.0f && static_cast<int>(visible_ids.size()) >= max_new_tokens) {
+        visible_cap_reached = true;
+        return false;
+      }
       return true;
     };
+
+    // When thinking is enabled (effort > 0), grant internal reasoning headroom
+    // so short interactive max_new_tokens (e.g. 220..256) never exhaust inside
+    // <|content_thinking|> before emitting visible speech tokens.
+    constexpr int kThinkingTokenHeadroom = 384;
+    const int avail_seq =
+        std::max(1, max_seq - static_cast<int>(prompt_ids.size()) - 1);
+    const int gen_max_tokens =
+        effort > 0.0f
+            ? std::min(avail_seq, max_new_tokens + kThinkingTokenHeadroom)
+            : max_new_tokens;
 
     inkling2::GenResult gen;
     int tiered_exported_pages = 0;
@@ -1085,10 +1108,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       active_plugin = logic ? logic->active() : nullptr;
       auto abort_cb = [&tracker]() { return tracker(); };
       if (has_image) {
-        gen = engine->generate_with_images(prompt_ids, images, max_new_tokens,
+        gen = engine->generate_with_images(prompt_ids, images, gen_max_tokens,
                                            use_mtp, emit_token, abort_cb);
       } else {
-        gen = engine->generate(prompt_ids, max_new_tokens, use_mtp, emit_token,
+        gen = engine->generate(prompt_ids, gen_max_tokens, use_mtp, emit_token,
                                abort_cb);
         if (tiered_kv) {
           tiered_exported_pages =
@@ -1106,9 +1129,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         plugin_stop_reason = active_plugin->stop_reason(&stop_in);
       }
     } catch (const inkling2::GenerationAborted& err) {
-      log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
-                      err.what(), tracker, started);
-      throw RequestAborted(err.what());
+      if (!visible_cap_reached || tracker()) {
+        log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
+                        err.what(), tracker, started);
+        throw RequestAborted(err.what());
+      }
     }
     if (tracker()) {
       log_stage_abort("inkling2", use_mtp ? "mtp" : "graph", req_id,
@@ -1147,6 +1172,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               << preload_res.l2_hits << "/" << preload_res.l3_hits
               << " tiered_exported=" << tiered_exported_pages
               << " generated_tokens=" << gen.ids.size()
+              << " thinking_tokens=" << thinking_tokens
+              << " visible_tokens=" << visible_ids.size()
               << " prefill_ms=" << gen.prefill_ms
               << " decode_ms=" << gen.decode_ms
               << " decode_tok_s=" << tok_s

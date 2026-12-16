@@ -57,7 +57,8 @@ CommandOptions command_options(const std::string& command) {
              "vlm-entry-endpoint", "image-entry", "image-entry-endpoint",
              "tts-entry", "tts-entry-endpoint", "video-entry",
              "video-entry-endpoint", "max-in-flight", "web-root",
-             "online-rollout-config"},
+             "online-rollout-config", "atd-endpoint",
+             "realtime-system-prompt"},
             {"demo", "session-history"},
             {}};
   }
@@ -212,6 +213,8 @@ void print_usage(std::ostream& out) {
          "      [--session-history]  enable opt-in multi-turn history (in-process, 256 sessions x 8 turns / 16384 chars)\n"
          "      [--max-in-flight N]  admitted unified requests before overload answers 503 (default 32)\n"
          "      [--realtime-port 30001]  enable the ASR WebSocket listener\n"
+         "      [--atd-endpoint ipc:///tmp/x/atd]  opt-in Fish ATD 320 ms semantic turn detector\n"
+         "      [--realtime-system-prompt TEXT]  opt-in system prompt for realtime voice turns\n"
          "      [--web-root DIR]  serve DIR as static files at / (off by default)\n"
          "      [--online-rollout-config PATH]  trusted plan + native identity attestation (off by default)\n"
       << "      [--demo]  run one in-process echo stage (development only)\n"
@@ -257,6 +260,8 @@ int run_demo(const Flags& flags) {
   api_config.model = flag(flags, "model", api_config.model);
   api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
+  api_config.atd_endpoint = flag(flags, "atd-endpoint");
+  api_config.realtime_system_prompt = flag(flags, "realtime-system-prompt");
 
   const std::string base = flag(flags, "ipc-dir", "/tmp/omni-demo");
   // A killed server leaves its ipc sockets behind and the next bind fails.
@@ -331,6 +336,8 @@ int run_serve(const Flags& flags) {
   api_config.model = flag(flags, "model", api_config.model);
   api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
+  api_config.atd_endpoint = flag(flags, "atd-endpoint");
+  api_config.realtime_system_prompt = flag(flags, "realtime-system-prompt");
   api_config.online_rollout_config = flag(flags, "online-rollout-config");
   if (!api_config.web_root.empty() &&
       !std::filesystem::is_directory(api_config.web_root)) {
