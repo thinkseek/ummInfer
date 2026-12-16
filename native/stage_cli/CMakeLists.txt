@@ -569,15 +569,18 @@ if(UMM_STAGE_CUDA)
     umm_stage_common umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::curand ZLIB::ZLIB)
   set_target_properties(umm-native-stage-h3-unified PROPERTIES CUDA_ARCHITECTURES 90a)
 
-  # ---- Fish Audio Realtime1-Mini ATD (100% Pure C++/CUDA Semantic Turn Detector) ----
+  # ---- Fish Audio Realtime1-Mini ATD + GTCRN Denoiser + CAM++ Speaker Verifier ----
   add_executable(umm-native-stage-atd
     atd_stage_main.cpp
     ${NATIVE_DIR}/duplex_atd/fish_atd_audio.cu
     ${NATIVE_DIR}/duplex_atd/fish_atd_engine.cu
     ${NATIVE_DIR}/qwen38/qwen38_kernels.cu
+    ${NATIVE_DIR}/audio_front/gtcrn_denoiser.cpp
+    ${NATIVE_DIR}/audio_front/campplus_verifier.cu
   )
   target_include_directories(umm-native-stage-atd PRIVATE
-    ${NATIVE_DIR}/duplex_atd ${NATIVE_DIR}/qwen38 ${UMM_ROOT}/include)
+    ${NATIVE_DIR}/duplex_atd ${NATIVE_DIR}/qwen38
+    ${NATIVE_DIR}/audio_front ${UMM_ROOT}/include)
   target_link_libraries(umm-native-stage-atd PRIVATE
     umm_stage_common CUDA::cudart CUDA::cublas)
   set_target_properties(umm-native-stage-atd PROPERTIES CUDA_ARCHITECTURES 90a)

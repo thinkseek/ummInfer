@@ -84,6 +84,9 @@ struct RealtimeSession {
   // Monotonic byte count erased from the front of `audio`, so async Fish ATD
   // chunk coordinates map cleanly back into `audio` across turn resets.
   size_t audio_base_offset = 0;
+  // Parallel GTCRN-denoised 16 kHz PCM16 ring aligned to absolute byte offsets.
+  std::string clean_audio;
+  size_t clean_audio_base_offset = 0;
   std::string atd_pending_pcm;
   bool atd_need_first_chunk = true;
   uint64_t atd_generation = 0;
@@ -100,6 +103,7 @@ struct RealtimeSession {
   // Optional wire-enrolled speaker lock. When enrolled, a turn is submitted to
   // ASR only after its voiceprint matches; an unmatched turn is discarded.
   duplex::MfccSpeakerVerifier speaker_verifier;
+  bool neural_speaker_enrolled = false;
   float last_speaker_score = 0.0f;
   bool speaker_score_valid = false;
 
@@ -183,7 +187,8 @@ bool valid_handshake(lws* wsi, const std::string& served_model,
 // The session.update reply must describe the configuration the server now
 // enforces, not echo fields that were ignored.
 json effective_session(const RealtimeSession& session,
-                       bool atd_enabled = false) {
+                       bool atd_enabled = false, bool atd_denoise = false,
+                       bool atd_neural_speaker = false) {
   json turn = nullptr;
   if (session.vad) {
     turn = {{"type", "server_vad"}, {"silence_ms", session.vad->silence_ms()}};
@@ -200,6 +205,10 @@ json effective_session(const RealtimeSession& session,
     if (session.playback_ack) {
       effective["audio_output"]["playback_ack"] = true;
     }
+  }
+  if (atd_denoise || atd_neural_speaker) {
+    effective["audio_front"] = {{"denoise", atd_denoise},
+                                {"neural_speaker", atd_neural_speaker}};
   }
   return effective;
 }
@@ -256,8 +265,14 @@ class RealtimeApi::Impl {
             if (running_ && context_) lws_cancel_service(context_);
           });
       if (atd_enabled_) {
+        const auto caps = atd_client_.probe_capabilities(1500);
+        atd_denoise_enabled_ = caps.denoise;
+        atd_neural_speaker_enabled_ = caps.neural_speaker;
         std::cerr << "realtime Fish ATD semantic turn detector enabled endpoint="
-                  << config_.atd_endpoint << "\n";
+                  << config_.atd_endpoint
+                  << " denoise=" << (atd_denoise_enabled_ ? 1 : 0)
+                  << " neural_speaker=" << (atd_neural_speaker_enabled_ ? 1 : 0)
+                  << "\n";
       }
     }
   }
@@ -610,8 +625,30 @@ class RealtimeApi::Impl {
         slice_offset = session->audio.size() - kMaxPreviewSpanBytes;
         if ((slice_offset - session->turn_audio_start) % 2 != 0) ++slice_offset;
       }
+      // Prefer GTCRN-denoised PCM16 for ASR whenever the parallel denoised ring
+      // covers at least half of the requested turn slice.
+      std::string asr_pcm;
+      if (atd_denoise_enabled_ && !session->clean_audio.empty()) {
+        const size_t abs_begin = session->audio_base_offset + slice_offset;
+        const size_t abs_end =
+            session->audio_base_offset + session->audio.size();
+        const size_t clean_begin = session->clean_audio_base_offset;
+        const size_t clean_end = clean_begin + session->clean_audio.size();
+        const size_t ov_begin = std::max(abs_begin, clean_begin);
+        const size_t ov_end = std::min(abs_end, clean_end);
+        const size_t want = abs_end - abs_begin;
+        if (ov_end > ov_begin && (ov_end - ov_begin) * 2 >= want) {
+          size_t rel_off = (ov_begin - clean_begin) & ~size_t{1};
+          size_t rel_len = (ov_end - (clean_begin + rel_off)) & ~size_t{1};
+          if (rel_len >= 2 &&
+              rel_off + rel_len <= session->clean_audio.size()) {
+            asr_pcm = session->clean_audio.substr(rel_off, rel_len);
+          }
+        }
+      }
+      if (asr_pcm.empty()) asr_pcm = session->audio.substr(slice_offset);
       StagePayload payload = serve_detail::make_asr_payload(
-          session->audio.substr(slice_offset), session->max_tokens, "", "");
+          std::move(asr_pcm), session->max_tokens, "", "");
       // Ask the stage to stream. A stage that ignores stream sends no chunk;
       // this listener then emits only the final segment, as before.
       payload.request.params["stream"] = Value(true);
@@ -670,6 +707,14 @@ class RealtimeApi::Impl {
     const size_t drop = std::min(session->final_committed, session->audio.size());
     session->audio.erase(0, drop);
     session->audio_base_offset += drop;
+    if (!session->clean_audio.empty() &&
+        session->clean_audio_base_offset < session->audio_base_offset) {
+      const size_t cdrop = std::min(
+          session->clean_audio.size(),
+          session->audio_base_offset - session->clean_audio_base_offset);
+      session->clean_audio.erase(0, cdrop);
+      session->clean_audio_base_offset += cdrop;
+    }
     session->final_committed = 0;
     session->turn_audio_start = 0;
     session->committed_audio = 0;
@@ -690,7 +735,10 @@ class RealtimeApi::Impl {
     if (session->vad && !session->speech_open) return;
     // A speaker lock must not speculate ASR on audio whose speaker is not yet
     // verified; the endpoint gate is the only submission for a locked session.
-    if (session->speaker_verifier.enrolled()) return;
+    if (session->speaker_verifier.enrolled() ||
+        session->neural_speaker_enrolled) {
+      return;
+    }
     const size_t turn_bytes = session->audio.size() - session->turn_audio_start;
     if (turn_bytes < kPreviewWindowBytes) return;
     if (session->audio.size() - session->committed_audio < kPreviewWindowBytes) {
@@ -758,17 +806,31 @@ class RealtimeApi::Impl {
   // starts no response. With no enrolled print this is a no-op and the default
   // path is unchanged.
   bool enforce_speaker_lock(lws* wsi, RealtimeSession* session) {
-    if (!session->speaker_verifier.enrolled()) return true;
+    const bool use_neural =
+        atd_neural_speaker_enabled_ && session->neural_speaker_enrolled;
+    if (!use_neural && !session->speaker_verifier.enrolled()) return true;
     const size_t end = session->audio.size();
     const size_t begin = std::min(session->turn_audio_start, end);
     size_t bytes = end - begin;
     bytes &= ~size_t{1};
-    std::vector<int16_t> samples(bytes / 2);
-    if (bytes != 0) {
-      std::memcpy(samples.data(), session->audio.data() + begin, bytes);
+    duplex::SpeakerMatch match{};
+    if (use_neural) {
+      const std::string raw_slice =
+          bytes != 0 ? session->audio.substr(begin, bytes) : std::string();
+      if (!atd_client_.verify_speaker_sync(session->unified_session, raw_slice,
+                                           match)) {
+        match.accepted = false;
+        match.score = 0.0f;
+        match.threshold = 0.50f;
+      }
+    } else {
+      std::vector<int16_t> samples(bytes / 2);
+      if (bytes != 0) {
+        std::memcpy(samples.data(), session->audio.data() + begin, bytes);
+      }
+      match = session->speaker_verifier.verify(samples.data(), samples.size(),
+                                               16000);
     }
-    const duplex::SpeakerMatch match =
-        session->speaker_verifier.verify(samples.data(), samples.size(), 16000);
     if (!match.accepted) {
       if (!session->request_id.empty()) {
         interrupt_request(session, "speaker_rejected");
@@ -916,7 +978,9 @@ class RealtimeApi::Impl {
       }
       send(wsi, session,
            {{"type", "transcription_session.updated"},
-            {"session", effective_session(*session, atd_enabled_)}});
+            {"session", effective_session(*session, atd_enabled_,
+                                          atd_denoise_enabled_,
+                                          atd_neural_speaker_enabled_)}});
       return;
     }
     static const std::set<std::string> kAllowed = {
@@ -1070,7 +1134,9 @@ class RealtimeApi::Impl {
     session->ready = true;
     send(wsi, session,
          {{"type", "transcription_session.updated"},
-          {"session", effective_session(*session, atd_enabled_)}});
+          {"session", effective_session(*session, atd_enabled_,
+                                        atd_denoise_enabled_,
+                                        atd_neural_speaker_enabled_)}});
   }
 
   void acknowledge_playback(lws* wsi, RealtimeSession* session,
@@ -1125,17 +1191,26 @@ class RealtimeApi::Impl {
   // base64 PCM16 string enrolls it. Enrollment failure is reported as an event
   // and never closes the socket.
   void enroll_speaker(lws* wsi, RealtimeSession* session, const json& event) {
+    bool has_threshold = false;
+    float req_threshold = 0.50f;
     if (event.contains("threshold") && !event["threshold"].is_null()) {
       const json& threshold = event["threshold"];
       if (!threshold.is_number()) {
         throw ProtocolError("enroll_speaker threshold must be a number");
       }
-      session->speaker_verifier.set_threshold(
-          static_cast<float>(threshold.get<double>()));
+      has_threshold = true;
+      req_threshold = static_cast<float>(threshold.get<double>());
+      if (!atd_neural_speaker_enabled_) {
+        session->speaker_verifier.set_threshold(req_threshold);
+      }
     }
     if (!event.contains("audio") || event["audio"].is_null()) {
       session->speaker_verifier.clear();
+      session->neural_speaker_enrolled = false;
       session->speaker_score_valid = false;
+      if (atd_neural_speaker_enabled_) {
+        atd_client_.clear_speaker_sync(session->unified_session);
+      }
       send(wsi, session, {{"type", "speaker.cleared"}});
       return;
     }
@@ -1148,6 +1223,23 @@ class RealtimeApi::Impl {
         /*require_nonempty=*/true);
     if (pcm.empty() || pcm.size() % 2 != 0) {
       throw ProtocolError("invalid PCM16 enrollment audio");
+    }
+    if (atd_neural_speaker_enabled_) {
+      float applied_threshold = req_threshold;
+      std::string err;
+      if (!atd_client_.enroll_speaker_sync(session->unified_session, pcm,
+                                           has_threshold, req_threshold,
+                                           applied_threshold, err)) {
+        send(wsi, session,
+             {{"type", "speaker.enroll_failed"}, {"error", err}});
+        return;
+      }
+      session->neural_speaker_enrolled = true;
+      send(wsi, session,
+           {{"type", "speaker.enrolled"},
+            {"threshold", applied_threshold},
+            {"backend", "campplus"}});
+      return;
     }
     std::vector<int16_t> samples(pcm.size() / 2);
     std::memcpy(samples.data(), pcm.data(), pcm.size() & ~size_t{1});
@@ -1240,6 +1332,37 @@ class RealtimeApi::Impl {
             atd_client_.enqueue_reset(session->unified_session,
                                       session->atd_generation);
           }
+          break;
+        }
+        if (!res.clean_audio.empty()) {
+          const size_t chunk_start_abs =
+              res.chunk_end_abs >= res.clean_audio.size()
+                  ? (res.chunk_end_abs - res.clean_audio.size())
+                  : 0;
+          if (session->clean_audio.empty()) {
+            session->clean_audio_base_offset = chunk_start_abs;
+          } else if (chunk_start_abs !=
+                     session->clean_audio_base_offset +
+                         session->clean_audio.size()) {
+            session->clean_audio.clear();
+            session->clean_audio_base_offset = chunk_start_abs;
+          }
+          session->clean_audio.append(res.clean_audio);
+          if (!session->speech_open && session->request_id.empty() &&
+              session->clean_audio.size() > kAtdIdleKeepBytes) {
+            const size_t cdrop =
+                (session->clean_audio.size() - kAtdIdleKeepBytes) & ~size_t{1};
+            session->clean_audio.erase(0, cdrop);
+            session->clean_audio_base_offset += cdrop;
+          }
+        }
+        if (res.barge_in_rejected) {
+          send(wsi, session,
+               {{"type", "speaker.rejected"},
+                {"segment_id", session->segment_id},
+                {"score", res.speaker_score},
+                {"threshold", res.speaker_threshold},
+                {"reason", "barge_in_blocked"}});
           break;
         }
         const std::string& tok = res.decoded_token;
@@ -1886,6 +2009,8 @@ class RealtimeApi::Impl {
   std::deque<UnifiedEvent> unified_queue_;
   std::set<std::string> unified_owned_;
   bool atd_enabled_ = false;
+  bool atd_denoise_enabled_ = false;
+  bool atd_neural_speaker_enabled_ = false;
   serve_detail::AtdClient atd_client_;
   std::mutex atd_mu_;
   std::deque<serve_detail::AtdStepResult> atd_queue_;

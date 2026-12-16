@@ -1354,6 +1354,8 @@
     turnActive: false,
     pendingSilenceMs: null,
     semanticAtd: false,
+    denoiseActive: false,
+    neuralSpeaker: false,
   };
 
   function sendPlaybackAck(responseId, textCursor) {
@@ -1645,19 +1647,27 @@
           session.negotiatedSilenceMs = negotiated.silence_ms;
         }
         session.semanticAtd = Boolean(negotiated && negotiated.semantic_atd === true);
+        const front = event.session && event.session.audio_front;
+        session.denoiseActive = Boolean(front && front.denoise === true);
+        session.neuralSpeaker = Boolean(front && front.neural_speaker === true);
         if (event.session && event.session.audio_output &&
             event.session.audio_output.playback_ack === true) {
           const firstReady = !session.ready;
           session.ready = true;
           if (firstReady && enroll.serverSupported && enroll.enrolledAudioB64 &&
               session.ws && session.ws.readyState === WebSocket.OPEN) {
-            session.ws.send(JSON.stringify({
+            const enrollMsg = {
               type: 'input_audio_buffer.enroll_speaker',
               audio: enroll.enrolledAudioB64,
-              threshold: ENROLL_THRESHOLD,
-            }));
+            };
+            if (!session.neuralSpeaker) enrollMsg.threshold = ENROLL_THRESHOLD;
+            session.ws.send(JSON.stringify(enrollMsg));
           }
-          setConnection(session.semanticAtd ? 'Listening · Fish ATD' : 'Listening', true);
+          const tags = [];
+          if (session.semanticAtd) tags.push('Fish ATD');
+          if (session.denoiseActive) tags.push('GTCRN');
+          if (session.neuralSpeaker) tags.push('CAM++');
+          setConnection(tags.length ? `Listening · ${tags.join(' · ')}` : 'Listening', true);
           // An echo-toggle ACK can arrive mid-response; never clobber the orb.
           if (!isSessionBusy()) setOrb('listening');
         } else {
@@ -1791,6 +1801,8 @@
     session.turnActive = false;
     session.pendingSilenceMs = null;
     session.semanticAtd = false;
+    session.denoiseActive = false;
+    session.neuralSpeaker = false;
     playerWasPlaying = false;
     aiSpeechEndedAt = 0;
     aiBargeHoldUntil = 0;
@@ -1831,6 +1843,8 @@
     session.turnActive = false;
     session.pendingSilenceMs = null;
     session.semanticAtd = false;
+    session.denoiseActive = false;
+    session.neuralSpeaker = false;
     playerWasPlaying = false;
     aiSpeechEndedAt = 0;
     aiBargeHoldUntil = 0;
@@ -2055,11 +2069,12 @@
         enroll.serverSupported = true;
         enroll.enrolledAudioB64 = enroll.pendingAudioB64 || '';
         if (enroll.enrolledAudioB64 && session.ws && session.ws.readyState === WebSocket.OPEN && session.ready) {
-          session.ws.send(JSON.stringify({
+          const forwardMsg = {
             type: 'input_audio_buffer.enroll_speaker',
             audio: enroll.enrolledAudioB64,
-            threshold: ENROLL_THRESHOLD,
-          }));
+          };
+          if (!session.neuralSpeaker) forwardMsg.threshold = ENROLL_THRESHOLD;
+          session.ws.send(JSON.stringify(forwardMsg));
         }
         const score = extractScore(event);
         succeedEnrollment(score != null
