@@ -374,9 +374,9 @@
 
         <div class="gate-row">
           <label for="noiseGateSlider">Adaptive noise gate</label>
-          <input type="range" id="noiseGateSlider" min="0" max="100" step="1" value="12"
+          <input type="range" id="noiseGateSlider" min="0" max="100" step="1" value="24"
                  aria-describedby="noiseGateHint">
-          <output id="noiseGateValue" for="noiseGateSlider">12</output>
+          <output id="noiseGateValue" for="noiseGateSlider">24</output>
           <span class="hint" id="noiseGateHint" style="grid-column: 2 / 4;">
             Adapts to the room noise floor; closed-gate audio buffers a 300 ms pre-roll ring (4800 samples @16k), opening flushes it first.
           </span>
@@ -428,9 +428,9 @@
 
         <div class="field">
           <label for="silenceMs">VAD silence_ms
-            <span class="range-value" id="silenceMsValue">400 ms</span>
+            <span class="range-value" id="silenceMsValue">900 ms</span>
           </label>
-          <input type="range" id="silenceMs" min="400" max="2000" step="50" value="400">
+          <input type="range" id="silenceMs" min="400" max="2000" step="50" value="900">
         </div>
 
         <div class="field">
@@ -488,7 +488,7 @@
   const ENROLL_THRESHOLD = 0.72;
   const ENROLL_TIMEOUT_MS = 8000;
   const GATE_HANGOVER_MS = 260;
-  const SETTINGS_KEY = 'liveVoiceStudio.settings.v1';
+  const SETTINGS_KEY = 'liveVoiceStudio.settings.v2';
 
   const $ = (id) => document.getElementById(id);
   const dom = {
@@ -625,12 +625,12 @@
   const DEFAULT_SETTINGS = {
     voice: 'vivian',
     voiceCustom: '',
-    silenceMs: 400,
+    silenceMs: 900,
     echoSuppression: true,
     maxTokens: 256,
     model: 'inkling2-native',
     wsUrlOverride: '',
-    gate: 12,
+    gate: 24,
     deviceId: '',
   };
   function loadSettings() {
@@ -1364,8 +1364,11 @@
   }
   // The slider is the manual sensitivity floor; the threshold also tracks the
   // room noise floor so the gate stays closed over steady background noise.
+  // While AI audio is actively playing out of open speakers, elevate the barge
+  // floor so speaker bleed does not trigger a self-interrupting feedback loop.
   function gateThreshold() {
-    return Math.max(gateBaseThreshold(), gateNoiseFloor * 3.0);
+    const base = Math.max(gateBaseThreshold(), gateNoiseFloor * 3.0);
+    return player.sourcesCount() > 0 ? Math.max(base, 0.065) : base;
   }
 
   function handleCaptureFloat32(input, fromRate) {

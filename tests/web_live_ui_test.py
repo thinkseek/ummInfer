@@ -102,7 +102,7 @@ class LiveStudioUiTest(unittest.TestCase):
         self.assertIn('type="range"', tag)
         self.assertIn('min="0"', tag)
         self.assertIn('max="100"', tag)
-        self.assertIn('value="12"', tag, "gate default must be ~12")
+        self.assertIn('value="24"', tag, "gate default must be 24")
 
     def test_device_select(self) -> None:
         self.assertIn('id="audioInputSelect"', self.html)
@@ -204,7 +204,7 @@ class LiveStudioUiTest(unittest.TestCase):
         self.assertTrue(tag, "silenceMs input missing")
         self.assertIn('min="400"', tag)
         self.assertIn('max="2000"', tag)
-        self.assertIn('value="400"', tag)
+        self.assertIn('value="900"', tag)
         self.assertIn('value="vivian"', self.html)
         self.assertIn('value="ryan"', self.html)
         for token in ('id="voiceCustomInput"', 'id="maxTokensSelect"',
