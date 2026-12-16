@@ -1350,6 +1350,10 @@
 
   let gateOpen = false;
   let gateLastLoudAt = 0;
+  // Remaining zero-filled 16 kHz silence samples to flush after the noise gate
+  // closes so server-side EnergyVad always observes a full silence_ms window
+  // and fires input_audio_buffer.speech_stopped promptly.
+  let gateSilenceTailSamples = 0;
   // Adaptive ambient-noise floor (RMS EMA). It only moves while the level is
   // close to the floor, so sustained speech does not inflate it.
   let gateNoiseFloor = 0.004;
@@ -1383,6 +1387,7 @@
     if (level >= threshold) gateLastLoudAt = now;
     const held = now - gateLastLoudAt < GATE_HANGOVER_MS;
     if (held) {
+      gateSilenceTailSamples = 0;
       if (!gateOpen) {
         // Gate just opened: flush the bounded 300 ms pre-roll first.
         gateOpen = true;
@@ -1391,8 +1396,16 @@
       }
       sendPcm16Samples(samples16);
     } else {
-      gateOpen = false;
+      if (gateOpen) {
+        gateOpen = false;
+        const waitMs = (session.negotiatedSilenceMs || clampSilence(dom.silenceMs.value)) + 450;
+        gateSilenceTailSamples = Math.ceil((waitMs * TARGET_RATE) / 1000);
+      }
       preRoll.write(samples16);
+      if (gateSilenceTailSamples > 0) {
+        sendPcm16Samples(new Float32Array(samples16.length));
+        gateSilenceTailSamples = Math.max(0, gateSilenceTailSamples - samples16.length);
+      }
     }
   }
 
@@ -1546,7 +1559,16 @@
         }
         if (event.session && event.session.audio_output &&
             event.session.audio_output.playback_ack === true) {
+          const firstReady = !session.ready;
           session.ready = true;
+          if (firstReady && enroll.serverSupported && enroll.enrolledAudioB64 &&
+              session.ws && session.ws.readyState === WebSocket.OPEN) {
+            session.ws.send(JSON.stringify({
+              type: 'input_audio_buffer.enroll_speaker',
+              audio: enroll.enrolledAudioB64,
+              threshold: ENROLL_THRESHOLD,
+            }));
+          }
           setConnection('Listening', true);
           // An echo-toggle ACK can arrive mid-response; never clobber the orb.
           if (!isSessionBusy()) setOrb('listening');
@@ -1920,9 +1942,11 @@
     sock.onopen = () => {
       if (enroll.socket !== sock) return;
       // Exact enrollment wire frame.
+      const b64 = encodeBase64(pcm16Bytes);
+      enroll.pendingAudioB64 = b64;
       sock.send(JSON.stringify({
         type: 'input_audio_buffer.enroll_speaker',
-        audio: encodeBase64(pcm16Bytes),
+        audio: b64,
         threshold: ENROLL_THRESHOLD,
       }));
       setEnrollStatus('Enrollment audio sent, waiting for speaker.* …', 'pending');
@@ -1932,6 +1956,15 @@
       try { event = JSON.parse(message.data); } catch { return; }
       if (!event || !event.type) return;
       if (event.type === 'speaker.enrolled') {
+        enroll.serverSupported = true;
+        enroll.enrolledAudioB64 = enroll.pendingAudioB64 || '';
+        if (enroll.enrolledAudioB64 && session.ws && session.ws.readyState === WebSocket.OPEN && session.ready) {
+          session.ws.send(JSON.stringify({
+            type: 'input_audio_buffer.enroll_speaker',
+            audio: enroll.enrolledAudioB64,
+            threshold: ENROLL_THRESHOLD,
+          }));
+        }
         const score = extractScore(event);
         succeedEnrollment(score != null
           ? `speaker.enrolled · score ${score.toFixed(3)}` : 'speaker.enrolled');
@@ -1960,11 +1993,12 @@
   }
 
   dom.voiceprintClearButton.addEventListener('click', () => {
-    // The production protocol accepts only session.update,
-    // input_audio_buffer.append, output_audio_buffer.playback_ack and
-    // transcription.done. Sending a clear-speaker type on the main socket would
-    // close it, so Clear resets local voiceprint/bystander state only. Incoming
-    // speaker.cleared from a future server runs the same reset.
+    // Only send clear on the main socket after server support was verified on
+    // the dedicated enrollment probe so older servers never close the socket.
+    enroll.enrolledAudioB64 = '';
+    if (enroll.serverSupported && session.ws && session.ws.readyState === WebSocket.OPEN && session.ready) {
+      session.ws.send(JSON.stringify({ type: 'input_audio_buffer.enroll_speaker', audio: null }));
+    }
     resetVoiceprintUi('Local voiceprint state cleared.');
   });
 
