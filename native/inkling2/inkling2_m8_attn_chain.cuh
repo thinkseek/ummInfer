@@ -303,10 +303,12 @@ __global__ void fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel(
     const bf16* wsink, const bf16* k_proj, const bf16* v_proj,
     bf16* q_out, bf16* k_out, bf16* v_out, bf16* gate_out, bf16* rel_out,
     bf16* sink_out, bf16* dyn_wk, bf16* dyn_wv,
-    int sink_n, int dyn_n, int tail_rows) {
-  constexpr int kMainBlocks = 8576 / 16;  // 536
-  if (blockIdx.x >= kMainBlocks) {
-    const int tr = blockIdx.x - kMainBlocks;
+    int sink_n, int dyn_n, int tail_rows,
+    int q_w, int kv_w, int rel_w) {
+  const int total_main = 2 * q_w + 2 * kv_w + rel_w;
+  const int main_blocks = total_main / 16;
+  if (blockIdx.x >= main_blocks) {
+    const int tr = blockIdx.x - main_blocks;
     if (tr >= tail_rows) return;
     const int sink_end = sink_n;
     const int k_end = sink_n + dyn_n;
@@ -348,21 +350,25 @@ __global__ void fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel(
   bf16* out_base;
   int local_row0;
   int out_stride;
-  if (g_row0 < 3072) {
+  const int off_k = q_w;
+  const int off_v = off_k + kv_w;
+  const int off_g = off_v + kv_w;
+  const int off_r = off_g + q_w;
+  if (g_row0 < off_k) {
     x_ptr = q_in; w_base = wq; s_base = sq; out_base = q_out;
-    local_row0 = g_row0; out_stride = 3072;
-  } else if (g_row0 < 4096) {
+    local_row0 = g_row0; out_stride = q_w;
+  } else if (g_row0 < off_v) {
     x_ptr = k_in; w_base = wk; s_base = sk; out_base = k_out;
-    local_row0 = g_row0 - 3072; out_stride = 1024;
-  } else if (g_row0 < 5120) {
+    local_row0 = g_row0 - off_k; out_stride = kv_w;
+  } else if (g_row0 < off_g) {
     x_ptr = v_in; w_base = wv; s_base = sv; out_base = v_out;
-    local_row0 = g_row0 - 4096; out_stride = 1024;
-  } else if (g_row0 < 8192) {
+    local_row0 = g_row0 - off_v; out_stride = kv_w;
+  } else if (g_row0 < off_r) {
     x_ptr = q_in; w_base = wgate; s_base = sgate; out_base = gate_out;
-    local_row0 = g_row0 - 5120; out_stride = 3072;
+    local_row0 = g_row0 - off_g; out_stride = q_w;
   } else {
     x_ptr = q_in; w_base = wrel; s_base = srel; out_base = rel_out;
-    local_row0 = g_row0 - 8192; out_stride = 384;
+    local_row0 = g_row0 - off_r; out_stride = rel_w;
   }
   qkv_tile<kM>(local_row0, x_ptr, w_base, s_base, out_base, out_stride,
                reinterpret_cast<__half2*>(s_x), &s_red[0][0][0]);
@@ -376,62 +382,70 @@ inline void launch_fused_qkv_gate_rel_sink_sconvproj_fp8_m8(
     const bf16* wsink, const bf16* k_proj, const bf16* v_proj,
     bf16* q_out, bf16* k_out, bf16* v_out, bf16* gate_out, bf16* rel_out,
     bf16* sink_out, bf16* dyn_wk, bf16* dyn_wv,
-    int m, bool is_full, int sink_n, int dyn_n, cudaStream_t st) {
+    int m, bool is_full, int sink_n, int dyn_n, cudaStream_t st,
+    int q_w = kQWidth, int kv_w = kKVWidth, int rel_w = kRelWidth) {
   if (m < 2 || m > kMaxM)
     throw std::invalid_argument(
         "launch_fused_qkv_gate_rel_sink_sconvproj_fp8_m8 expects 2<=m<=8");
   const int dn = is_full ? dyn_n : 0;
   const int tail_rows = sink_n + 2 * dn;
-  const int blocks = 8576 / 16 + tail_rows;
+  const int blocks = (2 * q_w + 2 * kv_w + rel_w) / 16 + tail_rows;
   switch (m) {
     case 2:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<2>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 3:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<3>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 4:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<4>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 5:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<5>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 6:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<6>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 7:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<7>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     case 8:
       fused_qkv_gate_rel_sink_sconvproj_fp8_m8_kernel<8>
           <<<blocks, 128, 0, st>>>(
               q_in, k_in, v_in, wq, sq, wk, sk, wv, sv, wgate, sgate, wrel,
               srel, wsink, k_proj, v_proj, q_out, k_out, v_out, gate_out,
-              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows);
+              rel_out, sink_out, dyn_wk, dyn_wv, sink_n, dn, tail_rows,
+              q_w, kv_w, rel_w);
       break;
     default:
       throw std::invalid_argument(
@@ -640,16 +654,18 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
     bf16* v_buf, const bf16* v_sconv, const bf16* dyn_wv, float* cv,
     float* cv_snap, bf16* v_conv, bf16* rel_buf, const bf16* rel_scale,
     const int* d_pos, bool pos_scalar, int dyn_stride, bool is_full,
-    float qk_thr, float rel_thr, float log_alpha, int log_floor) {
+    float qk_thr, float rel_thr, float log_alpha, int log_floor,
+    int q_heads, int kv_heads) {
   const int tid = threadIdx.x;
   const int bid = blockIdx.x;
+  const int kv_w = kv_heads * kHeadDim;
   __shared__ float sh[128];
 
-  if (bid < kM * kQHeads) {
+  if (bid < kM * q_heads) {
     // Q: one (token, head) row, d=128, exact 128-thread clip tree.
-    const int mi = bid / kQHeads;
-    const int h = bid % kQHeads;
-    const size_t base = (static_cast<size_t>(mi) * kQHeads + h) * kHeadDim;
+    const int mi = bid / q_heads;
+    const int h = bid % q_heads;
+    const size_t base = (static_cast<size_t>(mi) * q_heads + h) * kHeadDim;
     float sum = 0.f;
     for (int i = tid; i < kHeadDim; i += 128) {
       const float z = bf2f(q_buf[base + i]) * bf2f(q_scale[h * kHeadDim + i]);
@@ -674,9 +690,9 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
     return;
   }
 
-  if (bid < kM * kQHeads + kKVHeads) {
+  if (bid < kM * q_heads + kv_heads) {
     // K head h: 128 channels, sequential sconv across t, then l2 clip.
-    const int h = bid - kM * kQHeads;
+    const int h = bid - kM * q_heads;
     const int c = h * kHeadDim + tid;
     float w0, w1, w2, w3;
     if (!is_full) {
@@ -685,17 +701,17 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
       w2 = bf2f(k_sconv[c * 4 + 2]);
       w3 = bf2f(k_sconv[c * 4 + 3]);
     } else {
-      w0 = bf2f(k_sconv[0 * kKVWidth + c]);
-      w1 = bf2f(k_sconv[1 * kKVWidth + c]);
-      w2 = bf2f(k_sconv[2 * kKVWidth + c]);
-      w3 = bf2f(k_sconv[3 * kKVWidth + c]);
+      w0 = bf2f(k_sconv[0 * kv_w + c]);
+      w1 = bf2f(k_sconv[1 * kv_w + c]);
+      w2 = bf2f(k_sconv[2 * kv_w + c]);
+      w3 = bf2f(k_sconv[3 * kv_w + c]);
     }
     float s0 = ck[c * 4 + 0], s1 = ck[c * 4 + 1];
     float s2 = ck[c * 4 + 2], s3 = ck[c * 4 + 3];
     float zt[kM];
     const float inv = is_full ? (1.f / 3.f) : rsqrtf(5.f);
     for (int t = 0; t < kM; ++t) {
-      const float cur = bf2f(k_buf[static_cast<size_t>(t) * kKVWidth + c]);
+      const float cur = bf2f(k_buf[static_cast<size_t>(t) * kv_w + c]);
       float conv;
       if (!is_full) {
         conv = w0 * s1 + w1 * s2 + w2 * s3 + w3 * cur;
@@ -710,10 +726,10 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
       }
       const float sc = (conv + cur) * inv;
       zt[t] = bf2f(f2bf(sc));
-      k_conv[static_cast<size_t>(t) * kKVWidth + c] = f2bf(sc);
+      k_conv[static_cast<size_t>(t) * kv_w + c] = f2bf(sc);
       s0 = s1; s1 = s2; s2 = s3; s3 = cur;
       if (ck_snap != nullptr) {
-        float* sp = ck_snap + (static_cast<size_t>(t) * kKVWidth + c) * 4;
+        float* sp = ck_snap + (static_cast<size_t>(t) * kv_w + c) * 4;
         sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3;
       }
     }
@@ -729,15 +745,15 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
         __syncthreads();
       }
       const float mul = fminf(1.f, qk_thr / (sqrtf(sh[0]) + 1e-6f));
-      k_conv[static_cast<size_t>(t) * kKVWidth + c] = f2bf(z * mul);
+      k_conv[static_cast<size_t>(t) * kv_w + c] = f2bf(z * mul);
       __syncthreads();
     }
     return;
   }
 
-  if (bid < kM * kQHeads + 2 * kKVHeads) {
+  if (bid < kM * q_heads + 2 * kv_heads) {
     // V head h: sconv then per-row head rmsnorm.
-    const int h = bid - kM * kQHeads - kKVHeads;
+    const int h = bid - kM * q_heads - kv_heads;
     const int c = h * kHeadDim + tid;
     float w0, w1, w2, w3;
     if (!is_full) {
@@ -746,17 +762,17 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
       w2 = bf2f(v_sconv[c * 4 + 2]);
       w3 = bf2f(v_sconv[c * 4 + 3]);
     } else {
-      w0 = bf2f(v_sconv[0 * kKVWidth + c]);
-      w1 = bf2f(v_sconv[1 * kKVWidth + c]);
-      w2 = bf2f(v_sconv[2 * kKVWidth + c]);
-      w3 = bf2f(v_sconv[3 * kKVWidth + c]);
+      w0 = bf2f(v_sconv[0 * kv_w + c]);
+      w1 = bf2f(v_sconv[1 * kv_w + c]);
+      w2 = bf2f(v_sconv[2 * kv_w + c]);
+      w3 = bf2f(v_sconv[3 * kv_w + c]);
     }
     float s0 = cv[c * 4 + 0], s1 = cv[c * 4 + 1];
     float s2 = cv[c * 4 + 2], s3 = cv[c * 4 + 3];
     float zt[kM];
     const float inv = is_full ? (1.f / 3.f) : rsqrtf(5.f);
     for (int t = 0; t < kM; ++t) {
-      const float cur = bf2f(v_buf[static_cast<size_t>(t) * kKVWidth + c]);
+      const float cur = bf2f(v_buf[static_cast<size_t>(t) * kv_w + c]);
       float conv;
       if (!is_full) {
         conv = w0 * s1 + w1 * s2 + w2 * s3 + w3 * cur;
@@ -771,10 +787,10 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
       }
       const float sc = (conv + cur) * inv;
       zt[t] = bf2f(f2bf(sc));
-      v_conv[static_cast<size_t>(t) * kKVWidth + c] = f2bf(sc);
+      v_conv[static_cast<size_t>(t) * kv_w + c] = f2bf(sc);
       s0 = s1; s1 = s2; s2 = s3; s3 = cur;
       if (cv_snap != nullptr) {
-        float* sp = cv_snap + (static_cast<size_t>(t) * kKVWidth + c) * 4;
+        float* sp = cv_snap + (static_cast<size_t>(t) * kv_w + c) * 4;
         sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3;
       }
     }
@@ -789,17 +805,17 @@ __global__ void fused_qkv_rel_post_sconv_m8_kernel(
         __syncthreads();
       }
       const float sc = rsqrtf(sh[0] / static_cast<float>(kHeadDim) + kEps);
-      v_conv[static_cast<size_t>(t) * kKVWidth + c] = f2bf(zt[t] * sc);
+      v_conv[static_cast<size_t>(t) * kv_w + c] = f2bf(zt[t] * sc);
       __syncthreads();
     }
     return;
   }
 
   // Rel row (mi,h), d=16, exact 32-thread clip tree inside 128-thread block.
-  const int r = bid - (kM * kQHeads + 2 * kKVHeads);
-  const int mi = r / kQHeads;
-  const int h = r % kQHeads;
-  const size_t base = (static_cast<size_t>(mi) * kQHeads + h) * kRelDim;
+  const int r = bid - (kM * q_heads + 2 * kv_heads);
+  const int mi = r / q_heads;
+  const int h = r % q_heads;
+  const size_t base = (static_cast<size_t>(mi) * q_heads + h) * kRelDim;
   float sum = 0.f;
   if (tid < 32) {
     for (int i = tid; i < kRelDim; i += 32) {
@@ -832,13 +848,13 @@ inline void launch_fused_qkv_rel_post_sconv_m8(
     bf16* v_buf, const bf16* v_sconv, const bf16* dyn_wv, float* cv,
     float* cv_snap, bf16* v_conv, bf16* rel_buf, const bf16* rel_scale,
     const int* d_pos, bool pos_scalar, int dyn_stride, bool is_full,
-    cudaStream_t st) {
-  const int blocks = 2 * kM * kQHeads + 2 * kKVHeads;
+    cudaStream_t st, int q_heads = kQHeads, int kv_heads = kKVHeads) {
+  const int blocks = 2 * kM * q_heads + 2 * kv_heads;
   fused_qkv_rel_post_sconv_m8_kernel<kM><<<blocks, 128, 0, st>>>(
       q_buf, q_scale, k_buf, k_sconv, dyn_wk, ck, ck_snap, k_conv, v_buf,
       v_sconv, dyn_wv, cv, cv_snap, v_conv, rel_buf, rel_scale, d_pos,
       pos_scalar, dyn_stride, is_full, kQkClip, kRelClip, kLogAlpha,
-      kLogFloor);
+      kLogFloor, q_heads, kv_heads);
 }
 
 // ---- Wo stage: W8A16 mma (production linear_fp8_m_kernel) ----------------
@@ -1139,6 +1155,72 @@ inline void launch_fused_wo_sconv_res_fp8_m8(
     default:
       throw std::invalid_argument(
           "launch_fused_wo_sconv_res_fp8_m8 expects 2<=m<=8");
+  }
+}
+
+// Wave 134: Sharded Wo W8A16 mma -> FP32 partial [m, 2304] for exact TP all-reduce.
+template <int kM>
+__global__ void wo_fp8_f32_m_kernel(const bf16* x, const uint8_t* w_u8,
+                                    const float* w_scale, float* out_f32,
+                                    int in_n, int out_n) {
+  __shared__ __half2 s_x[kM][512 + 4];
+  __shared__ float s_red[8][16][8];
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int group_id = lane >> 2;
+  const int tid_g = lane & 3;
+  const int row0 = blockIdx.x * 16;
+  const int r0 = row0 + group_id;
+  const int r8 = r0 + 8;
+  wo_accum<kM>(row0, x, w_u8, in_n, out_n,
+               reinterpret_cast<__half2*>(s_x), &s_red[0][0][0]);
+  if (warp_id == 0) {
+    const int c0 = tid_g * 2, c1 = c0 + 1;
+    if (r0 < out_n) {
+      const float sc0 = w_scale[r0];
+      if (c0 < kM) {
+        float sum = 0.f;
+        for (int w = 0; w < 8; ++w) sum += s_red[w][group_id][c0];
+        out_f32[static_cast<size_t>(c0) * out_n + r0] = sum * sc0;
+      }
+      if (c1 < kM) {
+        float sum = 0.f;
+        for (int w = 0; w < 8; ++w) sum += s_red[w][group_id][c1];
+        out_f32[static_cast<size_t>(c1) * out_n + r0] = sum * sc0;
+      }
+    }
+    if (r8 < out_n) {
+      const float sc8 = w_scale[r8];
+      if (c0 < kM) {
+        float sum = 0.f;
+        for (int w = 0; w < 8; ++w) sum += s_red[w][group_id + 8][c0];
+        out_f32[static_cast<size_t>(c0) * out_n + r8] = sum * sc8;
+      }
+      if (c1 < kM) {
+        float sum = 0.f;
+        for (int w = 0; w < 8; ++w) sum += s_red[w][group_id + 8][c1];
+        out_f32[static_cast<size_t>(c1) * out_n + r8] = sum * sc8;
+      }
+    }
+  }
+}
+
+inline void launch_wo_fp8_tp_partial_m8(
+    const bf16* attn_out, const uint8_t* wo, const float* wo_scale,
+    float* out_f32, int m, int in_n, cudaStream_t st) {
+  if (m < 2 || m > kMaxM)
+    throw std::invalid_argument(
+        "launch_wo_fp8_tp_partial_m8 expects 2<=m<=8");
+  const int blocks = (kH + 15) / 16;  // 144
+  switch (m) {
+    case 2: wo_fp8_f32_m_kernel<2><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 3: wo_fp8_f32_m_kernel<3><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 4: wo_fp8_f32_m_kernel<4><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 5: wo_fp8_f32_m_kernel<5><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 6: wo_fp8_f32_m_kernel<6><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 7: wo_fp8_f32_m_kernel<7><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    case 8: wo_fp8_f32_m_kernel<8><<<blocks, 256, 0, st>>>(attn_out, wo, wo_scale, out_f32, in_n, kH); break;
+    default: throw std::invalid_argument("launch_wo_fp8_tp_partial_m8 expects 2<=m<=8");
   }
 }
 

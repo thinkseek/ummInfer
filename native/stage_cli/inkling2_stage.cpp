@@ -900,10 +900,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 
   auto tokenizer =
       std::make_shared<inkling2::InklingTokenizer>(options.model_dir);
-  auto engine = std::make_shared<inkling2::Engine>(
-      options.model_dir, gpu, max_seq, use_mtp, /*use_cuda_graph=*/true);
+  std::vector<int> tp_gpus;
   if (!options.tp_gpus.empty()) {
-    std::vector<int> tp_gpus;
     std::stringstream ss(options.tp_gpus);
     std::string tok;
     while (std::getline(ss, tok, ',')) {
@@ -911,14 +909,17 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         tp_gpus.push_back(parse_stage_int(tok, "--tp-gpus"));
       }
     }
-    if (!engine->enable_tp_markov(tp_gpus)) {
-      throw std::runtime_error(
-          "failed to enable --tp-gpus " + options.tp_gpus +
-          " (requires --mtp 1, 2 or 4 unique GPUs, and tp_gpus[0] == --gpu)");
-    }
-    std::cerr << "inkling2 NVSwitch TP Markov enabled world_size="
-              << engine->tp_markov_world_size() << " tp_gpus="
+  }
+  std::shared_ptr<inkling2::Engine> engine;
+  if (tp_gpus.size() >= 2) {
+    engine = std::make_shared<inkling2::Engine>(
+        options.model_dir, tp_gpus, max_seq, use_mtp, /*use_cuda_graph=*/true);
+    std::cerr << "inkling2 Full-Model NVSwitch TP enabled world_size="
+              << engine->full_tp_world_size() << " tp_gpus="
               << options.tp_gpus << std::endl;
+  } else {
+    engine = std::make_shared<inkling2::Engine>(
+        options.model_dir, gpu, max_seq, use_mtp, /*use_cuda_graph=*/true);
   }
   auto engine_mu = std::make_shared<std::mutex>();
 

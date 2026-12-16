@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace umminfer::tp {
 
@@ -114,16 +115,22 @@ __device__ __forceinline__ int tp_key_id(uint64_t key) {
 struct TpMailbox {
   uint64_t key[2][kMarkovSteps][kMaxWorld];  // [parity][step][source rank]
   uint32_t tag[2][kMarkovSteps][kMaxWorld];
+  uint64_t arg_key[2][8][kMaxWorld];         // LM-head argmax [parity][mi][rank]
+  uint32_t arg_tag[2][8][kMaxWorld];
 };
 
 struct TpArBuf {
   bf16 bf[2][kArMaxElems];
+  float f32[2][kArMaxElems];
+  float push_f32[2][kMaxWorld][kArMaxElems];
 };
 
 struct TpCtl {
   uint32_t mk_seq;   // Markov launch epoch (advanced once per kernel chain)
   uint32_t ar_seq;   // all-reduce launch epoch
+  uint32_t arg_seq;  // LM-head argmax exchange epoch
   uint32_t ar_tag[2];
+  uint32_t peer_tag[2][kMaxWorld];  // PUSH all-reduce local completion tags
   int ar_bar[2];     // sense-reversing grid barrier for the all-reduce
   uint32_t gbar_cnt;   // persistent-chain co-resident grid barrier count
   uint32_t gbar_sense; // persistent-chain barrier sense bit
@@ -142,22 +149,30 @@ struct TpRankRes {
 // after cudaDeviceEnablePeerAccess.
 struct NvSwitchP2pGroup {
   int world = 0;
+  int dev_id[kMaxWorld] = {0, 1, 2, 3};
   TpRankRes hres[kMaxWorld];
   TpRankRes* dres[kMaxWorld] = {};  // device copy of hres per rank
 
-  void init(int w) {
+  void init(const std::vector<int>& gpus) {
+    const int w = static_cast<int>(gpus.size());
+    if (w < 1 || w > kMaxWorld) {
+      std::printf("TP: unsupported world size %d\n", w);
+      std::abort();
+    }
     world = w;
+    for (int r = 0; r < w; ++r) dev_id[r] = gpus[r];
     for (int r = 0; r < w; ++r) {
-      TP_CK(cudaSetDevice(r));
+      TP_CK(cudaSetDevice(dev_id[r]));
       for (int q = 0; q < w; ++q) {
         if (q == r) continue;
         int can = 0;
-        TP_CK(cudaDeviceCanAccessPeer(&can, r, q));
+        TP_CK(cudaDeviceCanAccessPeer(&can, dev_id[r], dev_id[q]));
         if (!can) {
-          std::printf("TP: peer access %d->%d unavailable\n", r, q);
+          std::printf("TP: peer access %d->%d unavailable\n", dev_id[r],
+                      dev_id[q]);
           std::abort();
         }
-        cudaError_t e = cudaDeviceEnablePeerAccess(q, 0);
+        cudaError_t e = cudaDeviceEnablePeerAccess(dev_id[q], 0);
         if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled)
           TP_CK(e);
       }
@@ -165,7 +180,7 @@ struct NvSwitchP2pGroup {
     // Allocate every rank's resources first: the device pointer table copies
     // the whole hres array, so all entries must be populated before any copy.
     for (int r = 0; r < w; ++r) {
-      TP_CK(cudaSetDevice(r));
+      TP_CK(cudaSetDevice(dev_id[r]));
       TP_CK(cudaMalloc(&hres[r].mbox, sizeof(TpMailbox)));
       TP_CK(cudaMalloc(&hres[r].ar, sizeof(TpArBuf)));
       TP_CK(cudaMalloc(&hres[r].ctl, sizeof(TpCtl)));
@@ -176,16 +191,22 @@ struct NvSwitchP2pGroup {
       TP_CK(cudaMemset(hres[r].ctl, 0, sizeof(TpCtl)));
     }
     for (int r = 0; r < w; ++r) {
-      TP_CK(cudaSetDevice(r));
+      TP_CK(cudaSetDevice(dev_id[r]));
       TP_CK(cudaMalloc(&dres[r], sizeof(TpRankRes) * w));
       TP_CK(cudaMemcpy(dres[r], hres, sizeof(TpRankRes) * w,
                        cudaMemcpyHostToDevice));
     }
   }
 
+  void init(int w) {
+    std::vector<int> gpus(w);
+    for (int r = 0; r < w; ++r) gpus[r] = r;
+    init(gpus);
+  }
+
   void destroy() {
     for (int r = 0; r < world; ++r) {
-      cudaSetDevice(r);
+      cudaSetDevice(dev_id[r]);
       cudaFree(hres[r].mbox);
       cudaFree(hres[r].ar);
       cudaFree(hres[r].ctl);
@@ -198,7 +219,7 @@ struct NvSwitchP2pGroup {
 
   void sync_all() const {
     for (int r = 0; r < world; ++r) {
-      cudaSetDevice(r);
+      cudaSetDevice(dev_id[r]);
       cudaDeviceSynchronize();
     }
   }
@@ -302,9 +323,316 @@ inline void launch_p2p_allreduce_bf16(const NvSwitchP2pGroup& g, int rank,
                                       const bf16* in, bf16* out, int n,
                                       cudaStream_t st,
                                       unsigned long long* clock_min = nullptr) {
-  TP_CK(cudaSetDevice(rank));
+  TP_CK(cudaSetDevice(g.dev_id[rank]));
   tp_allreduce_kernel<<<kArBlocks, kArThreads, 0, st>>>(
       g.dres[rank], g.world, rank, in, out, n, clock_min);
+}
+
+// Wave 134 Opt B: Fused NVSwitch PUSH Exact-FP32 All-Reduce + static_sconv4
+// (+ optional snap) + residual (+ optional boundary copy) in ONE 9x256 kernel!
+// Uses fire-and-forget coalesced float4 NVSwitch PUSH writes to peers + parallel
+// local-L2 peer_tag spin + 100% local reads during reduction (zero remote NVLink reads!).
+// mode == 0 (Attention): residual_f32 = (bs_dst ? sc : h_cur + sc), optional bs_dst = h_cur
+// mode == 1 (MoE):       h_cur = bf16(residual_f32 + sc)
+__global__ void tp_allreduce_sconv_res_f32_kernel(
+    const TpRankRes* __restrict__ res, int world, int rank,
+    const float* __restrict__ in_partial, bool in_is_topk8,
+    const bf16* __restrict__ sconv_w, float* __restrict__ conv_state,
+    float* __restrict__ conv_snap, bf16* __restrict__ h_cur,
+    float* __restrict__ residual_f32, bf16* __restrict__ bs_dst, int m,
+    int mode) {
+  constexpr int kH = 2304;
+  const int tid = threadIdx.x;  // 0..255
+  const int bid = blockIdx.x;   // 0..8
+  const int c = bid * 256 + tid;
+  TpCtl* ctl = res[rank].ctl;
+
+  __shared__ uint32_t s_tag, s_par;
+  __shared__ alignas(16) float s_buf[8][256];
+  if (tid == 0) {
+    const uint32_t seq = ctl->ar_seq;
+    s_tag = seq + 1u;
+    s_par = seq & 1u;
+  }
+  __syncthreads();
+  const uint32_t tag = s_tag;
+  const uint32_t par = s_par;
+
+  // Stage local partial in registers + shared memory (single sync for all m!).
+  float my_val[8];
+  for (int t = 0; t < m; ++t) {
+    float val;
+    if (!in_is_topk8) {
+      val = in_partial[t * kH + c];
+    } else {
+      const size_t base = static_cast<size_t>(t) * 8u * kH + c;
+      val = in_partial[base + 0u * kH] + in_partial[base + 1u * kH] +
+            in_partial[base + 2u * kH] + in_partial[base + 3u * kH] +
+            in_partial[base + 4u * kH] + in_partial[base + 5u * kH] +
+            in_partial[base + 6u * kH] + in_partial[base + 7u * kH];
+    }
+    my_val[t] = val;
+    s_buf[t][tid] = val;
+  }
+  __syncthreads();
+
+  // Coalesced float4 NVSwitch PUSH to remote peers only (q != rank);
+  // all 256 threads push across t=0..m-1 concurrently with a single sync!
+  float4* peer_dst[kMaxWorld];
+#pragma unroll
+  for (int q = 0; q < kMaxWorld; ++q) {
+    peer_dst[q] =
+        (q < world && q != rank)
+            ? reinterpret_cast<float4*>(res[q].ar->push_f32[par][rank])
+            : nullptr;
+  }
+  const int total_v = m * 64;
+  for (int i = tid; i < total_v; i += 256) {
+    const int t = i >> 6;
+    const int vc = i & 63;
+    const float4 v = reinterpret_cast<const float4*>(s_buf[t])[vc];
+    const int v_off = (t * kH + bid * 256) / 4 + vc;
+#pragma unroll
+    for (int q = 0; q < kMaxWorld; ++q) {
+      if (q < world && q != rank) peer_dst[q][v_off] = v;
+    }
+  }
+  __syncthreads();
+
+  // Last arriver flushes and pushes sys-scope release tags to remote peers.
+  if (tid == 0) {
+    __threadfence_system();
+    const int old = atomicAdd(&ctl->ar_bar[par], 1);
+    if (old == gridDim.x - 1) {
+      atomicExch(&ctl->ar_bar[par], 0);
+      ctl->ar_seq = tag;
+      __threadfence_system();
+      for (int q = 0; q < world; ++q) {
+        if (q != rank) tp_st_rel_sys_u32(&res[q].ctl->peer_tag[par][rank], tag);
+      }
+    }
+  }
+  // Parallel local-L2 wait on remote peers only (q != rank).
+  if (tid < world && tid != rank) {
+    const uint32_t* tp = &ctl->peer_tag[par][tid];
+    while (tp_ld_acq_sys_u32(tp) != tag) {
+    }
+  }
+  __syncthreads();
+
+  // 100% LOCAL reads + register self value in bit-identical (v0+v1)+(v2+v3) order!
+  const float* local_peers[kMaxWorld];
+#pragma unroll
+  for (int q = 0; q < kMaxWorld; ++q) {
+    local_peers[q] =
+        (q < world && q != rank) ? res[rank].ar->push_f32[par][q] : nullptr;
+  }
+
+  const float w0 = tp_b2f(sconv_w[c * 4 + 0]);
+  const float w1 = tp_b2f(sconv_w[c * 4 + 1]);
+  const float w2 = tp_b2f(sconv_w[c * 4 + 2]);
+  const float w3 = tp_b2f(sconv_w[c * 4 + 3]);
+  float s0 = conv_state[c * 4 + 0];
+  float s1 = conv_state[c * 4 + 1];
+  float s2 = conv_state[c * 4 + 2];
+  float s3 = conv_state[c * 4 + 3];
+  const float inv_sqrt5 = rsqrtf(5.0f);
+
+  for (int t = 0; t < m; ++t) {
+    const int off = t * kH + c;
+    const float v0 = (rank == 0) ? my_val[t] : local_peers[0][off];
+    const float v1 = (rank == 1) ? my_val[t] : local_peers[1][off];
+    float sum = v0 + v1;
+    if (world == 4) {
+      const float v2 = (rank == 2) ? my_val[t] : local_peers[2][off];
+      const float v3 = (rank == 3) ? my_val[t] : local_peers[3][off];
+      sum += (v2 + v3);
+    }
+    const float cur = tp_b2f(tp_f2b(sum));
+    const float conv = w0 * s1 + w1 * s2 + w2 * s3 + w3 * cur;
+    const bf16 sc_bf = tp_f2b((conv + cur) * inv_sqrt5);
+    const float sc = tp_b2f(sc_bf);
+    s0 = s1;
+    s1 = s2;
+    s2 = s3;
+    s3 = cur;
+    if (conv_snap != nullptr) {
+      float* sp = conv_snap + static_cast<size_t>(off) * 4;
+      sp[0] = s0;
+      sp[1] = s1;
+      sp[2] = s2;
+      sp[3] = s3;
+    }
+    if (mode == 0) {
+      const bf16 hv = h_cur[off];
+      if (bs_dst != nullptr) {
+        bs_dst[off] = hv;
+        residual_f32[off] = sc;
+      } else {
+        residual_f32[off] = tp_b2f(hv) + sc;
+      }
+    } else {
+      h_cur[off] = tp_f2b(residual_f32[off] + sc);
+    }
+  }
+  conv_state[c * 4 + 0] = s0;
+  conv_state[c * 4 + 1] = s1;
+  conv_state[c * 4 + 2] = s2;
+  conv_state[c * 4 + 3] = s3;
+}
+
+inline void launch_p2p_allreduce_sconv_res_f32(
+    const NvSwitchP2pGroup& g, int rank, const float* in_partial,
+    bool in_is_topk8, const bf16* sconv_w, float* conv_state, float* conv_snap,
+    bf16* h_cur, float* residual_f32, bf16* bs_dst, int m, int mode,
+    cudaStream_t st) {
+  TP_CK(cudaSetDevice(g.dev_id[rank]));
+  tp_allreduce_sconv_res_f32_kernel<<<9, 256, 0, st>>>(
+      g.dres[rank], g.world, rank, in_partial, in_is_topk8, sconv_w, conv_state,
+      conv_snap, h_cur, residual_f32, bs_dst, m, mode);
+}
+
+// General FP32->BF16 P2P all-reduce for prefill (n <= kArMaxElems per chunk).
+__global__ void tp_allreduce_f32_to_bf16_kernel(
+    const TpRankRes* __restrict__ res, int world, int rank,
+    const float* __restrict__ in, bf16* __restrict__ out, int n) {
+  const int tid = threadIdx.x;
+  const int bid = blockIdx.x;
+  const int B = gridDim.x;
+  TpCtl* ctl = res[rank].ctl;
+  __shared__ uint32_t s_tag, s_par;
+  if (tid == 0) {
+    const uint32_t seq = ctl->ar_seq;
+    s_tag = seq + 1u;
+    s_par = seq & 1u;
+  }
+  __syncthreads();
+  const uint32_t tag = s_tag;
+  const uint32_t par = s_par;
+  const int stride = B * kArThreads;
+
+  float* dst = res[rank].ar->f32[par];
+  for (int i = bid * kArThreads + tid; i < n; i += stride) dst[i] = in[i];
+  __syncthreads();
+
+  if (tid == 0) {
+    __threadfence_system();
+    const int old = atomicAdd(&ctl->ar_bar[par], 1);
+    if (old == B - 1) {
+      atomicExch(&ctl->ar_bar[par], 0);
+      ctl->ar_seq = tag;
+      __threadfence_system();
+      tp_st_rel_sys_u32(&ctl->ar_tag[par], tag);
+    }
+    for (int q = 0; q < world; ++q) {
+      const uint32_t* t = &res[q].ctl->ar_tag[par];
+      while (tp_ld_acq_sys_u32(t) != tag) {
+      }
+    }
+  }
+  __syncthreads();
+
+  const float* peers[kMaxWorld];
+  for (int q = 0; q < world; ++q) peers[q] = res[q].ar->f32[par];
+  for (int i = bid * kArThreads + tid; i < n; i += stride) {
+    float s = 0.0f;
+#pragma unroll
+    for (int q = 0; q < kMaxWorld; ++q) {
+      if (q < world) s += peers[q][i];
+    }
+    out[i] = tp_f2b(s);
+  }
+}
+
+inline void launch_p2p_allreduce_f32_to_bf16_any(
+    const NvSwitchP2pGroup& g, int rank, const float* in, bf16* out, int n,
+    cudaStream_t st) {
+  TP_CK(cudaSetDevice(g.dev_id[rank]));
+  for (int off = 0; off < n; off += kArMaxElems) {
+    const int chunk = (n - off < kArMaxElems) ? (n - off) : kArMaxElems;
+    tp_allreduce_f32_to_bf16_kernel<<<kArBlocks, kArThreads, 0, st>>>(
+        g.dres[rank], g.world, rank, in + off, out + off, chunk);
+  }
+}
+
+// Wave 134: Cross-rank global argmax exchange for vocab-sharded LM head
+// (m in 1..8). Single CTA (256 threads) loops mi=0..m-1 with zero inter-block
+// races, exchanging 64-bit order-preserving keys via dedicated arg_key/arg_tag
+// mailbox slots in ~4 us and writing identical global d_argmax[0..m-1].
+__global__ void tp_argmax_exchange_kernel(
+    const TpRankRes* __restrict__ res, int world, int rank,
+    const float* __restrict__ partial_val, const int* __restrict__ partial_idx,
+    int nblocks, int v0, int m, int* __restrict__ d_argmax) {
+  const int tid = threadIdx.x;  // 0..255
+  TpCtl* ctl = res[rank].ctl;
+  __shared__ uint32_t s_tag, s_par;
+  if (tid == 0) {
+    const uint32_t seq = ctl->arg_seq;
+    s_tag = seq + 1u;
+    s_par = seq & 1u;
+  }
+  __syncthreads();
+  const uint32_t tag = s_tag;
+  const uint32_t par = s_par;
+
+  __shared__ uint64_t sw[8];
+  for (int mi = 0; mi < m; ++mi) {
+    const float* pv = partial_val + static_cast<size_t>(mi) * nblocks;
+    const int* pi = partial_idx + static_cast<size_t>(mi) * nblocks;
+    uint64_t best = 0ull;
+    for (int i = tid; i < nblocks; i += blockDim.x) {
+      const int gid = v0 + pi[i];
+      const uint64_t k = tp_candidate_key(pv[i], gid);
+      if (k > best) best = k;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const uint64_t o = tp_shfl_xor_u64(best, off);
+      if (o > best) best = o;
+    }
+    if ((tid & 31) == 0) sw[tid >> 5] = best;
+    __syncthreads();
+    if (tid < 32) {
+      uint64_t wv = (tid < 8) ? sw[tid] : 0ull;
+      for (int off = 4; off > 0; off >>= 1) {
+        const uint64_t o = tp_shfl_xor_u64(wv, off);
+        if (o > wv) wv = o;
+      }
+      if (tid == 0) sw[0] = wv;
+    }
+    __syncthreads();
+
+    uint64_t found = 0ull;
+    if (tid < world) {
+      const int q = tid;
+      TpMailbox* mb = res[q].mbox;
+      mb->arg_key[par][mi][rank] = sw[0];
+      tp_st_rel_sys_u32(&mb->arg_tag[par][mi][rank], tag);
+      const uint32_t* tt = &res[rank].mbox->arg_tag[par][mi][q];
+      while (tp_ld_acq_sys_u32(tt) != tag) {
+      }
+      found = res[rank].mbox->arg_key[par][mi][q];
+    }
+    if (tid < 32) {
+      for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t o = tp_shfl_xor_u64(found, off);
+        if (o > found) found = o;
+      }
+      if (tid == 0) d_argmax[mi] = tp_key_id(found);
+    }
+    __syncthreads();
+  }
+  if (tid == 0) ctl->arg_seq = tag;
+}
+
+inline void launch_p2p_argmax_exchange(const NvSwitchP2pGroup& g, int rank,
+                                       const float* partial_val,
+                                       const int* partial_idx, int nblocks,
+                                       int v0, int m, int* d_argmax,
+                                       cudaStream_t st) {
+  TP_CK(cudaSetDevice(g.dev_id[rank]));
+  tp_argmax_exchange_kernel<<<1, 256, 0, st>>>(
+      g.dres[rank], g.world, rank, partial_val, partial_idx, nblocks, v0, m,
+      d_argmax);
 }
 
 // ---- co-resident grid barrier for the persistent Markov chain --------------
@@ -438,7 +766,8 @@ __global__ void tp_markov_chain_kernel(
     const bf16* __restrict__ hstep, const bf16* __restrict__ f_rnn,
     int* __restrict__ d_ids, bf16* __restrict__ state,
     bf16* __restrict__ latent, const TpRankRes* __restrict__ res, int rank,
-    int world, int V, int v0, int S, int R_, int H_, int steps, float cap) {
+    int world, int V, int v0, int S, int R_, int H_, int steps, float cap,
+    int z_stride, int z_off, int b_off) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -496,14 +825,15 @@ __global__ void tp_markov_chain_kernel(
     uint64_t mykey = 0;
     const int gid = blockIdx.x * 128 + tid;
     const int nt = ctas * 128;
-    const bf16* zj = z_base + (size_t)j * V;
+    const bf16* zj = z_base + (size_t)j * z_stride + z_off;
+    const bf16* bf_base = b_fold + b_off;
     for (int vl = gid; vl < S; vl += nt) {
       const int vg = v0 + vl;
       const float bias_raw = tp_b2f(tp_f2b(raw[vl]));
       const float bias =
-          tp_b2f(tp_f2b(tp_b2f(b_fold[vg]) + bias_raw));
+          tp_b2f(tp_f2b(tp_b2f(bf_base[vl]) + bias_raw));
       const float sum_bf =
-          tp_b2f(tp_f2b(tp_b2f(zj[vg]) + bias));
+          tp_b2f(tp_f2b(tp_b2f(zj[vl]) + bias));
       const float score =
           tp_b2f(tp_f2b(cap * tanhf(sum_bf / cap)));
       mykey = tp_max_u64(mykey, tp_candidate_key(score, vg));
@@ -563,8 +893,8 @@ inline void launch_sharded_markov_7step_tp(
     const bf16* hstep, const bf16* f_rnn, int* d_ids, bf16* state,
     bf16* latent, int V, int v0,
     int S, int R, int H, int steps, float cap, int ctas,
-    cudaStream_t st) {
-  TP_CK(cudaSetDevice(rank));
+    cudaStream_t st, bool local_sharded = false) {
+  TP_CK(cudaSetDevice(g.dev_id[rank]));
   TP_CK(cudaMemsetAsync(state, 0, 2 * R * sizeof(bf16), st));
   int grid = ctas;
   if (grid <= 0) {
@@ -579,10 +909,13 @@ inline void launch_sharded_markov_7step_tp(
     const int cap_grid = prop.multiProcessorCount * 8;
     if (grid > cap_grid) grid = cap_grid;
   }
+  const int z_stride = local_sharded ? S : V;
+  const int z_off = local_sharded ? 0 : v0;
+  const int b_off = local_sharded ? 0 : v0;
   tp_markov_chain_kernel<<<grid, 128, 0, st>>>(
       markov_w1, rnn_w, rnn_b, w_fold_shard, b_fold, z_base, hstep, f_rnn,
       d_ids, state, latent, g.dres[rank], rank, g.world,
-      V, v0, S, R, H, steps, cap);
+      V, v0, S, R, H, steps, cap, z_stride, z_off, b_off);
 }
 
 }  // namespace umminfer::tp

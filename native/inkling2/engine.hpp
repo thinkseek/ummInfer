@@ -88,6 +88,13 @@ class Engine {
   // max_seq bounds prompt + generated tokens and sizes the KV cache.
   Engine(const std::string& model_dir, int gpu = 0, int max_seq = 4096,
          bool enable_mtp = false, bool use_cuda_graph = true);
+  // Wave 134: Full-model zero-NCCL NVSwitch TP=2/TP=4 constructor across
+  // explicit GPU ordinals (e.g. {0,1,2,3} or {3,4,5,6}). Shards Attention,
+  // KV Cache, 128-expert MoE, 200K FP8 LM Head, and MTP Markov Head across
+  // all GPUs with fused NVSwitch P2P All-Reduce + sconv + residual.
+  Engine(const std::string& model_dir, const std::vector<int>& tp_gpus,
+         int max_seq = 4096, bool enable_mtp = false,
+         bool use_cuda_graph = true);
   ~Engine();
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
@@ -194,6 +201,7 @@ class Engine {
   // unchanged when this is never called.
   bool enable_tp_markov(const std::vector<int>& tp_gpus);
   int tp_markov_world_size() const;
+  int full_tp_world_size() const;
 
   // Wave 133: Continuous streaming visual KV memory (PR #1 `visual_shared` +
   // opt-in `gate_vn` / `snorm_pow`, strict same-budget `over_base_max <= 0`).
@@ -247,7 +255,9 @@ class Engine {
 
  private:
   struct Impl;
+  struct FullTpCluster;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<FullTpCluster> full_tp_;
 };
 
 }  // namespace umminfer::inkling2

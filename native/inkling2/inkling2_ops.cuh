@@ -190,11 +190,23 @@ void launch_unembed_softcap_argmax_fp8_m1(
     float* logits_out, float* partial_val, int* partial_idx, int* out_idx,
     int H, int V, float cap, int num_sms, cudaStream_t st);
 
+// Wave 134: Stage-1 only (returns nblocks) for vocab-sharded TP cross-rank argmax.
+int launch_unembed_softcap_fp8_m1_stage1(
+    const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
+    float* logits_out, float* partial_val, int* partial_idx, int H, int V,
+    float cap, int num_sms, cudaStream_t st);
+
 // Row-wise FP8 E4M3 W8A16 batched unembed (2 <= m <= 8) + softcap + argmax.
 void launch_unembed_softcap_argmax_fp8_batched(
     const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
     float* logits_out, float* partial_val, int* partial_idx, int* out_idx,
     int m, int H, int V, float cap, cudaStream_t st);
+
+// Wave 134: Stage-1 only (returns nblocks) for vocab-sharded TP cross-rank argmax (2 <= m <= 8).
+int launch_unembed_softcap_fp8_batched_stage1(
+    const dev_bf16* h, const uint8_t* unembed_fp8, const float* unembed_scale,
+    float* logits_out, float* partial_val, int* partial_idx, int m, int H,
+    int V, float cap, cudaStream_t st);
 
 // Row-wise FP8 E4M3 W8A16 batched unembed -> BF16 [m, V] (for MTP draft z_base, m <= 8).
 void launch_unembed_fp8_bf16out_batched(
@@ -236,6 +248,18 @@ void launch_fused_qkv_gate_rel_sink_fp8_m1(
     dev_bf16* v_out, dev_bf16* gate_out, dev_bf16* rel_out, dev_bf16* sink_out,
     dev_bf16* dyn_wk_out, dev_bf16* dyn_wv_out, bool is_full, cudaStream_t st);
 
+// Wave 134: Head-sharded TP=2/TP=4 W8A8 __dp4a QKV+Gate+Rel+Sink (+dyn_sconv) (m == 1).
+void launch_fused_qkv_gate_rel_sink_fp8_tp_m1(
+    const dev_bf16* q_in, const dev_bf16* k_in, const dev_bf16* v_in,
+    const uint8_t* wq, const float* sq, const uint8_t* wk, const float* sk,
+    const uint8_t* wv, const float* sv, const uint8_t* wgate,
+    const float* sgate, const uint8_t* wrel, const float* srel,
+    const dev_bf16* wsink, const dev_bf16* k_sconv_proj,
+    const dev_bf16* v_sconv_proj, dev_bf16* q_out, dev_bf16* k_out,
+    dev_bf16* v_out, dev_bf16* gate_out, dev_bf16* rel_out, dev_bf16* sink_out,
+    dev_bf16* dyn_wk_out, dev_bf16* dyn_wv_out, bool is_full, int q_heads,
+    int kv_heads, cudaStream_t st);
+
 // Fused Q(scaled_l2_clip+log_scale) + K(sconv+l2_clip+paged_kv_write) +
 // V(sconv+head_rmsnorm+paged_kv_write) + Rel(scaled_l2_clip+log_scale) in 1 launch (m == 1).
 // Indexed via block_table[(pos & kv_ring_mask) >> 4] (16 tokens/page).
@@ -248,7 +272,7 @@ void launch_fused_qkv_rel_post_kvwrite_m1(
     dev_bf16* rel_buf, const dev_bf16* rel_clip_scale,
     const int* d_pos, const int32_t* block_table, bool is_full, float qk_thr,
     float rel_thr, float log_alpha, int log_floor, cudaStream_t st,
-    int kv_ring_mask = 0);
+    int kv_ring_mask = 0, int q_heads = 24, int kv_heads = 8);
 
 // FP8 E4M3 Paged KV cache variant of fused_qkv_rel_post_kvwrite_m1.
 void launch_fused_qkv_rel_post_kvwrite_fp8_m1(
@@ -260,7 +284,7 @@ void launch_fused_qkv_rel_post_kvwrite_fp8_m1(
     dev_bf16* rel_buf, const dev_bf16* rel_clip_scale,
     const int* d_pos, const int32_t* block_table, bool is_full, float qk_thr,
     float rel_thr, float log_alpha, int log_floor, cudaStream_t st,
-    int kv_ring_mask = 0);
+    int kv_ring_mask = 0, int q_heads = 24, int kv_heads = 8);
 
 // Fused wo [2304, 3072] GEMV + attn_sconv + residual (+ optional bs_buf copy) (m == 1).
 // Expects attn_out already sigmoid-gated by attention_kernel epilogue!
@@ -275,6 +299,11 @@ void launch_fused_wo_sconv_res_fp8_m1(
     const float* wo_scale, const dev_bf16* attn_sconv, float* conv_attn,
     const dev_bf16* h_cur, float* residual_f32, dev_bf16* bs_dst_or_null,
     cudaStream_t st);
+
+// Wave 134: Column-sharded Wo [2304, q_width] W8A8 __dp4a -> FP32 partial [2304] (m == 1).
+void launch_wo_fp8_tp_partial_m1(
+    const dev_bf16* gated_attn_out, const uint8_t* wo_u8,
+    const float* wo_scale, float* out_f32, int q_width, cudaStream_t st);
 
 // ---- Attention Residual & Loop Message Gate -------------------------------
 
@@ -312,6 +341,19 @@ void launch_batched_msg_gate_rmsnorm3_m1(
     const dev_bf16* norm1, const dev_bf16* norm2, dev_bf16* dst0,
     dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
     dev_bf16* g_rank_scratch, float* gate_out_scratch, cudaStream_t st);
+
+// Wave 134 Opt D: Zero-cuBLAS batched MessageGate + RMSNorm for 1 <= m <= 8,
+// C in {1, 3} controllers (replaces 15/5 per-controller cuBLAS launches with 4).
+void launch_batched_msg_gate_rmsnorm_m8(
+    const float* x0, const float* x1, const float* x2, const float* msg0,
+    const float* msg1, const float* msg2, const dev_bf16* down0,
+    const dev_bf16* forget0, const dev_bf16* gain0, const dev_bf16* down1,
+    const dev_bf16* forget1, const dev_bf16* gain1, const dev_bf16* down2,
+    const dev_bf16* forget2, const dev_bf16* gain2, const dev_bf16* norm0,
+    const dev_bf16* norm1, const dev_bf16* norm2, dev_bf16* dst0,
+    dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
+    dev_bf16* g_rank_scratch, float* gate_out_scratch, int m, int C,
+    bool skip_norm_cat, cudaStream_t st);
 
 // Fused AR_1 (F32 partial) + msg_gate_norm_cat for MLP MessageGate (m == 1).
 // Computes ar_out = AR_1(bs_buf, residual_f32, query) AND writes
@@ -421,7 +463,8 @@ void launch_attention(const dev_bf16* q, const dev_bf16* k_pool,
                       int swa_window, int rel_extent, cudaStream_t st,
                       const dev_bf16* gate_raw_or_null = nullptr,
                       int kv_ring_mask = 0, const dev_bf16* k_new = nullptr,
-                      const dev_bf16* v_new = nullptr);
+                      const dev_bf16* v_new = nullptr, int q_heads = 24,
+                      int kv_heads = 8);
 
 // FP8 E4M3 PagedAttention (on-the-fly SM90 e4m3x2_to_half2 dequant).
 void launch_attention_fp8(const dev_bf16* q, const uint8_t* k_pool_fp8,
@@ -434,9 +477,10 @@ void launch_attention_fp8(const dev_bf16* q, const uint8_t* k_pool_fp8,
                           const dev_bf16* gate_raw_or_null = nullptr,
                           int kv_ring_mask = 0,
                           const dev_bf16* k_new_bf16 = nullptr,
-                          const dev_bf16* v_new_bf16 = nullptr);
+                          const dev_bf16* v_new_bf16 = nullptr,
+                          int q_heads = 24, int kv_heads = 8);
 
-// Flash-Decoding Split-KV (8 splits x 24 heads = 192 blocks, 768 warps) for m == 1
+// Flash-Decoding Split-KV (16 splits x q_heads) for m == 1
 // PagedAttention (BF16 & FP8 E4M3). CUDA-Graph safe via device *d_pos.
 void launch_attention_splitkv_m1(
     const dev_bf16* q, const dev_bf16* k_pool, const dev_bf16* v_pool,
@@ -444,7 +488,8 @@ void launch_attention_splitkv_m1(
     const dev_bf16* rel_proj_t, const dev_bf16* sinks,
     const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
     bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
-    float* split_acc, float* split_ml, cudaStream_t st);
+    float* split_acc, float* split_ml, cudaStream_t st, int q_heads = 24,
+    int kv_heads = 8);
 
 void launch_attention_fp8_splitkv_m1(
     const dev_bf16* q, const uint8_t* k_pool_fp8, const float* k_scale_pool,
@@ -453,7 +498,8 @@ void launch_attention_fp8_splitkv_m1(
     const dev_bf16* rel_proj_t, const dev_bf16* sinks,
     const dev_bf16* gate_raw_or_null, dev_bf16* out, const int* d_pos,
     bool is_sliding, int swa_window, int rel_extent, int kv_ring_mask,
-    float* split_acc, float* split_ml, cudaStream_t st);
+    float* split_acc, float* split_ml, cudaStream_t st, int q_heads = 24,
+    int kv_heads = 8);
 
 // ---- MoE Router + Quantized NVFP4/MXFP8 Split-K Experts -------------------
 
@@ -514,6 +560,46 @@ void launch_moe_turbo_mxfp8_m1(
 // caller via launch_moe_reduce_topk + launch_static_sconv4 + residual add.
 void launch_moe_reduce_topk(const float* partial, dev_bf16* out, int m,
                             cudaStream_t st);
+void launch_moe_reduce_topk_f32(const float* partial, float* out_f32, int m,
+                                cudaStream_t st);
+
+// Wave 134: Expert-sharded Turbo MoE (m == 1, TP=2/TP=4 -> FP32 partial [2304]).
+// Each rank executes k_count = 8 / world experts starting at k_base = rank * k_count.
+void launch_moe_turbo_nvfp4_tp_m1(
+    const dev_bf16* mlp_in, const dev_bf16* router_w, const float* router_bias,
+    const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
+    const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
+    const float* w2_amax, const float* w2_denom, float* router_logits_scratch,
+    int* topk_idx_scratch, float* topk_w_scratch, dev_bf16* moe_inter_scratch,
+    float* out_f32, float route_scale, int k_base, int k_count,
+    cudaStream_t st);
+
+void launch_moe_turbo_mxfp8_tp_m1(
+    const dev_bf16* mlp_in, const dev_bf16* router_w, const float* router_bias,
+    const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
+    const uint8_t* w2_scale, float* router_logits_scratch,
+    int* topk_idx_scratch, float* topk_w_scratch, dev_bf16* moe_inter_scratch,
+    float* out_f32, float route_scale, int k_base, int k_count,
+    cudaStream_t st);
+
+// Wave 134: Expert-sharded Grouped MoE (m >= 2, TP=2/TP=4).
+// Zeros moe_partial_scratch and fills only owned unique experts u = blockIdx.y*W + rank.
+void launch_moe_grouped_nvfp4_tp(
+    const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
+    const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
+    const float* w13_denom, const uint8_t* w2, const uint8_t* w2_scale,
+    const float* w2_amax, const float* w2_denom, int* g_expert_id, int* g_cnt,
+    int* g_off, int* g_pairs, int* g_num_uniq, dev_bf16* moe_inter_scratch,
+    float* moe_partial_scratch, int m, int tp_rank, int tp_world,
+    cudaStream_t st);
+
+void launch_moe_grouped_mxfp8_tp(
+    const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
+    const uint8_t* w13, const uint8_t* w13_scale, const uint8_t* w2,
+    const uint8_t* w2_scale, int* g_expert_id, int* g_cnt, int* g_off,
+    int* g_pairs, int* g_num_uniq, dev_bf16* moe_inter_scratch,
+    float* moe_partial_scratch, int m, int tp_rank, int tp_world,
+    cudaStream_t st);
 
 void launch_moe_grouped_nvfp4_sconv_res(
     const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
@@ -714,5 +800,15 @@ void launch_kv_realign_swa_slot_fp8(
     int swa_window, int kv_ring_mask, int kv_heads, int head_dim,
     uint8_t* k_scratch_fp8, float* k_scale_scratch, uint8_t* v_scratch_fp8,
     float* v_scale_scratch, cudaStream_t st);
+
+// Wave 134: Compact/realign flat (non-paged) MTP ctx KV buffers so
+// stream_visual_query can run lossless MTP speculative decoding over compacted
+// visual memory!
+void launch_flat_kv_compact_bf16(dev_bf16* kv_buf, const int32_t* d_keep_cols,
+                                 int keep_count, int width,
+                                 dev_bf16* scratch, cudaStream_t st);
+void launch_flat_kv_realign_swa_bf16(dev_bf16* kv_buf, int old_len, int new_len,
+                                     int swa_window, int ring_mask, int width,
+                                     dev_bf16* scratch, cudaStream_t st);
 
 }  // namespace umminfer::inkling2
