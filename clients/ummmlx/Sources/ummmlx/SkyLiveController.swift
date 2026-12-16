@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: Apache-2.0
+// Real-time Sky Computer-Use session controller for ummmlx:
+// - Streams live macOS screen frames into Inkling-2-Mini PR #1 `visual_shared` KV
+// - Supports simultaneous continuous voice (16 kHz PCM16 -> /v1/realtime) & typed text
+// - Text-only responses (`audio_output: null`, zero TTS latency!)
+// - Executes typed `computer.commands` via CGEvent + virtual cursor/Ink overlay
+// - Enforces Guardian safety approval cards & human-priority physical interrupt
+
+@preconcurrency import AVFoundation
+import AppKit
+import Foundation
+import SwiftUI
+
+struct SkyLogEntry: Identifiable, Equatable, Sendable {
+    enum Role: String, Sendable {
+        case user
+        case assistant
+        case action
+        case system
+        case guardian
+    }
+    let id = UUID()
+    let role: Role
+    var text: String
+    let timestamp = Date()
+}
+
+struct SkyPendingGuardian: Identifiable, Equatable, Sendable {
+    let id: String  // check_id
+    let responseID: String
+    let reason: String
+    let commands: [SkyParsedCommand]
+}
+
+struct SkyVisualMemoryHUD: Equatable, Sendable {
+    var framesIngested: Int = 0
+    var curTokens: Int = 0
+    var budgetTokens: Int = 4096
+    var compactions: Int = 0
+    var evictedTokens: Int = 0
+    var overBaseMax: Int = 0
+    var lastVisionMs: Double = 0
+    var lastCompactMs: Double = 0
+
+    var compactSummary: String {
+        "visual_shared: \(framesIngested)f · \(curTokens)/\(budgetTokens) tok · \(compactions) cmp · over=\(overBaseMax)"
+    }
+}
+
+enum SkyRealtimeWire {
+    static func buildWebSocketURL(baseEndpoint: String, model: String) -> URL? {
+        guard var comps = URLComponents(string: baseEndpoint) else { return nil }
+        if comps.scheme == "http" { comps.scheme = "ws" }
+        else if comps.scheme == "https" { comps.scheme = "wss" }
+        // Standard local tunnel mapping: HTTP 30002 -> WS 30001; HTTP 43500 -> WS 43501.
+        if comps.port == 30002 { comps.port = 30001 }
+        else if comps.port == 43500 { comps.port = 43501 }
+        comps.path = "/v1/realtime"
+        comps.queryItems = [
+            URLQueryItem(name: "intent", value: "transcription"),
+            URLQueryItem(name: "model", value: model.isEmpty ? "qwen3-unified" : model),
+        ]
+        return comps.url
+    }
+
+    static func encodeJSON(_ obj: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func encodeSessionUpdate(
+        screenWidth: Int,
+        screenHeight: Int,
+        visualBudgetTokens: Int = 4096,
+        maxSteps: Int = 8,
+        silenceMs: Int = 450
+    ) throws -> String {
+        try encodeJSON([
+            "type": "session.update",
+            "session": [
+                "input_audio_format": "pcm16",
+                "turn_detection": [
+                    "type": "server_vad",
+                    "silence_ms": silenceMs,
+                ],
+                "audio_output": NSNull(),
+                "max_new_tokens": 256,
+                "computer_use": [
+                    "enabled": true,
+                    "visual_budget_tokens": visualBudgetTokens,
+                    "max_steps": maxSteps,
+                    "screen_width": screenWidth,
+                    "screen_height": screenHeight,
+                ],
+            ],
+        ])
+    }
+
+    static func encodeScreenFrame(_ frame: SkyScreenFrame) throws -> String {
+        let dataURL = "data:image/jpeg;base64," + frame.jpegData.base64EncodedString()
+        return try encodeJSON([
+            "type": "input_screen_frame",
+            "image": dataURL,
+            "width": frame.logicalWidth,
+            "height": frame.logicalHeight,
+            "cursor_x": frame.cursorX,
+            "cursor_y": frame.cursorY,
+            "front_app": frame.frontApp,
+            "window_title": frame.windowTitle,
+            "focused_role": frame.focusedRole,
+            "secure_input": frame.secureInput,
+            "frame_seq": frame.frameSeq,
+        ])
+    }
+}
+
+@MainActor
+final class SkyLiveController: ObservableObject {
+    @Published var isActive: Bool = false
+    @Published var isMicEnabled: Bool = false
+    @Published var isExecutingActions: Bool = false
+    @Published var status: String = "Idle"
+    @Published var draftPrompt: String = ""
+    @Published var logs: [SkyLogEntry] = []
+    @Published var memoryHUD = SkyVisualMemoryHUD()
+    @Published var pendingGuardian: SkyPendingGuardian?
+    @Published var lastError: String?
+
+    private let screenCapture = SkyScreenCapture()
+    private let executor = SkyDesktopExecutor()
+    private let humanGuard = SkyHumanPriorityGuard()
+    private let overlay = SkyOverlayController()
+
+    private var urlSession: URLSession?
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var audioEngine: AVAudioEngine?
+    private var activeAssistantLogID: UUID?
+    private var currentVoicePartialID: UUID?
+
+    func start(endpoint: String, model: String, enableMic: Bool = true) {
+        stop()
+        lastError = nil
+
+        if !SkyScreenCapture.hasScreenRecordingPermission() {
+            _ = SkyScreenCapture.requestScreenRecordingPermission()
+        }
+        if !SkyDesktopExecutor.hasAccessibilityPermission(prompt: false) {
+            _ = SkyDesktopExecutor.hasAccessibilityPermission(prompt: true)
+        }
+
+        guard let wsURL = SkyRealtimeWire.buildWebSocketURL(
+            baseEndpoint: endpoint,
+            model: model
+        ) else {
+            lastError = "Invalid realtime endpoint URL: \(endpoint)"
+            return
+        }
+
+        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let screenW = Int(screenFrame.width)
+        let screenH = Int(screenFrame.height)
+
+        let session = URLSession(configuration: .default)
+        let task = session.webSocketTask(with: wsURL)
+        self.urlSession = session
+        self.wsTask = task
+        self.isActive = true
+        self.status = "Connecting to Sky…"
+        task.resume()
+
+        appendLog(.system, "Sky Live starting (\(screenW)×\(screenH), text-only, PR #1 visual_shared KV)")
+        overlay.show()
+        humanGuard.start { [weak self] reason in
+            self?.triggerHumanInterrupt(reason: reason)
+        }
+
+        receiveTask = Task { [weak self] in
+            await self?.runReceiveLoop()
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let msg = try SkyRealtimeWire.encodeSessionUpdate(
+                    screenWidth: screenW,
+                    screenHeight: screenH
+                )
+                try await self.sendText(msg)
+                self.status = "Watching screen"
+                self.screenCapture.start(
+                    intervalSeconds: 1.0,
+                    onFrame: { [weak self] frame in
+                        self?.sendScreenFrame(frame)
+                    },
+                    onError: { [weak self] err in
+                        self?.lastError = err
+                    }
+                )
+                if enableMic {
+                    self.setMicEnabled(true)
+                }
+            } catch {
+                self.lastError = error.localizedDescription
+                self.stop()
+            }
+        }
+    }
+
+    func stop() {
+        screenCapture.stop()
+        stopMicrophone()
+        executor.abortCurrentBatch()
+        humanGuard.stop()
+        overlay.hide()
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        isActive = false
+        isMicEnabled = false
+        isExecutingActions = false
+        pendingGuardian = nil
+        activeAssistantLogID = nil
+        currentVoicePartialID = nil
+        status = "Idle"
+    }
+
+    func sendTypedPrompt() {
+        let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isActive else { return }
+        draftPrompt = ""
+        appendLog(.user, trimmed)
+        activeAssistantLogID = nil
+        Task { [weak self] in
+            guard let self else { return }
+            // Capture one fresh frame right before sending the prompt so visual
+            // memory includes the latest screen state immediately!
+            if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                self.sendScreenFrame(fresh)
+            }
+            do {
+                let payload = try SkyRealtimeWire.encodeJSON([
+                    "type": "input_text",
+                    "text": trimmed,
+                ])
+                try await self.sendText(payload)
+                self.status = "Thinking…"
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func respondToGuardian(allow: Bool) {
+        guard let pending = pendingGuardian else { return }
+        pendingGuardian = nil
+        appendLog(.guardian, allow ? "Approved: \(pending.reason)" : "Denied: \(pending.reason)")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let payload = try SkyRealtimeWire.encodeJSON([
+                    "type": "computer.safety.decision",
+                    "check_id": pending.id,
+                    "decision": allow ? "allow" : "deny",
+                ])
+                try await self.sendText(payload)
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func triggerHumanInterrupt(reason: String) {
+        guard isActive else { return }
+        executor.abortCurrentBatch()
+        humanGuard.setAgentExecuting(false)
+        isExecutingActions = false
+        pendingGuardian = nil
+        status = "Paused (\(reason))"
+        appendLog(.system, "Interrupted by user (\(reason)) — you have full control.")
+        Task { [weak self] in
+            guard let self else { return }
+            if let payload = try? SkyRealtimeWire.encodeJSON([
+                "type": "computer.interrupt",
+                "reason": reason,
+            ]) {
+                try? await self.sendText(payload)
+            }
+        }
+    }
+
+    func setMicEnabled(_ enabled: Bool) {
+        if !enabled {
+            stopMicrophone()
+            isMicEnabled = false
+            return
+        }
+        guard isActive else { return }
+        startMicrophone()
+    }
+
+    private func sendScreenFrame(_ frame: SkyScreenFrame) {
+        guard isActive else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let json = try? SkyRealtimeWire.encodeScreenFrame(frame) {
+                try? await self.sendText(json)
+            }
+        }
+    }
+
+    private func sendText(_ text: String) async throws {
+        guard let wsTask else { return }
+        try await wsTask.send(.string(text))
+    }
+
+    private func runReceiveLoop() async {
+        while !Task.isCancelled, let wsTask {
+            do {
+                let message = try await wsTask.receive()
+                switch message {
+                case .string(let text):
+                    handleServerJSON(text)
+                case .data(let data):
+                    handleServerJSON(String(decoding: data, as: UTF8.self))
+                @unknown default:
+                    break
+                }
+            } catch {
+                if !Task.isCancelled && isActive {
+                    lastError = "Sky connection closed: \(error.localizedDescription)"
+                    status = "Disconnected"
+                    isActive = false
+                }
+                break
+            }
+        }
+    }
+
+    private func handleServerJSON(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = root["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "transcription_session.updated":
+            status = "Live · Watching screen"
+
+        case "screen.memory.updated":
+            memoryHUD.framesIngested = (root["frames_ingested"] as? NSNumber)?.intValue ?? memoryHUD.framesIngested
+            memoryHUD.curTokens = (root["cur_tokens"] as? NSNumber)?.intValue ?? memoryHUD.curTokens
+            memoryHUD.budgetTokens = (root["budget_tokens"] as? NSNumber)?.intValue ?? memoryHUD.budgetTokens
+            memoryHUD.compactions = (root["compactions"] as? NSNumber)?.intValue ?? memoryHUD.compactions
+            memoryHUD.evictedTokens = (root["evicted_tokens"] as? NSNumber)?.intValue ?? memoryHUD.evictedTokens
+            memoryHUD.overBaseMax = (root["over_base_max"] as? NSNumber)?.intValue ?? memoryHUD.overBaseMax
+            memoryHUD.lastVisionMs = (root["last_vision_ms"] as? NSNumber)?.doubleValue ?? memoryHUD.lastVisionMs
+            memoryHUD.lastCompactMs = (root["last_compact_ms"] as? NSNumber)?.doubleValue ?? memoryHUD.lastCompactMs
+
+        case "transcription.segment":
+            let segText = (root["text"] as? String) ?? ""
+            let isFinal = (root["is_final"] as? Bool) ?? false
+            if !segText.isEmpty {
+                if let id = currentVoicePartialID,
+                   let idx = logs.firstIndex(where: { $0.id == id }) {
+                    logs[idx].text = isFinal ? segText : "\(segText)…"
+                } else {
+                    let entry = SkyLogEntry(role: .user, text: isFinal ? segText : "\(segText)…")
+                    currentVoicePartialID = entry.id
+                    logs.append(entry)
+                }
+                if isFinal {
+                    currentVoicePartialID = nil
+                    activeAssistantLogID = nil
+                    status = "Thinking…"
+                }
+            }
+
+        case "response.text.delta":
+            let delta = (root["text"] as? String) ?? ""
+            guard !delta.isEmpty else { return }
+            if let id = activeAssistantLogID,
+               let idx = logs.firstIndex(where: { $0.id == id }) {
+                logs[idx].text += delta
+            } else {
+                let entry = SkyLogEntry(role: .assistant, text: delta)
+                activeAssistantLogID = entry.id
+                logs.append(entry)
+            }
+
+        case "response.completed":
+            activeAssistantLogID = nil
+            if !isExecutingActions && pendingGuardian == nil {
+                status = "Live · Watching screen"
+            }
+
+        case "computer.safety.started":
+            let checkID = (root["check_id"] as? String) ?? UUID().uuidString
+            let respID = (root["response_id"] as? String) ?? ""
+            let reason = (root["reason"] as? String) ?? "High-risk action requires approval"
+            let rawCmds = (root["commands"] as? [[String: Any]]) ?? []
+            let parsed = rawCmds.compactMap { SkyParsedCommand.parse(from: $0) }
+            pendingGuardian = SkyPendingGuardian(
+                id: checkID,
+                responseID: respID,
+                reason: reason,
+                commands: parsed
+            )
+            status = "Waiting for Guardian approval"
+            appendLog(.guardian, "Approval required: \(reason)")
+            NSApp.activate(ignoringOtherApps: false)
+
+        case "computer.safety.finished":
+            let outcome = (root["outcome"] as? String) ?? ""
+            if outcome != "allowed" {
+                pendingGuardian = nil
+                status = "Action \(outcome)"
+            }
+
+        case "computer.commands":
+            let batchID = (root["batch_id"] as? String) ?? ""
+            let rawCmds = (root["commands"] as? [[String: Any]]) ?? []
+            let parsed = rawCmds.compactMap { SkyParsedCommand.parse(from: $0) }
+            guard !parsed.isEmpty else { return }
+            let summary = parsed.map(\.raw).joined(separator: " → ")
+            appendLog(.action, summary)
+            runCommandBatch(batchID: batchID, commands: parsed)
+
+        case "computer.interrupted":
+            isExecutingActions = false
+            humanGuard.setAgentExecuting(false)
+            pendingGuardian = nil
+            status = "Live · Interrupted"
+
+        case "error", "response.failed":
+            let msg = (root["error"] as? String) ?? (root["message"] as? String) ?? "Unknown server error"
+            lastError = msg
+            status = "Error"
+
+        default:
+            break
+        }
+    }
+
+    private func runCommandBatch(batchID: String, commands: [SkyParsedCommand]) {
+        isExecutingActions = true
+        humanGuard.setAgentExecuting(true)
+        status = "Executing (\(commands.count) action\(commands.count == 1 ? "" : "s"))…"
+
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.executor.executeBatch(commands, overlay: self.overlay)
+            self.humanGuard.setAgentExecuting(false)
+            self.isExecutingActions = false
+
+            if outcome.aborted {
+                self.status = "Paused (user control)"
+                return
+            }
+
+            // Pause briefly for macOS UI animations to settle, then capture fresh post-action frame.
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            let postFrame = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false)
+
+            var payload: [String: Any] = [
+                "type": "computer.command.results",
+                "batch_id": batchID,
+                "aborted": outcome.aborted,
+                "has_done": outcome.hasDone,
+                "results": outcome.results.map { r -> [String: Any] in
+                    var d: [String: Any] = ["index": r.index, "ok": r.ok]
+                    if let err = r.error { d["error"] = err }
+                    return d
+                },
+            ]
+            if let f = postFrame {
+                payload["image"] = "data:image/jpeg;base64," + f.jpegData.base64EncodedString()
+                payload["width"] = f.logicalWidth
+                payload["height"] = f.logicalHeight
+                payload["cursor_x"] = f.cursorX
+                payload["cursor_y"] = f.cursorY
+                payload["front_app"] = f.frontApp
+                payload["window_title"] = f.windowTitle
+                payload["focused_role"] = f.focusedRole
+                payload["secure_input"] = f.secureInput
+                payload["frame_seq"] = f.frameSeq
+            }
+            if let json = try? SkyRealtimeWire.encodeJSON(payload) {
+                try? await self.sendText(json)
+            }
+            self.status = outcome.hasDone ? "Live · Done" : "Live · Observing result…"
+        }
+    }
+
+    private func appendLog(_ role: SkyLogEntry.Role, _ text: String) {
+        logs.append(SkyLogEntry(role: role, text: text))
+        if logs.count > 120 {
+            logs.removeFirst(logs.count - 120)
+        }
+    }
+
+    // Continuous 16 kHz mono PCM16 mic tap -> `input_audio_buffer.append` for
+    // real-time "边说边做" alongside screen watching (zero TTS output!).
+    private func startMicrophone() {
+        stopMicrophone()
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0 else {
+            lastError = "No active microphone input device."
+            return
+        }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            lastError = "Failed to configure 16 kHz PCM16 microphone converter."
+            return
+        }
+
+        final class OnceFlag: @unchecked Sendable {
+            var consumed = false
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { [weak self] buffer, _ in
+            let ratio = 16_000.0 / hwFormat.sampleRate
+            let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
+                return
+            }
+            var error: NSError?
+            let once = OnceFlag()
+            converter.convert(to: outBuf, error: &error) { _, outStatus in
+                if once.consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                once.consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard error == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else {
+                return
+            }
+            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+            let pcmData = Data(bytes: ch[0], count: byteCount)
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive, self.isMicEnabled else { return }
+                if let msg = try? SkyRealtimeWire.encodeJSON([
+                    "type": "input_audio_buffer.append",
+                    "audio": pcmData.base64EncodedString(),
+                ]) {
+                    try? await self.sendText(msg)
+                }
+            }
+        }
+
+        do {
+            try engine.start()
+            self.audioEngine = engine
+            self.isMicEnabled = true
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            lastError = "Microphone start failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func stopMicrophone() {
+        if let engine = audioEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            audioEngine = nil
+        }
+    }
+}
+
+/// Compact floating Sky Live panel embedded in `RootView` when Sky Live is active.
+struct SkyLivePanelView: View {
+    @ObservedObject var sky: SkyLiveController
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(sky.isExecutingActions ? Color.orange : Color.cyan)
+                    .frame(width: 8, height: 8)
+                Text("Sky Live · \(sky.status)")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(sky.memoryHUD.compactSummary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
+                Button {
+                    sky.setMicEnabled(!sky.isMicEnabled)
+                } label: {
+                    Label(sky.isMicEnabled ? "Mic On" : "Mic Off",
+                          systemImage: sky.isMicEnabled ? "mic.fill" : "mic.slash")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(sky.isMicEnabled ? .cyan : .secondary)
+                .controlSize(.small)
+                Button("Stop (2×Esc)") {
+                    sky.triggerHumanInterrupt(reason: "stop_button")
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .controlSize(.small)
+            }
+
+            if let guardian = sky.pendingGuardian {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                            .foregroundStyle(.orange)
+                        Text("Guardian Safety Check")
+                            .font(.system(size: 12, weight: .bold))
+                        Spacer()
+                    }
+                    Text(guardian.reason)
+                        .font(.system(size: 12))
+                    Text(guardian.commands.map(\.raw).joined(separator: "\n"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    HStack {
+                        Button("Allow Action") {
+                            sky.respondToGuardian(allow: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        Button("Deny") {
+                            sky.respondToGuardian(allow: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.orange.opacity(0.55), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let err = sky.lastError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(sky.logs) { item in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(item.role.rawValue.uppercased())
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(color(for: item.role))
+                                    .frame(width: 68, alignment: .leading)
+                                Text(item.text)
+                                    .font(.system(size: 12, design: item.role == .action ? .monospaced : .default))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .id(item.id)
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 165)
+                .background(Color.primary.opacity(0.03))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .onChange(of: sky.logs.count) { _, _ in
+                    if let last = sky.logs.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("边说边做：直接说话，或输入指令让 Sky 操作电脑…", text: $sky.draftPrompt)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { sky.sendTypedPrompt() }
+                Button("Send") {
+                    sky.sendTypedPrompt()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+                .disabled(sky.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(10)
+        .background(Color.cyan.opacity(0.06))
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundStyle(Color.cyan.opacity(0.25)),
+            alignment: .bottom
+        )
+    }
+
+    private func color(for role: SkyLogEntry.Role) -> Color {
+        switch role {
+        case .user: return .primary
+        case .assistant: return .cyan
+        case .action: return .purple
+        case .guardian: return .orange
+        case .system: return .secondary
+        }
+    }
+}

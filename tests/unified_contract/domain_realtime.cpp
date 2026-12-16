@@ -10,6 +10,8 @@
 #include <random>
 
 #include "umminfer/duplex/speaker_verifier.hpp"
+#include "serve/computer_dsl.hpp"
+#include "serve/computer_safety.hpp"
 
 namespace umminfer {
 namespace uctest {
@@ -1805,6 +1807,8 @@ void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
 }
 
 
+void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4);
+
 void test_realtime_spoken_audio_format_and_leg_error() {
   run_w130_speaker_verifier_unit_subtest();
   Harness h("rtspoken");
@@ -1832,6 +1836,7 @@ void test_realtime_spoken_audio_format_and_leg_error() {
   run_realtime_early_warmup_wire_subtests(h, engine, realtime);
   run_realtime_transport_validity_lifecycle_subtest(h, engine, realtime);
   run_w130_preroll_and_speaker_wire_subtest(h, realtime);
+  run_w133_sky_computer_use_wire_subtest(h, realtime);
 
   realtime.stop();
   rt_thread.join();
@@ -2199,6 +2204,179 @@ void test_realtime_spoken_audio_format_and_leg_error() {
     zmq_ctx_term(zctx);
     std::cout << "W132_AUDIO_FRONT_WIRE denoise_to_asr=PASS campplus_enroll=PASS "
                  "pre_barge_in_block=PASS owner_barge_in=PASS\n";
+  }
+}
+
+void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
+  // --- Wave 133: Sky Computer-Use + PR #1 `visual_shared` streaming wire ---
+  // Verifies: (1) SkyTagStreamFilter splits <sky_cmd> cleanly across 2-byte
+  // chunks without leaking tags; (2) Guardian safety classifies password/rm -rf;
+  // (3) text-only computer_use /v1/realtime session (audio_output=null skips
+  // TTS even when TTS is configured!) ingests live screen frames into
+  // visual_shared KV, executes typed prompts, emits typed computer.commands,
+  // enforces Guardian hold/allow, and handles human-priority computer.interrupt.
+  {
+    serve_detail::SkyTagStreamFilter f;
+    const std::string sample =
+        "正在点击运行。<sky_cmd>\nmove 640,360 balanced\nclick 640,360\n"
+        "annotate circle 640,360,28 Run\ndone 已点击\n</sky_cmd>完成！";
+    std::string vis;
+    for (size_t i = 0; i < sample.size(); i += 2) {
+      vis += f.feed(std::string_view(sample).substr(
+          i, std::min<size_t>(2, sample.size() - i)));
+    }
+    vis += f.finish();
+    check(vis == "正在点击运行。完成！",
+          "W133 SkyTagStreamFilter leaked tag or dropped prose");
+    check(f.commands().size() == 4 && f.has_done_command(),
+          "W133 SkyTagStreamFilter parsed unexpected command count");
+    check(f.commands()[0].kind == serve_detail::SkyCommandKind::kMove &&
+              f.commands()[0].x == 640.0 && f.commands()[0].y == 360.0,
+          "W133 move command parse mismatch");
+    check(f.commands()[2].kind == serve_detail::SkyCommandKind::kAnnotate &&
+              f.commands()[2].shape == "circle" && f.commands()[2].label == "Run",
+          "W133 annotate circle parse mismatch");
+
+    serve_detail::ScreenContext sec_ctx;
+    sec_ctx.front_app = "1Password";
+    sec_ctx.secure_input = true;
+    serve_detail::SkyCommand type_cmd;
+    check(serve_detail::parse_sky_command_line("type hunter2", type_cmd),
+          "W133 type parse failed");
+    const auto sec_verdict =
+        serve_detail::evaluate_sky_batch_safety({type_cmd}, sec_ctx);
+    check(sec_verdict.decision == serve_detail::GuardianDecision::kRequiresApproval,
+          "W133 Guardian failed to gate secure_input typing");
+
+    serve_detail::SkyCommand rm_cmd;
+    check(serve_detail::parse_sky_command_line("type rm -rf /tmp/foo", rm_cmd),
+          "W133 rm type parse failed");
+    const auto rm_verdict = serve_detail::evaluate_sky_batch_safety(
+        {rm_cmd}, serve_detail::ScreenContext{});
+    check(rm_verdict.decision == serve_detail::GuardianDecision::kRequiresApproval,
+          "W133 Guardian failed to gate destructive rm -rf command");
+
+    const std::string sky_ws_url =
+        "ws://127.0.0.1:" + std::to_string(rt4.bound_port()) +
+        "/v1/realtime?intent=transcription&model=qwen3-unified";
+    {
+      W130WsClient client(sky_ws_url);
+      client.send(json{
+          {"type", "session.update"},
+          {"session",
+           {{"input_audio_format", "pcm16"},
+            {"turn_detection", {{"type", "server_vad"}, {"silence_ms", 400}}},
+            {"audio_output", nullptr},
+            {"computer_use",
+             {{"enabled", true},
+              {"visual_budget_tokens", 2048},
+              {"max_steps", 4},
+              {"screen_width", 1440},
+              {"screen_height", 900}}}}}});
+      const auto updated = client.wait_for("transcription_session.updated");
+      check(updated.has_value() &&
+                (*updated)["session"].contains("computer_use") &&
+                (*updated)["session"]["computer_use"]["visual_memory"] ==
+                    "visual_shared",
+            "W133 session.updated missing visual_shared computer_use descriptor");
+
+      // 1. Live screen frame -> background visual_session_op="append_frame".
+      client.send(json{{"type", "input_screen_frame"},
+                       {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                       {"width", 1440},
+                       {"height", 900},
+                       {"cursor_x", 500},
+                       {"cursor_y", 300},
+                       {"front_app", "Xcode"},
+                       {"frame_seq", 1}});
+      const auto ingest_req = h4.next_submit(h4.vlm_recv);
+      check(ingest_req.has_value(),
+            "W133 input_screen_frame did not submit visual_shared append_frame");
+      if (ingest_req) {
+        const StagePayload sp = StagePayload::from_value(ingest_req->data);
+        const Value* op = sp.request.params.count("visual_session_op")
+                              ? &sp.request.params.at("visual_session_op")
+                              : nullptr;
+        check(op != nullptr && op->is_str() && op->as_str() == "append_frame",
+              "W133 screen frame did not pass visual_session_op=append_frame");
+        h4.complete(ingest_req->request_id, "vlm", true,
+                    text_result("{\"frames_ingested\":1,\"cur_tokens\":312,"
+                                "\"budget_tokens\":2048,\"compactions\":0,"
+                                "\"over_base_max\":0}"));
+      }
+      const auto mem_ev = client.wait_for("screen.memory.updated");
+      check(mem_ev.has_value() && (*mem_ev)["frames_ingested"] == 1 &&
+                (*mem_ev)["over_base_max"] == 0,
+            "W133 did not receive screen.memory.updated");
+
+      // 2. Typed prompt -> text-only query + safe computer.commands (NO TTS!).
+      client.send(json{{"type", "input_text"}, {"text", "点击运行按钮"}});
+      const auto q_req = h4.next_submit(h4.vlm_recv);
+      check(q_req.has_value(), "W133 input_text did not submit visual_shared query");
+      if (q_req) {
+        const StagePayload sp = StagePayload::from_value(q_req->data);
+        const Value* op = sp.request.params.count("visual_session_op")
+                              ? &sp.request.params.at("visual_session_op")
+                              : nullptr;
+        check(op != nullptr && op->is_str() && op->as_str() == "query",
+              "W133 input_text did not pass visual_session_op=query");
+        const std::string reply =
+            "好的，点击运行。<sky_cmd>\nclick 640,360\ndone 已运行\n</sky_cmd>";
+        h4.complete(q_req->request_id, "vlm", true, text_result(reply));
+      }
+      check(h4.no_submit(h4.tts_recv),
+            "W133 text-only Sky query unexpectedly invoked TTS stage");
+      const auto cmds_ev = client.wait_for("computer.commands");
+      check(cmds_ev.has_value() && (*cmds_ev)["commands"].size() == 2 &&
+                (*cmds_ev)["commands"][0]["kind"] == "click" &&
+                (*cmds_ev)["has_done"] == true,
+            "W133 safe computer.commands not emitted properly");
+      const auto comp_ev = client.wait_for("response.completed");
+      check(comp_ev.has_value(), "W133 text-only response.completed missing");
+
+      // 3. Guardian approval gate when secure_input is active.
+      client.send(json{{"type", "input_screen_frame"},
+                       {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                       {"front_app", "1Password"},
+                       {"secure_input", true},
+                       {"frame_seq", 2}});
+      if (auto ing2 = h4.next_submit(h4.vlm_recv)) {
+        h4.complete(ing2->request_id, "vlm", true,
+                    text_result("{\"frames_ingested\":2,\"cur_tokens\":600,"
+                                "\"budget_tokens\":2048,\"compactions\":0,"
+                                "\"over_base_max\":0}"));
+      }
+      (void)client.wait_for("screen.memory.updated");
+      client.send(json{{"type", "input_text"}, {"text", "输入密码"}});
+      if (auto q2 = h4.next_submit(h4.vlm_recv)) {
+        h4.complete(q2->request_id, "vlm", true,
+                    text_result("需要输入密码。<sky_cmd>\ntype secret123\n</sky_cmd>"));
+      }
+      const auto guard_ev = client.wait_for("computer.safety.started");
+      check(guard_ev.has_value() && (*guard_ev).contains("check_id"),
+            "W133 Guardian did not hold risky password typing");
+      if (guard_ev) {
+        client.send(json{{"type", "computer.safety.decision"},
+                         {"check_id", (*guard_ev)["check_id"]},
+                         {"decision", "allow"}});
+        const auto fin = client.wait_for("computer.safety.finished");
+        check(fin.has_value() && (*fin)["outcome"] == "allowed",
+              "W133 Guardian allow did not emit safety.finished");
+        const auto released = client.wait_for("computer.commands");
+        check(released.has_value() &&
+                  (*released)["commands"][0]["kind"] == "type",
+              "W133 Guardian allow did not release computer.commands");
+      }
+
+      // 4. Human-priority interrupt.
+      client.send(json{{"type", "computer.interrupt"},
+                       {"reason", "double_escape"}});
+      const auto intr = client.wait_for("computer.interrupted");
+      check(intr.has_value() && (*intr)["reason"] == "double_escape",
+            "W133 computer.interrupt did not emit computer.interrupted");
+    }
+    std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
+                 "text_only=PASS guardian_gate=PASS interrupt=PASS\n";
   }
 }
 

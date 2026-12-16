@@ -652,4 +652,67 @@ void launch_markov_wfold_combine_softcap_argmax(
 // Final Markov draft logits + greedy argmax:
 // l = softcap30(bf16(z_base + bf16(bfold + latent @ Wfold^T))) over V=200058.
 
+// Wave 133: GPU-native PR #1 `visual_shared` (+ gate_vn / snorm_pow) scoring
+// and physical PagedKV slot compaction kernels for continuous video/screen
+// watching under a strict fixed KV budget.
+//
+// Scores `nprev` prior recent positions [prev_start, prev_start + nprev) using
+// `n_queries` sampled queries from the newly appended frame (`q_recent` and
+// optional `gate_recent`), reducing Q heads -> KV heads with softmax attention,
+// optional `snorm_pow` recent-mass renormalization, and optional `gate_pow`.
+// Output `out_kv_scores` has shape [kv_heads, nprev] (zero-initialized by caller).
+void launch_visual_shared_score(
+    const dev_bf16* q_recent, const dev_bf16* gate_recent,
+    const dev_bf16* k_pool, const int32_t* slot_bt, int q_heads, int kv_heads,
+    int head_dim, int n_queries, int prev_start, int nprev, float snorm_pow,
+    float gate_pow, float* out_kv_scores, cudaStream_t st);
+
+void launch_visual_shared_score_fp8(
+    const dev_bf16* q_recent, const dev_bf16* gate_recent,
+    const uint8_t* k_pool_fp8, const float* k_scale_pool,
+    const int32_t* slot_bt, int q_heads, int kv_heads, int head_dim,
+    int n_queries, int prev_start, int nprev, float snorm_pow, float gate_pow,
+    float* out_kv_scores, cudaStream_t st);
+
+// Computes per-head ||V[pos, h]||_2 for leaving positions [start_pos, start_pos + nf)
+// into `out_vnorms` [kv_heads, nf] for PR #1 `vnorm_pow` weighting.
+void launch_visual_shared_vnorms(
+    const dev_bf16* v_pool, const int32_t* slot_bt, int kv_heads, int head_dim,
+    int start_pos, int nf, float* out_vnorms, cudaStream_t st);
+
+void launch_visual_shared_vnorms_fp8(
+    const uint8_t* v_pool_fp8, const float* v_scale_pool,
+    const int32_t* slot_bt, int kv_heads, int head_dim, int start_pos, int nf,
+    float* out_vnorms, cudaStream_t st);
+
+// Gathers `keep_count` KV rows specified by `d_keep_cols[0..keep_count-1]` from
+// a full-attention slot (ring_mask=0) into contiguous scratch buffers and
+// scatters them back into logical positions [0..keep_count-1].
+void launch_kv_compact_full_slot(
+    dev_bf16* k_pool, dev_bf16* v_pool, const int32_t* slot_bt,
+    const int32_t* d_keep_cols, int keep_count, int kv_width,
+    dev_bf16* k_scratch, dev_bf16* v_scratch, cudaStream_t st);
+
+void launch_kv_compact_full_slot_fp8(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const int32_t* slot_bt, const int32_t* d_keep_cols,
+    int keep_count, int kv_heads, int head_dim, uint8_t* k_scratch_fp8,
+    float* k_scale_scratch, uint8_t* v_scratch_fp8, float* v_scale_scratch,
+    cudaStream_t st);
+
+// Re-indexes the active tail of a circular SWA slot when logical length shrinks
+// from `old_len` to `new_len` so `(new_len - w + i) & ring_mask` holds the exact
+// same KV vector previously at `(old_len - w + i) & ring_mask`.
+void launch_kv_realign_swa_slot(
+    dev_bf16* k_pool, dev_bf16* v_pool, const int32_t* slot_bt, int old_len,
+    int new_len, int swa_window, int kv_ring_mask, int kv_width,
+    dev_bf16* k_scratch, dev_bf16* v_scratch, cudaStream_t st);
+
+void launch_kv_realign_swa_slot_fp8(
+    uint8_t* k_pool_fp8, float* k_scale_pool, uint8_t* v_pool_fp8,
+    float* v_scale_pool, const int32_t* slot_bt, int old_len, int new_len,
+    int swa_window, int kv_ring_mask, int kv_heads, int head_dim,
+    uint8_t* k_scratch_fp8, float* k_scale_scratch, uint8_t* v_scratch_fp8,
+    float* v_scale_scratch, cudaStream_t st);
+
 }  // namespace umminfer::inkling2

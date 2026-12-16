@@ -27,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "bf16.hpp"
@@ -37,6 +38,7 @@
 #include "inkling2_tp.cuh"
 #include "inkling2_weights.hpp"
 #include "inkling2_weights_dev.cuh"
+#include "kv_cache/visual_shared_kv.hpp"
 #ifdef UMM_INKLING2_HAS_VISION
 #include "inkling2_vision/vision_encoder.hpp"
 #include "inkling2_vision/vision_preprocess.hpp"
@@ -413,6 +415,38 @@ struct Engine::Impl {
   // Cross-request LRU PrefixCache.
   std::deque<PrefixEntry> prefix_cache_;
 
+  // Wave 133: Persistent streaming visual KV memory sessions (PR #1
+  // `visual_shared` + `gate_vn` / `snorm_pow`).
+  struct VisualScoreTap {
+    bool active = false;
+    int prev_start = 0;
+    int nprev = 0;
+    int sample_queries = 16;
+    float snorm_pow = 0.5f;
+    float gate_pow = 1.0f;
+    std::array<std::vector<float>, 8> slot_scores;
+  };
+  struct StreamVisualSession {
+    Engine::StreamVisualMemoryConfig cfg;
+    Engine::StreamVisualMemoryStats stats;
+    std::unique_ptr<kv_cache::VisualSharedKvController> ctrl;
+    PrefixEntry snapshot;
+  };
+  std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
+  std::string live_visual_session_id_;
+  VisualScoreTap* visual_tap_ = nullptr;
+  float* d_vis_scores_ = nullptr;
+  size_t d_vis_scores_cap_ = 0;
+  int32_t* d_vis_keep_cols_ = nullptr;
+  int d_vis_keep_cap_ = 0;
+  dev_bf16* d_kv_compact_k_ = nullptr;
+  dev_bf16* d_kv_compact_v_ = nullptr;
+  uint8_t* d_kv_compact_k_fp8_ = nullptr;
+  uint8_t* d_kv_compact_v_fp8_ = nullptr;
+  float* d_kv_compact_ks_ = nullptr;
+  float* d_kv_compact_vs_ = nullptr;
+  int d_kv_compact_cap_ = 0;
+
   // CUDA Graphs (m=1 decode & m=8 MTP verify) guarded by O(1) CudaGraphGuard
   // and P3b .cubin live hot-reload state.
   cudaGraph_t decode_graph_ = nullptr;
@@ -783,6 +817,15 @@ struct Engine::Impl {
     cf(weight_arena_);
     cf(bf16_expand_arena_);
     cf(d_argmax_);
+    cf(d_vis_scores_);
+    cf(d_vis_keep_cols_);
+    cf(d_kv_compact_k_);
+    cf(d_kv_compact_v_);
+    cf(d_kv_compact_k_fp8_);
+    cf(d_kv_compact_v_fp8_);
+    cf(d_kv_compact_ks_);
+    cf(d_kv_compact_vs_);
+    visual_sessions_.clear();
     cf(d_anchor_pos_);
     cf(d_mtp_ctx_len_);
     cf(d_commit_len_);
@@ -1471,6 +1514,7 @@ struct Engine::Impl {
   }
 
   void reset_cache() {
+    live_visual_session_id_.clear();
     cur_pos_ = 0;
     mtp_ctx_len_ = 0;
     if (d_mtp_ctx_len_ != nullptr) {
@@ -1940,6 +1984,45 @@ struct Engine::Impl {
                              gate_raw_, kv_ring_mask, kn, vn);
       }
       if (defer_kv_write) do_kv_write();
+
+      // Wave 133: Capture PR #1 `visual_shared` later-use attention scores on
+      // the 8 full-attention slots while `q_buf_` & `gate_raw_` are live.
+      if (lw.is_full && visual_tap_ != nullptr && visual_tap_->active &&
+          visual_tap_->nprev > 0 && d_pos_scalar == nullptr) {
+        const int full_idx = (slot - 5) / 6;
+        if (full_idx >= 0 && full_idx < 8) {
+          const int nq = std::min(m, visual_tap_->sample_queries);
+          const int q_start = m - nq;
+          const size_t n_scores =
+              static_cast<size_t>(kKVHeads) * visual_tap_->nprev;
+          ensure_visual_score_buf(n_scores);
+          INK_CUDA_CHECK(cudaMemsetAsync(d_vis_scores_, 0,
+                                         n_scores * sizeof(float), stream_));
+          const dev_bf16* q_tail =
+              q_buf_ + static_cast<size_t>(q_start) * kQWidth;
+          const dev_bf16* gate_tail =
+              (visual_tap_->gate_pow > 0.0f)
+                  ? (gate_raw_ + static_cast<size_t>(q_start) * kQWidth)
+                  : nullptr;
+          if (!fp8_kv_) {
+            launch_visual_shared_score(
+                q_tail, gate_tail, k_pool_, slot_bt, kQHeads, kKVHeads,
+                kHeadDim, nq, visual_tap_->prev_start, visual_tap_->nprev,
+                visual_tap_->snorm_pow, visual_tap_->gate_pow, d_vis_scores_,
+                stream_);
+          } else {
+            launch_visual_shared_score_fp8(
+                q_tail, gate_tail, k_pool_fp8_, k_scale_pool_, slot_bt,
+                kQHeads, kKVHeads, kHeadDim, nq, visual_tap_->prev_start,
+                visual_tap_->nprev, visual_tap_->snorm_pow,
+                visual_tap_->gate_pow, d_vis_scores_, stream_);
+          }
+          visual_tap_->slot_scores[full_idx].resize(n_scores);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              visual_tap_->slot_scores[full_idx].data(), d_vis_scores_,
+              n_scores * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
+      }
 
       if (si6_m8) {
         // F3: Wo W8A16 + attn sconv(+snap) + FP32 residual + boundary copy.
@@ -3506,6 +3589,7 @@ struct Engine::Impl {
   GenResult generate(const std::vector<int>& prompt_ids, int max_new_tokens,
                      bool use_mtp, const TokenCallback& on_token,
                      const AbortCallback& abort_cb) {
+    live_visual_session_id_.clear();
     // Text prefill (m > 8) uses the device-grouped expert GEMMs by default;
     // UMM_INKLING2_GROUPED_TEXT=0 selects the reference token kernels.
     moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
@@ -3626,6 +3710,486 @@ struct Engine::Impl {
     run_decode_loop(cur_tok, max_new_tokens, use_mtp, res, on_token, abort_cb);
     return res;
   }
+
+  // ---- Wave 133: Streaming Visual KV Memory (PR #1 `visual_shared`) -------
+
+  void ensure_visual_score_buf(size_t count) {
+    if (count <= d_vis_scores_cap_) return;
+    if (d_vis_scores_) cudaFree(d_vis_scores_);
+    INK_CUDA_CHECK(cudaMalloc(&d_vis_scores_, count * sizeof(float)));
+    d_vis_scores_cap_ = count;
+  }
+
+  void ensure_kv_compact_scratch(int rows) {
+    if (rows <= d_kv_compact_cap_) return;
+    auto cf = [](auto*& p) {
+      if (p) {
+        cudaFree(p);
+        p = nullptr;
+      }
+    };
+    cf(d_vis_keep_cols_);
+    cf(d_kv_compact_k_);
+    cf(d_kv_compact_v_);
+    cf(d_kv_compact_k_fp8_);
+    cf(d_kv_compact_v_fp8_);
+    cf(d_kv_compact_ks_);
+    cf(d_kv_compact_vs_);
+    INK_CUDA_CHECK(cudaMalloc(&d_vis_keep_cols_,
+                              static_cast<size_t>(rows) * sizeof(int32_t)));
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_k_,
+          static_cast<size_t>(rows) * kKVWidth * sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_v_,
+          static_cast<size_t>(rows) * kKVWidth * sizeof(dev_bf16)));
+    } else {
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_k_fp8_,
+          static_cast<size_t>(rows) * kKVWidth * sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_v_fp8_,
+          static_cast<size_t>(rows) * kKVWidth * sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_ks_,
+          static_cast<size_t>(rows) * kKVHeads * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(
+          &d_kv_compact_vs_,
+          static_cast<size_t>(rows) * kKVHeads * sizeof(float)));
+    }
+    d_kv_compact_cap_ = rows;
+  }
+
+  void snapshot_live_kv_into(PrefixEntry& e, int len) {
+    e.release();
+    e.token_ids.clear();
+    e.len = len;
+    e.fp8_kv = fp8_kv_;
+    e.has_mtp = false;
+    e.has_first_tok = false;
+    e.first_gen_tok = 0;
+
+    const int n_blocks_seq = (len + kKvBlockSize - 1) / kKvBlockSize;
+    size_t page_off = 0;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      e.slot_saved_page_off[s] = page_off;
+      const int nb = std::min(kv_layout_.slot_blocks[s], n_blocks_seq);
+      e.slot_saved_blocks[s] = nb;
+      page_off += static_cast<size_t>(nb);
+    }
+    e.total_saved_pages = page_off;
+
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kKVWidth;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kKVHeads;
+    if (!fp8_kv_) {
+      INK_CUDA_CHECK(cudaMalloc(&e.k_pages, e.total_saved_pages * page_elems *
+                                                sizeof(dev_bf16)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_pages, e.total_saved_pages * page_elems *
+                                                sizeof(dev_bf16)));
+    } else {
+      INK_CUDA_CHECK(cudaMalloc(&e.k_pages_fp8, e.total_saved_pages *
+                                                    page_elems *
+                                                    sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_pages_fp8, e.total_saved_pages *
+                                                    page_elems *
+                                                    sizeof(uint8_t)));
+      INK_CUDA_CHECK(cudaMalloc(&e.k_scales, e.total_saved_pages *
+                                                 page_sc_elems * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(&e.v_scales, e.total_saved_pages *
+                                                 page_sc_elems * sizeof(float)));
+    }
+
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = e.slot_saved_blocks[s];
+      const int32_t* bt =
+          h_block_table_.data() +
+          static_cast<size_t>(s) * kv_layout_.block_table_stride;
+      int b = 0;
+      while (b < nb) {
+        const int32_t p0 = bt[b];
+        int run = 1;
+        while (b + run < nb && bt[b + run] == p0 + run) ++run;
+        const size_t dst_p = e.slot_saved_page_off[s] + b;
+        if (!fp8_kv_) {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_pages + dst_p * page_elems,
+              k_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_pages + dst_p * page_elems,
+              v_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+        } else {
+          const size_t bytes =
+              static_cast<size_t>(run) * page_elems * sizeof(uint8_t);
+          const size_t sc_bytes =
+              static_cast<size_t>(run) * page_sc_elems * sizeof(float);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_pages_fp8 + dst_p * page_elems,
+              k_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_pages_fp8 + dst_p * page_elems,
+              v_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.k_scales + dst_p * page_sc_elems,
+              k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              e.v_scales + dst_p * page_sc_elems,
+              v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
+              cudaMemcpyDeviceToDevice, stream_));
+        }
+        b += run;
+      }
+    }
+
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kKVWidth * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_k, ck_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_v, ck_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_attn, ca_bytes));
+    INK_CUDA_CHECK(cudaMalloc(&e.conv_mlp, ca_bytes));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_k, conv_k_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_v, conv_v_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_attn, conv_attn_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_reset(
+      const std::string& session_id, const std::vector<int>& system_prefix_ids,
+      const Engine::StreamVisualMemoryConfig& cfg) {
+    if (session_id.empty()) {
+      throw std::invalid_argument("stream_visual_reset: empty session_id");
+    }
+    const int p_len = static_cast<int>(system_prefix_ids.size());
+    if (p_len <= 0) {
+      throw std::invalid_argument(
+          "stream_visual_reset: system_prefix_ids must be non-empty");
+    }
+    // Leave at least 512 tokens headroom for user query + decode inside max_seq_.
+    const int max_budget = std::max(p_len + 256, max_seq_ - 768);
+    const int budget = std::min(cfg.budget_tokens, max_budget);
+    if (p_len >= budget) {
+      throw std::runtime_error(
+          "stream_visual_reset: system prefix exceeds streaming budget");
+    }
+
+    StreamVisualSession sess;
+    sess.cfg = cfg;
+    sess.cfg.budget_tokens = budget;
+    kv_cache::VisualSharedConfig vcfg;
+    vcfg.algo = kv_cache::StreamingKvAlgo::kVisualShared;
+    vcfg.num_full_layers = 8;
+    vcfg.num_kv_heads = kKVHeads;
+    vcfg.visual_token_id = kImageTokenId;
+    vcfg.budget_tokens = budget;
+    vcfg.recent_window =
+        std::min(cfg.recent_window, std::max(64, (budget - p_len) / 2));
+    vcfg.prefix_tokens = p_len;
+    vcfg.nonvis_scale = cfg.nonvis_scale;
+    vcfg.sink_tokens = cfg.sink_tokens;
+    vcfg.shared_all = true;  // All 8 full-attention slots share unified length
+    vcfg.gate_pow = cfg.gate_pow;
+    vcfg.vnorm_pow = cfg.vnorm_pow;
+    vcfg.snorm_pow = cfg.snorm_pow;
+    vcfg.facl.assign(8, 1);  // Uniform factor=1 across all 8 full slots
+    sess.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(vcfg);
+
+    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+    reset_cache();
+    ensure_workspace(std::max(p_len, kMtpBlockSize));
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)prefill_slice(system_prefix_ids.data(), 0, p_len, /*use_mtp=*/false);
+    const double pre_ms = ms_since(t0);
+    snapshot_live_kv_into(sess.snapshot, p_len);
+    live_visual_session_id_ = session_id;
+
+    sess.stats.session_id = session_id;
+    sess.stats.frames_ingested = 0;
+    sess.stats.cur_tokens = p_len;
+    sess.stats.prefix_tokens = p_len;
+    sess.stats.budget_tokens = budget;
+    sess.stats.last_prefill_ms = pre_ms;
+
+    auto ret = sess.stats;
+    if (visual_sessions_.find(session_id) == visual_sessions_.end() &&
+        visual_sessions_.size() >= 4) {
+      visual_sessions_.erase(visual_sessions_.begin());
+    }
+    visual_sessions_[session_id] = std::move(sess);
+    return ret;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_append_frame(
+      const std::string& session_id, const std::vector<int>& frame_token_ids,
+      const ImageInput& frame_image) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_append_frame: unknown session " +
+                               session_id);
+    }
+    StreamVisualSession& sess = it->second;
+    moe_grouped_prefill_ = true;
+
+    const std::vector<ImageInput> imgs{frame_image};
+    const PreparedVision pv = prepare_vision_inputs(frame_token_ids, imgs);
+    const int m = static_cast<int>(pv.expanded_ids.size());
+    if (m <= 0) {
+      throw std::invalid_argument("empty frame_token_ids");
+    }
+
+    // Restore session snapshot into live KV pool if another request ran since.
+    if (live_visual_session_id_ != session_id ||
+        cur_pos_ != sess.snapshot.len) {
+      restore_prefix_entry(sess.snapshot, /*restore_mtp=*/false);
+      live_visual_session_id_ = session_id;
+    }
+
+    // Guard hard max_seq_ ceiling: if cur_pos_ + m exceeds max_seq_ - 64,
+    // keep the newest prefix+tail within bounds before appending.
+    if (cur_pos_ + m + 32 > max_seq_) {
+      throw std::runtime_error(
+          "stream_visual_append_frame: frame exceeds max_seq headroom");
+    }
+
+    ensure_workspace(std::max(m, kMtpBlockSize));
+    const int start_pos = cur_pos_;
+    const int store_len_before = sess.ctrl->store_len(0);
+    const int nprev = sess.ctrl->begin_chunk(pv.expanded_ids);
+    const int prev_start = sess.cfg.budget_tokens > 0
+                               ? (sess.stats.prefix_tokens + store_len_before)
+                               : 0;
+
+    VisualScoreTap tap;
+    tap.active = (nprev > 0);
+    tap.prev_start = prev_start;
+    tap.nprev = nprev;
+    tap.sample_queries = std::max(1, sess.cfg.sample_queries);
+    tap.snorm_pow = sess.cfg.snorm_pow;
+    tap.gate_pow = sess.cfg.gate_pow;
+
+    std::vector<int> pos_h(m);
+    for (int i = 0; i < m; ++i) pos_h[i] = start_pos + i;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, pv.expanded_ids.data(),
+                                   m * sizeof(int), cudaMemcpyHostToDevice,
+                                   stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), m * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    visual_tap_ = &tap;
+    try {
+      forward_body(m, start_pos, /*d_pos_scalar=*/nullptr,
+                   /*keep_all_logits=*/false, /*capture_taps=*/false,
+                   /*save_snaps=*/false, /*write_logits=*/false,
+                   vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
+    } catch (...) {
+      visual_tap_ = nullptr;
+      throw;
+    }
+    visual_tap_ = nullptr;
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const double prefill_ms = ms_since(t_pre0);
+    cur_pos_ = start_pos + m;
+
+    // Feed GPU later-use attention scores into PR #1 VisualSharedKvController.
+    const auto t_cmp0 = std::chrono::steady_clock::now();
+    double ent_sum = 0.0;
+    int ent_cnt = 0;
+    if (nprev > 0) {
+      for (int j = 0; j < 8; ++j) {
+        if (!tap.slot_scores[j].empty()) {
+          sess.ctrl->accumulate_later_use_kv(j, nprev,
+                                             tap.slot_scores[j].data());
+          ent_sum += kv_cache::score_entropy_mass(tap.slot_scores[j].data(),
+                                                  kKVHeads, nprev);
+          ++ent_cnt;
+        }
+      }
+    }
+
+    // Compute exact per-head ||V||_2 norms for leaving tokens when vnorm_pow > 0.
+    // Leaving tokens start at logical pos = prefix_tokens + store_len_before.
+    const int nf_exact = sess.ctrl->peek_leaving_count();
+    std::vector<std::vector<float>> leaving_vnorms;
+    if (sess.cfg.vnorm_pow > 0.0f && nf_exact > 0) {
+      const int v_count = std::min(nf_exact, cur_pos_ - prev_start);
+      if (v_count > 0) {
+        leaving_vnorms.resize(8);
+        const size_t n_vn = static_cast<size_t>(kKVHeads) * v_count;
+        ensure_visual_score_buf(n_vn);
+        for (int j = 0; j < 8; ++j) {
+          const int slot = 5 + 6 * j;
+          const int32_t* slot_bt =
+              d_block_table_ +
+              static_cast<size_t>(slot) * kv_layout_.block_table_stride;
+          if (!fp8_kv_) {
+            launch_visual_shared_vnorms(v_pool_, slot_bt, kKVHeads, kHeadDim,
+                                        prev_start, v_count, d_vis_scores_,
+                                        stream_);
+          } else {
+            launch_visual_shared_vnorms_fp8(v_pool_fp8_, v_scale_pool_,
+                                            slot_bt, kKVHeads, kHeadDim,
+                                            prev_start, v_count, d_vis_scores_,
+                                            stream_);
+          }
+          leaving_vnorms[j].resize(n_vn);
+          INK_CUDA_CHECK(cudaMemcpyAsync(leaving_vnorms[j].data(),
+                                         d_vis_scores_, n_vn * sizeof(float),
+                                         cudaMemcpyDeviceToHost, stream_));
+        }
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      }
+    }
+
+    const auto plans = sess.ctrl->step_evict(
+        leaving_vnorms.empty() ? nullptr : &leaving_vnorms);
+
+    // Physical GPU KV compaction whenever visual_shared evicts/reorders slots.
+    if (!plans.empty() && plans[0].changed) {
+      const auto& keep_cols = plans[0].keep_cols[0];
+      const int keep_count = static_cast<int>(keep_cols.size());
+      const int old_len = cur_pos_;
+      ensure_kv_compact_scratch(std::max(keep_count, kSwaWindow));
+      INK_CUDA_CHECK(cudaMemcpyAsync(
+          d_vis_keep_cols_, keep_cols.data(),
+          static_cast<size_t>(keep_count) * sizeof(int32_t),
+          cudaMemcpyHostToDevice, stream_));
+
+      // Compact all 8 full-attention slots identically (shared_all=true).
+      for (int j = 0; j < 8; ++j) {
+        const int slot = 5 + 6 * j;
+        const int32_t* slot_bt =
+            d_block_table_ +
+            static_cast<size_t>(slot) * kv_layout_.block_table_stride;
+        if (!fp8_kv_) {
+          launch_kv_compact_full_slot(k_pool_, v_pool_, slot_bt,
+                                      d_vis_keep_cols_, keep_count, kKVWidth,
+                                      d_kv_compact_k_, d_kv_compact_v_,
+                                      stream_);
+        } else {
+          launch_kv_compact_full_slot_fp8(
+              k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_, slot_bt,
+              d_vis_keep_cols_, keep_count, kKVHeads, kHeadDim,
+              d_kv_compact_k_fp8_, d_kv_compact_ks_, d_kv_compact_v_fp8_,
+              d_kv_compact_vs_, stream_);
+        }
+      }
+
+      // Re-index all 40 SWA circular ring slots to stay aligned with new_len.
+      for (int s = 0; s < kTotalCacheSlots; ++s) {
+        if (is_full_slot(s)) continue;
+        const int32_t* slot_bt =
+            d_block_table_ +
+            static_cast<size_t>(s) * kv_layout_.block_table_stride;
+        const int rmask = kv_layout_.slot_mask[s];
+        if (!fp8_kv_) {
+          launch_kv_realign_swa_slot(k_pool_, v_pool_, slot_bt, old_len,
+                                     keep_count, kSwaWindow, rmask, kKVWidth,
+                                     d_kv_compact_k_, d_kv_compact_v_,
+                                     stream_);
+        } else {
+          launch_kv_realign_swa_slot_fp8(
+              k_pool_fp8_, k_scale_pool_, v_pool_fp8_, v_scale_pool_, slot_bt,
+              old_len, keep_count, kSwaWindow, rmask, kKVHeads, kHeadDim,
+              d_kv_compact_k_fp8_, d_kv_compact_ks_, d_kv_compact_v_fp8_,
+              d_kv_compact_vs_, stream_);
+        }
+      }
+      INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      cur_pos_ = keep_count;
+      sess.stats.compactions += 1;
+      sess.stats.evicted_tokens += std::max(0, old_len - keep_count);
+    }
+    const double compact_ms = ms_since(t_cmp0);
+
+    snapshot_live_kv_into(sess.snapshot, cur_pos_);
+    live_visual_session_id_ = session_id;
+
+    sess.stats.frames_ingested += 1;
+    sess.stats.cur_tokens = cur_pos_;
+    sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
+    sess.stats.last_vision_ms = pv.vision_ms;
+    sess.stats.last_prefill_ms = prefill_ms;
+    sess.stats.last_compact_ms = compact_ms;
+    sess.stats.last_entropy_mass = ent_cnt > 0 ? (ent_sum / ent_cnt) : 0.0;
+    return sess.stats;
+  }
+
+  GenResult stream_visual_query(const std::string& session_id,
+                                const std::vector<int>& query_token_ids,
+                                int max_new_tokens, bool /*use_mtp*/,
+                                const TokenCallback& on_token,
+                                const AbortCallback& abort_cb) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_query: unknown session " +
+                               session_id);
+    }
+    if (query_token_ids.empty()) {
+      throw std::invalid_argument("stream_visual_query: empty query_token_ids");
+    }
+    if (abort_cb && abort_cb()) {
+      throw GenerationAborted("aborted before stream_visual_query");
+    }
+    StreamVisualSession& sess = it->second;
+    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+
+    // Restore session's compacted visual memory into live KV pool.
+    restore_prefix_entry(sess.snapshot, /*restore_mtp=*/false);
+    live_visual_session_id_.clear();  // Query will append temporary tokens
+
+    const int base_len = cur_pos_;
+    const int q_len = static_cast<int>(query_token_ids.size());
+    if (base_len + q_len + max_new_tokens + kMtpBlockSize > max_seq_) {
+      const int avail = std::max(1, max_seq_ - base_len - q_len - kMtpBlockSize);
+      max_new_tokens = std::min(max_new_tokens, avail);
+    }
+    ensure_workspace(std::max(q_len, kMtpBlockSize));
+
+    GenResult res;
+    res.prefill_tokens = q_len;
+    res.prefix_cache_hit_tokens = base_len;
+    res.load_ms = load_ms_;
+
+    const auto t_pre = std::chrono::steady_clock::now();
+    const int first_tok =
+        prefill_slice(query_token_ids.data(), base_len, q_len, /*use_mtp=*/false);
+    res.prefill_ms = ms_since(t_pre);
+
+    // Run pure m=1 CUDA Graph decode (~130+ tok/s, 100% safe over compacted KV).
+    run_decode_loop(first_tok, max_new_tokens, /*use_mtp=*/false, res, on_token,
+                    abort_cb);
+    return res;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_stats(
+      const std::string& session_id) const {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      return Engine::StreamVisualMemoryStats{};
+    }
+    return it->second.stats;
+  }
+
+  void stream_visual_drop(const std::string& session_id) {
+    visual_sessions_.erase(session_id);
+    if (live_visual_session_id_ == session_id) {
+      live_visual_session_id_.clear();
+    }
+  }
 };
 
 Engine::Engine(const std::string& model_dir, int gpu, int max_seq,
@@ -3697,6 +4261,37 @@ bool Engine::enable_tp_markov(const std::vector<int>& tp_gpus) {
 }
 int Engine::tp_markov_world_size() const {
   return impl_->tp_markov_world_size();
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_reset(
+    const std::string& session_id, const std::vector<int>& system_prefix_ids,
+    const StreamVisualMemoryConfig& cfg) {
+  return impl_->stream_visual_reset(session_id, system_prefix_ids, cfg);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_append_frame(
+    const std::string& session_id, const std::vector<int>& frame_token_ids,
+    const ImageInput& frame_image) {
+  return impl_->stream_visual_append_frame(session_id, frame_token_ids,
+                                           frame_image);
+}
+
+GenResult Engine::stream_visual_query(const std::string& session_id,
+                                      const std::vector<int>& query_token_ids,
+                                      int max_new_tokens, bool use_mtp,
+                                      TokenCallback on_token,
+                                      AbortCallback abort_cb) {
+  return impl_->stream_visual_query(session_id, query_token_ids, max_new_tokens,
+                                    use_mtp, on_token, abort_cb);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_stats(
+    const std::string& session_id) const {
+  return impl_->stream_visual_stats(session_id);
+}
+
+void Engine::stream_visual_drop(const std::string& session_id) {
+  impl_->stream_visual_drop(session_id);
 }
 
 }  // namespace umminfer::inkling2

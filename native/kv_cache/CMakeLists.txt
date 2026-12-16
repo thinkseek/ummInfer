@@ -38,6 +38,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME kv_cache_host_tests COMMAND kv_cache_host_tests)
 
+add_executable(visual_shared_kv_test
+  visual_shared_kv_test.cpp
+)
+target_include_directories(visual_shared_kv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME visual_shared_kv_test COMMAND visual_shared_kv_test)
+
 # ---- Optional Hopper SM90 CUDA Library & Benchmarks -------------------------
 if(UMM_KV_CACHE_CUDA)
   include(CheckLanguage)

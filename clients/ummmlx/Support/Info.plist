@@ -13,7 +13,9 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>ummmlx records your voice for Apple's on-device speech recognition. Audio never leaves this Mac.</string>
+    <string>ummmlx records your voice for live voice commands and speech recognition.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>ummmlx watches your screen in real time to help you control your Mac.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>ummmlx turns your voice into text with Apple's on-device speech model. Audio never leaves this Mac.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
