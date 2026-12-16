@@ -374,11 +374,11 @@
 
         <div class="gate-row">
           <label for="noiseGateSlider">Adaptive noise gate</label>
-          <input type="range" id="noiseGateSlider" min="0" max="100" step="1" value="24"
+          <input type="range" id="noiseGateSlider" min="0" max="100" step="1" value="0"
                  aria-describedby="noiseGateHint">
-          <output id="noiseGateValue" for="noiseGateSlider">24</output>
+          <output id="noiseGateValue" for="noiseGateSlider">0</output>
           <span class="hint" id="noiseGateHint" style="grid-column: 2 / 4;">
-            Adapts to the room noise floor; closed-gate audio buffers a 300 ms pre-roll ring (4800 samples @16k), opening flushes it first.
+            0 = pure continuous mic stream for highest ASR accuracy (server EchoRobustVad + 300 ms pre-roll active); raise only in loud rooms.
           </span>
         </div>
 
@@ -487,8 +487,8 @@
   const ENROLL_SAMPLES = TARGET_RATE * ENROLL_SECONDS; // exactly 3 s of 16k mono
   const ENROLL_THRESHOLD = 0.72;
   const ENROLL_TIMEOUT_MS = 8000;
-  const GATE_HANGOVER_MS = 260;
-  const SETTINGS_KEY = 'liveVoiceStudio.settings.v2';
+  const GATE_HANGOVER_MS = 1000;
+  const SETTINGS_KEY = 'liveVoiceStudio.settings.v3';
 
   const $ = (id) => document.getElementById(id);
   const dom = {
@@ -550,20 +550,64 @@
     return bytes;
   }
 
+  // Stateful continuous-phase Hann-windowed sinc anti-aliasing downsampler.
+  // Eliminates both 44.1/48 kHz -> 16 kHz spectral aliasing (which degrades
+  // Mandarin sibilants in ASR) and 46 ms chunk-boundary phase clicks.
+  const resamplerState = {
+    fromRate: 0,
+    toRate: 0,
+    tail: new Float32Array(0),
+    phase: 0,
+  };
+  function resetResampler() {
+    resamplerState.fromRate = 0;
+    resamplerState.toRate = 0;
+    resamplerState.tail = new Float32Array(0);
+    resamplerState.phase = 0;
+  }
   function resampleMono(samples, fromRate, toRate) {
     if (fromRate === toRate) return samples;
-    const outLen = Math.max(1, Math.round(samples.length * toRate / fromRate));
-    const out = new Float32Array(outLen);
     const ratio = fromRate / toRate;
-    for (let i = 0; i < outLen; i += 1) {
-      const pos = i * ratio;
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const a = samples[idx] != null ? samples[idx] : 0;
-      const b = samples[Math.min(idx + 1, samples.length - 1)];
-      out[i] = a + (b - a) * frac;
+    const halfTaps = Math.max(4, Math.min(12, Math.ceil(ratio * 2.5)));
+    if (resamplerState.fromRate !== fromRate || resamplerState.toRate !== toRate) {
+      resamplerState.fromRate = fromRate;
+      resamplerState.toRate = toRate;
+      resamplerState.tail = new Float32Array(halfTaps * 2);
+      resamplerState.phase = halfTaps;
     }
-    return out;
+    const prev = resamplerState.tail;
+    const buf = new Float32Array(prev.length + samples.length);
+    buf.set(prev, 0);
+    buf.set(samples, prev.length);
+
+    const cutoff = Math.min(0.45, 0.45 * (toRate / fromRate));
+    const maxPos = buf.length - halfTaps - 1;
+    const estLen = Math.max(0, Math.floor((maxPos - resamplerState.phase) / ratio) + 1);
+    const out = new Float32Array(estLen);
+    let outIdx = 0;
+    let pos = resamplerState.phase;
+    while (pos <= maxPos && outIdx < estLen) {
+      const center = Math.floor(pos);
+      let acc = 0;
+      let wsum = 0;
+      for (let k = -halfTaps; k <= halfTaps; k += 1) {
+        const idx = center + k;
+        const d = idx - pos;
+        const x = 2 * cutoff * d;
+        const sinc = Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+        const win = 0.5 * (1 + Math.cos(Math.PI * d / (halfTaps + 1)));
+        const w = sinc * win;
+        acc += buf[idx] * w;
+        wsum += w;
+      }
+      out[outIdx++] = wsum > 1e-8 ? (acc / wsum) : 0;
+      pos += ratio;
+    }
+    const keep = halfTaps * 2;
+    const drop = Math.max(0, buf.length - keep);
+    resamplerState.tail = buf.slice(drop);
+    resamplerState.phase = pos - drop;
+    return outIdx === out.length ? out : out.subarray(0, outIdx);
   }
 
   function pcmBuffer(ctx, bytes, rate, channels) {
@@ -630,7 +674,7 @@
     maxTokens: 256,
     model: 'inkling2-native',
     wsUrlOverride: '',
-    gate: 24,
+    gate: 0,
     deviceId: '',
   };
   function loadSettings() {
@@ -1381,6 +1425,19 @@
     const level = computeRms(samples16);
     meterDisplay = Math.max(meterDisplay, level * 1.4);
 
+    const sliderVal = Number(dom.noiseGateSlider.value) || 0;
+    const aiTalking = player.sourcesCount() > 0;
+    // When gate slider is 0 and AI is not speaking, stream 100% pure
+    // continuous anti-aliased 16 kHz PCM straight to server EchoRobustVad +
+    // server-side 300 ms pre-roll so zero soft syllables are ever muted.
+    if (sliderVal === 0 && !aiTalking) {
+      gateOpen = true;
+      gateSilenceTailSamples = 0;
+      preRoll.clear();
+      sendPcm16Samples(samples16);
+      return;
+    }
+
     const threshold = gateThreshold();
     if (level < gateNoiseFloor * 1.8) {
       gateNoiseFloor += (level - gateNoiseFloor) * 0.05;
@@ -1401,13 +1458,15 @@
     } else {
       if (gateOpen) {
         gateOpen = false;
+        preRoll.clear();
         const waitMs = (session.negotiatedSilenceMs || clampSilence(dom.silenceMs.value)) + 450;
         gateSilenceTailSamples = Math.ceil((waitMs * TARGET_RATE) / 1000);
       }
-      preRoll.write(samples16);
       if (gateSilenceTailSamples > 0) {
         sendPcm16Samples(new Float32Array(samples16.length));
         gateSilenceTailSamples = Math.max(0, gateSilenceTailSamples - samples16.length);
+      } else {
+        preRoll.write(samples16);
       }
     }
   }
