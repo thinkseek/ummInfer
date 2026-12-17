@@ -192,6 +192,9 @@ final class SkyLiveController: ObservableObject {
     private var receiveTask: Task<Void, Never>?
     private var audioEngine: AVAudioEngine?
     private var activeAssistantLogID: UUID?
+    private var activeAssistantResponseID: String?
+    private var assistantBubbleByResponseID: [String: UUID] = [:]
+    private var cancelledResponseIDs: Set<String> = []
     private var currentVoicePartialID: UUID?
 
     var currentEndpoint: String { lastEndpoint }
@@ -354,6 +357,9 @@ final class SkyLiveController: ObservableObject {
         isExecutingActions = false
         pendingGuardian = nil
         activeAssistantLogID = nil
+        activeAssistantResponseID = nil
+        assistantBubbleByResponseID.removeAll()
+        cancelledResponseIDs.removeAll()
         currentVoicePartialID = nil
         latestPreviewImage = nil
         status = "Idle"
@@ -540,18 +546,39 @@ final class SkyLiveController: ObservableObject {
         case "response.text.delta":
             let delta = (root["text"] as? String) ?? ""
             guard !delta.isEmpty else { return }
-            if let id = activeAssistantLogID,
-               let idx = logs.firstIndex(where: { $0.id == id }) {
+            let respID = (root["response_id"] as? String) ?? ""
+            if !respID.isEmpty && cancelledResponseIDs.contains(respID) {
+                return
+            }
+            if !respID.isEmpty,
+               let bubbleID = assistantBubbleByResponseID[respID],
+               let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
+                logs[idx].text += delta
+            } else if respID.isEmpty,
+                      let id = activeAssistantLogID,
+                      let idx = logs.firstIndex(where: { $0.id == id }) {
                 logs[idx].text += delta
             } else {
                 let entry = SkyLogEntry(role: .assistant, text: delta)
                 activeAssistantLogID = entry.id
+                activeAssistantResponseID = respID.isEmpty ? nil : respID
+                if !respID.isEmpty {
+                    assistantBubbleByResponseID[respID] = entry.id
+                    if assistantBubbleByResponseID.count > 64 {
+                        assistantBubbleByResponseID.removeAll()
+                        assistantBubbleByResponseID[respID] = entry.id
+                    }
+                }
                 logs.append(entry)
             }
             syncOverlay()
 
         case "response.completed":
-            activeAssistantLogID = nil
+            let respID = (root["response_id"] as? String) ?? ""
+            if respID.isEmpty || respID == activeAssistantResponseID {
+                activeAssistantLogID = nil
+                activeAssistantResponseID = nil
+            }
             if !isExecutingActions && pendingGuardian == nil {
                 status = "Live · Watching screen"
             }
@@ -642,10 +669,20 @@ final class SkyLiveController: ObservableObject {
             }
 
         case "response.cancelled":
+            let respID = (root["response_id"] as? String) ?? ""
+            if !respID.isEmpty {
+                cancelledResponseIDs.insert(respID)
+                if cancelledResponseIDs.count > 64 {
+                    cancelledResponseIDs.removeAll()
+                    cancelledResponseIDs.insert(respID)
+                }
+            }
             audioPlayer.stop()
             activeAudioResponseID = ""
             activeAssistantLogID = nil
+            activeAssistantResponseID = nil
             status = "Interrupted · Listening"
+            syncOverlay()
 
         case "computer.interrupted":
             audioPlayer.stop()

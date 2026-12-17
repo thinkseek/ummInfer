@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-17T05:53:01Z",
+  "updated_at": "2026-12-17T05:56:14Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -1338,9 +1338,9 @@
     },
     "clients/ummmlx/Scripts/build.sh": {
       "role": "index",
-      "sha256": "a5769664b66e64d20f29d4a5d6a768629888f6178e21d90278dd822c61c70347",
-      "size": 849,
-      "normalized_sha256": "a5769664b66e64d20f29d4a5d6a768629888f6178e21d90278dd822c61c70347"
+      "sha256": "1593896b744eb0d7ca8b38602bc00a3dc8d4d9e1755830283c6404bd3a958df8",
+      "size": 1098,
+      "normalized_sha256": "1593896b744eb0d7ca8b38602bc00a3dc8d4d9e1755830283c6404bd3a958df8"
     },
     "clients/ummmlx/Scripts/real_e2e.py": {
       "role": "index",
@@ -5387,9 +5387,9 @@
     },
     "src/serve/realtime_api.cpp": {
       "role": "index",
-      "sha256": "91f779e12a151b4adc666ea9a164eb256542c639b12d25e00fbbb6ae36241233",
-      "size": 118389,
-      "normalized_sha256": "91f779e12a151b4adc666ea9a164eb256542c639b12d25e00fbbb6ae36241233"
+      "sha256": "df47edf3fc5f19c3e1ef0b7a9015270a1feb151aae5979318d1a93e2d89591f6",
+      "size": 118421,
+      "normalized_sha256": "df47edf3fc5f19c3e1ef0b7a9015270a1feb151aae5979318d1a93e2d89591f6"
     },
     "src/serve/upstream_proxy.cpp": {
       "role": "index",
@@ -6951,9 +6951,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "role": "index",
-      "sha256": "0283c387ec44a7e59397d612c16f2a80c5553be476e683f80a1b7537aac1a857",
-      "size": 43393,
-      "normalized_sha256": "0283c387ec44a7e59397d612c16f2a80c5553be476e683f80a1b7537aac1a857"
+      "sha256": "f9c45ce5e728b8bf0699392088143ef2514d09d5794b4ef66afecb5fd570fcae",
+      "size": 45164,
+      "normalized_sha256": "f9c45ce5e728b8bf0699392088143ef2514d09d5794b4ef66afecb5fd570fcae"
     },
     "clients/ummmlx/Tests/ummmlxTests/SkyClientTests.swift": {
       "role": "index",
