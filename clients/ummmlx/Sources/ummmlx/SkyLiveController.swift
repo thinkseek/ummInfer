@@ -1023,7 +1023,7 @@ final class SkyLiveController: ObservableObject {
         let secsLeft = max(0.0, Double(Self.enrollTargetBytes - enrollPCMBuffer.count) / 32_000.0)
         status = String(format: "录声纹中 %.1fs…", secsLeft)
         guard enrollPCMBuffer.count >= Self.enrollTargetBytes else { return }
-        let captured = Data(enrollPCMBuffer.prefix(Self.enrollTargetBytes))
+        let captured = Self.normalizePCM16(Data(enrollPCMBuffer.prefix(Self.enrollTargetBytes)), targetRMS: 0.10, maxGain: 40.0)
         enrollPCMBuffer.removeAll(keepingCapacity: false)
         isEnrollingVoiceprint = false
         voiceprintProgress = 1.0
@@ -1094,6 +1094,35 @@ final class SkyLiveController: ObservableObject {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func normalizePCM16(_ pcm: Data, targetRMS: Double, maxGain: Double) -> Data {
+        let n = pcm.count / 2
+        guard n > 0 else { return pcm }
+        var sumSq: Double = 0.0
+        pcm.withUnsafeBytes { rawBuf in
+            let src = rawBuf.bindMemory(to: Int16.self)
+            for i in 0..<n {
+                let s = Double(src[i]) / 32768.0
+                sumSq += s * s
+            }
+        }
+        let rms = sqrt(sumSq / Double(n))
+        guard rms > 0.0002 else { return pcm }
+        let g = min(maxGain, max(1.0, targetRMS / rms))
+        var out = Data(count: pcm.count)
+        pcm.withUnsafeBytes { rawBuf in
+            out.withUnsafeMutableBytes { dstBuf in
+                let src = rawBuf.bindMemory(to: Int16.self)
+                let dst = dstBuf.bindMemory(to: Int16.self)
+                for i in 0..<n {
+                    let v = (Double(src[i]) / 32768.0) * g
+                    let limited = tanh(v * 1.15) / 1.15
+                    dst[i] = Int16(max(-32767.0, min(32767.0, limited * 32767.0)))
+                }
+            }
+        }
+        return out
+    }
+
     private func autoEnrollSavedVoiceprintIfPresent() {
         guard let saved = try? Data(contentsOf: Self.voiceprintStorageURL),
               saved.count >= 12_800 else { return }
@@ -1122,8 +1151,8 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
     private let queue = DispatchQueue(label: "dev.umminfer.sky.mic", qos: .userInteractive)
     private let onPCM16: @Sendable (Data, Double) -> Void
     private var pending = Data()
-    private var smoothGain: Double = 2.0
-    private var noiseFloor: Double = 0.003
+    private var smoothGain: Double = 4.0
+    private var noiseFloor: Double = 0.0008
     private var hpPrevX: Double = 0.0
     private var hpPrevY: Double = 0.0
     private static let chunkBytes = 3_200  // exact 100 ms @ 16 kHz mono PCM16
@@ -1195,16 +1224,16 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
             hpPrevY = py
         }
         let rms = sqrt(sumSq / Double(n))
-        if rms < noiseFloor * 1.8 {
-            noiseFloor = 0.92 * noiseFloor + 0.08 * max(0.001, rms)
+        if rms < noiseFloor * 1.5 {
+            noiseFloor = 0.92 * noiseFloor + 0.08 * max(0.0004, rms)
         }
-        let speechGate = max(0.006, noiseFloor * 2.4)
+        let speechGate = max(0.0014, noiseFloor * 1.6)
         if rms > speechGate {
-            let targetGain = min(6.0, max(1.0, 0.08 / rms))
-            let alpha = targetGain < smoothGain ? 0.50 : 0.22
+            let targetGain = min(24.0, max(1.0, 0.09 / rms))
+            let alpha = targetGain < smoothGain ? 0.55 : 0.30
             smoothGain = smoothGain + alpha * (targetGain - smoothGain)
         } else {
-            smoothGain = max(1.0, smoothGain * 0.90)
+            smoothGain = max(1.0, smoothGain * 0.88)
         }
         let g = smoothGain
         var out = Data(count: rawChunk.count)
