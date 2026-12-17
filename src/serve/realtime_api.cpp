@@ -236,6 +236,8 @@ struct RealtimeSession {
   // ASR only after its voiceprint matches; an unmatched turn is discarded.
   duplex::MfccSpeakerVerifier speaker_verifier;
   bool neural_speaker_enrolled = false;
+  bool turn_speaker_verified = false;
+  bool turn_speaker_rejected = false;
   float last_speaker_score = 0.0f;
   bool speaker_score_valid = false;
 
@@ -1005,13 +1007,32 @@ class RealtimeApi::Impl {
     if (!session->ready || session->close_after_write) return;
     if (!session->request_id.empty()) return;
     if (session->vad && !session->speech_open) return;
-    // A speaker lock must not speculate ASR on audio whose speaker is not yet
-    // verified; the endpoint gate is the only submission for a locked session.
-    if (session->speaker_verifier.enrolled() ||
-        session->neural_speaker_enrolled) {
+    const size_t turn_bytes = session->audio.size() - session->turn_audio_start;
+    if (session->neural_speaker_enrolled && atd_neural_speaker_enabled_) {
+      // Early streaming CAM++ gate: once 0.8 s (25,600 B) of speech arrives,
+      // verify speaker (~11 ms) so the enrolled user STILL gets live 200 ms
+      // streaming subtitles while bystanders stay muted!
+      if (session->turn_speaker_rejected) return;
+      if (!session->turn_speaker_verified) {
+        if (turn_bytes < 25600) return;
+        const size_t nbytes = turn_bytes & ~size_t{1};
+        const std::string slice =
+            session->audio.substr(session->turn_audio_start, nbytes);
+        duplex::SpeakerMatch match{};
+        if (atd_client_.verify_speaker_sync(session->unified_session, slice,
+                                            match) &&
+            match.accepted) {
+          session->turn_speaker_verified = true;
+          session->last_speaker_score = match.score;
+          session->speaker_score_valid = true;
+        } else {
+          session->turn_speaker_rejected = true;
+          return;
+        }
+      }
+    } else if (session->speaker_verifier.enrolled()) {
       return;
     }
-    const size_t turn_bytes = session->audio.size() - session->turn_audio_start;
     if (turn_bytes < kPreviewWindowBytes) return;
     if (session->audio.size() - session->committed_audio < kPreviewWindowBytes) {
       return;
@@ -1086,6 +1107,8 @@ class RealtimeApi::Impl {
     size_t preroll_start = onset >= kPreRollBytes ? onset - kPreRollBytes : 0;
     preroll_start &= ~size_t{1};
     session->turn_audio_start = preroll_start;
+    session->turn_speaker_verified = false;
+    session->turn_speaker_rejected = false;
     session->speech_open = true;
     json started = {{"type", "input_audio_buffer.speech_started"},
                     {"segment_id", session->segment_id}};
@@ -1103,6 +1126,9 @@ class RealtimeApi::Impl {
     const bool use_neural =
         atd_neural_speaker_enabled_ && session->neural_speaker_enrolled;
     if (!use_neural && !session->speaker_verifier.enrolled()) return true;
+    if (use_neural && session->turn_speaker_verified) {
+      return true;
+    }
     const size_t end = session->audio.size();
     const size_t begin = std::min(session->turn_audio_start, end);
     size_t bytes = end - begin;
