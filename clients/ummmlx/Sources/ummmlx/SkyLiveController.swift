@@ -132,7 +132,7 @@ enum SkyRealtimeWire {
 final class SkyLiveController: ObservableObject {
     @Published var isActive: Bool = false
     @Published var isMicEnabled: Bool = false
-    @Published var isVoiceReplyEnabled: Bool = true
+    @Published var isVoiceReplyEnabled: Bool = false
     @Published var isExecutingActions: Bool = false
     @Published var status: String = "Idle"
     @Published var draftPrompt: String = ""
@@ -570,6 +570,15 @@ final class SkyLiveController: ObservableObject {
             self.humanGuard.setAgentExecuting(false)
             self.isExecutingActions = false
 
+            for r in outcome.results {
+                if let out = r.output, !out.isEmpty, r.kind != "done" {
+                    let preview = String(out.prefix(240))
+                    self.appendLog(.action, "[\(r.kind) ✓] \(preview)")
+                } else if let err = r.error, !err.isEmpty {
+                    self.appendLog(.action, "[\(r.kind) ✗] \(err)")
+                }
+            }
+
             if outcome.aborted {
                 self.status = "Paused (user control)"
                 return
@@ -585,7 +594,8 @@ final class SkyLiveController: ObservableObject {
                 "aborted": outcome.aborted,
                 "has_done": outcome.hasDone,
                 "results": outcome.results.map { r -> [String: Any] in
-                    var d: [String: Any] = ["index": r.index, "ok": r.ok]
+                    var d: [String: Any] = ["index": r.index, "kind": r.kind, "ok": r.ok]
+                    if let out = r.output, !out.isEmpty { d["output"] = out }
                     if let err = r.error { d["error"] = err }
                     return d
                 },
@@ -821,7 +831,7 @@ struct SkyLivePanelView: View {
                         }
                         .padding(6)
                     }
-                    .frame(maxHeight: 165)
+                    .frame(minHeight: 200, maxHeight: 340)
                     .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onChange(of: sky.logs.count) { _, _ in

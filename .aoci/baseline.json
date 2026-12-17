@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-17T03:57:39Z",
+  "updated_at": "2026-12-17T05:16:46Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -1350,9 +1350,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/App.swift": {
       "role": "index",
-      "sha256": "6093391dd7bbf5ddef0031c0daa0305c9cea7a5afd8738c8fb34472c7b47ecd4",
-      "size": 62249,
-      "normalized_sha256": "6093391dd7bbf5ddef0031c0daa0305c9cea7a5afd8738c8fb34472c7b47ecd4"
+      "sha256": "4c80d3c4736f69413c0cd0b2be52442c1512c97a14ef54ef415f4e6aab6f7967",
+      "size": 62660,
+      "normalized_sha256": "4c80d3c4736f69413c0cd0b2be52442c1512c97a14ef54ef415f4e6aab6f7967"
     },
     "clients/ummmlx/Sources/ummmlx/AudioPlayback.swift": {
       "role": "index",
@@ -2038,9 +2038,9 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "970d726dfaab6be8a9b7b55f3b2f493345bfcc49b5438a94840e6b1db413430a",
-      "size": 258493,
-      "normalized_sha256": "970d726dfaab6be8a9b7b55f3b2f493345bfcc49b5438a94840e6b1db413430a"
+      "sha256": "e2ecbc842e8cc37136a26187e3f9b581634e3869c07dbaedd4d45a51894d0526",
+      "size": 260519,
+      "normalized_sha256": "e2ecbc842e8cc37136a26187e3f9b581634e3869c07dbaedd4d45a51894d0526"
     },
     "docs/flux2-i2v-continuity.md": {
       "role": "index",
@@ -4200,9 +4200,9 @@
     },
     "native/stage_cli/inkling2_stage.cpp": {
       "role": "index",
-      "sha256": "780bd670e12ddb99bc60a1fec27b340925b8f9361613557cb2a7b3fafebabe1b",
-      "size": 59849,
-      "normalized_sha256": "aa8083fbb18014d27d4fc25157e7337aa168a9eb2fddc8e61f08e5da6e41ad74"
+      "sha256": "779d40928b2440a1fc1c743e7b2e9df2683666407fd9add856c44b6dc387d565",
+      "size": 61978,
+      "normalized_sha256": "779d40928b2440a1fc1c743e7b2e9df2683666407fd9add856c44b6dc387d565"
     },
     "native/stage_cli/inkling2_video_input_test.cpp": {
       "role": "index",
@@ -5387,9 +5387,9 @@
     },
     "src/serve/realtime_api.cpp": {
       "role": "index",
-      "sha256": "d96ba94e88d19ba3f7252801963a518f9abb240015902de137cde270d1c9430e",
-      "size": 115802,
-      "normalized_sha256": "d96ba94e88d19ba3f7252801963a518f9abb240015902de137cde270d1c9430e"
+      "sha256": "84d3f73acb27edbe41bcc8b75180f658bf3d49ff1c389b9ad9872bb3264c5c08",
+      "size": 118108,
+      "normalized_sha256": "84d3f73acb27edbe41bcc8b75180f658bf3d49ff1c389b9ad9872bb3264c5c08"
     },
     "src/serve/upstream_proxy.cpp": {
       "role": "index",
@@ -6465,9 +6465,9 @@
     },
     "tests/unified_contract/domain_realtime.cpp": {
       "role": "index",
-      "sha256": "4cc8980726b12d19cee55c91a417b5eb836e4b3effad41bff2ac0c9604d12dc1",
-      "size": 130464,
-      "normalized_sha256": "4cc8980726b12d19cee55c91a417b5eb836e4b3effad41bff2ac0c9604d12dc1"
+      "sha256": "0a64f01efe26cab56fc8fd62b121e05b94c59b39462bcd3667143d2492d927a0",
+      "size": 134240,
+      "normalized_sha256": "0a64f01efe26cab56fc8fd62b121e05b94c59b39462bcd3667143d2492d927a0"
     },
     "tests/unified_contract/domain_session.cpp": {
       "role": "index",
@@ -6886,9 +6886,9 @@
     },
     "web/live.html": {
       "role": "index",
-      "sha256": "cdc02f27fc369083e0d2e61f838dc90da1b3f23b7f2586d1613542b25ba84b4c",
-      "size": 102808,
-      "normalized_sha256": "cdc02f27fc369083e0d2e61f838dc90da1b3f23b7f2586d1613542b25ba84b4c"
+      "sha256": "3e3dd6b0a837e2b4b89ab7378cd127db49265b0a485c150f066822e115a2effa",
+      "size": 108018,
+      "normalized_sha256": "3e3dd6b0a837e2b4b89ab7378cd127db49265b0a485c150f066822e115a2effa"
     },
     "src/serve/atd_client.hpp": "5eb2a56f278c20f56ebc983f74f5d413b0e8aa55661257484fb61a3911766617",
     "native/stage_cli/atd_stage_main.cpp": "317e493a39dd0257a41fd77480639f1c0383b60384e99a68cf06982c90688d9c",
@@ -6915,15 +6915,15 @@
     },
     "src/serve/computer_dsl.hpp": {
       "role": "index",
-      "sha256": "63df6588c81731fcae99bd03038034e0bea92fb48df5d0e954df1bf15898ec66",
-      "size": 16046,
-      "normalized_sha256": "63df6588c81731fcae99bd03038034e0bea92fb48df5d0e954df1bf15898ec66"
+      "sha256": "82f742a67f1483153cdf4dfdf6cc966a9ae368ee8ae0aff7b886a27cd07e6af0",
+      "size": 18735,
+      "normalized_sha256": "82f742a67f1483153cdf4dfdf6cc966a9ae368ee8ae0aff7b886a27cd07e6af0"
     },
     "src/serve/computer_safety.hpp": {
       "role": "index",
-      "sha256": "a2f63274dc861d9a5775a1bbe9c504c97d4188f72a0441c3a26abb35818b0dc2",
-      "size": 4659,
-      "normalized_sha256": "a2f63274dc861d9a5775a1bbe9c504c97d4188f72a0441c3a26abb35818b0dc2"
+      "sha256": "c9637aa93cf6be64df2f92994892d5ace6da100471478a1efa609cc6ba5883bb",
+      "size": 5962,
+      "normalized_sha256": "c9637aa93cf6be64df2f92994892d5ace6da100471478a1efa609cc6ba5883bb"
     },
     "clients/ummmlx/Sources/ummmlx/SkyScreenCapture.swift": {
       "role": "index",
@@ -6933,9 +6933,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/SkyDesktopExecutor.swift": {
       "role": "index",
-      "sha256": "c5015fb8c5b3da94b448615dd15242ff68901cab581e8de53e9855f92ba12e2b",
-      "size": 16437,
-      "normalized_sha256": "c5015fb8c5b3da94b448615dd15242ff68901cab581e8de53e9855f92ba12e2b"
+      "sha256": "e73a9fd4132e51754c2e80f2bcc80f631c0836834fa89c0840d3c749e4477c97",
+      "size": 26321,
+      "normalized_sha256": "e73a9fd4132e51754c2e80f2bcc80f631c0836834fa89c0840d3c749e4477c97"
     },
     "clients/ummmlx/Sources/ummmlx/SkyHumanPriorityGuard.swift": {
       "role": "index",
@@ -6951,15 +6951,15 @@
     },
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "role": "index",
-      "sha256": "276e050f2e14f6acf92575feab3eb51923d44a66fd2406c44fa14ea3b343da35",
-      "size": 34290,
-      "normalized_sha256": "276e050f2e14f6acf92575feab3eb51923d44a66fd2406c44fa14ea3b343da35"
+      "sha256": "c579a7ff892b869e30b59176457c8b2a6b06f643ff0b7710d27229252ce0d289",
+      "size": 34807,
+      "normalized_sha256": "c579a7ff892b869e30b59176457c8b2a6b06f643ff0b7710d27229252ce0d289"
     },
     "clients/ummmlx/Tests/ummmlxTests/SkyClientTests.swift": {
       "role": "index",
-      "sha256": "42c9215959dbf25719143d71fec51bbcf4b4cb596891e81ec141f65453da5eda",
-      "size": 5228,
-      "normalized_sha256": "42c9215959dbf25719143d71fec51bbcf4b4cb596891e81ec141f65453da5eda"
+      "sha256": "f5b7ee6a4b902bf79c85dcc694c28c7aa7f05f8354d06524e3bac628d7d7346e",
+      "size": 6554,
+      "normalized_sha256": "f5b7ee6a4b902bf79c85dcc694c28c7aa7f05f8354d06524e3bac628d7d7346e"
     },
     "native/inkling2/inkling2_moe_tc_m8.cuh": {
       "role": "index",

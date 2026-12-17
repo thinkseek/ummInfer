@@ -131,4 +131,37 @@ struct SkyLiveTests {
         #expect(obj["type"] as? String == "input_screen_frame")
         #expect(obj["ax_elements"] as? String == "Button \"Settings\" (120,45); TextField \"Search\" (410,92)")
     }
+
+    @Test func parsesToolCallingVerbsAndExtractsSearchResults() throws {
+        let ws = try #require(SkyParsedCommand.parse(from: [
+            "kind": "web_search",
+            "raw": "web_search 春节 三亚 机票",
+            "query": "春节 三亚 机票",
+        ]))
+        #expect(ws.kind == "web_search")
+        #expect(ws.query == "春节 三亚 机票")
+
+        let ou = try #require(SkyParsedCommand.parse(from: [
+            "kind": "open_url",
+            "raw": "open_url https://flights.ctrip.com",
+            "url": "https://flights.ctrip.com",
+        ]))
+        #expect(ou.url == "https://flights.ctrip.com")
+
+        let sh = try #require(SkyParsedCommand.parse(from: [
+            "kind": "shell",
+            "raw": "shell date",
+            "command": "date",
+        ]))
+        #expect(sh.command == "date")
+
+        let sampleHTML = """
+        <div><h3><a href="https://example.com/1">三亚春节机票价格查询</a></h3><p>往返约 1800 元起</p></div>
+        <div><h3>扫码下载百度App</h3></div>
+        """
+        let extracted = SkyDesktopExecutor.extractSearchResults(fromHTML: sampleHTML, limit: 5)
+        #expect(extracted.count == 1)
+        #expect(extracted[0].title == "三亚春节机票价格查询")
+        #expect(extracted[0].snippet.contains("1800"))
+    }
 }

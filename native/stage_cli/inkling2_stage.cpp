@@ -1113,17 +1113,43 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           attached_img = decode_inkling_image(input.image_url);
           has_attached = true;
         }
-        std::string qtext = input.text;
-        if (qtext.empty()) {
-          for (auto it = input.messages.rbegin(); it != input.messages.rend(); ++it) {
-            if (it->role == "user" && !it->text.empty()) {
-              qtext = it->text;
-              break;
-            }
+        std::string qrendered;
+        std::vector<std::pair<std::string, std::string>> turns;
+        for (const auto& msg : input.messages) {
+          if (msg.role == "system" || msg.text.empty()) continue;
+          if (msg.role == "user" || msg.role == "assistant") {
+            turns.emplace_back(msg.role, msg.text);
           }
         }
-        if (qtext.empty()) qtext = "Describe what you see and take the next step.";
-        std::string qrendered = "<|message_user|><|content_text|>" + qtext + "<|end_message|>";
+        if (turns.empty()) {
+          std::string qtext = input.text;
+          if (qtext.empty()) {
+            qtext = "Describe what you see and take the next step.";
+          }
+          turns.emplace_back("user", std::move(qtext));
+        } else if (!input.text.empty() && turns.back().first != "user") {
+          turns.emplace_back("user", input.text);
+        }
+        // Keep the most recent turns (<= 12 messages, <= 3200 chars) so multi-turn
+        // context and tool results are preserved without blowing up visual KV headroom.
+        size_t start_idx = turns.size() > 12 ? (turns.size() - 12) : 0;
+        size_t total_chars = 0;
+        for (size_t i = turns.size(); i > start_idx; --i) {
+          total_chars += turns[i - 1].second.size();
+          if (total_chars > 3200 && i < turns.size()) {
+            start_idx = i;
+            break;
+          }
+        }
+        for (size_t i = start_idx; i < turns.size(); ++i) {
+          const std::string& role = turns[i].first;
+          const std::string& body = turns[i].second;
+          if (role == "assistant") {
+            qrendered += "<|message_model|><|content_text|>" + body + "<|end_message|>";
+          } else {
+            qrendered += "<|message_user|><|content_text|>" + body + "<|end_message|>";
+          }
+        }
         const int tok_model = tokenizer->id_of("<|message_model|>");
         const int tok_text = tokenizer->id_of("<|content_text|>");
         const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
@@ -1156,6 +1182,32 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             return true;
           }
           visible_ids.push_back(id);
+          // Repetition-loop guard: abort immediately if the tail repeats any
+          // 3..32-token span 3 consecutive times (prevents greedy collapse on
+          // long compacted visual streams).
+          const size_t vn = visible_ids.size();
+          size_t repeat_k = 0;
+          const size_t max_k = std::min<size_t>(32, vn / 3);
+          for (size_t k = 3; k <= max_k; ++k) {
+            bool match = true;
+            for (size_t j = 0; j < k; ++j) {
+              const int a = visible_ids[vn - k + j];
+              if (a != visible_ids[vn - 2 * k + j] ||
+                  a != visible_ids[vn - 3 * k + j]) {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              repeat_k = k;
+              break;
+            }
+          }
+          if (repeat_k > 0) {
+            visible_ids.resize(vn - repeat_k);
+            visible_cap_reached = true;
+            return false;
+          }
           pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
           const size_t safe = utf8_complete_prefix(pending_utf8);
           if (safe > 0) {

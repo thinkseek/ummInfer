@@ -335,6 +335,23 @@
     justify-content: center; font-size: 12px; color: var(--text-faint);
     text-align: center; padding: 12px;
   }
+  .sky-preview-empty[hidden] { display: none !important; }
+  .tool-card {
+    margin-top: 6px; padding: 10px 12px; border-radius: 12px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.30);
+    font-size: 12px; line-height: 1.5; max-width: 92%;
+  }
+  .tool-card-head {
+    display: flex; align-items: center; gap: 8px; font-weight: 600;
+    color: #7dd3fc; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .tool-card-out {
+    margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+    background: rgba(0, 0, 0, 0.28); color: var(--text-dim);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; white-space: pre-wrap; max-height: 180px; overflow-y: auto;
+  }
   .sky-hud-bar {
     height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.08);
     overflow: hidden; margin: 6px 0 8px;
@@ -531,11 +548,11 @@
         </div>
         <div class="field" style="margin-bottom:8px;">
           <div class="switch-row">
-            <span class="switch-text">Full-duplex voice reply
-              <span class="switch-hint">ON = speak + see + act; OFF = ultra-fast text-only.</span>
+            <span class="switch-text">Voice reply (TTS)
+              <span class="switch-hint">OFF = fast text + tools on screen (default); ON = also speak aloud.</span>
             </span>
             <label class="switch">
-              <input type="checkbox" id="skyVoiceReplyToggle" checked>
+              <input type="checkbox" id="skyVoiceReplyToggle">
               <span class="track"></span><span class="thumb"></span>
             </label>
           </div>
@@ -631,26 +648,44 @@
     stream: null,
     timerId: 0,
     captureCanvas: document.createElement('canvas'),
+    diffCanvas: document.createElement('canvas'),
+    lastLuma: null,
     frameSeq: 0,
-    lastDigest: 0,
     lastSentAt: 0,
     width: 1280,
     height: 720,
     pendingCheckId: '',
   };
 
-  function computeFastFrameDigest(ctx, w, h) {
+  // Perceptual 64x36 grayscale MAD prevents static HUD clock/counter pixels
+  // from flooding PR #1 visual_shared KV with redundant identical frames.
+  function computeFrameChangeMad(video) {
     try {
-      const data = ctx.getImageData(0, 0, w, h).data;
-      let hash = 2166136261 >>> 0;
-      const step = Math.max(4, Math.floor(data.length / 2048)) & ~3;
-      for (let i = 0; i < data.length; i += step) {
-        hash ^= data[i] & 0xf0;
-        hash = Math.imul(hash, 16777619) >>> 0;
+      const dw = 64;
+      const dh = 36;
+      const dc = skyState.diffCanvas;
+      if (dc.width !== dw || dc.height !== dh) {
+        dc.width = dw;
+        dc.height = dh;
       }
-      return hash;
+      const dctx = dc.getContext('2d', { willReadFrequently: true });
+      if (!dctx) return { mad: 255, luma: null };
+      dctx.drawImage(video, 0, 0, dw, dh);
+      const rgba = dctx.getImageData(0, 0, dw, dh).data;
+      const luma = new Uint8Array(dw * dh);
+      for (let i = 0, p = 0; i < luma.length; i += 1, p += 4) {
+        luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+      }
+      if (!skyState.lastLuma || skyState.lastLuma.length !== luma.length) {
+        return { mad: 255, luma };
+      }
+      let diffSum = 0;
+      for (let i = 0; i < luma.length; i += 1) {
+        diffSum += Math.abs(luma[i] - skyState.lastLuma[i]);
+      }
+      return { mad: diffSum / luma.length, luma };
     } catch (_) {
-      return Date.now() >>> 0;
+      return { mad: 255, luma: null };
     }
   }
 
@@ -731,12 +766,12 @@
     }
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, outW, outH);
-    const digest = computeFastFrameDigest(ctx, outW, outH);
+    const { mad, luma } = computeFrameChangeMad(video);
     const now = Date.now();
-    if (!force && digest === skyState.lastDigest && (now - skyState.lastSentAt) < 4000) return;
+    if (!force && mad < 4.5 && (now - skyState.lastSentAt) < 12000) return;
+    ctx.drawImage(video, 0, 0, outW, outH);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-    skyState.lastDigest = digest;
+    skyState.lastLuma = luma;
     skyState.lastSentAt = now;
     skyState.frameSeq += 1;
     session.ws.send(JSON.stringify({
@@ -748,6 +783,94 @@
       window_title: document.title || 'Live Visual Stream',
       frame_seq: skyState.frameSeq,
     }));
+  }
+
+  function addToolCard(cmd) {
+    const msg = document.createElement('article');
+    msg.className = 'msg msg-system';
+    const roleEl = document.createElement('div');
+    roleEl.className = 'msg-role';
+    roleEl.textContent = 'Tool Call';
+    const card = document.createElement('div');
+    card.className = 'tool-card';
+    const head = document.createElement('div');
+    head.className = 'tool-card-head';
+    head.textContent = `Running: ${cmd.raw || cmd.kind}`;
+    const out = document.createElement('div');
+    out.className = 'tool-card-out';
+    out.textContent = 'Executing…';
+    card.append(head, out);
+    msg.append(roleEl, card);
+    dom.transcript.append(msg);
+    dom.transcript.scrollTop = dom.transcript.scrollHeight;
+    return { head, out };
+  }
+
+  async function executeSkyCommandBatch(batchId, commands) {
+    const results = [];
+    let hasDone = false;
+    for (let idx = 0; idx < commands.length; idx += 1) {
+      const cmd = commands[idx];
+      if (cmd.kind === 'done') {
+        hasDone = true;
+        results.push({ index: idx, kind: 'done', ok: true, output: cmd.summary || '' });
+        break;
+      }
+      const isTool = ['web_search', 'fetch_url', 'open_url', 'open_app', 'shell'].includes(cmd.kind);
+      if (isTool) {
+        const card = addToolCard(cmd);
+        try {
+          const resp = await fetch('/api/local_tool', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(cmd),
+          });
+          const data = await resp.json();
+          const ok = Boolean(data && data.ok);
+          const text = (data && data.output) ? String(data.output) : '';
+          const err = (data && data.error) ? String(data.error) : '';
+          card.head.textContent = `${ok ? '✓' : '✗'} ${cmd.raw || cmd.kind}`;
+          card.out.textContent = ok ? (text || 'Done') : (err || 'Tool failed');
+          dom.transcript.scrollTop = dom.transcript.scrollHeight;
+          results.push({ index: idx, kind: cmd.kind, ok, output: text, error: err || undefined });
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          card.head.textContent = `✗ ${cmd.raw || cmd.kind}`;
+          card.out.textContent = msg;
+          results.push({ index: idx, kind: cmd.kind, ok: false, error: msg });
+        }
+      } else {
+        drawSkyCommandsOnOverlay([cmd]);
+        results.push({
+          index: idx,
+          kind: cmd.kind || 'action',
+          ok: true,
+          output: `Displayed visual marker for ${cmd.raw || cmd.kind} in browser preview.`,
+        });
+      }
+    }
+    if (session.started && session.ws && session.ws.readyState === WebSocket.OPEN) {
+      const payload = {
+        type: 'computer.command.results',
+        batch_id: batchId || '',
+        aborted: false,
+        has_done: hasDone,
+        results,
+      };
+      if (skyState.active && dom.skyVideo && dom.skyVideo.readyState >= 2) {
+        const c = skyState.captureCanvas;
+        const ctx = c.getContext('2d');
+        if (ctx && c.width > 0 && c.height > 0) {
+          ctx.drawImage(dom.skyVideo, 0, 0, c.width, c.height);
+          payload.image = c.toDataURL('image/jpeg', 0.72);
+          payload.width = c.width;
+          payload.height = c.height;
+          payload.front_app = skyState.sourceKind === 'camera' ? 'WebCamera' : 'WebScreenShare';
+        }
+      }
+      session.ws.send(JSON.stringify(payload));
+      if (!hasDone) setOrb('thinking');
+    }
   }
 
   function stopSkyVisual() {
@@ -784,7 +907,7 @@
       skyState.sourceKind = kind;
       skyState.active = true;
       skyState.frameSeq = 0;
-      skyState.lastDigest = 0;
+      skyState.lastLuma = null;
       if (dom.skyVideo) dom.skyVideo.srcObject = stream;
       if (dom.skyPreviewEmpty) dom.skyPreviewEmpty.hidden = true;
       if (dom.skyStopVisualBtn) dom.skyStopVisualBtn.disabled = false;
@@ -1941,8 +2064,10 @@
         const front = event.session && event.session.audio_front;
         session.denoiseActive = Boolean(front && front.denoise === true);
         session.neuralSpeaker = Boolean(front && front.neural_speaker === true);
-        if (event.session && event.session.audio_output &&
-            event.session.audio_output.playback_ack === true) {
+        const hasAudioAck = Boolean(event.session && event.session.audio_output &&
+            event.session.audio_output.playback_ack === true);
+        const hasComputerUse = Boolean(event.session && event.session.computer_use);
+        if (hasAudioAck || hasComputerUse) {
           const firstReady = !session.ready;
           session.ready = true;
           if (firstReady && enroll.serverSupported && enroll.enrolledAudioB64 &&
@@ -1955,6 +2080,7 @@
             session.ws.send(JSON.stringify(enrollMsg));
           }
           const tags = [];
+          if (hasComputerUse) tags.push(hasAudioAck ? 'Skydive Voice' : 'Skydive Text+Tools');
           if (session.semanticAtd) tags.push('Fish ATD');
           if (session.denoiseActive) tags.push('GTCRN');
           if (session.neuralSpeaker) tags.push('CAM++');
@@ -2101,8 +2227,7 @@
       case 'computer.commands': {
         const cmds = Array.isArray(event.commands) ? event.commands : [];
         if (cmds.length) {
-          drawSkyCommandsOnOverlay(cmds);
-          addMessage('system', `sky_cmd: ${cmds.map((c) => c.raw || c.kind).join(' → ')}`);
+          executeSkyCommandBatch(event.batch_id || '', cmds);
         }
         break;
       }

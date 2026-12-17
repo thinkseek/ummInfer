@@ -2446,9 +2446,81 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             "W136 full-duplex Skydive did not emit computer.commands alongside TTS");
       const auto fd_adone = client.wait_for("audio.done");
       check(fd_adone.has_value(), "W136 full-duplex Skydive missing audio.done");
+
+      // Step 6: Tool calling DSL + Guardian shell gate + multi-turn history +
+      // rich tool output round-trip back into VLM.
+      {
+        serve_detail::SkyTagStreamFilter tf;
+        (void)tf.feed("我来查一下。<sky_cmd>\nweb_search 春节 三亚 机票\n"
+                      "open_url https://flights.ctrip.com\nshell date\n</sky_cmd>");
+        (void)tf.finish();
+        check(tf.commands().size() == 3 &&
+                  tf.commands()[0].kind == serve_detail::SkyCommandKind::kWebSearch &&
+                  tf.commands()[1].kind == serve_detail::SkyCommandKind::kOpenUrl &&
+                  tf.commands()[2].kind == serve_detail::SkyCommandKind::kShell,
+              "W137 tool-calling DSL verbs did not parse");
+        serve_detail::ScreenContext sctx;
+        const auto safe_v = serve_detail::evaluate_sky_batch_safety(tf.commands(), sctx);
+        check(safe_v.decision == serve_detail::GuardianDecision::kAllowed,
+              "W137 safe read-only web_search/open_url/shell date was unexpectedly blocked");
+        serve_detail::SkyCommand risky_sh;
+        risky_sh.kind = serve_detail::SkyCommandKind::kShell;
+        risky_sh.text = "rm -rf /tmp/demo";
+        const auto risky_v = serve_detail::evaluate_sky_batch_safety({risky_sh}, sctx);
+        check(risky_v.decision == serve_detail::GuardianDecision::kRequiresApproval,
+              "W137 destructive shell tool was not gated by Guardian");
+      }
+
+      // Send tool results from Step 5 and verify both history and tool output
+      // reach the next VLM turn.
+      client.send(json{
+          {"type", "computer.command.results"},
+          {"batch_id", "sky-tool-1"},
+          {"aborted", false},
+          {"has_done", false},
+          {"results",
+           json::array({{{"index", 0},
+                         {"kind", "web_search"},
+                         {"ok", true},
+                         {"output", "1. 春节三亚机票约1800元"}}})}});
+      if (auto q4 = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload sp4 = StagePayload::from_value(q4->data);
+        const auto& msgs4 = sp4.request.inputs.as_map().at("messages").as_array();
+        check(msgs4.size() >= 3,
+              "W137 multi-turn sky_history was not forwarded to VLM query");
+        const Value& last_content = msgs4.back().as_map().at("content");
+        std::string last_user;
+        if (last_content.is_str()) {
+          last_user = last_content.as_str();
+        } else if (last_content.is_array()) {
+          for (const auto& part : last_content.as_array()) {
+            if (part.is_map() && part.find("text") != nullptr &&
+                part.find("text")->is_str()) {
+              last_user += part.find("text")->as_str();
+            }
+          }
+        }
+        check(last_user.find("春节三亚机票约1800元") != std::string::npos,
+              "W137 tool output was not injected into follow-up VLM prompt");
+        h4.complete(q4->request_id, "vlm", true,
+                    text_result("查到了，春节三亚机票约1800元。<sky_cmd>\ndone 完成\n</sky_cmd>"));
+      }
+      if (auto tts4 = h4.next_submit(h4.tts_recv)) {
+        const std::string wav =
+            audio::wav_from_pcm16(std::string(480, '\x01'), 24000);
+        Value::Map extra;
+        extra["format"] = Value("wav");
+        extra["sample_rate"] = Value(int64_t{24000});
+        extra["channels"] = Value(int64_t{1});
+        h4.complete(tts4->request_id, "tts", true,
+                    artifact_result("audio", "audio/wav", wav, std::move(extra)));
+      }
+      const auto done_evt = client.wait_for("response.completed");
+      check(done_evt.has_value(), "W137 tool-result follow-up turn did not complete");
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
-                 "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS ax_tree=PASS\n";
+                 "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
+                 "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS\n";
   }
 }
 

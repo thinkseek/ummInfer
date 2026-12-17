@@ -154,6 +154,8 @@ struct RealtimeSession {
   std::vector<serve_detail::SkyCommand> pending_safety_commands;
   uint64_t next_sky_batch_no = 0;
   std::string last_user_goal;
+  std::string active_sky_user_text;
+  std::vector<std::pair<std::string, std::string>> sky_history;
 };
 
 std::string header(lws* wsi, lws_token_indexes token) {
@@ -1631,9 +1633,11 @@ class RealtimeApi::Impl {
                       << " eligible=" << session->warmup_eligible_text.size()
                       << " final_chars=" << text.size() << "\n";
             abort_warmup(session, "warmup_final_mismatch");
+            session->computer_step_count = 0;
             start_response(wsi, session, text);
           }
         } else {
+          session->computer_step_count = 0;
           start_response(wsi, session, text);
         }
         std::cerr << "realtime turn_done segment=" << session->segment_id
@@ -1847,19 +1851,31 @@ class RealtimeApi::Impl {
       return;
     }
     std::ostringstream oss;
-    oss << "[Action results batch=" << event.value("batch_id", std::string(""))
+    oss << "[Tool & Action Results batch=" << event.value("batch_id", std::string(""))
         << " step=" << session->computer_step_count << "/"
-        << session->max_computer_steps << "]";
+        << session->max_computer_steps << "]\n";
+    size_t total_out_chars = 0;
     if (event.contains("results") && event["results"].is_array()) {
       for (const auto& r : event["results"]) {
-        oss << " #" << r.value("index", 0) << ":"
+        const std::string kind = r.value("kind", std::string("cmd"));
+        oss << "- #" << r.value("index", 0) << " (" << kind << "): "
             << (r.value("ok", true) ? "ok" : ("err=" + r.value("error", std::string("failed"))));
+        std::string out = r.value("output", std::string(""));
+        if (!out.empty() && total_out_chars < 2800) {
+          const size_t avail = std::min<size_t>(1400, 2800 - total_out_chars);
+          if (out.size() > avail) out.resize(avail);
+          total_out_chars += out.size();
+          oss << "\n  output:\n" << out;
+        }
+        oss << "\n";
       }
     }
-    oss << "\n" << format_screen_meta(session->screen_ctx)
-        << "\nObserve the updated screen. Continue toward the user's goal ("
+    oss << format_screen_meta(session->screen_ctx)
+        << "\nUse the tool results above and the updated screen to answer the "
+           "user's goal ("
         << session->last_user_goal
-        << ") or emit `<sky_cmd>done ...</sky_cmd>` if finished.";
+        << ") concisely, or call another tool if needed. Emit `<sky_cmd>done "
+           "...</sky_cmd>` when finished.";
     start_response(wsi, session, oss.str());
   }
 
@@ -1927,8 +1943,11 @@ class RealtimeApi::Impl {
     if (session->vad) session->vad->reset_reference();
     reset_response_tracking(session);
     session->sky_filter.reset();
-    if (session->computer_use && session->computer_step_count == 0) {
-      session->last_user_goal = text;
+    if (session->computer_use) {
+      if (session->computer_step_count == 0) {
+        session->last_user_goal = text;
+      }
+      session->active_sky_user_text = text;
     }
     Value::Map inputs;
     Value::Array messages;
@@ -1937,6 +1956,15 @@ class RealtimeApi::Impl {
       sys["role"] = Value("system");
       sys["content"] = Value(config_.realtime_system_prompt);
       messages.push_back(Value(std::move(sys)));
+    }
+    if (session->computer_use && !session->sky_history.empty()) {
+      for (const auto& [role, content] : session->sky_history) {
+        if (content.empty()) continue;
+        Value::Map hmsg;
+        hmsg["role"] = Value(role);
+        hmsg["content"] = Value(content);
+        messages.push_back(Value(std::move(hmsg)));
+      }
     }
     Value::Map message;
     message["role"] = Value("user");
@@ -2373,6 +2401,29 @@ class RealtimeApi::Impl {
                                   {"error", session->response_leg_error}});
             } else {
               session->response_generation_complete = true;
+              if (session->computer_use) {
+                auto append_hist = [&](const std::string& role, std::string body) {
+                  if (body.empty()) return;
+                  if (body.size() > 900) body.resize(900);
+                  session->sky_history.emplace_back(role, std::move(body));
+                  while (session->sky_history.size() > 12) {
+                    session->sky_history.erase(session->sky_history.begin());
+                  }
+                };
+                if (!session->active_sky_user_text.empty()) {
+                  append_hist("user", session->active_sky_user_text);
+                  session->active_sky_user_text.clear();
+                }
+                std::string asst_mem = session->response_text;
+                if (!session->sky_filter.commands().empty()) {
+                  asst_mem += "\n<sky_cmd>";
+                  for (const auto& c : session->sky_filter.commands()) {
+                    asst_mem += "\n" + c.raw;
+                  }
+                  asst_mem += "\n</sky_cmd>";
+                }
+                append_hist("assistant", std::move(asst_mem));
+              }
               // Wave 133: Server-side Guardian safety gate + typed action emission.
               if (session->computer_use &&
                   !session->sky_filter.commands().empty()) {

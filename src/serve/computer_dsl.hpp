@@ -27,6 +27,11 @@ enum class SkyCommandKind {
   kPress,
   kWait,
   kAnnotate,
+  kWebSearch,
+  kFetchUrl,
+  kOpenUrl,
+  kOpenApp,
+  kShell,
   kDone,
 };
 
@@ -63,6 +68,11 @@ inline const char* sky_command_kind_name(SkyCommandKind k) noexcept {
     case SkyCommandKind::kPress: return "press";
     case SkyCommandKind::kWait: return "wait";
     case SkyCommandKind::kAnnotate: return "annotate";
+    case SkyCommandKind::kWebSearch: return "web_search";
+    case SkyCommandKind::kFetchUrl: return "fetch_url";
+    case SkyCommandKind::kOpenUrl: return "open_url";
+    case SkyCommandKind::kOpenApp: return "open_app";
+    case SkyCommandKind::kShell: return "shell";
     case SkyCommandKind::kDone: return "done";
   }
   return "done";
@@ -121,6 +131,19 @@ inline nlohmann::json sky_command_to_json(const SkyCommand& cmd) {
         j["height"] = cmd.height;
       }
       if (!cmd.label.empty()) j["label"] = cmd.label;
+      break;
+    case SkyCommandKind::kWebSearch:
+      j["query"] = cmd.text;
+      break;
+    case SkyCommandKind::kFetchUrl:
+    case SkyCommandKind::kOpenUrl:
+      j["url"] = cmd.text;
+      break;
+    case SkyCommandKind::kOpenApp:
+      j["app"] = cmd.text;
+      break;
+    case SkyCommandKind::kShell:
+      j["command"] = cmd.text;
       break;
     case SkyCommandKind::kDone:
       if (!cmd.text.empty()) j["summary"] = cmd.text;
@@ -270,6 +293,44 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
     out.text = lower_ascii(rest);
     return !out.text.empty();
   }
+  if (verb == "web_search" || verb == "search") {
+    out.kind = SkyCommandKind::kWebSearch;
+    if (rest.empty()) return false;
+    if (rest.size() >= 2 &&
+        ((rest.front() == '"' && rest.back() == '"') ||
+         (rest.front() == '\'' && rest.back() == '\''))) {
+      out.text = rest.substr(1, rest.size() - 2);
+    } else {
+      out.text = rest;
+    }
+    return !out.text.empty();
+  }
+  if (verb == "fetch_url" || verb == "fetch") {
+    out.kind = SkyCommandKind::kFetchUrl;
+    out.text = trim_ascii(rest);
+    return !out.text.empty();
+  }
+  if (verb == "open_url") {
+    out.kind = SkyCommandKind::kOpenUrl;
+    out.text = trim_ascii(rest);
+    return !out.text.empty();
+  }
+  if (verb == "open_app") {
+    out.kind = SkyCommandKind::kOpenApp;
+    if (rest.size() >= 2 &&
+        ((rest.front() == '"' && rest.back() == '"') ||
+         (rest.front() == '\'' && rest.back() == '\''))) {
+      out.text = rest.substr(1, rest.size() - 2);
+    } else {
+      out.text = trim_ascii(rest);
+    }
+    return !out.text.empty();
+  }
+  if (verb == "shell" || verb == "bash" || verb == "run") {
+    out.kind = SkyCommandKind::kShell;
+    out.text = trim_ascii(rest);
+    return !out.text.empty();
+  }
   if (verb == "wait" || verb == "sleep") {
     out.kind = SkyCommandKind::kWait;
     try {
@@ -362,7 +423,10 @@ inline std::vector<SkyCommand> parse_sky_command_block(std::string_view block) {
     if (nl == std::string_view::npos) nl = block.size();
     SkyCommand cmd;
     if (parse_sky_command_line(block.substr(pos, nl - pos), cmd)) {
-      out.push_back(std::move(cmd));
+      if (out.empty() || out.back().kind != cmd.kind ||
+          out.back().raw != cmd.raw) {
+        out.push_back(std::move(cmd));
+      }
     }
     pos = nl + 1;
   }
@@ -487,21 +551,27 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
   }
   oss << "Use both the live screen pixels and any Accessibility [AX] element "
          "coordinates when choosing targets. "
-         "When desktop actions are needed, emit one <sky_cmd>...</sky_cmd> block "
-         "with one command per line using exact logical screen coordinates:\n"
+         "You have REAL executable tools and desktop actions! Whenever the user "
+         "asks to look up information (flights, weather, prices, news, docs), "
+         "open a website/app, run a local command, or operate the desktop, emit "
+         "ONE `<sky_cmd>...</sky_cmd>` block with 1-3 commands (one per line):\n"
+         "  web_search QUERY                 (live web search; returns top results)\n"
+         "  fetch_url https://...            (fetch readable webpage text)\n"
+         "  open_url https://...             (open URL in user's browser)\n"
+         "  open_app APP_NAME                (open a macOS app, e.g. Safari, Notes)\n"
+         "  shell COMMAND                    (run a local macOS shell command)\n"
          "  move X,Y [deliberate|balanced|fast]\n"
          "  click X,Y | double_click X,Y | right_click X,Y\n"
-         "  drag X1,Y1->X2,Y2\n"
-         "  scroll DY[,DX]\n"
-         "  type TEXT\n"
-         "  hotkey cmd+space (or cmd+c, cmd+v, cmd+w, cmd+t, cmd+l)\n"
-         "  press return (or escape, tab, delete)\n"
-         "  wait MS\n"
+         "  drag X1,Y1->X2,Y2 | scroll DY[,DX]\n"
+         "  type TEXT | hotkey cmd+l | press return | wait MS\n"
          "  annotate circle X,Y,R LABEL | annotate rect X,Y,W,H LABEL | annotate clear\n"
          "  done SUMMARY\n"
-         "Emit 1-4 atomic actions per step so you can observe the updated screen "
-         "before continuing. End with `done` once the user's goal is complete or "
-         "if only answering a question.";
+         "ALWAYS write 1-3 short natural sentences of visible reply to the user "
+         "BEFORE `<sky_cmd>...</sky_cmd>` (never output an empty reply). "
+         "Never guess real-time facts when `web_search` can look them up; call "
+         "`web_search` once, then after `[Tool & Action Results]` arrive, "
+         "clearly summarize the concrete facts for the user and emit "
+         "`<sky_cmd>done</sky_cmd>`. Never repeat the same sentence.";
   return oss.str();
 }
 
