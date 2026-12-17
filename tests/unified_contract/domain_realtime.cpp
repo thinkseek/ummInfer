@@ -2322,8 +2322,49 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
       check(sys_p.find("25%=640") != std::string::npos &&
                 sys_p.find("screen_changed=false") != std::string::npos &&
                 sys_p.find("reselect_key='7'") != std::string::npos &&
-                sys_p.find("raw UTF-8") != std::string::npos,
-            "W142 enhanced English Sky skill/scale system prompt missing key directives");
+                sys_p.find("raw UTF-8") != std::string::npos &&
+                sys_p.find("click(element_id=N)") != std::string::npos &&
+                sys_p.find("LAST(x,y)") != std::string::npos,
+            "W142 enhanced English Sky skill/scale/SoM system prompt missing key directives");
+
+      // Set-of-Mark AX hitbox parsing & `element_id` resolution:
+      const auto som_map = serve_detail::parse_ax_element_coords(
+          "[1] Chk \"选择\" (1232,150); [2] Chk \"椭圆\" (1358,150); [3] Pop \"描边\" (426,239)");
+      check(som_map.size() == 3 && som_map.at(1).first == 1232 &&
+                som_map.at(2).first == 1358 && som_map.at(2).second == 150 &&
+                som_map.at(3).first == 426 && som_map.at(3).second == 239,
+            "W143 parse_ax_element_coords failed to parse numbered SoM AX entries");
+      jcmds.clear();
+      check(serve_detail::parse_sky_tool_call_json(
+                "click", R"({"name":"click","args":{"element_id":2}})", jcmds, jerr) &&
+                jcmds.size() == 1 && jcmds[0].element_id == 2 && !jcmds[0].has_coords,
+            "W143 click(element_id=2) parse failed");
+      std::vector<std::string> res_errs;
+      serve_detail::resolve_sky_command_element_ids(jcmds, som_map, &res_errs);
+      check(res_errs.empty() && jcmds.size() == 1 && jcmds[0].has_coords &&
+                jcmds[0].x == 1358 && jcmds[0].y == 150 &&
+                jcmds[0].raw == "click 1358,150",
+            "W143 click(element_id=2) failed to resolve to exact (1358,150)");
+      jcmds.clear();
+      check(serve_detail::parse_sky_tool_call_json(
+                "fill_fields",
+                R"({"name":"fill_fields","args":{"fields":[{"element_id":"[3]","text":"桃子","press_enter":true}]}})",
+                jcmds, jerr) &&
+                jcmds.size() == 3,
+            "W143 fill_fields with element_id parse failed");
+      serve_detail::resolve_sky_command_element_ids(jcmds, som_map, &res_errs);
+      check(res_errs.empty() && jcmds.size() == 3 && jcmds[0].has_coords &&
+                jcmds[0].x == 426 && jcmds[0].y == 239 &&
+                jcmds[1].text == "桃子",
+            "W143 fill_fields element_id resolution failed");
+      jcmds.clear();
+      check(serve_detail::parse_sky_tool_call_json(
+                "click", R"({"name":"click","args":{"element_id":99}})", jcmds, jerr),
+            "W143 invalid element_id parse failed");
+      serve_detail::resolve_sky_command_element_ids(jcmds, som_map, &res_errs);
+      check(jcmds.empty() && !res_errs.empty() &&
+                res_errs[0].find("unknown element_id=99") != std::string::npos,
+            "W143 unknown element_id must drop batch cleanly and report error");
     }
 
     serve_detail::ScreenContext sec_ctx;

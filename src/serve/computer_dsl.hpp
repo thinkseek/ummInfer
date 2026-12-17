@@ -11,6 +11,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace umminfer::serve_detail {
@@ -47,6 +49,7 @@ struct SkyCommand {
   double width = 0.0;
   double height = 0.0;
   int wait_ms = 0;
+  int element_id = 0;              // optional 1-based Set-of-Mark AX element ID
   bool has_coords = false;
   std::string speed = "balanced";  // deliberate | balanced | fast
   std::string text;                // type payload, key/hotkey, or done summary
@@ -233,6 +236,80 @@ inline bool json_to_double(const nlohmann::json& j, double& out) {
   return false;
 }
 
+inline bool json_to_int_id(const nlohmann::json& j, int& out) {
+  if (j.is_number_integer()) {
+    const int64_t v = j.get<int64_t>();
+    if (v >= 1 && v <= 999) {
+      out = static_cast<int>(v);
+      return true;
+    }
+    return false;
+  }
+  if (j.is_number_float()) {
+    const double d = j.get<double>();
+    if (std::isfinite(d) && d >= 1.0 && d <= 999.0 && std::fabs(d - std::round(d)) < 1e-6) {
+      out = static_cast<int>(std::llround(d));
+      return true;
+    }
+    return false;
+  }
+  if (j.is_string()) {
+    std::string s = trim_ascii(j.get_ref<const std::string&>());
+    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+      s = trim_ascii(std::string_view(s).substr(1, s.size() - 2));
+    }
+    if (!s.empty() && s.front() == '#') {
+      s = trim_ascii(std::string_view(s).substr(1));
+    }
+    double d = 0.0;
+    if (parse_double_strict(s, d) && d >= 1.0 && d <= 999.0 &&
+        std::fabs(d - std::round(d)) < 1e-6) {
+      out = static_cast<int>(std::llround(d));
+      return true;
+    }
+  }
+  return false;
+}
+
+// Parses compact numbered Set-of-Mark AX strings such as
+// `[1] Chk "选择" (1232,150); [2] Chk "矩形" (1274,150)` into an exact
+// `element_id -> (x, y)` lookup table for zero-error clicking & form filling.
+inline std::unordered_map<int, std::pair<double, double>> parse_ax_element_coords(
+    std::string_view ax_elements) {
+  std::unordered_map<int, std::pair<double, double>> out;
+  size_t pos = 0;
+  while (pos < ax_elements.size()) {
+    const size_t lb = ax_elements.find('[', pos);
+    if (lb == std::string_view::npos) break;
+    const size_t rb = ax_elements.find(']', lb + 1);
+    if (rb == std::string_view::npos) break;
+    int id = 0;
+    bool valid_id = (rb > lb + 1 && rb - lb - 1 <= 4);
+    for (size_t k = lb + 1; valid_id && k < rb; ++k) {
+      if (!std::isdigit(static_cast<unsigned char>(ax_elements[k]))) {
+        valid_id = false;
+      } else {
+        id = id * 10 + (ax_elements[k] - '0');
+      }
+    }
+    const size_t semi = ax_elements.find(';', rb + 1);
+    const size_t seg_end = (semi == std::string_view::npos) ? ax_elements.size() : semi;
+    if (valid_id && id >= 1 && id <= 999) {
+      const std::string_view seg = ax_elements.substr(rb + 1, seg_end - (rb + 1));
+      const size_t rp = seg.rfind(')');
+      const size_t lp = (rp != std::string_view::npos) ? seg.rfind('(', rp) : std::string_view::npos;
+      if (lp != std::string_view::npos && rp > lp + 1) {
+        double x = 0.0, y = 0.0;
+        if (parse_xy_pair(seg.substr(lp + 1, rp - lp - 1), x, y)) {
+          out[id] = {x, y};
+        }
+      }
+    }
+    pos = (semi == std::string_view::npos) ? ax_elements.size() : semi + 1;
+  }
+  return out;
+}
+
 inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
   auto fmt_num = [](double v) {
     std::ostringstream o;
@@ -310,6 +387,38 @@ inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
     }
   }
   return cmd.raw;
+}
+
+// Resolves any `element_id`-targeted commands against the latest screen's
+// Set-of-Mark AX hitbox table so the wire protocol always dispatches exact
+// logical (x, y) coordinates. If any `element_id` is invalid, drops the batch
+// atomically and appends an explicit error so the Agent Loop self-heals!
+inline void resolve_sky_command_element_ids(
+    std::vector<SkyCommand>& cmds,
+    const std::unordered_map<int, std::pair<double, double>>& ax_coords,
+    std::vector<std::string>* out_errors = nullptr) {
+  bool any_unresolved = false;
+  for (auto& c : cmds) {
+    if (c.element_id > 0 && !c.has_coords) {
+      auto it = ax_coords.find(c.element_id);
+      if (it != ax_coords.end()) {
+        c.x = it->second.first;
+        c.y = it->second.second;
+        c.has_coords = true;
+        c.raw = sky_command_to_canonical_dsl(c);
+      } else {
+        any_unresolved = true;
+        if (out_errors) {
+          out_errors->push_back(
+              "unknown element_id=" + std::to_string(c.element_id) +
+              " (not in current AX=[...]; choose a listed [id] or exact grid x,y)");
+        }
+      }
+    }
+  }
+  if (any_unresolved) {
+    cmds.clear();
+  }
 }
 
 // Parse Inkling-2-Mini native JSON tool invocation
@@ -430,7 +539,7 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
     return true;
   }
   if (name == "click" || name == "double_click" || name == "right_click" ||
-      name == "mouse_click") {
+      name == "mouse_click" || name == "click_element") {
     SkyCommand c;
     const std::string btn = lower_ascii(get_str({"button", "click_type"}));
     if (name == "double_click" || btn == "double") {
@@ -439,6 +548,11 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
       c.kind = SkyCommandKind::kRightClick;
     } else {
       c.kind = SkyCommandKind::kClick;
+    }
+    int elem_id = 0;
+    if ((args.contains("element_id") && json_to_int_id(args["element_id"], elem_id)) ||
+        (args.contains("id") && json_to_int_id(args["id"], elem_id))) {
+      c.element_id = elem_id;
     }
     if (get_xy("x", "y", c.x, c.y)) {
       c.has_coords = true;
@@ -569,8 +683,14 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
     for (const auto& item : args["fields"]) {
       if (!item.is_object() || emitted >= 12) continue;
       double fx = 0, fy = 0;
-      if (!item.contains("x") || !item.contains("y") ||
-          !json_to_double(item["x"], fx) || !json_to_double(item["y"], fy)) {
+      int elem_id = 0;
+      const bool has_xy = item.contains("x") && item.contains("y") &&
+                          json_to_double(item["x"], fx) &&
+                          json_to_double(item["y"], fy);
+      const bool has_id = (item.contains("element_id") &&
+                           json_to_int_id(item["element_id"], elem_id)) ||
+                          (item.contains("id") && json_to_int_id(item["id"], elem_id));
+      if (!has_xy && !has_id) {
         continue;
       }
       if (!item.contains("text") || !item["text"].is_string()) continue;
@@ -578,9 +698,13 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
       if (val.empty()) continue;
       SkyCommand ck;
       ck.kind = SkyCommandKind::kClick;
-      ck.x = fx;
-      ck.y = fy;
-      ck.has_coords = true;
+      if (has_xy) {
+        ck.x = fx;
+        ck.y = fy;
+        ck.has_coords = true;
+      } else {
+        ck.element_id = elem_id;
+      }
       push_cmd(std::move(ck));
       SkyCommand tp;
       tp.kind = SkyCommandKind::kType;
@@ -757,11 +881,12 @@ inline std::string sky_native_tool_specs_json() {
         fn("fetch_url", "Fetch and read the text content of an HTTP(S) URL directly (supports raw UTF-8 URLs) without switching browser tabs.",
            {{"url", {{"description", "Full http(s):// URL to fetch"}, {"type", "string"}}}},
            {"url"}),
-        fn("click", "Click a logical screen coordinate (x,y) on the current display.",
+        fn("click", "Click a badged UI element by `element_id` (from red [N] badge / AX=[...], preferred for exact zero-error hits!) OR by logical screen coordinate (x,y).",
            {{"button", {{"enum", {"left", "double", "right"}}, {"type", "string"}}},
-            {"x", {{"description", "Logical X coordinate (0..screen_width)"}, {"type", "number"}}},
-            {"y", {{"description", "Logical Y coordinate (0..screen_height)"}, {"type", "number"}}}},
-           {"x", "y"}),
+            {"element_id", {{"description", "1-based Set-of-Mark badge ID from AX=[[1] ..., [2] ...] (exact button center)"}, {"type", "integer"}}},
+            {"x", {{"description", "Logical X coordinate (0..screen_width) when clicking unbadged canvas/area"}, {"type", "number"}}},
+            {"y", {{"description", "Logical Y coordinate (0..screen_height) when clicking unbadged canvas/area"}, {"type", "number"}}}},
+           nlohmann::json::array()),
         fn("drag", "Click and drag smoothly from (x1,y1) to (x2,y2) (for single shapes, sliders, or dragging UI).",
            {{"x1", {{"type", "number"}}},
             {"x2", {{"type", "number"}}},
@@ -774,8 +899,8 @@ inline std::string sky_native_tool_specs_json() {
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
             {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
-        fn("fill_fields", "Click and type into one or more visible input/search/form fields in ONE single call using exact AX or ruler (x,y) coordinates.",
-           {{"fields", {{"items", {{"properties", {{"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"x", "y", "text"}}, {"type", "object"}}}, {"type", "array"}}}},
+        fn("fill_fields", "Click and type into one or more visible input/search/form fields in ONE single call using exact `element_id` (preferred) or logical (x,y) coordinates.",
+           {{"fields", {{"items", {{"properties", {{"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}}},
            {"fields"}),
         fn("type_text", "Type Unicode/Chinese/English text into the currently focused input field.",
            {{"press_enter", {{"description", "Press Return immediately after typing"}, {"type", "boolean"}}},
@@ -1345,11 +1470,14 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
       << " (Y top->bottom).\n"
       << "- Scale landmarks: X 25%=" << x25 << ", 50%=" << cx << ", 75%=" << x75
       << " | Y 25%=" << y25 << ", 50%=" << cy << ", 75%=" << y75 << ".\n"
-      << "- Every screenshot has cyan logical coordinate ruler ticks along its top "
-         "and left edges, plus optional `AX=[...]` accessibility hitboxes.\n"
-      << "- Grounding priority: (1) use exact `AX=[...]` (x,y) for listed buttons/inputs; "
-         "(2) read exact logical (x,y) from the top/left ruler for canvas/web graphics; "
-         "(3) never click macOS traffic-light close/minimize buttons (x<95, y<95) unless asked.\n\n"
+      << "- Every screenshot has THREE visual grounding aids (never visible on the user's real screen):\n"
+         "  1) Red Set-of-Mark numbered badges `[1]`, `[2]`, ... with amber outlines matching exact `AX=[[1] ..., [2] ...]` webpage/native controls.\n"
+         "  2) Faint cyan 200px interior coordinate grid with `(x,y)` intersection pills every 400x200 px + top/left 200px rulers.\n"
+         "  3) A bright magenta `LAST(x,y)` crosshair on post-action frames showing where your last click actually landed.\n"
+      << "- Grounding priority: (1) ALWAYS call `click(element_id=N)` (or use the exact `(x,y)` from `AX=[...]`) for ANY badged toolbar/button/color/input — NEVER guess UI coordinates by eye! "
+         "(2) For unlabeled canvas/drawing regions, read exact logical `(x,y)` from the 200px interior cyan grid & intersection pills. "
+         "(3) If `LAST(x,y)` landed off-target, measure the exact delta against the 200px grid and self-correct immediately. "
+         "(4) Never click macOS traffic-light close/minimize buttons (x<95, y<95) unless asked.\n\n"
       << "Core Operating Laws:\n"
       << "1. ACT IMMEDIATELY WITH TOOLS: Whenever the user asks to perform ANY task "
          "(open app/URL, search, compare prices, fill form, click, scroll, draw), call the "
