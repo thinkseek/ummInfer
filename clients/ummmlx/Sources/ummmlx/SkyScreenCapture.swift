@@ -18,6 +18,7 @@ struct SkyScreenFrame: Sendable {
     let frontApp: String
     let windowTitle: String
     let focusedRole: String
+    let axElements: String
     let secureInput: Bool
     let frameSeq: Int
 }
@@ -176,6 +177,7 @@ final class SkyScreenCapture {
             frontApp: meta.frontApp,
             windowTitle: meta.windowTitle,
             focusedRole: meta.focusedRole,
+            axElements: meta.axElements,
             secureInput: meta.secureInput,
             frameSeq: frameSeq
         )
@@ -187,7 +189,91 @@ final class SkyScreenCapture {
         let frontApp: String
         let windowTitle: String
         let focusedRole: String
+        let axElements: String
         let secureInput: Bool
+    }
+
+    private static let interactiveAxRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXTextArea", "AXLink",
+        "AXTab", "AXCheckBox", "AXPopUpButton", "AXMenuItem",
+        "AXRadioButton", "AXSearchField", "AXComboBox"
+    ]
+
+    /// Bounded BFS over the frontmost window's Accessibility tree (< 2 ms):
+    /// extracts up to `maxItems` interactive UI elements with logical center (x,y).
+    private static func collectVisibleAxElements(
+        window: AXUIElement,
+        maxItems: Int = 24,
+        maxVisited: Int = 160
+    ) -> String {
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var qIdx = 0
+        var items: [String] = []
+        var visited = 0
+
+        while qIdx < queue.count && items.count < maxItems && visited < maxVisited {
+            let (elem, depth) = queue[qIdx]
+            qIdx += 1
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "")
+                : ""
+
+            if role == "AXSecureTextField" {
+                continue
+            }
+
+            if interactiveAxRoles.contains(role) {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                var pos = CGPoint.zero
+                var sz = CGSize.zero
+                let hasPos = AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success
+                    && posRef != nil
+                    && AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
+                let hasSz = AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success
+                    && sizeRef != nil
+                    && AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz)
+                if hasPos && hasSz && sz.width >= 4 && sz.height >= 4 {
+                    var label = ""
+                    for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
+                        var ref: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
+                           let s = ref as? String {
+                            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty {
+                                label = String(clean.prefix(32))
+                                    .replacingOccurrences(of: "\"", with: "'")
+                                    .replacingOccurrences(of: "\n", with: " ")
+                                break
+                            }
+                        }
+                    }
+                    let cx = Int((pos.x + sz.width * 0.5).rounded())
+                    let cy = Int((pos.y + sz.height * 0.5).rounded())
+                    let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                    if !label.isEmpty {
+                        items.append("\(shortRole) \"\(label)\" (\(cx),\(cy))")
+                    } else if role == "AXTextField" || role == "AXSearchField" || role == "AXTextArea" {
+                        items.append("\(shortRole) (\(cx),\(cy))")
+                    }
+                }
+            }
+
+            if depth < 4 {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children.prefix(32) {
+                        if queue.count >= maxVisited * 2 { break }
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return items.joined(separator: "; ")
     }
 
     private static func readSystemContext() -> SystemContext {
@@ -197,6 +283,7 @@ final class SkyScreenCapture {
 
         var focusedRole = ""
         var windowTitle = ""
+        var axElements = ""
         if AXIsProcessTrusted() {
             let sysWide = AXUIElementCreateSystemWide()
             var focusedObj: CFTypeRef?
@@ -232,6 +319,7 @@ final class SkyScreenCapture {
                     ) == .success, let t = titleVal as? String {
                         windowTitle = t
                     }
+                    axElements = collectVisibleAxElements(window: winElem)
                 }
             }
         }
@@ -248,6 +336,7 @@ final class SkyScreenCapture {
             frontApp: appName,
             windowTitle: windowTitle,
             focusedRole: focusedRole,
+            axElements: secure ? "" : axElements,
             secureInput: secure
         )
     }

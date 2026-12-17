@@ -473,12 +473,20 @@ class SkyTagStreamFilter {
   std::vector<SkyCommand> commands_;
 };
 
-inline std::string default_sky_system_prompt(int screen_w, int screen_h) {
+inline std::string default_sky_system_prompt(int screen_w, int screen_h,
+                                             bool voice_output = false) {
   std::ostringstream oss;
-  oss << "You are ummInfer Sky, a real-time macOS computer assistant continuously "
-         "watching the user's live screen (" << screen_w << "x" << screen_h
-      << " logical points). "
-         "Reply concisely in the user's language (text only, no filler). "
+  oss << "You are ummInfer Sky, a real-time full-duplex macOS computer assistant "
+         "continuously watching the user's live screen ("
+      << screen_w << "x" << screen_h << " logical points) via streaming visual memory. ";
+  if (voice_output) {
+    oss << "Speak naturally and concisely in the user's language (1-2 short spoken "
+           "sentences, no Markdown). ";
+  } else {
+    oss << "Reply concisely in the user's language (text only, no filler). ";
+  }
+  oss << "Use both the live screen pixels and any Accessibility [AX] element "
+         "coordinates when choosing targets. "
          "When desktop actions are needed, emit one <sky_cmd>...</sky_cmd> block "
          "with one command per line using exact logical screen coordinates:\n"
          "  move X,Y [deliberate|balanced|fast]\n"

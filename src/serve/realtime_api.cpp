@@ -806,6 +806,28 @@ class RealtimeApi::Impl {
     // response cancellation must not be gated on an ASR request being present.
     const std::string interrupted_response_id = session->response_request_id;
     barge_in_response(wsi, session);
+    if (session->computer_use &&
+        (session->computer_step_count > 0 ||
+         !session->pending_safety_check_id.empty() ||
+         !interrupted_response_id.empty())) {
+      if (!session->pending_safety_check_id.empty()) {
+        const std::string cid = session->pending_safety_check_id;
+        const std::string rid = session->pending_safety_response_id;
+        session->pending_safety_check_id.clear();
+        session->pending_safety_response_id.clear();
+        session->pending_safety_commands.clear();
+        send(wsi, session,
+             {{"type", "computer.safety.finished"},
+              {"check_id", cid},
+              {"response_id", rid},
+              {"outcome", "cancelled"}});
+      }
+      session->computer_step_count = 0;
+      send(wsi, session,
+           {{"type", "computer.interrupted"},
+            {"reason", "user_voice_barge_in"},
+            {"segment_id", session->segment_id}});
+    }
     if (session->vad) session->vad->reset_reference();
     // Barge-in: a new utterance while the previous turn still computes.
     if (!session->request_id.empty()) {
@@ -1639,6 +1661,7 @@ class RealtimeApi::Impl {
     if (!ctx.window_title.empty()) oss << " title=\"" << ctx.window_title << "\"";
     if (!ctx.focused_role.empty()) oss << " focus=" << ctx.focused_role;
     if (ctx.secure_input) oss << " SECURE_INPUT=1";
+    if (!ctx.ax_elements.empty()) oss << " AX=[" << ctx.ax_elements << "]";
     oss << "]";
     return oss.str();
   }
@@ -1676,6 +1699,11 @@ class RealtimeApi::Impl {
     }
     if (event.contains("focused_role") && event["focused_role"].is_string()) {
       ctx.focused_role = event["focused_role"].get<std::string>();
+    }
+    if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
+      std::string ax = event["ax_elements"].get<std::string>();
+      if (ax.size() > 2048) ax.resize(2048);
+      ctx.ax_elements = std::move(ax);
     }
     if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
       ctx.secure_input = event["secure_input"].get<bool>();
@@ -1724,7 +1752,8 @@ class RealtimeApi::Impl {
         Value(static_cast<int64_t>(session->visual_budget_tokens));
     payload.request.params["visual_system_prompt"] = Value(
         serve_detail::default_sky_system_prompt(session->screen_ctx.width,
-                                                session->screen_ctx.height));
+                                                session->screen_ctx.height,
+                                                session->audio_output));
     payload.request.metadata["request_type"] = Value("chat");
     try {
       session->visual_ingest_request_id = unified_->submit(std::move(payload));
@@ -1962,7 +1991,11 @@ class RealtimeApi::Impl {
           Value(format_screen_meta(session->screen_ctx));
       payload.request.params["visual_system_prompt"] = Value(
           serve_detail::default_sky_system_prompt(session->screen_ctx.width,
-                                                  session->screen_ctx.height));
+                                                  session->screen_ctx.height,
+                                                  session->audio_output));
+      if (session->audio_output) {
+        payload.request.params["strip_sky_cmd_for_tts"] = Value(true);
+      }
       session->visual_memory_active = true;
     }
     payload.request.metadata["request_type"] = Value("chat");
@@ -2397,6 +2430,9 @@ class RealtimeApi::Impl {
               disown_unified_response(event.request_id);
               session->response_request_id.clear();
               reset_response_tracking(session);
+              if (session->computer_use && session->latest_screen_dirty) {
+                submit_background_visual_ingest(session);
+              }
             } else {
               session->response_leg_error.clear();
             }

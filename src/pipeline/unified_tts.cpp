@@ -254,8 +254,19 @@ void UnifiedEngine::flush_sentences_locked(const std::string& request_id,
   // Preserve the nonstreamed-stage fallback, then apply the same bounded cuts as
   // a streaming VLM. If all 32 slots are occupied, later native completions call
   // this again; no suffix is discarded or merged into an oversized tail.
-  if (record.sentence_buf.find_first_not_of(" \t\r\n") == std::string::npos &&
-      record.tts_legs.empty()) {
+  if (record.strip_sky_cmd_for_tts) {
+    if (!record.tts_sky_fed) {
+      record.tts_sky_fed = true;
+      record.sentence_buf = record.sky_tts_stripper.feed(record.vlm_text);
+      record.sentence_buf += record.sky_tts_stripper.flush();
+      record.tts_text_cursor = 0;
+    } else {
+      const std::string tail_flush = record.sky_tts_stripper.flush();
+      if (!tail_flush.empty()) record.sentence_buf += tail_flush;
+    }
+  } else if (record.sentence_buf.find_first_not_of(" \t\r\n") ==
+                 std::string::npos &&
+             record.tts_legs.empty()) {
     record.sentence_buf = record.vlm_text;
     record.tts_text_cursor = 0;
   }
@@ -302,8 +313,14 @@ void UnifiedEngine::start_outputs_locked(const std::string& request_id,
     if (record.tts_stream) {
       flush_sentences_locked(request_id, record);
     } else {
-      start_tts_locked(request_id, record, record.vlm_text, true, 0,
-                       record.vlm_text.size());
+      std::string spoken = record.vlm_text;
+      if (record.strip_sky_cmd_for_tts) {
+        spoken = record.sky_tts_stripper.feed(record.vlm_text);
+        spoken += record.sky_tts_stripper.flush();
+      }
+      if (spoken.find_first_not_of(" \t\r\n") != std::string::npos) {
+        start_tts_locked(request_id, record, spoken, true, 0, spoken.size());
+      }
     }
   }
   trace_legs_locked(request_id, "outputs_started", record);

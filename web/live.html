@@ -321,6 +321,40 @@
     .orb .orb-core, .orb .orb-ring.r2, .orb[data-state="thinking"] .orb-ring.r1,
     .orb[data-state="speaking"] .orb-ring.r1, .orb[data-state="barge-in"] .orb-core { animation: none; }
   }
+  .sky-preview-wrap {
+    position: relative; width: 100%; aspect-ratio: 16 / 10; border-radius: 12px;
+    overflow: hidden; background: rgba(6, 10, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08); margin: 10px 0;
+  }
+  .sky-preview-wrap video, .sky-preview-wrap canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+  }
+  .sky-preview-wrap canvas { pointer-events: none; }
+  .sky-preview-empty {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; font-size: 12px; color: var(--text-faint);
+    text-align: center; padding: 12px;
+  }
+  .sky-hud-bar {
+    height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.08);
+    overflow: hidden; margin: 6px 0 8px;
+  }
+  .sky-hud-bar > div {
+    height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #34d399);
+    transition: width 180ms ease;
+  }
+  .sky-hud-text {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; color: var(--text-dim); line-height: 1.45;
+  }
+  .sky-guardian-card {
+    margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.48);
+    font-size: 12px;
+  }
+  .sky-guardian-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .sky-text-bar { display: flex; gap: 8px; margin-top: 10px; }
+  .sky-text-bar input { flex: 1; min-width: 0; }
 </style>
 </head>
 <body>
@@ -396,6 +430,12 @@
     <section class="transcript-panel glass panel-pad" aria-label="Transcript">
       <h2 class="panel-title">Transcript</h2>
       <div id="transcript" aria-live="polite"></div>
+      <div class="sky-text-bar">
+        <input type="text" id="skyTextInput" autocomplete="off"
+               placeholder="Speak or type to Skydive (e.g. '屏幕里现在有什么？帮我点设置')">
+        <button type="button" class="ghost-btn" id="skySendTextBtn">Send</button>
+        <button type="button" class="ghost-btn" id="skyInterruptBtn">Stop</button>
+      </div>
     </section>
 
     <aside class="side">
@@ -471,6 +511,50 @@
           input_audio_buffer.enroll_speaker, it closes and this session stays connected.
         </div>
       </section>
+
+      <section class="glass panel-pad" aria-label="Skydive Streaming Visual">
+        <h2 class="panel-title">Skydive Streaming Visual</h2>
+        <div class="voiceprint-actions" style="flex-wrap:wrap;">
+          <button type="button" class="primary-btn" id="skyShareScreenBtn"
+                  style="padding: 8px 14px; font-size: 12px;">Share Screen</button>
+          <button type="button" class="ghost-btn" id="skyShareCamBtn"
+                  style="padding: 8px 12px; font-size: 12px;">Camera</button>
+          <button type="button" class="ghost-btn" id="skyStopVisualBtn"
+                  style="padding: 8px 12px; font-size: 12px;" disabled>Stop</button>
+        </div>
+        <div class="sky-preview-wrap">
+          <video id="skyVideo" autoplay playsinline muted></video>
+          <canvas id="skyOverlayCanvas"></canvas>
+          <div class="sky-preview-empty" id="skyPreviewEmpty">
+            Click Share Screen or Camera to stream continuous visual frames into PR #1 visual_shared KV.
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <div class="switch-row">
+            <span class="switch-text">Full-duplex voice reply
+              <span class="switch-hint">ON = speak + see + act; OFF = ultra-fast text-only.</span>
+            </span>
+            <label class="switch">
+              <input type="checkbox" id="skyVoiceReplyToggle" checked>
+              <span class="track"></span><span class="thumb"></span>
+            </label>
+          </div>
+        </div>
+        <div class="sky-hud-bar"><div id="skyBudgetFill"></div></div>
+        <div class="sky-hud-text" id="skyMemoryHud">
+          visual_shared: idle (0f · 0/4096 tok · over=0)
+        </div>
+        <div class="sky-guardian-card" id="skyGuardianCard" hidden>
+          <div id="skyGuardianReason" style="font-weight:600;"></div>
+          <div id="skyGuardianCmds" style="font-family:monospace;margin-top:4px;opacity:0.9;"></div>
+          <div class="sky-guardian-actions">
+            <button type="button" class="primary-btn" id="skyGuardianAllowBtn"
+                    style="padding:6px 14px;font-size:12px;">Allow</button>
+            <button type="button" class="ghost-btn" id="skyGuardianDenyBtn"
+                    style="padding:6px 14px;font-size:12px;">Deny</button>
+          </div>
+        </div>
+      </section>
     </aside>
   </main>
 </div>
@@ -521,7 +605,203 @@
     voiceprintClearButton: $('voiceprintClearButton'),
     enrollStatus: $('enrollStatus'),
     transcript: $('transcript'),
+    skyShareScreenBtn: $('skyShareScreenBtn'),
+    skyShareCamBtn: $('skyShareCamBtn'),
+    skyStopVisualBtn: $('skyStopVisualBtn'),
+    skyVideo: $('skyVideo'),
+    skyOverlayCanvas: $('skyOverlayCanvas'),
+    skyPreviewEmpty: $('skyPreviewEmpty'),
+    skyVoiceReplyToggle: $('skyVoiceReplyToggle'),
+    skyBudgetFill: $('skyBudgetFill'),
+    skyMemoryHud: $('skyMemoryHud'),
+    skyGuardianCard: $('skyGuardianCard'),
+    skyGuardianReason: $('skyGuardianReason'),
+    skyGuardianCmds: $('skyGuardianCmds'),
+    skyGuardianAllowBtn: $('skyGuardianAllowBtn'),
+    skyGuardianDenyBtn: $('skyGuardianDenyBtn'),
+    skyTextInput: $('skyTextInput'),
+    skySendTextBtn: $('skySendTextBtn'),
+    skyInterruptBtn: $('skyInterruptBtn'),
   };
+
+  // ================= Skydive Streaming Visual (PR #1 visual_shared) =================
+  const skyState = {
+    active: false,
+    sourceKind: '',
+    stream: null,
+    timerId: 0,
+    captureCanvas: document.createElement('canvas'),
+    frameSeq: 0,
+    lastDigest: 0,
+    lastSentAt: 0,
+    width: 1280,
+    height: 720,
+    pendingCheckId: '',
+  };
+
+  function computeFastFrameDigest(ctx, w, h) {
+    try {
+      const data = ctx.getImageData(0, 0, w, h).data;
+      let hash = 2166136261 >>> 0;
+      const step = Math.max(4, Math.floor(data.length / 2048)) & ~3;
+      for (let i = 0; i < data.length; i += step) {
+        hash ^= data[i] & 0xf0;
+        hash = Math.imul(hash, 16777619) >>> 0;
+      }
+      return hash;
+    } catch (_) {
+      return Date.now() >>> 0;
+    }
+  }
+
+  function clearSkyOverlay() {
+    const c = dom.skyOverlayCanvas;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, c.width, c.height);
+  }
+
+  function drawSkyCommandsOnOverlay(commands) {
+    const c = dom.skyOverlayCanvas;
+    if (!c || !Array.isArray(commands)) return;
+    const w = skyState.width || 1280;
+    const h = skyState.height || 720;
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    for (const cmd of commands) {
+      if (typeof cmd.x === 'number' && typeof cmd.y === 'number') {
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+        ctx.lineWidth = Math.max(3, w / 320);
+        const r = typeof cmd.radius === 'number' ? cmd.radius : Math.max(18, w / 55);
+        ctx.beginPath();
+        ctx.arc(cmd.x, cmd.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `600 ${Math.max(14, Math.round(w / 60))}px ui-monospace, monospace`;
+        const tag = cmd.label || cmd.kind || 'act';
+        ctx.fillText(tag, Math.min(w - 120, cmd.x + r + 6), Math.max(24, cmd.y + 5));
+        ctx.restore();
+      }
+    }
+  }
+
+  function sendSkySessionUpdate() {
+    const ws = session.ws;
+    if (!session.started || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const voice = (settings.voiceCustom || '').trim() || settings.voice || 'vivian';
+    const wantVoice = dom.skyVoiceReplyToggle ? dom.skyVoiceReplyToggle.checked : true;
+    ws.send(JSON.stringify({
+      type: 'session.update',
+      session: {
+        audio_output: wantVoice ? { voice, playback_ack: true } : null,
+        computer_use: skyState.active ? {
+          enabled: true,
+          visual_budget_tokens: 4096,
+          max_steps: 8,
+          screen_width: skyState.width || 1280,
+          screen_height: skyState.height || 720,
+        } : false,
+      },
+    }));
+  }
+
+  function captureAndSendSkyFrame(force) {
+    if (!skyState.active || !session.started || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+    const video = dom.skyVideo;
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+    const srcW = video.videoWidth;
+    const srcH = video.videoHeight;
+    const scale = srcW > 1024 ? (1024 / srcW) : 1.0;
+    const outW = Math.max(320, Math.round(srcW * scale) & ~1);
+    const outH = Math.max(180, Math.round(srcH * scale) & ~1);
+    skyState.width = outW;
+    skyState.height = outH;
+    const canvas = skyState.captureCanvas;
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, outW, outH);
+    const digest = computeFastFrameDigest(ctx, outW, outH);
+    const now = Date.now();
+    if (!force && digest === skyState.lastDigest && (now - skyState.lastSentAt) < 4000) return;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+    skyState.lastDigest = digest;
+    skyState.lastSentAt = now;
+    skyState.frameSeq += 1;
+    session.ws.send(JSON.stringify({
+      type: 'input_screen_frame',
+      image: dataUrl,
+      width: outW,
+      height: outH,
+      front_app: skyState.sourceKind === 'camera' ? 'WebCamera' : 'WebScreenShare',
+      window_title: document.title || 'Live Visual Stream',
+      frame_seq: skyState.frameSeq,
+    }));
+  }
+
+  function stopSkyVisual() {
+    if (skyState.timerId) {
+      window.clearInterval(skyState.timerId);
+      skyState.timerId = 0;
+    }
+    if (skyState.stream) {
+      for (const track of skyState.stream.getTracks()) track.stop();
+      skyState.stream = null;
+    }
+    if (dom.skyVideo) dom.skyVideo.srcObject = null;
+    if (dom.skyPreviewEmpty) dom.skyPreviewEmpty.hidden = false;
+    if (dom.skyStopVisualBtn) dom.skyStopVisualBtn.disabled = true;
+    clearSkyOverlay();
+    const wasActive = skyState.active;
+    skyState.active = false;
+    skyState.sourceKind = '';
+    skyState.pendingCheckId = '';
+    if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
+    if (wasActive && session.started) sendSkySessionUpdate();
+  }
+
+  async function startSkyVisual(kind) {
+    stopSkyVisual();
+    try {
+      let stream;
+      if (kind === 'camera') {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      } else {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 2, max: 5 } }, audio: false });
+      }
+      skyState.stream = stream;
+      skyState.sourceKind = kind;
+      skyState.active = true;
+      skyState.frameSeq = 0;
+      skyState.lastDigest = 0;
+      if (dom.skyVideo) dom.skyVideo.srcObject = stream;
+      if (dom.skyPreviewEmpty) dom.skyPreviewEmpty.hidden = true;
+      if (dom.skyStopVisualBtn) dom.skyStopVisualBtn.disabled = false;
+      const track = stream.getVideoTracks()[0];
+      if (track) track.addEventListener('ended', () => stopSkyVisual());
+      if (!session.started) {
+        await startSession();
+      } else {
+        sendSkySessionUpdate();
+      }
+      window.setTimeout(() => captureAndSendSkyFrame(true), 300);
+      skyState.timerId = window.setInterval(() => captureAndSendSkyFrame(false), 1000);
+      addMessage('system', `Skydive ${kind === 'camera' ? 'camera' : 'screen'} streaming active (PR #1 visual_shared KV)`);
+    } catch (err) {
+      showError(`Visual stream error: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
 
   // ================= pure PCM helpers (mirror web/index.html) =================
   function encodeBase64(bytes) {
@@ -735,14 +1015,25 @@
     // Default ON keeps the wire shape unchanged: omit echo_suppression.
     if (settings.echoSuppression === false) turnDetection.echo_suppression = false;
     const voice = (settings.voiceCustom || '').trim() || settings.voice || 'vivian';
+    const wantVoice = (!skyState.active) || !dom.skyVoiceReplyToggle || dom.skyVoiceReplyToggle.checked;
+    const sess = {
+      input_audio_format: 'pcm16',
+      turn_detection: turnDetection,
+      max_new_tokens: settings.maxTokens,
+      audio_output: wantVoice ? { voice, playback_ack: true } : null,
+    };
+    if (skyState.active) {
+      sess.computer_use = {
+        enabled: true,
+        visual_budget_tokens: 4096,
+        max_steps: 8,
+        screen_width: skyState.width || 1280,
+        screen_height: skyState.height || 720,
+      };
+    }
     return {
       type: 'session.update',
-      session: {
-        input_audio_format: 'pcm16',
-        turn_detection: turnDetection,
-        max_new_tokens: settings.maxTokens,
-        audio_output: { voice, playback_ack: true },
-      },
+      session: sess,
     };
   }
 
@@ -1788,6 +2079,55 @@
       case 'speaker.rejected':
         handleMainSpeakerEvent(event);
         break;
+      case 'screen.memory.updated': {
+        const frames = event.frames_ingested || 0;
+        const curTok = event.cur_tokens || 0;
+        const budTok = event.budget_tokens || 4096;
+        const cmp = event.compactions || 0;
+        const ev = event.evicted_tokens || 0;
+        const over = event.over_base_max || 0;
+        const vms = typeof event.last_vision_ms === 'number' ? event.last_vision_ms.toFixed(1) : '0.0';
+        const cms = typeof event.last_compact_ms === 'number' ? event.last_compact_ms.toFixed(2) : '0.00';
+        if (dom.skyBudgetFill) {
+          const pct = Math.min(100, Math.round((curTok / Math.max(1, budTok)) * 100));
+          dom.skyBudgetFill.style.width = `${pct}%`;
+        }
+        if (dom.skyMemoryHud) {
+          dom.skyMemoryHud.textContent =
+            `visual_shared: ${frames}f · ${curTok}/${budTok} tok · ${cmp} cmp (ev=${ev}) · over=${over} · vis ${vms}ms · cmp ${cms}ms`;
+        }
+        break;
+      }
+      case 'computer.commands': {
+        const cmds = Array.isArray(event.commands) ? event.commands : [];
+        if (cmds.length) {
+          drawSkyCommandsOnOverlay(cmds);
+          addMessage('system', `sky_cmd: ${cmds.map((c) => c.raw || c.kind).join(' → ')}`);
+        }
+        break;
+      }
+      case 'computer.safety.started': {
+        skyState.pendingCheckId = event.check_id || '';
+        const cmds = Array.isArray(event.commands) ? event.commands : [];
+        if (dom.skyGuardianReason) dom.skyGuardianReason.textContent = `Guardian: ${event.reason || 'Approval required'}`;
+        if (dom.skyGuardianCmds) dom.skyGuardianCmds.textContent = cmds.map((c) => c.raw || c.kind).join(' ; ');
+        if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = false;
+        addMessage('system', `Guardian approval required: ${event.reason || ''}`);
+        break;
+      }
+      case 'computer.safety.finished': {
+        skyState.pendingCheckId = '';
+        if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
+        addMessage('system', `Guardian: ${event.outcome || 'done'}`);
+        break;
+      }
+      case 'computer.interrupted': {
+        clearSkyOverlay();
+        skyState.pendingCheckId = '';
+        if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
+        addMessage('system', `Skydive interrupted (${event.reason || 'user'})`);
+        break;
+      }
       default:
         break;
     }
@@ -1816,6 +2156,7 @@
     gateOpen = false;
     player.reset();
     stopCapture();
+    stopSkyVisual();
     // The shared AudioContext stays alive; suspending releases the audio device.
     if (audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
   }
@@ -2167,6 +2508,78 @@
   if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
     navigator.mediaDevices.addEventListener('devicechange', () => {
       refreshDevices(settings.deviceId);
+    });
+  }
+
+  if (dom.skyShareScreenBtn) {
+    dom.skyShareScreenBtn.addEventListener('click', () => startSkyVisual('screen'));
+  }
+  if (dom.skyShareCamBtn) {
+    dom.skyShareCamBtn.addEventListener('click', () => startSkyVisual('camera'));
+  }
+  if (dom.skyStopVisualBtn) {
+    dom.skyStopVisualBtn.addEventListener('click', () => stopSkyVisual());
+  }
+  if (dom.skyVoiceReplyToggle) {
+    dom.skyVoiceReplyToggle.addEventListener('change', () => {
+      if (session.started && skyState.active) sendSkySessionUpdate();
+    });
+  }
+  if (dom.skyGuardianAllowBtn) {
+    dom.skyGuardianAllowBtn.addEventListener('click', () => {
+      if (!skyState.pendingCheckId || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      session.ws.send(JSON.stringify({
+        type: 'computer.safety.decision',
+        check_id: skyState.pendingCheckId,
+        decision: 'allow',
+      }));
+      skyState.pendingCheckId = '';
+      if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
+    });
+  }
+  if (dom.skyGuardianDenyBtn) {
+    dom.skyGuardianDenyBtn.addEventListener('click', () => {
+      if (!skyState.pendingCheckId || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      session.ws.send(JSON.stringify({
+        type: 'computer.safety.decision',
+        check_id: skyState.pendingCheckId,
+        decision: 'deny',
+      }));
+      skyState.pendingCheckId = '';
+      if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
+    });
+  }
+  function sendSkyTextPrompt() {
+    if (!dom.skyTextInput) return;
+    const text = dom.skyTextInput.value.trim();
+    if (!text) return;
+    if (!session.started || !session.ws || session.ws.readyState !== WebSocket.OPEN) {
+      showError('Start a Live Session or Share Screen first.');
+      return;
+    }
+    dom.skyTextInput.value = '';
+    if (skyState.active) captureAndSendSkyFrame(true);
+    addMessage('user', text);
+    session.ws.send(JSON.stringify({ type: 'input_text', text }));
+    setOrb('thinking');
+  }
+  if (dom.skySendTextBtn) {
+    dom.skySendTextBtn.addEventListener('click', sendSkyTextPrompt);
+  }
+  if (dom.skyTextInput) {
+    dom.skyTextInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendSkyTextPrompt();
+      }
+    });
+  }
+  if (dom.skyInterruptBtn) {
+    dom.skyInterruptBtn.addEventListener('click', () => {
+      if (!session.started || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
+      session.ws.send(JSON.stringify({ type: 'computer.interrupt', reason: 'user_stop_button' }));
+      player.cancel(session.activeResponseId || '');
+      clearSkyOverlay();
     });
   }
 
