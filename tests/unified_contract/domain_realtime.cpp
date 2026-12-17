@@ -2365,6 +2365,130 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
       check(jcmds.empty() && !res_errs.empty() &&
                 res_errs[0].find("unknown element_id=99") != std::string::npos,
             "W143 unknown element_id must drop batch cleanly and report error");
+
+      // DeepSeek-V4.1-Flash-1214 parallel DSML tool calls + <think> stripping
+      // + native <｜ref｜>/<｜point｜>/<｜box｜>/<｜polygon｜> grounding tags.
+      {
+        serve_detail::SkyTagStreamFilter dsml_f;
+        const std::string dsml_stream =
+            "<think>先检查两个价格再点击运行按钮。</think>"
+            "我来并行查询并点击运行。\n\n"
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"web_search\">\n"
+            "<｜DSML｜ parameter name=\"query\" string=\"true\">桃子 价格</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"desktop::click\">\n"
+            "<｜DSML｜ parameter name=\"element_id\" string=\"false\">2</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"type_text\">\n"
+            "<｜DSML｜ parameter name=\"text\" string=\"true\">hello 世界</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"press_enter\" string=\"false\">true</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"draw_strokes\">\n"
+            "<｜DSML｜ parameter name=\"reselect_key\" string=\"true\">7</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"strokes\" string=\"false\">[[[400,300],[600,300],[600,500]]]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+        std::string dsml_vis;
+        // Feed 2 bytes at a time to stress-test multi-byte UTF-8 partial tag holdback.
+        for (size_t i = 0; i < dsml_stream.size(); i += 2) {
+          dsml_vis += dsml_f.feed(std::string_view(dsml_stream).substr(
+              i, std::min<size_t>(2, dsml_stream.size() - i)));
+        }
+        dsml_vis += dsml_f.finish();
+        check(dsml_vis == "我来并行查询并点击运行。\n\n",
+              "DSV41 DSML filter leaked <think> or DSML bytes into visible prose");
+        check(dsml_f.thinking() == "先检查两个价格再点击运行按钮。",
+              "DSV41 DSML filter did not capture <think> reasoning content");
+        check(dsml_f.parse_errors().empty(),
+              "DSV41 valid parallel DSML calls produced unexpected parse errors");
+        // Expected commands: web_search (1) + click(element_id=2) (1) +
+        // type_text+press_enter (2) + draw_strokes(press '7' + 2 drags) (3) = 7.
+        check(dsml_f.commands().size() == 7 &&
+                  dsml_f.commands()[0].kind == serve_detail::SkyCommandKind::kWebSearch &&
+                  dsml_f.commands()[0].text == "桃子 价格" &&
+                  dsml_f.commands()[1].kind == serve_detail::SkyCommandKind::kClick &&
+                  dsml_f.commands()[1].element_id == 2 &&
+                  dsml_f.commands()[2].kind == serve_detail::SkyCommandKind::kType &&
+                  dsml_f.commands()[2].text == "hello 世界" &&
+                  dsml_f.commands()[3].kind == serve_detail::SkyCommandKind::kPress &&
+                  dsml_f.commands()[3].text == "return" &&
+                  dsml_f.commands()[4].kind == serve_detail::SkyCommandKind::kPress &&
+                  dsml_f.commands()[4].text == "7" &&
+                  dsml_f.commands()[5].kind == serve_detail::SkyCommandKind::kDrag &&
+                  dsml_f.commands()[6].x2 == 600.0 && dsml_f.commands()[6].y2 == 500.0,
+              "DSV41 parallel DSML command parsing mismatch");
+
+        // Initial-in-thinking mode (prompt ended with <think>) + unclosed think safety.
+        serve_detail::SkyTagStreamFilter init_think;
+        init_think.set_initial_in_thinking(true);
+        const std::string it_vis =
+            init_think.feed("internal plan</think>可见回复") + init_think.finish();
+        check(it_vis == "可见回复" && init_think.thinking() == "internal plan",
+              "DSV41 set_initial_in_thinking failed to strip leading reasoning");
+
+        serve_detail::SkyTagStreamFilter unclosed_think;
+        const std::string ut_vis =
+            unclosed_think.feed("<think>truncated mid-thought") +
+            unclosed_think.finish();
+        check(ut_vis.empty() && unclosed_think.thinking() == "truncated mid-thought",
+              "DSV41 unclosed <think> leaked reasoning into visible prose");
+
+        // Native <｜ref｜>/<｜box｜>/<｜point｜>/<｜polygon｜> grounding tags.
+        serve_detail::SkyTagStreamFilter g_filter;
+        const std::string g_stream =
+            "点击<｜ref｜>运行按钮<｜/ref｜><｜box｜>[[100, 200, 300, 400]]<｜/box｜>"
+            "和坐标<｜point｜>[[500, 250]]<｜/point｜>"
+            "<｜polygon｜>[[0, 0], [100, 0], [100, 100], [0, 100]]<｜/polygon｜>。";
+        std::string g_vis;
+        for (size_t i = 0; i < g_stream.size(); i += 3) {
+          g_vis += g_filter.feed(std::string_view(g_stream).substr(
+              i, std::min<size_t>(3, g_stream.size() - i)));
+        }
+        g_vis += g_filter.finish();
+        check(g_vis == "点击运行按钮和坐标。",
+              "DSV41 grounding tags leaked into visible prose or dropped ref text");
+        check(g_filter.groundings().size() == 3 &&
+                  g_filter.groundings()[0].kind == serve_detail::SkyGroundingKind::kBox &&
+                  g_filter.groundings()[0].label == "运行按钮" &&
+                  g_filter.groundings()[0].x == 200.0 &&
+                  g_filter.groundings()[0].y == 300.0 &&
+                  g_filter.groundings()[1].kind == serve_detail::SkyGroundingKind::kPoint &&
+                  g_filter.groundings()[1].label.empty() &&
+                  g_filter.groundings()[1].x == 500.0 &&
+                  g_filter.groundings()[1].y == 250.0 &&
+                  g_filter.groundings()[2].kind == serve_detail::SkyGroundingKind::kPolygon &&
+                  g_filter.groundings()[2].polygon.size() == 4,
+              "DSV41 native grounding parsing mismatch");
+        double lx = 0.0, ly = 0.0;
+        serve_detail::sky_grounding_to_logical(g_filter.groundings()[1], 1440, 900,
+                                               lx, ly, /*normalized_1000=*/true);
+        check(std::fabs(lx - 720.0) < 1e-6 && std::fabs(ly - 225.0) < 1e-6,
+              "DSV41 sky_grounding_to_logical normalized-1000 conversion mismatch");
+
+        // DSML click with native grounding point/box parameter + malformed DSML error capture.
+        serve_detail::SkyTagStreamFilter g_cmd_f;
+        (void)g_cmd_f.feed(
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"click\">\n"
+            "<｜DSML｜ parameter name=\"point\" string=\"true\"><｜point｜>[[640, 360]]<｜/point｜></｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"move\">\n"
+            "<｜DSML｜ parameter name=\"box\" string=\"false\">[100, 200, 300, 400]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"nonexistent_tool\">\n"
+            "<｜DSML｜ parameter name=\"bad\" string=\"false\">{not_json</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>");
+        (void)g_cmd_f.finish();
+        check(g_cmd_f.commands().size() == 2 &&
+                  g_cmd_f.commands()[0].kind == serve_detail::SkyCommandKind::kClick &&
+                  g_cmd_f.commands()[0].x == 640.0 && g_cmd_f.commands()[0].y == 360.0 &&
+                  g_cmd_f.commands()[1].kind == serve_detail::SkyCommandKind::kMove &&
+                  g_cmd_f.commands()[1].x == 200.0 && g_cmd_f.commands()[1].y == 300.0 &&
+                  g_cmd_f.parse_errors().size() >= 2,
+              "DSV41 DSML grounding coord extraction or error capture mismatch");
+      }
     }
 
     serve_detail::ScreenContext sec_ctx;

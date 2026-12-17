@@ -421,71 +421,200 @@ inline void resolve_sky_command_element_ids(
   }
 }
 
-// Parse Inkling-2-Mini native JSON tool invocation
-// (`{"name":"...","args":{...}}`) or OpenAI-style `{"name":"...","arguments":{...}}`
-// into 1 or more strongly-typed SkyCommands.
-inline bool parse_sky_tool_call_json(std::string_view name_hint,
-                                     std::string_view json_body,
+enum class SkyGroundingKind {
+  kPoint,
+  kBox,
+  kPolygon,
+};
+
+struct SkyGroundingHit {
+  SkyGroundingKind kind = SkyGroundingKind::kPoint;
+  std::string label;  // optional label from preceding <｜ref｜>...<｜/ref｜>
+  double x = 0.0;     // point x or box/polygon center x
+  double y = 0.0;     // point y or box/polygon center y
+  double x1 = 0.0;    // box left (or point x)
+  double y1 = 0.0;    // box top (or point y)
+  double x2 = 0.0;    // box right (or point x)
+  double y2 = 0.0;    // box bottom (or point y)
+  std::vector<std::pair<double, double>> polygon;
+  std::string raw;
+};
+
+inline const char* sky_grounding_kind_name(SkyGroundingKind k) noexcept {
+  switch (k) {
+    case SkyGroundingKind::kPoint: return "point";
+    case SkyGroundingKind::kBox: return "box";
+    case SkyGroundingKind::kPolygon: return "polygon";
+  }
+  return "point";
+}
+
+inline nlohmann::json sky_grounding_to_json(const SkyGroundingHit& h) {
+  nlohmann::json j = {
+      {"kind", sky_grounding_kind_name(h.kind)},
+      {"x", h.x},
+      {"y", h.y},
+  };
+  if (!h.label.empty()) j["label"] = h.label;
+  if (h.kind == SkyGroundingKind::kBox) {
+    j["x1"] = h.x1;
+    j["y1"] = h.y1;
+    j["x2"] = h.x2;
+    j["y2"] = h.y2;
+  } else if (h.kind == SkyGroundingKind::kPolygon) {
+    nlohmann::json pts = nlohmann::json::array();
+    for (const auto& [px, py] : h.polygon) {
+      pts.push_back(nlohmann::json::array({px, py}));
+    }
+    j["polygon"] = std::move(pts);
+  }
+  return j;
+}
+
+// Convert a DeepSeek-V4.1 grounding coordinate (either normalized [0, 1000]
+// or direct logical pixels) to logical screen coordinates.
+inline void sky_grounding_to_logical(const SkyGroundingHit& hit, int screen_w,
+                                     int screen_h, double& out_x, double& out_y,
+                                     bool normalized_1000 = true) {
+  if (normalized_1000 && screen_w > 0 && screen_h > 0 &&
+      hit.x >= 0.0 && hit.x <= 1000.0 && hit.y >= 0.0 && hit.y <= 1000.0) {
+    out_x = (hit.x / 1000.0) * static_cast<double>(screen_w);
+    out_y = (hit.y / 1000.0) * static_cast<double>(screen_h);
+  } else {
+    out_x = hit.x;
+    out_y = hit.y;
+  }
+}
+
+// Parse numbers from a DeepSeek-V4.1 grounding payload such as:
+//   "[[640, 360]]", "[640, 360]", "(640, 360)", "640, 360",
+//   "[[100, 200, 300, 400]]", or multiple boxes/points.
+inline std::vector<double> extract_grounding_numbers(std::string_view text) {
+  std::vector<double> nums;
+  size_t i = 0;
+  const size_t n = text.size();
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    const bool starts_num =
+        std::isdigit(c) ||
+        ((c == '-' || c == '+') && i + 1 < n &&
+         (std::isdigit(static_cast<unsigned char>(text[i + 1])) ||
+          text[i + 1] == '.'));
+    if (!starts_num) {
+      ++i;
+      continue;
+    }
+    size_t j = i + 1;
+    bool seen_dot = (c == '.');
+    while (j < n) {
+      const unsigned char cj = static_cast<unsigned char>(text[j]);
+      if (std::isdigit(cj)) {
+        ++j;
+      } else if (cj == '.' && !seen_dot) {
+        seen_dot = true;
+        ++j;
+      } else {
+        break;
+      }
+    }
+    try {
+      size_t used = 0;
+      const std::string tok(text.substr(i, j - i));
+      const double v = std::stod(tok, &used);
+      if (used == tok.size() && std::isfinite(v)) nums.push_back(v);
+    } catch (...) {
+    }
+    i = j;
+  }
+  return nums;
+}
+
+inline bool parse_dsv41_grounding_tag(SkyGroundingKind kind,
+                                      std::string_view payload,
+                                      std::string_view ref_label,
+                                      std::vector<SkyGroundingHit>& out_hits) {
+  const std::string trimmed = trim_ascii(payload);
+  if (trimmed.empty()) return false;
+  const std::vector<double> nums = extract_grounding_numbers(trimmed);
+  if (kind == SkyGroundingKind::kPoint) {
+    if (nums.size() < 2 || (nums.size() % 2) != 0) return false;
+    for (size_t i = 0; i + 1 < nums.size(); i += 2) {
+      SkyGroundingHit h;
+      h.kind = SkyGroundingKind::kPoint;
+      h.label = std::string(ref_label);
+      h.x = h.x1 = h.x2 = nums[i];
+      h.y = h.y1 = h.y2 = nums[i + 1];
+      h.raw = trimmed;
+      out_hits.push_back(std::move(h));
+    }
+    return true;
+  }
+  if (kind == SkyGroundingKind::kBox) {
+    if (nums.size() < 4 || (nums.size() % 4) != 0) return false;
+    for (size_t i = 0; i + 3 < nums.size(); i += 4) {
+      SkyGroundingHit h;
+      h.kind = SkyGroundingKind::kBox;
+      h.label = std::string(ref_label);
+      h.x1 = nums[i];
+      h.y1 = nums[i + 1];
+      h.x2 = nums[i + 2];
+      h.y2 = nums[i + 3];
+      h.x = 0.5 * (h.x1 + h.x2);
+      h.y = 0.5 * (h.y1 + h.y2);
+      h.raw = trimmed;
+      out_hits.push_back(std::move(h));
+    }
+    return true;
+  }
+  // kPolygon: sequence of (x, y) vertices.
+  if (nums.size() < 4 || (nums.size() % 2) != 0) return false;
+  SkyGroundingHit h;
+  h.kind = SkyGroundingKind::kPolygon;
+  h.label = std::string(ref_label);
+  h.raw = trimmed;
+  double min_x = nums[0], max_x = nums[0], min_y = nums[1], max_y = nums[1];
+  double sum_x = 0.0, sum_y = 0.0;
+  const size_t npts = nums.size() / 2;
+  h.polygon.reserve(npts);
+  for (size_t i = 0; i + 1 < nums.size(); i += 2) {
+    const double px = nums[i];
+    const double py = nums[i + 1];
+    h.polygon.emplace_back(px, py);
+    min_x = std::min(min_x, px);
+    max_x = std::max(max_x, px);
+    min_y = std::min(min_y, py);
+    max_y = std::max(max_y, py);
+    sum_x += px;
+    sum_y += py;
+  }
+  h.x1 = min_x;
+  h.y1 = min_y;
+  h.x2 = max_x;
+  h.y2 = max_y;
+  h.x = sum_x / static_cast<double>(npts);
+  h.y = sum_y / static_cast<double>(npts);
+  out_hits.push_back(std::move(h));
+  return true;
+}
+
+// Shared strongly-typed tool dispatch used by BOTH JSON (`<tool_call>`,
+// Inkling-2-Mini) and DeepSeek-V4.1-Flash-1214 parallel DSML (`<｜DSML｜ calls>`).
+inline bool parse_sky_tool_call_args(std::string_view name_in,
+                                     const nlohmann::json& args_in,
                                      std::vector<SkyCommand>& out_cmds,
                                      std::string& out_err) {
   out_err.clear();
-  std::string body = trim_ascii(json_body);
-  if (body.empty()) {
-    out_err = "empty tool call JSON body";
-    return false;
-  }
-  nlohmann::json root;
-  try {
-    root = nlohmann::json::parse(body);
-  } catch (const std::exception& e) {
-    // Recover if extra trailing characters follow the closing '}'.
-    const size_t lb = body.find('{');
-    const size_t rb = body.rfind('}');
-    if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
-      try {
-        root = nlohmann::json::parse(body.substr(lb, rb - lb + 1));
-      } catch (...) {
-        out_err = std::string("malformed JSON tool call: ") + e.what();
-        return false;
-      }
-    } else {
-      out_err = std::string("malformed JSON tool call: ") + e.what();
-      return false;
-    }
-  }
-  if (!root.is_object()) {
-    out_err = "tool call JSON must be an object";
-    return false;
-  }
-  std::string name = lower_ascii(trim_ascii(name_hint));
-  if (root.contains("name") && root["name"].is_string() &&
-      !root["name"].get_ref<const std::string&>().empty()) {
-    name = lower_ascii(trim_ascii(root["name"].get_ref<const std::string&>()));
-  } else if (root.contains("tool") && root["tool"].is_string()) {
-    name = lower_ascii(trim_ascii(root["tool"].get_ref<const std::string&>()));
+  std::string name = lower_ascii(trim_ascii(name_in));
+  // Strip optional namespace qualifier (e.g. `desktop::click` -> `click`).
+  if (const size_t ns = name.rfind("::"); ns != std::string::npos) {
+    name = trim_ascii(std::string_view(name).substr(ns + 2));
   }
   if (name.empty()) {
-    out_err = "missing tool name in JSON tool call";
+    out_err = "missing tool name in tool call";
     return false;
   }
-
-  nlohmann::json args = nlohmann::json::object();
-  if (root.contains("args") && root["args"].is_object()) {
-    args = root["args"];
-  } else if (root.contains("arguments") && root["arguments"].is_object()) {
-    args = root["arguments"];
-  } else if (root.contains("arguments") && root["arguments"].is_string()) {
-    try {
-      const auto parsed_args =
-          nlohmann::json::parse(root["arguments"].get_ref<const std::string&>());
-      if (parsed_args.is_object()) args = parsed_args;
-    } catch (...) {
-    }
-  } else if (root.contains("parameters") && root["parameters"].is_object()) {
-    args = root["parameters"];
-  } else {
-    args = root;
-  }
+  const nlohmann::json args =
+      args_in.is_object() ? args_in : nlohmann::json::object();
 
   auto push_cmd = [&](SkyCommand c) {
     c.raw = sky_command_to_canonical_dsl(c);
@@ -506,10 +635,45 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
         json_to_double(args[kx], vx) && json_to_double(args[ky], vy)) {
       return true;
     }
-    if (args.contains("point") && args["point"].is_array() &&
-        args["point"].size() >= 2 && json_to_double(args["point"][0], vx) &&
-        json_to_double(args["point"][1], vy)) {
-      return true;
+    if (args.contains("point")) {
+      const auto& pt = args["point"];
+      if (pt.is_array() && pt.size() >= 2 && json_to_double(pt[0], vx) &&
+          json_to_double(pt[1], vy)) {
+        return true;
+      }
+      if (pt.is_string()) {
+        std::vector<SkyGroundingHit> hits;
+        if (parse_dsv41_grounding_tag(SkyGroundingKind::kPoint,
+                                      pt.get_ref<const std::string&>(), "",
+                                      hits) &&
+            !hits.empty()) {
+          vx = hits[0].x;
+          vy = hits[0].y;
+          return true;
+        }
+      }
+    }
+    if (args.contains("box")) {
+      const auto& bx = args["box"];
+      double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+      if (bx.is_array() && bx.size() >= 4 && json_to_double(bx[0], x1) &&
+          json_to_double(bx[1], y1) && json_to_double(bx[2], x2) &&
+          json_to_double(bx[3], y2)) {
+        vx = 0.5 * (x1 + x2);
+        vy = 0.5 * (y1 + y2);
+        return true;
+      }
+      if (bx.is_string()) {
+        std::vector<SkyGroundingHit> hits;
+        if (parse_dsv41_grounding_tag(SkyGroundingKind::kBox,
+                                      bx.get_ref<const std::string&>(), "",
+                                      hits) &&
+            !hits.empty()) {
+          vx = hits[0].x;
+          vy = hits[0].y;
+          return true;
+        }
+      }
     }
     return false;
   };
@@ -842,6 +1006,18 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
     push_cmd(std::move(c));
     return true;
   }
+  if (name == "shell" || name == "bash" || name == "run_shell") {
+    const std::string cmd_str = get_str({"command", "cmd", "script"});
+    if (cmd_str.empty()) {
+      out_err = "shell requires string `command`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kShell;
+    c.text = cmd_str;
+    push_cmd(std::move(c));
+    return true;
+  }
   if (name == "finish_task" || name == "done" || name == "stop" ||
       name == "complete") {
     SkyCommand c;
@@ -852,6 +1028,265 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
   }
   out_err = "unknown tool name '" + name + "'";
   return false;
+}
+
+// Parse Inkling-2-Mini native JSON tool invocation
+// (`{"name":"...","args":{...}}`) or OpenAI-style `{"name":"...","arguments":{...}}`
+// into 1 or more strongly-typed SkyCommands.
+inline bool parse_sky_tool_call_json(std::string_view name_hint,
+                                     std::string_view json_body,
+                                     std::vector<SkyCommand>& out_cmds,
+                                     std::string& out_err) {
+  out_err.clear();
+  std::string body = trim_ascii(json_body);
+  if (body.empty()) {
+    out_err = "empty tool call JSON body";
+    return false;
+  }
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(body);
+  } catch (const std::exception& e) {
+    // Recover if extra trailing characters follow the closing '}'.
+    const size_t lb = body.find('{');
+    const size_t rb = body.rfind('}');
+    if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+      try {
+        root = nlohmann::json::parse(body.substr(lb, rb - lb + 1));
+      } catch (...) {
+        out_err = std::string("malformed JSON tool call: ") + e.what();
+        return false;
+      }
+    } else {
+      out_err = std::string("malformed JSON tool call: ") + e.what();
+      return false;
+    }
+  }
+  if (!root.is_object()) {
+    out_err = "tool call JSON must be an object";
+    return false;
+  }
+  std::string name = lower_ascii(trim_ascii(name_hint));
+  if (root.contains("name") && root["name"].is_string() &&
+      !root["name"].get_ref<const std::string&>().empty()) {
+    name = lower_ascii(trim_ascii(root["name"].get_ref<const std::string&>()));
+  } else if (root.contains("tool") && root["tool"].is_string()) {
+    name = lower_ascii(trim_ascii(root["tool"].get_ref<const std::string&>()));
+  }
+  if (name.empty()) {
+    out_err = "missing tool name in JSON tool call";
+    return false;
+  }
+
+  nlohmann::json args = nlohmann::json::object();
+  if (root.contains("args") && root["args"].is_object()) {
+    args = root["args"];
+  } else if (root.contains("arguments") && root["arguments"].is_object()) {
+    args = root["arguments"];
+  } else if (root.contains("arguments") && root["arguments"].is_string()) {
+    try {
+      const auto parsed_args =
+          nlohmann::json::parse(root["arguments"].get_ref<const std::string&>());
+      if (parsed_args.is_object()) args = parsed_args;
+    } catch (...) {
+    }
+  } else if (root.contains("parameters") && root["parameters"].is_object()) {
+    args = root["parameters"];
+  } else {
+    args = root;
+  }
+  return parse_sky_tool_call_args(name, args, out_cmds, out_err);
+}
+
+// Parse XML-like attributes inside a DSML opening tag header (e.g.
+// `name="click" string="false"`). Accepts double or single quotes.
+inline std::unordered_map<std::string, std::string> parse_dsml_attrs(
+    std::string_view attr_text) {
+  std::unordered_map<std::string, std::string> attrs;
+  size_t i = 0;
+  const size_t n = attr_text.size();
+  while (i < n) {
+    while (i < n && std::isspace(static_cast<unsigned char>(attr_text[i]))) ++i;
+    if (i >= n) break;
+    const size_t k_start = i;
+    while (i < n && !std::isspace(static_cast<unsigned char>(attr_text[i])) &&
+           attr_text[i] != '=') {
+      ++i;
+    }
+    const std::string key = lower_ascii(attr_text.substr(k_start, i - k_start));
+    while (i < n && std::isspace(static_cast<unsigned char>(attr_text[i]))) ++i;
+    if (i >= n || attr_text[i] != '=') break;
+    ++i;
+    while (i < n && std::isspace(static_cast<unsigned char>(attr_text[i]))) ++i;
+    if (i >= n) break;
+    std::string val;
+    if (attr_text[i] == '"' || attr_text[i] == '\'') {
+      const char q = attr_text[i++];
+      const size_t v_start = i;
+      while (i < n && attr_text[i] != q) ++i;
+      val = std::string(attr_text.substr(v_start, i - v_start));
+      if (i < n && attr_text[i] == q) ++i;
+    } else {
+      const size_t v_start = i;
+      while (i < n && !std::isspace(static_cast<unsigned char>(attr_text[i]))) {
+        ++i;
+      }
+      val = std::string(attr_text.substr(v_start, i - v_start));
+    }
+    if (!key.empty()) attrs[key] = std::move(val);
+  }
+  return attrs;
+}
+
+// Parse DeepSeek-V4.1-Flash-1214 parallel DSML tool calls inside a
+// `<｜DSML｜ calls>...</｜DSML｜ calls>` body (also accepts the compact no-space
+// `<｜DSML｜invoke>` / `<｜DSML｜parameter>` variant):
+//   <｜DSML｜ invoke name="tool_name">
+//   <｜DSML｜ parameter name="param_a" string="true">raw text</｜DSML｜ parameter>
+//   <｜DSML｜ parameter name="param_b" string="false">123</｜DSML｜ parameter>
+//   </｜DSML｜ invoke>
+// Multiple `<｜DSML｜ invoke>` blocks execute sequentially in emitted order.
+inline bool parse_dsv41_dsml_calls(
+    std::string_view dsml_body, std::vector<SkyCommand>& out_cmds,
+    std::vector<std::string>* parse_errors = nullptr) {
+  static constexpr std::string_view kDsmlMarker = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+  static constexpr std::string_view kOpenPrefix = "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+  static constexpr std::string_view kClosePrefix = "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+
+  auto find_dsml_tag = [&](std::string_view src, size_t from, bool closing,
+                           std::string_view tag_word, size_t& tag_start,
+                           size_t& header_start, size_t& header_end) -> bool {
+    const std::string_view pfx = closing ? kClosePrefix : kOpenPrefix;
+    size_t pos = from;
+    while (pos < src.size()) {
+      const size_t p = src.find(pfx, pos);
+      if (p == std::string_view::npos) return false;
+      size_t q = p + pfx.size();
+      while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) ++q;
+      if (q + tag_word.size() <= src.size() &&
+          src.substr(q, tag_word.size()) == tag_word) {
+        const size_t after_word = q + tag_word.size();
+        if (after_word < src.size() &&
+            (src[after_word] == '>' ||
+             std::isspace(static_cast<unsigned char>(src[after_word])))) {
+          const size_t gt = src.find('>', after_word);
+          if (gt == std::string_view::npos) return false;
+          tag_start = p;
+          header_start = after_word;
+          header_end = gt;
+          return true;
+        }
+      }
+      pos = p + pfx.size();
+    }
+    return false;
+  };
+
+  if (dsml_body.find(kDsmlMarker) == std::string_view::npos) return false;
+
+  const size_t initial_count = out_cmds.size();
+  size_t cursor = 0;
+  int invokes_found = 0;
+  while (cursor < dsml_body.size()) {
+    size_t inv_start = 0, inv_hdr_s = 0, inv_hdr_e = 0;
+    if (!find_dsml_tag(dsml_body, cursor, /*closing=*/false, "invoke",
+                       inv_start, inv_hdr_s, inv_hdr_e)) {
+      break;
+    }
+    ++invokes_found;
+    const auto inv_attrs =
+        parse_dsml_attrs(dsml_body.substr(inv_hdr_s, inv_hdr_e - inv_hdr_s));
+    const auto name_it = inv_attrs.find("name");
+    const std::string invoke_name =
+        (name_it != inv_attrs.end()) ? name_it->second : std::string();
+
+    size_t close_start = 0, close_hdr_s = 0, close_hdr_e = 0;
+    size_t body_end = dsml_body.size();
+    if (find_dsml_tag(dsml_body, inv_hdr_e + 1, /*closing=*/true, "invoke",
+                      close_start, close_hdr_s, close_hdr_e)) {
+      body_end = close_start;
+      cursor = close_hdr_e + 1;
+    } else {
+      cursor = dsml_body.size();
+    }
+
+    const std::string_view inv_body =
+        dsml_body.substr(inv_hdr_e + 1, body_end - (inv_hdr_e + 1));
+    nlohmann::json args = nlohmann::json::object();
+    bool param_err = false;
+    size_t pcur = 0;
+    while (pcur < inv_body.size()) {
+      size_t ps = 0, phs = 0, phe = 0;
+      if (!find_dsml_tag(inv_body, pcur, /*closing=*/false, "parameter", ps,
+                         phs, phe)) {
+        break;
+      }
+      const auto pattrs = parse_dsml_attrs(inv_body.substr(phs, phe - phs));
+      const auto pname_it = pattrs.find("name");
+      const auto pstr_it = pattrs.find("string");
+      size_t pcs = 0, pchs = 0, pche = 0;
+      size_t val_end = inv_body.size();
+      if (find_dsml_tag(inv_body, phe + 1, /*closing=*/true, "parameter", pcs,
+                        pchs, pche)) {
+        val_end = pcs;
+        pcur = pche + 1;
+      } else {
+        pcur = inv_body.size();
+      }
+      if (pname_it == pattrs.end() || pname_it->second.empty()) {
+        if (parse_errors) {
+          parse_errors->push_back("DSML parameter missing name attribute");
+        }
+        param_err = true;
+        continue;
+      }
+      const std::string& pname = pname_it->second;
+      const std::string_view raw_val =
+          inv_body.substr(phe + 1, val_end - (phe + 1));
+      const bool has_str_attr = (pstr_it != pattrs.end());
+      const bool is_string =
+          has_str_attr ? (lower_ascii(pstr_it->second) != "false") : false;
+      if (has_str_attr && is_string) {
+        args[pname] = std::string(raw_val);
+      } else if (has_str_attr && !is_string) {
+        const std::string trimmed_v = trim_ascii(raw_val);
+        try {
+          args[pname] = nlohmann::json::parse(trimmed_v);
+        } catch (const std::exception& e) {
+          if (parse_errors) {
+            parse_errors->push_back("DSML non-string parameter '" + pname +
+                                    "' invalid JSON: " + e.what());
+          }
+          param_err = true;
+        }
+      } else {
+        // No `string="..."` attribute: parse JSON if structured/primitive, else string.
+        const std::string trimmed_v = trim_ascii(raw_val);
+        nlohmann::json parsed = nlohmann::json::parse(trimmed_v, nullptr, false);
+        if (!parsed.is_discarded()) {
+          args[pname] = std::move(parsed);
+        } else {
+          args[pname] = std::string(raw_val);
+        }
+      }
+    }
+
+    if (invoke_name.empty()) {
+      if (parse_errors) {
+        parse_errors->push_back("DSML invoke missing name attribute");
+      }
+      continue;
+    }
+    std::string err;
+    if (!parse_sky_tool_call_args(invoke_name, args, out_cmds, err)) {
+      if (parse_errors && !err.empty()) {
+        parse_errors->push_back(err);
+      }
+    } else if (param_err && parse_errors) {
+      // Param errors were already appended above; valid command still parsed.
+    }
+  }
+  return invokes_found > 0 && out_cmds.size() > initial_count;
 }
 
 // Canonical Inkling-2-Mini native tool declarations (`chat_template.jinja`:
@@ -1262,12 +1697,19 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
   return false;
 }
 
-// Parse all lines (or JSON tool objects) inside one <sky_cmd> or <tool_call> block.
+// Parse all lines (or JSON tool objects, or DeepSeek-V4.1 parallel DSML
+// invokes) inside one <sky_cmd>, <tool_call>, or <｜DSML｜ calls> block.
 inline std::vector<SkyCommand> parse_sky_command_block(
     std::string_view block, std::vector<std::string>* parse_errors = nullptr) {
   std::vector<SkyCommand> out;
   const std::string trimmed_block = trim_ascii(block);
   if (trimmed_block.empty()) return out;
+  // DeepSeek-V4.1-Flash-1214 DSML parallel tool calls.
+  if (trimmed_block.find("\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C") !=
+      std::string::npos) {
+    (void)parse_dsv41_dsml_calls(trimmed_block, out, parse_errors);
+    return out;
+  }
   // Whole-block JSON tool call (e.g. `<tool_call>{"name":"click","args":{...}}</tool_call>`).
   if (trimmed_block.front() == '{' && trimmed_block.back() == '}') {
     std::string err;
@@ -1308,9 +1750,17 @@ inline std::vector<SkyCommand> parse_sky_command_block(
   return out;
 }
 
-// Incremental stream filter separating human-facing prose from
-// `<sky_cmd>...</sky_cmd>`, `<tool_call>...</tool_call>`, and
-// `<sky_cmd_error>...</sky_cmd_error>` blocks without leaking partial tags.
+// Incremental stream filter separating human-facing prose from:
+//   - `<sky_cmd>...</sky_cmd>`
+//   - `<tool_call>...</tool_call>`
+//   - `<sky_cmd_error>...</sky_cmd_error>`
+//   - DeepSeek-V4.1-Flash-1214 parallel DSML:
+//       `<｜DSML｜ calls>...</｜DSML｜ calls>` (plus compact/V3.2 variants)
+//   - `<think>...</think>` reasoning traces (stripped from user-visible prose)
+//   - DeepSeek-V4.1-Flash-1214 native grounding tokens:
+//       `<｜ref｜>...<｜/ref｜>`, `<｜point｜>...<｜/point｜>`,
+//       `<｜box｜>...<｜/box｜>`, `<｜polygon｜>...<｜/polygon｜>`
+// without leaking partial tags even across arbitrary 1-2 byte UTF-8 chunks.
 class SkyTagStreamFilter {
  public:
   static constexpr std::string_view kOpenTag = "<sky_cmd>";
@@ -1319,13 +1769,57 @@ class SkyTagStreamFilter {
   static constexpr std::string_view kToolCloseTag = "</tool_call>";
   static constexpr std::string_view kErrOpenTag = "<sky_cmd_error>";
   static constexpr std::string_view kErrCloseTag = "</sky_cmd_error>";
+  static constexpr std::string_view kThinkOpenTag = "<think>";
+  static constexpr std::string_view kThinkCloseTag = "</think>";
+  // Full-width vertical bar `｜` = U+FF5C = \xEF\xBD\x9C.
+  static constexpr std::string_view kDsmlCallsOpen =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
+  static constexpr std::string_view kDsmlCallsClose =
+      "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
+  static constexpr std::string_view kDsmlCallsCompactOpen =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "calls>";
+  static constexpr std::string_view kDsmlCallsCompactClose =
+      "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "calls>";
+  static constexpr std::string_view kDsmlFnCallsOpen =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C function_calls>";
+  static constexpr std::string_view kDsmlFnCallsClose =
+      "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C function_calls>";
+  static constexpr std::string_view kDsmlFnCallsCompactOpen =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "function_calls>";
+  static constexpr std::string_view kDsmlFnCallsCompactClose =
+      "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "function_calls>";
+  static constexpr std::string_view kRefOpenTag =
+      "<\xEF\xBD\x9C" "ref" "\xEF\xBD\x9C>";
+  static constexpr std::string_view kRefCloseTag =
+      "<\xEF\xBD\x9C/ref\xEF\xBD\x9C>";
+  static constexpr std::string_view kPointOpenTag =
+      "<\xEF\xBD\x9C" "point" "\xEF\xBD\x9C>";
+  static constexpr std::string_view kPointCloseTag =
+      "<\xEF\xBD\x9C/point\xEF\xBD\x9C>";
+  static constexpr std::string_view kBoxOpenTag =
+      "<\xEF\xBD\x9C" "box" "\xEF\xBD\x9C>";
+  static constexpr std::string_view kBoxCloseTag =
+      "<\xEF\xBD\x9C/box\xEF\xBD\x9C>";
+  static constexpr std::string_view kPolygonOpenTag =
+      "<\xEF\xBD\x9C" "polygon" "\xEF\xBD\x9C>";
+  static constexpr std::string_view kPolygonCloseTag =
+      "<\xEF\xBD\x9C/polygon\xEF\xBD\x9C>";
 
   void reset() {
     in_tag_ = TagKind::kNone;
     pending_.clear();
     cmd_buf_.clear();
+    thinking_.clear();
+    last_ref_label_.clear();
     commands_.clear();
+    groundings_.clear();
     parse_errors_.clear();
+  }
+
+  // Call when the prompt already opened `<think>` (DeepSeek-V4.1 thinking mode)
+  // so streamed completion bytes start inside `<think>` until `</think>`.
+  void set_initial_in_thinking(bool in_think) noexcept {
+    in_tag_ = in_think ? TagKind::kThink : TagKind::kNone;
   }
 
   // Feed next streamed text chunk; returns clean visible prose safe to emit
@@ -1333,36 +1827,73 @@ class SkyTagStreamFilter {
   std::string feed(std::string_view chunk) {
     pending_.append(chunk);
     std::string visible;
+    auto append_visible = [&](std::string_view seg) {
+      if (seg.empty()) return;
+      visible.append(seg);
+      if (!last_ref_label_.empty()) {
+        for (unsigned char c : seg) {
+          if (!std::isspace(c)) {
+            last_ref_label_.clear();
+            break;
+          }
+        }
+      }
+    };
     while (!pending_.empty()) {
       if (in_tag_ == TagKind::kNone) {
         size_t best_pos = std::string::npos;
         TagKind best_kind = TagKind::kNone;
         size_t best_len = 0;
-        auto consider = [&](std::string_view tag, TagKind k) {
+        bool best_is_orphan_close_think = false;
+        auto consider = [&](std::string_view tag, TagKind k,
+                            bool orphan_close = false) {
           const size_t p = pending_.find(tag);
           if (p != std::string::npos && p < best_pos) {
             best_pos = p;
             best_kind = k;
             best_len = tag.size();
+            best_is_orphan_close_think = orphan_close;
           }
         };
         consider(kOpenTag, TagKind::kSkyCmd);
         consider(kToolOpenTag, TagKind::kToolCall);
         consider(kErrOpenTag, TagKind::kError);
+        consider(kThinkOpenTag, TagKind::kThink);
+        consider(kThinkCloseTag, TagKind::kNone, /*orphan_close=*/true);
+        consider(kDsmlCallsOpen, TagKind::kDsmlCalls);
+        consider(kDsmlCallsCompactOpen, TagKind::kDsmlCallsCompact);
+        consider(kDsmlFnCallsOpen, TagKind::kDsmlFnCalls);
+        consider(kDsmlFnCallsCompactOpen, TagKind::kDsmlFnCallsCompact);
+        consider(kRefOpenTag, TagKind::kRef);
+        consider(kPointOpenTag, TagKind::kPoint);
+        consider(kBoxOpenTag, TagKind::kBox);
+        consider(kPolygonOpenTag, TagKind::kPolygon);
         if (best_pos != std::string::npos) {
-          visible.append(pending_, 0, best_pos);
+          append_visible(std::string_view(pending_).substr(0, best_pos));
           pending_.erase(0, best_pos + best_len);
-          in_tag_ = best_kind;
-          cmd_buf_.clear();
+          if (!best_is_orphan_close_think) {
+            in_tag_ = best_kind;
+            cmd_buf_.clear();
+          }
           continue;
         }
         // Keep trailing suffix that could be a partial opening tag prefix.
         size_t keep = partial_suffix_len(pending_, kOpenTag);
         keep = std::max(keep, partial_suffix_len(pending_, kToolOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kErrOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kThinkOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kThinkCloseTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlCallsOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlCallsCompactOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlFnCallsOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlFnCallsCompactOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kRefOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kPointOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kBoxOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kPolygonOpenTag));
         const size_t emit = pending_.size() - keep;
         if (emit > 0) {
-          visible.append(pending_, 0, emit);
+          append_visible(std::string_view(pending_).substr(0, emit));
           pending_.erase(0, emit);
         }
         break;
@@ -1372,7 +1903,7 @@ class SkyTagStreamFilter {
         if (close_pos != std::string::npos) {
           cmd_buf_.append(pending_, 0, close_pos);
           pending_.erase(0, close_pos + close_tag.size());
-          flush_current_block();
+          flush_current_block(visible);
           in_tag_ = TagKind::kNone;
           continue;
         }
@@ -1397,13 +1928,17 @@ class SkyTagStreamFilter {
     } else {
       cmd_buf_.append(pending_);
       pending_.clear();
-      flush_current_block();
+      flush_current_block(visible);
       in_tag_ = TagKind::kNone;
     }
     return visible;
   }
 
   const std::vector<SkyCommand>& commands() const noexcept { return commands_; }
+  const std::vector<SkyGroundingHit>& groundings() const noexcept {
+    return groundings_;
+  }
+  const std::string& thinking() const noexcept { return thinking_; }
   const std::vector<std::string>& parse_errors() const noexcept {
     return parse_errors_;
   }
@@ -1415,26 +1950,91 @@ class SkyTagStreamFilter {
   }
 
  private:
-  enum class TagKind { kNone, kSkyCmd, kToolCall, kError };
+  enum class TagKind {
+    kNone,
+    kSkyCmd,
+    kToolCall,
+    kError,
+    kThink,
+    kDsmlCalls,
+    kDsmlCallsCompact,
+    kDsmlFnCalls,
+    kDsmlFnCallsCompact,
+    kRef,
+    kPoint,
+    kBox,
+    kPolygon,
+  };
 
   static std::string_view close_tag_for(TagKind k) {
     switch (k) {
       case TagKind::kSkyCmd: return kCloseTag;
       case TagKind::kToolCall: return kToolCloseTag;
       case TagKind::kError: return kErrCloseTag;
+      case TagKind::kThink: return kThinkCloseTag;
+      case TagKind::kDsmlCalls: return kDsmlCallsClose;
+      case TagKind::kDsmlCallsCompact: return kDsmlCallsCompactClose;
+      case TagKind::kDsmlFnCalls: return kDsmlFnCallsClose;
+      case TagKind::kDsmlFnCallsCompact: return kDsmlFnCallsCompactClose;
+      case TagKind::kRef: return kRefCloseTag;
+      case TagKind::kPoint: return kPointCloseTag;
+      case TagKind::kBox: return kBoxCloseTag;
+      case TagKind::kPolygon: return kPolygonCloseTag;
       default: return kCloseTag;
     }
   }
 
-  void flush_current_block() {
-    if (in_tag_ == TagKind::kError) {
-      const std::string err = trim_ascii(cmd_buf_);
-      if (!err.empty()) parse_errors_.push_back(err);
-    } else {
-      auto parsed = parse_sky_command_block(cmd_buf_, &parse_errors_);
-      commands_.insert(commands_.end(),
-                       std::make_move_iterator(parsed.begin()),
-                       std::make_move_iterator(parsed.end()));
+  void flush_current_block(std::string& visible) {
+    switch (in_tag_) {
+      case TagKind::kError: {
+        const std::string err = trim_ascii(cmd_buf_);
+        if (!err.empty()) parse_errors_.push_back(err);
+        break;
+      }
+      case TagKind::kThink: {
+        if (!thinking_.empty() && !cmd_buf_.empty()) thinking_.push_back('\n');
+        thinking_.append(cmd_buf_);
+        break;
+      }
+      case TagKind::kDsmlCalls:
+      case TagKind::kDsmlCallsCompact:
+      case TagKind::kDsmlFnCalls:
+      case TagKind::kDsmlFnCallsCompact: {
+        (void)parse_dsv41_dsml_calls(cmd_buf_, commands_, &parse_errors_);
+        break;
+      }
+      case TagKind::kRef: {
+        last_ref_label_ = trim_ascii(cmd_buf_);
+        visible.append(cmd_buf_);
+        break;
+      }
+      case TagKind::kPoint: {
+        (void)parse_dsv41_grounding_tag(SkyGroundingKind::kPoint, cmd_buf_,
+                                        last_ref_label_, groundings_);
+        last_ref_label_.clear();
+        break;
+      }
+      case TagKind::kBox: {
+        (void)parse_dsv41_grounding_tag(SkyGroundingKind::kBox, cmd_buf_,
+                                        last_ref_label_, groundings_);
+        last_ref_label_.clear();
+        break;
+      }
+      case TagKind::kPolygon: {
+        (void)parse_dsv41_grounding_tag(SkyGroundingKind::kPolygon, cmd_buf_,
+                                        last_ref_label_, groundings_);
+        last_ref_label_.clear();
+        break;
+      }
+      case TagKind::kSkyCmd:
+      case TagKind::kToolCall:
+      default: {
+        auto parsed = parse_sky_command_block(cmd_buf_, &parse_errors_);
+        commands_.insert(commands_.end(),
+                         std::make_move_iterator(parsed.begin()),
+                         std::make_move_iterator(parsed.end()));
+        break;
+      }
     }
     cmd_buf_.clear();
   }
@@ -1450,7 +2050,10 @@ class SkyTagStreamFilter {
   TagKind in_tag_ = TagKind::kNone;
   std::string pending_;
   std::string cmd_buf_;
+  std::string thinking_;
+  std::string last_ref_label_;
   std::vector<SkyCommand> commands_;
+  std::vector<SkyGroundingHit> groundings_;
   std::vector<std::string> parse_errors_;
 };
 
