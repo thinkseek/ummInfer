@@ -483,6 +483,7 @@ struct Engine::Impl {
   void* moe_tc_arena_ = nullptr;
   uint4* moe_x_slabs_ = nullptr;
   float* moe_x_inv_ = nullptr;
+  float* g_rank_f32_ = nullptr;  // [3, 8, 64] FP32 Split-K TC MessageGate scratch
   dev_bf16* tc_gather_ = nullptr;  // [cap*8, H]
   float* tc_y_ = nullptr;          // [cap*8, 2I] F32
   dev_bf16* tc_inter_ = nullptr;   // [cap*8, I]
@@ -842,6 +843,10 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMalloc(&moe_g_off_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_x_slabs_, sizeof(uint4) * 72 * 32));
     INK_CUDA_CHECK(cudaMalloc(&moe_x_inv_, sizeof(float) * 8));
+    INK_CUDA_CHECK(
+        cudaMalloc(&g_rank_f32_, sizeof(float) * 3 * kMtpBlockSize * kGateRank));
+    INK_CUDA_CHECK(
+        cudaMemset(g_rank_f32_, 0, sizeof(float) * 3 * kMtpBlockSize * kGateRank));
     // Compact flat pair list for the scalable m>8 layout (max_seq*topk);
     // the legacy m<=8 layout uses fixed u*64 strides (up to 128*64 entries).
     INK_CUDA_CHECK(cudaMalloc(
@@ -948,6 +953,7 @@ struct Engine::Impl {
     cf(moe_g_num_uniq_);
     cf(moe_x_slabs_);
     cf(moe_x_inv_);
+    cf(g_rank_f32_);
     cf(logits_f32_);
     cf(vision_embeds_dev_);
     cf(vision_pos_dev_);
@@ -1393,7 +1399,23 @@ struct Engine::Impl {
           align256(static_cast<size_t>(kExperts) * slabs_w2 *
                    moetc::kW2RowBlocks * 8u * sizeof(uint2));
       const size_t layer_b = w13_tc_b + s13_tc_b + w2_tc_b + s2_tc_b;
-      const size_t total_b = layer_b * kNvfp4Layers;
+      constexpr int kMxfp8Layers = kLayers - kNvfp4Layers;  // layers 20..23
+      const size_t mx_w13_tc_b =
+          align256(static_cast<size_t>(kExperts) * moetc::kW13Slabs * rb_w13 *
+                   64u * sizeof(uint4));
+      const size_t mx_s13_tc_b =
+          align256(static_cast<size_t>(kExperts) * 72u * rb_w13 * 8u *
+                   sizeof(uint2));
+      const size_t mx_w2_tc_b =
+          align256(static_cast<size_t>(kExperts) * slabs_w2 *
+                   moetc::kW2RowBlocks * 64u * sizeof(uint4));
+      const size_t mx_s2_tc_b =
+          align256(static_cast<size_t>(kExperts) * (slabs_w2 / 2u) *
+                   moetc::kW2RowBlocks * 8u * sizeof(uint2));
+      const size_t mx_layer_b =
+          mx_w13_tc_b + mx_s13_tc_b + mx_w2_tc_b + mx_s2_tc_b;
+      const size_t total_b =
+          layer_b * kNvfp4Layers + mx_layer_b * kMxfp8Layers;
       size_t free_bytes = 0, total_bytes_dev = 0;
       INK_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes_dev));
       if (free_bytes >= total_b + (4ull << 30)) {
@@ -1408,6 +1430,20 @@ struct Engine::Impl {
           ex.s2_tc =
               reinterpret_cast<uint2*>(lb + w13_tc_b + s13_tc_b + w2_tc_b);
           moetc::launch_repack_nvfp4_tc_tp(
+              ex.w13, ex.w13_scale, ex.w13_tc, ex.s13_tc, ex.w2, ex.w2_scale,
+              ex.w2_tc, ex.s2_tc, ftp_rank_, ftp_world_, stream_);
+        }
+        char* mx_base = abase + layer_b * kNvfp4Layers;
+        for (int i = kNvfp4Layers; i < kLayers; ++i) {
+          ExpertWeights& ex = lw_[i].experts;
+          if (ex.nvfp4) continue;
+          char* lb = mx_base + (i - kNvfp4Layers) * mx_layer_b;
+          ex.w13_tc = reinterpret_cast<uint4*>(lb);
+          ex.s13_tc = reinterpret_cast<uint2*>(lb + mx_w13_tc_b);
+          ex.w2_tc = reinterpret_cast<uint4*>(lb + mx_w13_tc_b + mx_s13_tc_b);
+          ex.s2_tc = reinterpret_cast<uint2*>(
+              lb + mx_w13_tc_b + mx_s13_tc_b + mx_w2_tc_b);
+          moetc::launch_repack_mxfp8_tc_tp(
               ex.w13, ex.w13_scale, ex.w13_tc, ex.s13_tc, ex.w2, ex.w2_scale,
               ex.w2_tc, ex.s2_tc, ftp_rank_, ftp_world_, stream_);
         }
@@ -1879,13 +1915,13 @@ struct Engine::Impl {
                                      stream_);
         }
       } else {
-        if (!ar_precomputed) {
-          launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
-                          /*partial_is_bf16=*/true,
-                          gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1, m,
-                          kHidden, stream_);
-        }
         if (m == 1) {
+          if (!ar_precomputed) {
+            launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                            /*partial_is_bf16=*/true,
+                            gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1,
+                            m, kHidden, stream_);
+          }
           launch_batched_msg_gate_rmsnorm3_m1(
               ar_out_, ar_out_, ar_out_, msg4, msg4 + kHidden,
               msg4 + 2 * kHidden, lw.ctrl[0].down, lw.ctrl[0].forget,
@@ -1894,6 +1930,15 @@ struct Engine::Impl {
               lw.ctrl[2].gain, lw.attn_norm, lw.attn_norm, lw.attn_norm, q_in_,
               k_in_, v_in_, cat_buf_, g_rank_buf_, gate_out_, stream_);
         } else if (m <= kMtpBlockSize) {
+          const bool fused_ar_cat = !ar_precomputed;
+          if (fused_ar_cat) {
+            launch_attn_res_msg_norm_cat_m8(
+                bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
+                gw_.attn_queries[layer_idx - 1], msg4,
+                msg4 + static_cast<size_t>(m) * kHidden,
+                msg4 + static_cast<size_t>(2) * m * kHidden, ar_out_, cat_buf_,
+                g_rank_f32_, /*R=*/1, /*C=*/3, m, stream_);
+          }
           launch_batched_msg_gate_rmsnorm_m8(
               ar_out_, ar_out_, ar_out_, msg4,
               msg4 + static_cast<size_t>(m) * kHidden,
@@ -1902,8 +1947,15 @@ struct Engine::Impl {
               lw.ctrl[1].forget, lw.ctrl[1].gain, lw.ctrl[2].down,
               lw.ctrl[2].forget, lw.ctrl[2].gain, lw.attn_norm, lw.attn_norm,
               lw.attn_norm, q_in_, k_in_, v_in_, cat_buf_, g_rank_buf_,
-              gate_out_, m, /*C=*/3, /*skip_norm_cat=*/false, stream_);
+              gate_out_, m, /*C=*/3, /*skip_norm_cat=*/fused_ar_cat, stream_,
+              g_rank_f32_);
         } else {
+          if (!ar_precomputed) {
+            launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                            /*partial_is_bf16=*/true,
+                            gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/1,
+                            m, kHidden, stream_);
+          }
           for (int c = 0; c < 3; ++c) {
             float* go = gate_out_ + static_cast<size_t>(c) * m * kHidden;
             apply_message_gate(ar_out_,
@@ -1924,16 +1976,16 @@ struct Engine::Impl {
             gw_.attn_queries[layer_idx - 1], lw.q_norm, lw.k_norm, lw.v_norm,
             q_in_, k_in_, v_in_, /*R=*/3, stream_, m);
       } else {
-        if (!ar_precomputed) {
-          launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
-                          /*partial_is_bf16=*/true,
-                          gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/3, m,
-                          kHidden, stream_);
-        }
         const float* q0 = ar_out_;
         const float* k0 = ar_out_ + static_cast<size_t>(m) * kHidden;
         const float* v0 = ar_out_ + static_cast<size_t>(2) * m * kHidden;
         if (msg4 != nullptr && m == 1) {
+          if (!ar_precomputed) {
+            launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                            /*partial_is_bf16=*/true,
+                            gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/3,
+                            m, kHidden, stream_);
+          }
           launch_batched_msg_gate_rmsnorm3_m1(
               q0, k0, v0, msg4, msg4 + kHidden, msg4 + 2 * kHidden,
               lw.ctrl[0].down, lw.ctrl[0].forget, lw.ctrl[0].gain,
@@ -1942,6 +1994,15 @@ struct Engine::Impl {
               lw.k_norm, lw.v_norm, q_in_, k_in_, v_in_, cat_buf_, g_rank_buf_,
               gate_out_, stream_);
         } else if (msg4 != nullptr && m <= kMtpBlockSize) {
+          const bool fused_ar_cat = !ar_precomputed;
+          if (fused_ar_cat) {
+            launch_attn_res_msg_norm_cat_m8(
+                bs_buf_, bs_stride, K_bs, h_cur_, /*partial_is_bf16=*/true,
+                gw_.attn_queries[layer_idx - 1], msg4,
+                msg4 + static_cast<size_t>(m) * kHidden,
+                msg4 + static_cast<size_t>(2) * m * kHidden, ar_out_, cat_buf_,
+                g_rank_f32_, /*R=*/3, /*C=*/3, m, stream_);
+          }
           launch_batched_msg_gate_rmsnorm_m8(
               q0, k0, v0, msg4, msg4 + static_cast<size_t>(m) * kHidden,
               msg4 + static_cast<size_t>(2) * m * kHidden, lw.ctrl[0].down,
@@ -1949,8 +2010,14 @@ struct Engine::Impl {
               lw.ctrl[1].forget, lw.ctrl[1].gain, lw.ctrl[2].down,
               lw.ctrl[2].forget, lw.ctrl[2].gain, lw.q_norm, lw.k_norm,
               lw.v_norm, q_in_, k_in_, v_in_, cat_buf_, g_rank_buf_, gate_out_,
-              m, /*C=*/3, /*skip_norm_cat=*/false, stream_);
+              m, /*C=*/3, /*skip_norm_cat=*/fused_ar_cat, stream_, g_rank_f32_);
         } else {
+          if (!ar_precomputed) {
+            launch_attn_res(bs_buf_, bs_stride, K_bs, h_cur_,
+                            /*partial_is_bf16=*/true,
+                            gw_.attn_queries[layer_idx - 1], ar_out_, /*R=*/3,
+                            m, kHidden, stream_);
+          }
           if (msg4 != nullptr) {
             float* gq = gate_out_;
             float* gk = gate_out_ + static_cast<size_t>(m) * kHidden;
@@ -2082,12 +2149,24 @@ struct Engine::Impl {
       const bool fused_fp8_m8 =
           !si6_m8 && (ftp_world_ == 1) && (lw.wq_fp8 != nullptr) && (m >= 2) &&
           (m <= kMtpBlockSize);
+      const bool defer_kv_write =
+          (kv_ring_mask > 0) &&
+          (save_snaps || d_pos_scalar != nullptr ||
+           (start_pos + m > kSwaWindow));
+      bool kv_already_written = false;
       if (si6_m8) {
         dev_bf16* dyn_wk = dyn_w_buf_;
         dev_bf16* dyn_wv =
             dyn_w_buf_ + static_cast<size_t>(cap_m_) * dyn_width_;
         const int* pos_dev =
             (d_pos_scalar != nullptr) ? d_pos_scalar : d_pos_;
+        const bool fuse_full_kv = (!defer_kv_write) && (!fp8_kv_) &&
+                                  (kv_ring_mask == 0) && (slot_bt != nullptr) &&
+                                  (d_pos_scalar != nullptr);
+        dev_bf16* f2_kpool = fuse_full_kv ? k_pool_ : nullptr;
+        dev_bf16* f2_vpool = fuse_full_kv ? v_pool_ : nullptr;
+        const int32_t* f2_bt = fuse_full_kv ? slot_bt : nullptr;
+        kv_already_written = fuse_full_kv;
         si6m8::launch_fused_qkv_gate_rel_sink_sconvproj_fp8_m8(
             q_ptr, k_ptr, v_ptr, lw.wq_fp8, lw.wq_scale, lw.wk_fp8,
             lw.wk_scale, lw.wv_fp8, lw.wv_scale, lw.wgate_fp8,
@@ -2101,7 +2180,7 @@ struct Engine::Impl {
               k_conv_, v_buf_, lw.v_sconv, dyn_wv, cv, cv_snap, v_conv_,
               rel_s_buf_, lw.rel_clip_scale, pos_dev,
               d_pos_scalar != nullptr, dyn_width_, lw.is_full, stream_,
-              q_heads_, kv_heads_);
+              q_heads_, kv_heads_, f2_kpool, f2_vpool, f2_bt);
         };
         switch (m) {
           case 2: run_f2.operator()<2>(); break;
@@ -2173,11 +2252,6 @@ struct Engine::Impl {
       launch_head_rmsnorm(v_conv_, v_conv_, m * kv_heads_, kHeadDim, stream_);
       }  // !si6_m8 (unfused Q/K/V projection + post-ops)
 
-      const bool defer_kv_write =
-          (kv_ring_mask > 0) &&
-          (save_snaps || d_pos_scalar != nullptr ||
-           (start_pos + m > kSwaWindow));
-
       auto do_kv_write = [&] {
         if (d_pos_scalar != nullptr) {
           const bool need_backup =
@@ -2235,7 +2309,7 @@ struct Engine::Impl {
         }
       };
 
-      if (!defer_kv_write) do_kv_write();
+      if (!defer_kv_write && !kv_already_written) do_kv_write();
 
       if (!si6_m8) {
       if (!fused_fp8_m8) {
@@ -2422,16 +2496,17 @@ struct Engine::Impl {
           nullptr, nullptr, cat_buf_, g_rank_buf_, gate_out_, /*m=*/1, /*C=*/1,
           /*skip_norm_cat=*/true, stream_);
     } else if (msg4 != nullptr && m <= kMtpBlockSize) {
-      launch_attn_res(bs_buf_, bs_stride, K_mlp, residual_f32_,
-                      /*partial_is_bf16=*/false, gw_.mlp_queries[layer_idx],
-                      ar_out_, /*R=*/1, m, kHidden, stream_);
       const float* m3 = msg4 + static_cast<size_t>(3) * m * kHidden;
+      launch_attn_res_msg_norm_cat_m8(
+          bs_buf_, bs_stride, K_mlp, residual_f32_, /*partial_is_bf16=*/false,
+          gw_.mlp_queries[layer_idx], m3, nullptr, nullptr, ar_out_, cat_buf_,
+          g_rank_f32_, /*R=*/1, /*C=*/1, m, stream_);
       launch_batched_msg_gate_rmsnorm_m8(
           ar_out_, nullptr, nullptr, m3, nullptr, nullptr, lw.ctrl[3].down,
           lw.ctrl[3].forget, lw.ctrl[3].gain, nullptr, nullptr, nullptr,
           nullptr, nullptr, nullptr, lw.mlp_norm, nullptr, nullptr, mlp_in_,
           nullptr, nullptr, cat_buf_, g_rank_buf_, gate_out_, m, /*C=*/1,
-          /*skip_norm_cat=*/false, stream_);
+          /*skip_norm_cat=*/true, stream_, g_rank_f32_);
     } else {
       launch_attn_res(bs_buf_, bs_stride, K_mlp, residual_f32_,
                       /*partial_is_bf16=*/false, gw_.mlp_queries[layer_idx],
@@ -2471,9 +2546,13 @@ struct Engine::Impl {
             lw.mlp_sconv, cm, cm_snap, h_cur_, residual_f32_, nullptr, /*m=*/1,
             /*mode=*/1, /*lam_slot=*/(slot * 2 + 1) % 3, stream_);
       } else {
+        const bool use_tc_m8 =
+            m <= kMtpBlockSize && lw.experts.w13_tc != nullptr;
         if (m <= kMtpBlockSize) {
-          launch_router_gemm_m8(mlp_in_, lw.router_w, router_logits_, m,
-                                stream_);
+          launch_router_gemm_m8(
+              mlp_in_, lw.router_w, router_logits_, m, stream_,
+              use_tc_m8 ? moe_x_slabs_ : nullptr,
+              use_tc_m8 ? moe_x_inv_ : nullptr);
         } else {
           launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w,
                                     router_logits_, m, kHidden, kExperts,
@@ -2482,14 +2561,19 @@ struct Engine::Impl {
         launch_router_topk_from_logits(router_logits_, lw.router_bias,
                                        topk_idx_, topk_w_, m, kExperts, kTopK,
                                        kRouteScale, stream_);
-        if (lw.experts.nvfp4 && m <= kMtpBlockSize &&
-            lw.experts.w13_tc != nullptr) {
+        if (use_tc_m8 && lw.experts.nvfp4) {
           moetc::launch_moe_nvfp4_tc_m8_pdl(
               mlp_in_, topk_idx_, topk_w_, lw.experts.w13_tc, lw.experts.s13_tc,
               lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2_tc,
               lw.experts.s2_tc, lw.experts.w2_amax, lw.experts.w2_denom,
               moe_x_slabs_, moe_x_inv_, moe_inter_, moe_partial_, m, ftp_world_,
-              stream_);
+              stream_, /*skip_stage=*/true);
+        } else if (use_tc_m8 && !lw.experts.nvfp4) {
+          moetc::launch_moe_mxfp8_tc_m8_pdl(
+              mlp_in_, topk_idx_, topk_w_, lw.experts.w13_tc, lw.experts.s13_tc,
+              lw.experts.w2_tc, lw.experts.s2_tc, moe_x_slabs_, moe_x_inv_,
+              moe_inter_, moe_partial_, m, ftp_world_, stream_,
+              /*skip_stage=*/true);
         } else if (lw.experts.nvfp4) {
           launch_moe_grouped_nvfp4_tp(
               mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,

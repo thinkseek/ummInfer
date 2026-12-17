@@ -115,6 +115,13 @@ endif()
 
 # Trailing-noise trim self-check. No CUDA, so it runs on any host.
 enable_testing()
+add_executable(firered_asr2_kaldi_fbank_test
+  ${NATIVE_DIR}/firered_asr2/test_kaldi_fbank.cpp
+  ${NATIVE_DIR}/firered_asr2/kaldi_fbank.cpp
+)
+target_include_directories(firered_asr2_kaldi_fbank_test PRIVATE ${NATIVE_DIR})
+add_test(NAME firered_asr2_kaldi_fbank_test COMMAND firered_asr2_kaldi_fbank_test)
+
 add_executable(tts_tail_trim_test
   ${NATIVE_DIR}/tts/tail_trim_test.cpp
   ${NATIVE_DIR}/tts/tail_trim.cpp
@@ -277,10 +284,12 @@ if(UMM_STAGE_CUDA)
   target_link_libraries(umm-native-stage-video PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-video PROPERTIES CUDA_ARCHITECTURES 90)
 
-  # ---- ASR ----
+  # ---- ASR (FireRedASR2-LLM 8.3B + Qwen3-ASR) ----
   add_executable(umm-native-stage-asr
     main.cpp asr_stage.cpp
     ${NATIVE_DIR}/common/cuda_request_allocator.cpp
+    ${NATIVE_DIR}/firered_asr2/kaldi_fbank.cpp
+    ${NATIVE_DIR}/firered_asr2/engine.cu
     ${NATIVE_DIR}/umm_asr_native/feature_frontend.cpp
     ${NATIVE_DIR}/umm_asr_native/tokenizer.cpp
     ${NATIVE_DIR}/umm_asr_native/safetensors.cpp
@@ -289,7 +298,7 @@ if(UMM_STAGE_CUDA)
   )
   target_compile_definitions(umm-native-stage-asr PRIVATE
     UMM_NATIVE_REQUEST_ALLOCATOR=1)
-  target_link_libraries(umm-native-stage-asr PRIVATE umm_stage_common CUDA::cudart)
+  target_link_libraries(umm-native-stage-asr PRIVATE umm_stage_common CUDA::cudart CUDA::cublas)
   set_target_properties(umm-native-stage-asr PROPERTIES CUDA_ARCHITECTURES 90)
 
   # ---- Omni ----

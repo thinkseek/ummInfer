@@ -1,64 +1,113 @@
 # ummInfer
 
-A **100% pure C++20/CUDA** unified multimodal inference engine engineered for **extreme single-stream latency on NVIDIA Hopper (SM90)**.
+**A 100% Pure C++20/CUDA Multi-Modal Realtime Interaction Engine for NVIDIA Hopper (SM90)**
 
-`ummInfer` exposes an OpenAI-compatible HTTP/SSE API (`/v1/chat/completions`, `/v1/audio/*`, `/v1/images/*`, `/v1/videos`, `/v1/visual/render`) and a full-duplex WebSocket voice API (`/v1/realtime`), orchestrating isolated native C++/CUDA flagship model stages over ZeroMQ + MessagePack + POSIX shared memory — with **zero Python, PyTorch, Diffusers, vLLM, or SGLang in the default serving path**.
+`ummInfer` is engineered from the metal up for **real-time multi-modal interaction** — whether full-duplex voice conversation with instant barge-in, continuous screen/camera watching (`visual_shared` KV), autonomous tool calling & computer use, ultra-fast streaming code/reasoning, or interleaved audio/image/video output. Every flagship model runs in native C++/CUDA over ZeroMQ + MessagePack + POSIX shared memory with **zero Python, PyTorch, Diffusers, vLLM, or SGLang in the serving path**.
 
-## Highlights
+## Live Demo (Captured on 7× Hopper H20)
 
-- **100% Pure C++/CUDA Flagship Stack**:
-  - **VLM**: `Inkling-2-Mini` (`native/inkling2` + `native/inkling2_vision`) — 24L 3-pass Loop Transformer, 128-expert Top-8 NVFP4/MXFP8 MoE (**grouped + exact NVFP4→BF16 TensorCore prefill `5.7–5.8×` faster**: `~500 tok: 1,082 → 189.6 ms`, `~1080 tok: 391 ms`; live NS-01 cold TTFT/TTFA **`583 ms`**), INT8 `__dp4a` dense GEMV, adaptive single-GPU MTP (`+23–64%` on NS-01/03, **`1.66–1.73×` faster than SGLang no-MTP & `1.20–1.55×` faster than SGLang DSPARK-8 on identical H20**), zero-NCCL NVSwitch `TP=2/TP=4` vocabulary-sharded 7-step Markov head (`169.17 µs` / `2.68×`), lazy 23L native Vision Encoder (`image_url` + in-process `libav` `video_url` 8f decode **`4.94–8.61 ms`**), and **40/40 (100%) zero-control NS-03 autonomous modality routing** (`106/106` full 5-modality `NS-01..NS-08` live E2E PASS).
-  - **Image**: `MiniMax-H3-Image` (`native/h3`) — 50L `H3DiT` (SM90a WGMMA FA3 + blockwise FP8 + persistent row-wise FP8 AdaLN), 24L 25-tile Transformer VAE, generalized NVLink `TP=1/2/4` (`--dit-gpus`), plus **pure C++/CUDA Reference-Image Editing (I2I `edit`)** with 3D Conv VAE Encoder (`PSNR 125.2 dB`), Qwen3-VL 27L Vision Tower + DeepStack, and dual-timestep Edit DiT (`cos 0.99985`).
-  - **Video + Stereo Audio**: `MiniMax-H3` (`native/h3_video`) — 50L tri-modal `[text, audio, video]` `H3VideoDiT`, 36L 6-tile 3D ViT VideoVAE with **multi-GPU data-parallel tile decoding (`290.7 → 114.9 ms`, `2.53×`, bit-exact `PSNR=inf`)**, BigVGAN 32 kHz stereo AudioVAE, generalized NVLink `TP=1/2/4` (`--dit-gpus`) & TeaCache, plus **pure C++/CUDA First-Frame I2V (FL2VA)** with 3D Conv VAE Encoder (`PSNR 132.7 dB`), aspect-preserving `center_cover` crop, and fail-closed `anchor_sha256` provenance.
-  - **Shared Text Encoder (`umm-native-stage-h3-unified`)**: Co-resident pure C++/CUDA stage shares one `Qwen3VL-32B` (`SharedH3TextEncoder`) across `H3-Image` (T2I + I2I Edit) and `H3-Video` (T2V + First-Frame I2V) — compact on **2 GPUs** (`service/hopper-flagship-service.json`, saving **46.9 GiB VRAM**, shrinking the 5-modality flagship stack to **4 GPUs**) or ultra-fast **`TP=4`** (`service/hopper-flagship-8gpu-tp4.json`).
-  - **Speech**: `Qwen3-ASR-1.7B` (`native/umm_asr_native`) + streaming `Qwen3-TTS-12Hz-1.7B` (`native/tts`, CustomVoice & native ECAPA-TDNN zero-shot voice cloning).
-- **Four-Layer Live Hot-Reload (Zero Weight Reload)**:
-  - **P1 Control Plane (`umm-infer` gateway)**: `361 ms` live swap on a 5-GPU 224 GiB stack (`1,125×` faster than cold start, `0 MiB` GPU reload).
-  - **P3b Native CUDA `.cubin` Kernels (5/5 Flagship Stages)**: `0.79–1.98 ms` live swap (`0.7–1.3 s` `nvcc --cubin` compile) with O(1) `CudaGraphGuard` invalidation and 100% bit-exact parity.
-  - **P3c Native Engine C++ Logic `.so` (`native/inkling2/inkling2_logic_plugin.{hpp,cpp}` + `umm-native-stage-inkling2`)**: `238 ms` compile, **`0.12–0.175 ms`** live ZMQ `reload_logic_so` swap, **`0.001 ms`** rollback, `0 KiB` RSS growth across 20 cycles, live thinking/content policy switching verified end-to-end.
-- **Hopper SM90 Core Subsystems**:
-  - **3-Tier Paged KV Cache & Fused Sparse Indexer (`native/kv_cache`)**: PagedAttention (16-tok/page) + SWA-1024 ring eviction + L1 HBM / L2 RAM / L3 NVMe cascading cache (`5.36 GB/s` preload) + single-pass FP8 MQA fused sparse indexer (`2.37×` at 8K, `1.80×` at 32K, `1.37×` at 82K).
-  - **Pure C++/CUDA Speculative Decoding (`native/spec_decode`)**: DFlash / DFlash2 / DSpark draft preparation, tree candidate walk, greedy & Gumbel-Max rejection sampling, and device-side commit (`19.7 µs/replay` in CUDA Graph).
-  - **Zero-NCCL NVSwitch `TP=2/TP=4` (`native/inkling2/inkling2_tp.cuh` + `Engine::enable_tp_markov`)**: One-shot sys-scope P2P BF16 all-reduce (`5.96–6.05 µs` TP2 / `8.62–8.72 µs` TP4) + vocabulary-sharded register-resident 7-step Markov head (`169.17 µs` CUDA-Graph replay, `2.68×` head speedup, `42/42` bit-exact; wired into `inkling2::Engine` & `--tp-gpus` for `+0.84%..+1.03%` end-to-end MTP speedup across 9 real prompts, 9/9 bit-exact).
-- **Interleaved Multimodal & Full-Duplex Voice**: Stream text, inline images, videos, and sentence-level PCM16 speech in one response (`POST /v1/chat/completions`), animate images in-place (`POST /v1/visual/render`), or run full-duplex `/v1/realtime` voice with server VAD and barge-in cancellation.
-- **Clients Included**: `umm-infer` CLI & C++ client, single-file browser UI (`web/index.html`), and native macOS SwiftUI client (`clients/ummmlx`).
+> Real end-to-end capture from our live 7× H20 cluster: **8.3B `FireRedASR2-LLM` voice input (0.0% CER, 131 ms)** + **continuous screen streaming (`visual_shared` KV, 11.4 ms/frame)** + **`Inkling-2-Mini` + `DFlash2` (`1,048.5 tok/s` peak @ 1M context)** + **`Qwen3-TTS-12Hz-1.7B` live voice reply**.
+
+[![ummInfer Multi-Modal Realtime Demo](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
+
+*Click the preview above (or open [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4)) for the full 1280×720 H.264/AAC video with live captured voice audio. Hero poster: [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png).*
+
+---
+
+## Core Advantages
+
+1. **100% Pure C++/CUDA Serving Stack — Zero Python Runtime Overhead**
+   - Every inference stage (`Inkling-2-Mini` + `DFlash2`, `FireRedASR2-LLM` 8.3B, `Fish ATD` + `GTCRN` + `CAM++`, `Qwen3-TTS-12Hz-1.7B`, `MiniMax-H3` Image/Video, `Qwen3-ASR-1.7B`) compiles to standalone C++20/CUDA binaries targeting Hopper SM90 (`-arch=sm_90`).
+   - Single strongly-typed wiring path from HTTP/SSE & `/v1/realtime` WebSocket → `UnifiedEngine` → ZMQ/MessagePack Stage Protocol → CUDA Graphs & SM90 kernels.
+
+2. **1,048.5 tok/s Single-Stream Decode @ 1M Context (`Inkling-2-Mini` + `DFlash2`)**
+   - Pure C++/CUDA **Zero-NCCL NVSwitch Lamport `TP=4`** with native **`DFlash2`** (`block_size=8`, 5-layer drafter) speculative decoding on 4× H20 (**`29.2 GiB`/GPU** with full **1,048,576-token** BF16 paged KV pool + 3-tier L1 HBM / L2 Host RAM / L3 NVMe offload with **`2.03 ms`** L2→L1 DMA reload, 100% lossless).
+   - Hand-tuned Hopper SM90 kernels: **Single-Wave 32-row/CTA 12-warp W8A16 QKV & Wo GEMM** (`75` / `72` CTAs on 78 SMs), **Warp-per-Token `attention_splitkv_m8`**, **Fused Full-Attention KV Write**, **Register-Direct TensorCore NVFP4 & MXFP8 MoE (`Union128`)**, **0 µs Co-Resident CTA #128 slab staging**, and an unbroken **5-Stage Hopper PDL (`griddepcontrol`)** pipeline.
+
+3. **8.3B SOTA Pure C++/CUDA Realtime ASR (`FireRedASR2-LLM`, `native/firered_asr2`)**
+   - Full pure C++20/CUDA implementation of **`FireRedTeam/FireRedASR2-LLM`**: Kaldi 80-dim log-Mel Fbank + CMVN → Conv2dSubsampling → 16-layer RelPos Conformer Encoder (cuBLAS BF16 TensorCore + analytic `_rel_shift`) → 2× Adapter → Merged-LoRA (`r=64, α=16`) `Qwen2-7B-Instruct` Hopper SM90 W8A16 decoder.
+   - Fits on one dedicated GPU (**`10.1 GiB` VRAM**, **`2.02 s`** load), delivering **`0.0% CER`** on Mandarin, English, quiet mic (`12%` gain), and CN/EN technical code-switching in **`82–246 ms`** (28–44× faster than real-time) with per-step cooperative barge-in cancellation (`0 ms` abort lag).
+
+4. **Continuous Streaming Vision + Full-Duplex Audio Interaction**
+   - **PR #1 `visual_shared` Streaming KV**: Continuous screen or camera frames ingest at **`11.4 ms/frame`** into bounded visual KV memory (`4,096`-token rolling budget with attention-guided compaction), letting the VLM continuously "watch" while you speak — zero per-turn screenshot re-prefill.
+   - **Full-Duplex Audio Front-End (`native/atd`)**: `Fish Realtime-1 Mini ATD` (`14.4 ms/step` semantic turn-taking & barge-in) + `GTCRN` neural speech enhancement (with energy-ratio guard & adaptive AGC) + `CAM++` neural speaker lock, paired with streaming `Qwen3-TTS-12Hz-1.7B` (**`23.2 ms`** TTFA, **15.1× RT**, zero-shot ECAPA-TDNN voice cloning).
+
+5. **Modular Pure C++/CUDA Visual Generation & 4-Layer Live Hot-Reload**
+   - Optional co-resident **`MiniMax-H3`** (`native/h3` + `native/h3_video`) provides ultra-fast visual generation (`0.43 s` 1024×1024 image, `1.33 s` video + 32 kHz stereo audio, native I2I edit & first-frame I2V) when an interaction needs generated media.
+   - **Zero-Weight-Reload Iteration**: P1 gateway hot-swap (`361 ms`), P3b CUDA `.cubin` kernel live-swap (`0.79–1.98 ms`), and P3c C++ `.so` engine logic hot-swap (`0.12–0.175 ms`) with `0 MiB` GPU weight reload.
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  CLIENT["Clients<br/>CLI · Web UI · macOS ummmlx · C++"]
-  SERVER["umm-infer serve (P1 Hot-Reload: 361 ms)<br/>HTTP/SSE · /v1/realtime WS<br/>Coordinator · UnifiedEngine"]
-  ZMQ["ZeroMQ + MessagePack + POSIX SHM<br/>+ P3b .cubin / P3c .so Control Endpoints"]
+  CLIENT["Clients<br/>Web Realtime Studio (web/live.html)<br/>macOS Native App (clients/ummmlx)<br/>CLI · C++ SDK · OpenAI API"]
+  GW["umm-infer serve (P1 Hot-Reload: 361 ms)<br/>HTTP/SSE · /v1/realtime WS · UnifiedEngine<br/>Barge-In · Session History · Tool Dispatch"]
+  ZMQ["ZeroMQ + MessagePack + POSIX SHM<br/>+ P3b .cubin / P3c .so Control Plane"]
 
-  ASR["umm-native-stage-asr<br/>Qwen3-ASR-1.7B (GPU 0 · P3b: 1.44 ms)"]
-  VLM["umm-native-stage-inkling2<br/>Inkling-2-Mini + Vision + Tiered KV + SI-4 + MTP/TP<br/>(GPU 1 · P3b: 0.79 ms · P3c: 0.175 ms)"]
-  H3U["umm-native-stage-h3-unified (GPUs 2–3 · -46.9 GiB)<br/>SharedH3TextEncoder (Qwen3VL-32B)<br/>+ H3-Image (P3b: 1.10 ms) + H3-Video (P3b: 1.84 ms)"]
-  TTS["umm-native-stage-tts<br/>Qwen3-TTS-12Hz-1.7B (GPU 0 · P3b: 1.98 ms)"]
+  ATD["umm-native-stage-atd (GPU 2 · 10.7 GiB)<br/>Fish ATD (14.4 ms) · GTCRN Denoise · CAM++ SV"]
+  ASR["umm-native-stage-asr (GPU 1 · 10.1 GiB)<br/>FireRedASR2-LLM 8.3B W8A16 (0.0% CER)<br/>Fallback: Qwen3-ASR-1.7B"]
+  VLM["umm-native-stage-inkling2 (GPUs 3–6 · 29.2 GiB ×4)<br/>Inkling-2-Mini TP=4 + DFlash2 (1,048.5 tok/s)<br/>1M Tiered KV (L1/L2/L3) + visual_shared (11.4 ms/f)"]
+  TTS["umm-native-stage-tts (GPU 0 · 6.3 GiB)<br/>Qwen3-TTS-12Hz-1.7B (TTFA 23.2 ms · 15.1× RT)"]
+  H3["Optional: umm-native-stage-h3-unified<br/>MiniMax-H3 Image (0.43 s) + Video/Audio (1.33 s)"]
 
-  CLIENT --> SERVER --> ZMQ
+  CLIENT --> GW --> ZMQ
+  ZMQ --> ATD
   ZMQ --> ASR
   ZMQ --> VLM
-  ZMQ --> H3U
   ZMQ --> TTS
+  ZMQ -. optional .-> H3
 ```
 
-`/ready` returns `200` once the entry and VLM stages register; optional output legs never gate readiness.
+---
 
-## Flagship Models & Verified SM90 Performance
+## Verified Hopper SM90 Benchmarks
 
-All numbers below are empirically measured on NVIDIA Hopper (SM90) hardware with real model weights and bit-exact / high-PSNR parity gates:
+All numbers below are empirically measured on live NVIDIA H20 (SM90) hardware with real model weights and strict lossless/parity gates.
 
-| Modality | Flagship Model | Native Backend | Verified SM90 Single-Stream Performance | Footprint & Hot-Reload |
+### 1. Primary Brain: `Inkling-2-Mini` + `DFlash2` (4× H20 NVSwitch TP=4 @ 1M Context, `temperature=0.0`, 100% Lossless)
+
+| Workload (256 Output Tokens) | Prefill | Decode Time | Speculative Rounds / Acc | Sustained Decode Speed |
+| --- | ---: | ---: | ---: | ---: |
+| **`SUFFIX_REP`** (Structured Repetition) | `80.6 ms` | `229.9 ms` | `38 rounds / 204 acc` | **`1,048.52 tok/s`** |
+| **`CPP_ALGO`** (C++20 Templates & Sorting) | `71.1 ms` | `265.0 ms` | `40 rounds / 222 acc` | **`962.42 tok/s`** |
+| **`CODE_EDIT`** (Python Refactor + Pytest) | `173.2 ms` | `329.1 ms` | `47 rounds / 208 acc` | **`774.86 tok/s`** |
+| **`JSON_15`** (Structured 15-Object JSON) | `71.2 ms` | `346.8 ms` | `52 rounds / 203 acc` | **`735.29 tok/s`** |
+| **`MATH_SOLVE`** (Multi-Step Word Problem) | `91.8 ms` | `367.3 ms` | `55 rounds / 200 acc` | **`694.29 tok/s`** |
+
+- **VRAM footprint**: **`29.2 GiB` / GPU** across 4× H20 (including weights + `DFlash2` drafter + 1M paged KV pool).
+- **L2→L1 Tiered KV Offload Reload**: **`2.03 ms`** DMA restore, 100% lossless prefix recall.
+- **Continuous Screen Vision (`visual_shared`)**: **`11.36–11.42 ms/frame`** (960×540 JPEG), **`0.07–0.76 ms`** rolling KV compaction.
+
+### 2. Realtime ASR: `FireRedASR2-LLM` (8.3B Pure C++/CUDA W8A16 on Dedicated GPU 1)
+
+| Test Case | Audio Length | Latency | RTF (Speedup vs RT) | Accuracy |
+| --- | ---: | ---: | ---: | --- |
+| **Mandarin Technical Command** (`CN_TECH`) | `7.0 s` | **`246 ms`** | `0.035` (`28.5×` RT) | **`0.0% CER`** (exact) |
+| **Quiet Mic Mandarin (`12%` gain)** (`CN_QUIET`) | `6.7 s` | **`152 ms`** | `0.023` (`44.1×` RT) | **`0.0% CER`** (exact) |
+| **English Fast Command** (`EN_FAST`) | `5.9 s` | **`134 ms`** | `0.023` (`44.0×` RT) | **`0.0% WER`** (exact) |
+| **Short Interruption / Barge-In** (`CN_SHORT`) | `1.5 s` | **`82 ms`** | `0.055` (`18.3×` RT) | **`0.0% CER`** (exact) |
+| **CN+EN Technical Code-Switching** (`CODE_SW`) | `7.5 s` | **`215 ms`** | `0.029` (`34.9×` RT) | Hopper / SM90 / FP8 / kernel exact |
+
+- **Live `/v1/realtime` End-to-End Turn Latency** (over WebSocket with `Fish ATD` + `GTCRN` + `FireRedASR2-LLM` + `Inkling-2-Mini` + `Qwen3-TTS`):
+  - **VLM TTFT after ASR**: **`51–53 ms`**
+  - **TTS TTFA (First Spoken Audio Packet) after ASR**: **`118–140 ms`**
+  - **Cooperative Barge-In Abort**: **`0 ms`** detection-to-exit delay (`boundary="decode_step"` / `"after_encoder"`).
+
+### 3. Complete Flagship Model Matrix
+
+| Role | Flagship Model | Native Backend | Live Footprint (7× H20) | Verified SM90 Performance |
 | --- | --- | --- | --- | --- |
-| **Full-Duplex Omni** | **MiniCPM-o 4.5** | `native/minicpmo` | **100% Pure C++/CUDA M1 (all 4 modules verified on SM90)**: `Qwen3-8B` (`cos 0.999994`, `118–121 tok/s`, `truncate_kv` rollback) · Streaming `Whisper` audio (`2.01–3.01 ms`/1s = **330–480× RT**, `cos 0.99995`) · `NaViT SigLIP2+Resampler` (`21.3 ms`/frame = **47 FPS**) · `TTS LM + CosyVoice2 Flow-DiT/HiFT` (`cos 1.000000 / 0.999999`, **`83 ms`/1s = 12× RT**, direct text-token input for pluggable external LLMs) | `15.25 GiB` LLM + `0.82 GiB` Audio + `8.5 GiB` TTS/Token2Wav · 4/4 CI host CTests |
-| **VLM** | **Inkling-2-Mini** | `native/inkling2` + `native/inkling2_vision` + `native/kv_cache` | **`281–296 tok/s`** (`m=1`, live short `302 tok/s`; **`1.66–1.73×`** vs same-H20 SGLang no-MTP `168–170 tok/s`, **`1.20–1.55×`** vs SGLang DSPARK-8) · **Grouped + BF16 TensorCore prefill `5.7–5.8×`** (`~500 tok: 1,082 → 189.6 ms`, `~1080 tok: 391 ms`; live NS-01 cold TTFT/TTFA **`583 ms`**; in-process `libav` 8f decode **`4.94–8.61 ms`**) · **NS-03 `40/40` (100%)** · **Full 5-modality `106/106` E2E PASS** | **`17.4 GiB`** weights (`55.4–57.7 GiB` w/ optional 38 GiB BF16 prefill arena, vs SGLang `82–87 GiB`) · P3b `.cubin` **`0.75 ms`** · P3c `.so` **`0.175 ms`** |
-| **Image** | **MiniMax-H3-Image** | `native/h3` | 1024×1024 6-step lossless: **`1.18 s`** (1-GPU) · **`0.67 s`** (`TP=2`) · **`0.43 s` DiT+VAE / `0.58 s` PNG wall** (`TP=4`, `PSNR 37.73 dB`, pixel-exact lossless PNG) · **Native I2I `edit`** (`1.45 s` TP=4, VAE enc `125.2 dB`, T2I byte-exact) | 1-GPU `48.3 GiB` · `TP=2` `19.2 GiB`/card · `h3-unified` saves **`46.9 GiB`** · P3b **`1.10 ms`** |
-| **Video + Audio** | **MiniMax-H3** | `native/h3_video` | 512×288 exact (`teacache=0.0`) + 32 kHz stereo: **`TP=4` + DP VideoVAE (`114.9 ms`, `2.53×`, bit-exact)**: 22f T2V **`1.33 s`** DiT+VAE (**`1.55 s`** mux) · **39f 20-step FL2VA I2V `3.05 s` wall** (`im2col+SGEMM` encoder **`82 ms`** `10.4×`, `PSNR 31.4 dB`, zero step-skipping) | 1-GPU `37.0 GiB` · `TP=2` `21.3 GiB`/card · `TP=4` `~9 GiB`/peer + `~2 GiB` VAE · P3b **`1.84 ms`** |
-| **ASR** | **Qwen3-ASR-1.7B** | `native/umm_asr_native` | **`855.3 tok/s`** decode (`2.00×`) · **sparse bit-exact Mel `1.85×`** (`4.4s` clip total **`36.1 ms`**, `1s` **`20.6 ms`**, ZH `20 ms`) · 100% word-exact EN/ZH parity | `5.1–6.3 GiB` VRAM · P3b **`1.44 ms`** |
-| **Speech (TTS)** | **Qwen3-TTS-12Hz-1.7B** | `native/tts` | **TTFA `23.20 ms`** · **RTF `0.0661`** (**15.1× real-time**) · `identical=1` (`0/985,440` sample diff) · native ECAPA-TDNN zero-shot cloning | `7.0–7.6 GiB` VRAM · P3b **`1.98 ms`** |
+| **Primary Brain (VLM)** | **Inkling-2-Mini + DFlash2** | `native/inkling2` + `native/inkling2_vision` + `native/kv_cache` | GPUs 3–6 (`29.2 GiB ×4`) | **`1,048.5 tok/s`** peak · **`962.4 tok/s`** C++20 · 1M KV · **`11.4 ms/f`** `visual_shared` |
+| **Realtime ASR (8.3B)** | **FireRedASR2-LLM** | `native/firered_asr2` | GPU 1 (`10.1 GiB`) | **`0.0% CER`** CN/EN/quiet · **`82–246 ms`** (`28–44×` RT) · `2.02 s` load |
+| **Full-Duplex Front-End** | **Fish ATD + GTCRN + CAM++** | `native/atd` | GPU 2 (`10.7 GiB`) | **`14.4 ms`** semantic turn-taking · neural denoise · speaker lock |
+| **Realtime TTS** | **Qwen3-TTS-12Hz-1.7B** | `native/tts` | GPU 0 (`6.3 GiB`) | **TTFA `23.2 ms`** · **RTF `0.066`** (**`15.1×` RT**) · zero-shot voice cloning |
+| **Lightweight ASR Fallback** | **Qwen3-ASR-1.7B** | `native/umm_asr_native` | Single GPU (`5.1 GiB`) | **`855.3 tok/s`** · `20–36 ms` total · P3b `.cubin` `1.44 ms` |
+| **Full-Duplex Omni (Alt)** | **MiniCPM-o 4.5** | `native/minicpmo` | Single GPU (`~24.6 GiB`) | `Qwen3-8B` `121 tok/s` · Whisper `330–480×` RT · SigLIP2 `47 FPS` · CosyVoice2 `12×` RT |
+| **Visual Gen (Optional)** | **MiniMax-H3 (Image + Video)** | `native/h3` + `native/h3_video` | Co-resident `h3-unified` | **`0.43 s`** 1024² Image (TP=4) · **`1.33 s`** Video + 32 kHz Audio · native I2I & I2V |
 
-Legacy / compatibility native backends (`native/qwen38`, `native/omni`, `native/image`, `native/image2`, `native/video`) remain available for rollback and reference. Full footprints, licenses, and verification boundaries: [docs/model-support.md](docs/model-support.md).
+---
 
 ## Quick Start
 
@@ -66,44 +115,84 @@ Legacy / compatibility native backends (`native/qwen38`, `native/omni`, `native/
 
 ```sh
 # Control plane server, CLI, and C++ client (Zig 0.16.0)
-zig build -Doptimize=ReleaseFast \
-  -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl
+zig build -Doptimize=ReleaseFast -Ddeps-prefix=/opt/umm-deps
 
-# All pure C++/CUDA flagship stages (Linux + Hopper SM90 CUDA host)
+# Pure C++/CUDA flagship stages (Linux + Hopper SM90 CUDA host)
 cmake -S native/stage_cli -B build \
   -DUMM_STAGE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-*(Pass `-DCMAKE_PREFIX_PATH=/path/to/deps` if `zmq`, `msgpack`, `nlohmann-json`, or `ICU` are in a custom prefix.)*
+*(On macOS, pass `-Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl` for `zig build`.)*
 
-### 2. Run the Flagship Stack
+### 2. Prepare Native `FireRedASR2-LLM` Weights (One-Time Offline Step)
 
-Launch the 5-stage pure C++/CUDA flagship stack via the stdlib supervisor (see [docs/native-service.md](docs/native-service.md)):
-
-```sh
-python3 -I python/umminfer_service.py --config service/hopper-flagship-service.json start
-```
-
-### 3. Live Hot-Reload & Kernel Iteration
+Merges the 196 LoRA adapters (`r=64, α=16`) into `Qwen2-7B-Instruct`, quantizes linear layers to Hopper SM90 W8A16 (`rowwise_u8_bias128`), and packs Kaldi CMVN + Conformer weights (~26 s, zero Python used at serving time):
 
 ```sh
-# P1: Hot-swap umm-infer control plane in ~361 ms without reloading GPU weights
-python3 -I python/umminfer_service.py --config service/hopper-flagship-service.json reload
-
-# P3b: Compile & hot-swap a CUDA .cubin kernel into a live stage in ~1 s (0 MiB weight reload)
-python3 -I tools/umminfer_kernel_iterate.py \
-  --stage inkling2 --endpoint ipc:///tmp/umm-inkling2-reload.ipc \
-  --source native/inkling2/inkling2_hot.cu
+python3 tools/convert_firered_asr2_weights.py \
+  --src /data01/models/FireRedASR2-LLM \
+  --dst /data01/models/FireRedASR2-LLM-native
 ```
 
-### 4. Call
+### 3. Launch the Multi-Modal Realtime Stack
 
 ```sh
-curl -sS http://127.0.0.1:43301/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"inkling2-native","messages":[{"role":"user","content":"Explain Hopper WGMMA in two sentences."}]}'
+# GPU 0: Qwen3-TTS-12Hz-1.7B
+build/umm-native-stage-tts --kind tts --name tts \
+  --model /data01/models/Qwen3-TTS-12Hz-1.7B-CustomVoice --gpu 0 \
+  --recv-endpoint ipc:///tmp/umm/tts --coordinator-endpoint ipc:///tmp/umm/done --abort-endpoint ipc:///tmp/umm/abort &
+
+# GPU 1: FireRedASR2-LLM (8.3B Pure C++/CUDA W8A16)
+build/umm-native-stage-asr --kind asr --name asr \
+  --model /data01/models/FireRedASR2-LLM-native --gpu 1 \
+  --recv-endpoint ipc:///tmp/umm/asr --coordinator-endpoint ipc:///tmp/umm/done --abort-endpoint ipc:///tmp/umm/abort &
+
+# GPU 2: Fish ATD + GTCRN Denoise + CAM++ Speaker Lock
+build/umm-native-stage-atd --model /data01/models/realtime1-mini-atd --gpu 2 \
+  --endpoint ipc:///tmp/umm/atd --preroll 4 \
+  --denoise-model /data01/models/gtcrn_dns3/gtcrn_dns3.safetensors \
+  --speaker-model /data01/models/campplus_sv/campplus_cn_common.safetensors &
+
+# GPUs 3-6: Inkling-2-Mini TP=4 + DFlash2 + 1M Tiered KV
+UMM_INKLING2_DFLASH2_DIR=/data01/models/Inkling-2-Mini-DFlash2 \
+build/umm-native-stage-inkling2 --kind inkling2 --name inkling2 \
+  --model /data01/models/Inkling-2-Mini --tp-gpus 3,4,5,6 --max-seq 1048576 --mtp 1 --effort 0.0 \
+  --recv-endpoint ipc:///tmp/umm/inkling2 --coordinator-endpoint ipc:///tmp/umm/done --abort-endpoint ipc:///tmp/umm/abort &
+
+# Unified HTTP/SSE + Full-Duplex /v1/realtime WebSocket Gateway
+zig-out/bin/umm-infer serve --host 127.0.0.1 --port 43500 --realtime-port 43501 \
+  --model inkling2-native --session-history --web-root web \
+  --entry asr --entry-endpoint ipc:///tmp/umm/asr \
+  --vlm-entry inkling2 --vlm-entry-endpoint ipc:///tmp/umm/inkling2 \
+  --tts-entry tts --tts-entry-endpoint ipc:///tmp/umm/tts \
+  --atd-endpoint ipc:///tmp/umm/atd \
+  --completion ipc:///tmp/umm/done --abort ipc:///tmp/umm/abort
 ```
+
+*(For supervised deployment including optional `MiniMax-H3` visual generation, see [docs/native-service.md](docs/native-service.md) and `service/hopper-flagship-service.json`.)*
+
+### 4. Interact
+
+- **Web Realtime Studio**: Open `http://127.0.0.1:43500/live.html` for full-duplex voice, live screen/camera sharing (`visual_shared`), barge-in, and tool calls.
+- **macOS Native Client**: Launch `clients/ummmlx` (SwiftUI native macOS client with floating overlay, ScreenCaptureKit streaming, and local tool execution).
+- **OpenAI-Compatible HTTP/SSE**:
+  ```sh
+  curl -sS http://127.0.0.1:43500/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"inkling2-native","messages":[{"role":"user","content":"Explain Hopper PDL in two sentences."}]}'
+  ```
+- **Live Hot-Reload (Zero Weight Reload)**:
+  ```sh
+  # P1 Control plane swap (~361 ms)
+  python3 -I python/umminfer_service.py --config service/hopper-flagship-service.json reload
+  # P3b Live CUDA .cubin kernel hot-reload (~1 s compile, 0.8 ms swap)
+  python3 -I tools/umminfer_kernel_iterate.py \
+    --stage inkling2 --endpoint ipc:///tmp/umm/inkling2-ctrl \
+    --source native/inkling2/inkling2_hot.cu
+  ```
+
+---
 
 ## Tests
 
@@ -113,58 +202,49 @@ All CPU-only contract suites and native C++ host CTests run without weights or G
 # Control plane, API contracts, voice client, and deterministic suites
 zig build test -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl
 
-# Offline Python contract suite (27 tests)
+# Offline Python contract suite
 python3 -I tools/run_offline_python_tests.py
 
-# Native flagship C++ host CTests (all 8 modules: h3, h3_video, inkling2, inkling2_vision, kv_cache, minicpmo, spec_decode, stage_cli)
-for mod in h3 h3_video inkling2 inkling2_vision kv_cache minicpmo spec_decode stage_cli; do
-  cmake -S "native/${mod}" -B "build-host-${mod}" \
-    -DUMM_H3_CUDA=OFF -DUMM_H3_VIDEO_CUDA=OFF -DUMM_INKLING2_CUDA=OFF \
-    -DUMM_INKLING2_VISION_CUDA=OFF -DUMM_MINICPMO_CUDA=OFF -DUMM_SPEC_DECODE_CUDA=OFF -DUMM_STAGE_CUDA=OFF
-  cmake --build "build-host-${mod}" -j
-  ctest --test-dir "build-host-${mod}" --output-on-failure
-done
+# Native C++ host CTests (including firered_asr2_kaldi_fbank_test & asr_host_tests)
+cmake -S native/stage_cli -B build-host-stage_cli -DUMM_STAGE_CUDA=OFF
+cmake --build build-host-stage_cli -j
+ctest --test-dir build-host-stage_cli --output-on-failure
 ```
+
+---
 
 ## Repository Layout
 
 ```text
 build.zig                  control plane server, CLI, C++ client, and contract tests
-include/  src/             C++20 control plane, UnifiedEngine, HTTP/SSE/WS, clients, hot-reload ABI
+include/  src/             C++20 control plane, UnifiedEngine, HTTP/SSE, /v1/realtime WS, hot-reload ABI
 native/
-  inkling2/                Inkling-2-Mini pure C++/CUDA VLM, folded m=8 chain, graphed MTP, NVSwitch TP2/4, P3c .so plugin
-  inkling2_vision/         23-layer pure C++/CUDA Inkling-2 Vision Encoder
+  inkling2/                Inkling-2-Mini pure C++/CUDA VLM, DFlash2, single-wave m=8 chain, NVSwitch TP2/4, P3c .so
+  inkling2_vision/         23-layer pure C++/CUDA Inkling-2 Vision Encoder + PR #1 visual_shared KV
+  firered_asr2/            FireRedASR2-LLM 8.3B pure C++/CUDA engine (Kaldi Fbank + 16L Conformer + W8A16 Qwen2-7B)
+  atd/                     Fish Realtime-1 Mini ATD + GTCRN neural denoise + CAM++ neural speaker lock
+  tts/                     Qwen3-TTS-12Hz-1.7B pure C++/CUDA streaming engine + ECAPA-TDNN zero-shot voice clone
+  umm_asr_native/          Qwen3-ASR-1.7B pure C++/CUDA lightweight ASR fallback
   kv_cache/                3-tier PagedAttention KV cache (HBM/RAM/NVMe) + single-pass FP8 sparse indexer
   spec_decode/             pure C++/CUDA DFlash / DFlash2 / DSpark speculative decoding kernels
-  h3/                      MiniMax-H3-Image pure C++/CUDA engine + SharedH3TextEncoder (Qwen3VL-32B)
-  h3_video/                MiniMax-H3 Video+Audio pure C++/CUDA engine (H3VideoDiT + 3D ViT VAE + BigVGAN)
-  umm_asr_native/          Qwen3-ASR pure C++/CUDA engine (FP8 decode + Split-KV FlashDecoding)
-  tts/                     Qwen3-TTS pure C++/CUDA streaming engine + native ECAPA-TDNN speaker encoder
-  common/                  CUDA Driver API .cubin hot-loader + built-in FIPS 180-4 SHA-256
+  minicpmo/                MiniCPM-o 4.5 pure C++/CUDA full-duplex omni engine
+  h3/  h3_video/           MiniMax-H3 pure C++/CUDA Image & Video+Audio visual generation modules
+  common/                  CUDA Driver API .cubin hot-loader + mmap safetensors + shared BPE/image utils
   stage_cli/               unified ZMQ stage binaries + shared P3b kernel_reload_server
-service/                   SM90 flagship & compatibility supervisor configs
-tools/                     P3b kernel iterator, RSI optimizer loop, feature-map & offline test runners
-web/                       single-file browser UI (index.html)
-clients/ummmlx/            native macOS SwiftUI client
-python/                    stdlib process supervisor, legacy/contract-only workers, offline RL tooling
-tests/  benchmarks/        C++/Python contract tests, live SM90 gates, and multimodal benchmarks
-docs/                      architecture, hot-reload spec, feature map, model support, and runbooks
+web/                       Realtime Web Studio (live.html) + classic multimodal workbench (index.html)
+clients/ummmlx/            native macOS SwiftUI realtime interaction client
+tools/                     FireRedASR2 weight converter, P3b kernel iterator, feature-map & offline test runners
+docs/                      architecture, media demo, feature map, model support, and operational runbooks
 ```
 
-## Known Limitations
-
-- **Input bounds**: Native VLM accepts `data:` URLs and local paths (not remote `http(s)` URLs); ASR accepts 16 kHz mono PCM16 up to 30 s.
-- **Zero-copy inter-process CUDA IPC**: Currently transports host-serialized bytes between distinct stage processes; zero-copy device-tensor IPC across stages and multi-host IPC remain `NOT_COVERED` ([docs/cuda-ipc.md](docs/cuda-ipc.md)).
-- **Perceptual evaluation**: Quantitative parity (bit-exact token/SHA-256, cosine similarity, PSNR/SSIM) is enforced on every change; broad human perceptual evaluation across unconstrained natural prompts remains `NOT_RUN` ([docs/roadmap.md](docs/roadmap.md)).
-- **Model licensing**: `MiniMax-H3` / `MiniMax-H3-Image` carry community licenses with regional/commercial terms; Apache-2.0 native fallbacks (`Qwen3-ASR`, `Qwen3-TTS`, `Wan2.2-TI2V-5B`, `Qwen3.8-27B`) remain built-in.
+---
 
 ## Documentation
 
-- **Architecture & hot-reload**: [docs/architecture.md](docs/architecture.md) · [docs/hot-reload-architecture.md](docs/hot-reload-architecture.md) · [docs/feature-map.md](docs/feature-map.md) · [docs/model-support.md](docs/model-support.md)
-- **Vision & roadmap**: [docs/vision.md](docs/vision.md) · [docs/north-star-cases.md](docs/north-star-cases.md) · [docs/roadmap.md](docs/roadmap.md) · [docs/ns-scorecard.md](docs/ns-scorecard.md)
-- **Protocols**: [docs/mixed-output-contract.md](docs/mixed-output-contract.md) · [docs/full-duplex.md](docs/full-duplex.md) · [native/STAGE_NATIVE.md](native/STAGE_NATIVE.md)
-- **Operations & clients**: [docs/native-service.md](docs/native-service.md) · [docs/observability.md](docs/observability.md) · [docs/client.md](docs/client.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
-- **Training boundary**: [docs/rl.md](docs/rl.md) · [docs/rl-phase2.md](docs/rl-phase2.md)
+- **Demo Media**: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · [docs/media/umminfer_realtime_demo.gif](docs/media/umminfer_realtime_demo.gif) · [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png)
+- **Architecture & Hot-Reload**: [docs/architecture.md](docs/architecture.md) · [docs/hot-reload-architecture.md](docs/hot-reload-architecture.md) · [docs/feature-map.md](docs/feature-map.md) · [docs/model-support.md](docs/model-support.md)
+- **Realtime & Protocols**: [docs/full-duplex.md](docs/full-duplex.md) · [docs/mixed-output-contract.md](docs/mixed-output-contract.md) · [native/STAGE_NATIVE.md](native/STAGE_NATIVE.md)
+- **Operations & Clients**: [docs/native-service.md](docs/native-service.md) · [docs/observability.md](docs/observability.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
 
 ## License
 

@@ -342,8 +342,10 @@ void launch_batched_msg_gate_rmsnorm3_m1(
     dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
     dev_bf16* g_rank_scratch, float* gate_out_scratch, cudaStream_t st);
 
-// Wave 134 Opt D: Zero-cuBLAS batched MessageGate + RMSNorm for 1 <= m <= 8,
-// C in {1, 3} controllers (replaces 15/5 per-controller cuBLAS launches with 4).
+// Wave 134 Opt D + Route A SM90 BF16 TensorCore MessageGate + RMSNorm for
+// 1 <= m <= 8, C in {1, 3}. When g_rank_f32 != nullptr && m >= 2, uses Split-K
+// mma.m16n8k16 BF16 TensorCore ctrl_down + TC msg_apply + hardware tanh.approx
+// + Hopper PDL into RMSNorm.
 void launch_batched_msg_gate_rmsnorm_m8(
     const float* x0, const float* x1, const float* x2, const float* msg0,
     const float* msg1, const float* msg2, const dev_bf16* down0,
@@ -353,7 +355,15 @@ void launch_batched_msg_gate_rmsnorm_m8(
     const dev_bf16* norm1, const dev_bf16* norm2, dev_bf16* dst0,
     dev_bf16* dst1, dev_bf16* dst2, dev_bf16* cat_scratch,
     dev_bf16* g_rank_scratch, float* gate_out_scratch, int m, int C,
-    bool skip_norm_cat, cudaStream_t st);
+    bool skip_norm_cat, cudaStream_t st, float* g_rank_f32 = nullptr);
+
+// Route A: Fused AttnRes (R=1 or R=3, BF16 or FP32 partial) + batched
+// unweighted RMSNorm+cat [C, m, 4608] + zero g_rank_f32 for 1 <= m <= 8.
+void launch_attn_res_msg_norm_cat_m8(
+    const dev_bf16* bs_base, int bs_stride_elems, int K, const void* partial,
+    bool partial_is_bf16, const float* queries, const float* msg0,
+    const float* msg1, const float* msg2, float* ar_out, dev_bf16* cat_out,
+    float* g_rank_f32, int R, int C, int m, cudaStream_t st);
 
 // Fused AR_1 (F32 partial) + msg_gate_norm_cat for MLP MessageGate (m == 1).
 // Computes ar_out = AR_1(bs_buf, residual_f32, query) AND writes
@@ -521,10 +531,13 @@ void launch_router_topk_from_logits(const float* logits, const float* bias,
                                     int* topk_idx, float* topk_w, int m, int E,
                                     int K, float route_scale, cudaStream_t st);
 
-// Wave 135: 128-CTA BF16->F32 router GEMM for 2 <= m <= 8 (replaces 5.45 us
-// cuBLAS nvjet with ~2.0 us L2-broadcast GEMM).
+// Wave 135 + Route A: 128-CTA BF16->F32 router GEMM for 2 <= m <= 8, with
+// optional CTA #128 co-staging mlp_in into 36 KB L2-resident FP16 TC slabs
+// (0.00 us extra latency!) and Hopper PDL launch_dependents into router_topk.
 void launch_router_gemm_m8(const dev_bf16* mlp_in, const dev_bf16* router_w,
-                           float* router_logits, int m, cudaStream_t st);
+                           float* router_logits, int m, cudaStream_t st,
+                           uint4* x_slabs_out = nullptr,
+                           float* x_inv_out = nullptr);
 
 // Fused W13 + SoftcappedSwiGLU (interleaved gate=2j, up=2j+1 on disk):
 // x: [m, 2304] BF16, topk_idx: [m, 8] int32 -> inter: [m, 8, 1152] BF16.

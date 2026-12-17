@@ -666,8 +666,9 @@ class RealtimeApi::Impl {
         slice_offset = session->audio.size() - kMaxPreviewSpanBytes;
         if ((slice_offset - session->turn_audio_start) % 2 != 0) ++slice_offset;
       }
-      // Prefer GTCRN-denoised PCM16 for ASR whenever the parallel denoised ring
-      // covers at least half of the requested turn slice.
+      // Prefer GTCRN-denoised PCM16 for ASR only when it preserves speech energy
+      // (guard against GTCRN over-suppressing quiet/external mic voices).
+      std::string raw_pcm = session->audio.substr(slice_offset);
       std::string asr_pcm;
       if (atd_denoise_enabled_ && !session->clean_audio.empty()) {
         const size_t abs_begin = session->audio_base_offset + slice_offset;
@@ -683,16 +684,28 @@ class RealtimeApi::Impl {
           size_t rel_len = (ov_end - (clean_begin + rel_off)) & ~size_t{1};
           if (rel_len >= 2 &&
               rel_off + rel_len <= session->clean_audio.size()) {
-            asr_pcm = session->clean_audio.substr(rel_off, rel_len);
+            std::string cand = session->clean_audio.substr(rel_off, rel_len);
+            auto calc_rms = [](const std::string& p) {
+              const size_t n = p.size() / 2;
+              if (n == 0) return 0.0;
+              const auto* s = reinterpret_cast<const int16_t*>(p.data());
+              double sq = 0.0;
+              for (size_t i = 0; i < n; ++i) sq += double(s[i]) * double(s[i]);
+              return std::sqrt(sq / double(n));
+            };
+            const double raw_rms = calc_rms(raw_pcm);
+            const double clean_rms = calc_rms(cand);
+            if (raw_rms < 120.0 || clean_rms >= raw_rms * 0.25) {
+              asr_pcm = std::move(cand);
+            }
           }
         }
       }
-      if (asr_pcm.empty()) asr_pcm = session->audio.substr(slice_offset);
-      // When a long open turn (> 2.5 s) accumulates leading room noise/silence
-      // before the user actually speaks, trim leading silence (preserving 400 ms
-      // pre-roll) and gently normalize quiet laptop-mic speech so Qwen3-ASR-1.7B
-      // receives crisp speech instead of 14s of room hiss.
-      if (asr_pcm.size() > 80000 && (asr_pcm.size() % 2) == 0) {
+      if (asr_pcm.empty()) asr_pcm = std::move(raw_pcm);
+      // Trim leading silence on long turns (> 2.0 s) and apply gentle adaptive
+      // gain on ALL utterances (>= 0.2 s) so quiet external/laptop mics are
+      // always crisp for ASR (both Qwen3-ASR-1.7B and FireRedASR2-LLM 8.3B).
+      if (asr_pcm.size() >= 6400 && (asr_pcm.size() % 2) == 0) {
         const size_t n_samples = asr_pcm.size() / 2;
         const auto* samples = reinterpret_cast<const int16_t*>(asr_pcm.data());
         constexpr size_t kFrame = 320;  // 20 ms at 16 kHz
@@ -712,23 +725,25 @@ class RealtimeApi::Impl {
           frame_rms[f] = std::sqrt(sum_sq / static_cast<double>(kFrame));
           if (frame_rms[f] > peak_rms) peak_rms = frame_rms[f];
         }
-        if (peak_rms > 160.0) {
-          const double thresh = std::max(140.0, peak_rms * 0.12);
-          size_t first_active = 0;
-          for (size_t f = 0; f < n_frames; ++f) {
-            if (frame_rms[f] >= thresh) {
-              first_active = f;
-              break;
+        if (peak_rms > 120.0) {
+          if (asr_pcm.size() > 64000) {
+            const double thresh = std::max(120.0, peak_rms * 0.12);
+            size_t first_active = 0;
+            for (size_t f = 0; f < n_frames; ++f) {
+              if (frame_rms[f] >= thresh) {
+                first_active = f;
+                break;
+              }
+            }
+            // Keep 400 ms (20 frames) of pre-roll before speech onset.
+            const size_t keep_frame = first_active > 20 ? (first_active - 20) : 0;
+            if (keep_frame > 0) {
+              asr_pcm.erase(0, keep_frame * kFrame * 2);
             }
           }
-          // Keep 400 ms (20 frames) of pre-roll before speech onset.
-          const size_t keep_frame = first_active > 20 ? (first_active - 20) : 0;
-          if (keep_frame > 0) {
-            asr_pcm.erase(0, keep_frame * kFrame * 2);
-          }
-          // Gentle adaptive gain for quiet laptop mics (target ~16000 peak, max 6x).
-          if (abs_peak >= 200 && abs_peak < 6000) {
-            const double gain = std::min(6.0, 16000.0 / static_cast<double>(abs_peak));
+          // Gentle adaptive gain for quiet laptop/external mics (target ~18000 peak, max 8x).
+          if (abs_peak >= 150 && abs_peak < 9000) {
+            const double gain = std::min(8.0, 18000.0 / static_cast<double>(abs_peak));
             auto* out_s = reinterpret_cast<int16_t*>(asr_pcm.data());
             const size_t out_n = asr_pcm.size() / 2;
             for (size_t i = 0; i < out_n; ++i) {

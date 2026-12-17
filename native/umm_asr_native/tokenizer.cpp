@@ -64,8 +64,10 @@ std::vector<int> QwenTokenizer::build_asr_prompt(int audio_token_count, int audi
   if (audio_token_count <= 0)
     throw std::invalid_argument("audio token count must be positive");
   std::vector<int> ids;
-  ids.reserve(11 + audio_token_count);
-  ids.insert(ids.end(), {kImStart, kUserToken, kNewline, audio_start});
+  ids.reserve(16 + audio_token_count);
+  ids.insert(ids.end(),
+             {kImStart, kSystemToken, kNewline, kImEnd, kNewline,
+              kImStart, kUserToken, kNewline, audio_start});
   ids.insert(ids.end(), audio_token_count, audio_pad);
   ids.insert(ids.end(),
              {audio_end, kImEnd, kNewline, kImStart, kAssistantToken, kNewline});
