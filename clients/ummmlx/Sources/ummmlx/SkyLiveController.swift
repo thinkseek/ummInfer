@@ -1151,8 +1151,6 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
     private let queue = DispatchQueue(label: "dev.umminfer.sky.mic", qos: .userInteractive)
     private let onPCM16: @Sendable (Data, Double) -> Void
     private var pending = Data()
-    private var smoothGain: Double = 4.0
-    private var noiseFloor: Double = 0.0008
     private var hpPrevX: Double = 0.0
     private var hpPrevY: Double = 0.0
     private static let chunkBytes = 3_200  // exact 100 ms @ 16 kHz mono PCM16
@@ -1203,53 +1201,38 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
         }
     }
 
-    private func applyCleanAGC(_ rawChunk: Data) -> (Data, Double) {
+    // Pure natural PCM16 with ONLY a gentle 80 Hz DC/rumble high-pass filter
+    // (fixed 1.0x gain — ZERO chunk-by-chunk dynamic AGC pumping!).
+    // Keeping natural silence-to-speech dynamics lets Fish ATD endpoint crisply
+    // in <300 ms and lets FireRedASR2-LLM hear clean, undistorted consonants;
+    // server-side realtime_api.cpp applies constant utterance-level gain.
+    private func processCleanPCM16(_ rawChunk: Data) -> (Data, Double) {
         let n = rawChunk.count / 2
         guard n > 0 else { return (rawChunk, 0.0) }
-        var hp = [Double](repeating: 0.0, count: n)
+        var out = Data(count: rawChunk.count)
         var sumSq: Double = 0.0
         rawChunk.withUnsafeBytes { rawBuf in
-            let src = rawBuf.bindMemory(to: Int16.self)
-            var px = hpPrevX
-            var py = hpPrevY
-            for i in 0..<n {
-                let x = Double(src[i]) / 32768.0
-                let y = 0.96 * (py + x - px)
-                px = x
-                py = y
-                hp[i] = y
-                sumSq += y * y
+            out.withUnsafeMutableBytes { dstBuf in
+                let src = rawBuf.bindMemory(to: Int16.self)
+                let dst = dstBuf.bindMemory(to: Int16.self)
+                var px = hpPrevX
+                var py = hpPrevY
+                for i in 0..<n {
+                    let x = Double(src[i]) / 32768.0
+                    let y = 0.968 * (py + x - px)  // ~80 Hz 1-pole HPF at 16 kHz
+                    px = x
+                    py = y
+                    sumSq += y * y
+                    let q = max(-32767.0, min(32767.0, y * 32767.0))
+                    dst[i] = Int16(q)
+                }
+                hpPrevX = px
+                hpPrevY = py
             }
-            hpPrevX = px
-            hpPrevY = py
         }
         let rms = sqrt(sumSq / Double(n))
-        if rms < noiseFloor * 1.5 {
-            noiseFloor = 0.92 * noiseFloor + 0.08 * max(0.0004, rms)
-        }
-        let speechGate = max(0.0014, noiseFloor * 1.6)
-        if rms > speechGate {
-            let targetGain = min(24.0, max(1.0, 0.09 / rms))
-            let alpha = targetGain < smoothGain ? 0.55 : 0.30
-            smoothGain = smoothGain + alpha * (targetGain - smoothGain)
-        } else {
-            smoothGain = max(1.0, smoothGain * 0.88)
-        }
-        let g = smoothGain
-        var out = Data(count: rawChunk.count)
-        var outSq: Double = 0.0
-        out.withUnsafeMutableBytes { dstBuf in
-            let dst = dstBuf.bindMemory(to: Int16.self)
-            for i in 0..<n {
-                let v = hp[i] * g
-                let limited = tanh(v * 1.15) / 1.15
-                outSq += limited * limited
-                let q = max(-32767.0, min(32767.0, limited * 32767.0))
-                dst[i] = Int16(q)
-            }
-        }
-        let outRms = sqrt(outSq / Double(n))
-        let level = min(1.0, outRms * 5.0)
+        // Visual meter scales softly so even quiet laptop mics visibly respond.
+        let level = min(1.0, rms * 18.0)
         return (out, level)
     }
 
@@ -1282,8 +1265,8 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
         while pending.count >= Self.chunkBytes {
             let slice = Data(pending.prefix(Self.chunkBytes))
             pending.removeFirst(Self.chunkBytes)
-            let (norm, level) = applyCleanAGC(slice)
-            onPCM16(norm, level)
+            let (clean, level) = processCleanPCM16(slice)
+            onPCM16(clean, level)
         }
     }
 }

@@ -892,9 +892,9 @@ class RealtimeApi::Impl {
           frame_rms[f] = std::sqrt(sum_sq / static_cast<double>(kFrame));
           if (frame_rms[f] > peak_rms) peak_rms = frame_rms[f];
         }
-        if (peak_rms > 120.0) {
+        if (peak_rms > 60.0) {
           if (asr_pcm.size() > 64000) {
-            const double thresh = std::max(120.0, peak_rms * 0.12);
+            const double thresh = std::max(60.0, peak_rms * 0.14);
             size_t first_active = 0;
             for (size_t f = 0; f < n_frames; ++f) {
               if (frame_rms[f] >= thresh) {
@@ -908,9 +908,10 @@ class RealtimeApi::Impl {
               asr_pcm.erase(0, keep_frame * kFrame * 2);
             }
           }
-          // Gentle adaptive gain for quiet laptop/external mics (target ~18000 peak, max 8x).
-          if (abs_peak >= 150 && abs_peak < 9000) {
-            const double gain = std::min(8.0, 18000.0 / static_cast<double>(abs_peak));
+          // Clean constant-gain utterance normalization (zero chunk pumping!):
+          // lifts quiet laptop/headset mics smoothly to target ~18000 peak (max 14x).
+          if (abs_peak >= 80 && abs_peak < 10000) {
+            const double gain = std::min(14.0, 18000.0 / static_cast<double>(abs_peak));
             auto* out_s = reinterpret_cast<int16_t*>(asr_pcm.data());
             const size_t out_n = asr_pcm.size() / 2;
             for (size_t i = 0; i < out_n; ++i) {
@@ -1003,6 +1004,26 @@ class RealtimeApi::Impl {
   // Submits a preview once a new 200 ms window accumulated. Only one request
   // runs at a time; a slower stage therefore coalesces windows instead of
   // queueing them.
+  static std::string normalize_quiet_pcm16_copy(std::string pcm) {
+    const size_t n = pcm.size() / 2;
+    if (n < 160) return pcm;
+    auto* s = reinterpret_cast<int16_t*>(pcm.data());
+    int16_t abs_peak = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const int v = static_cast<int>(s[i]);
+      const int av = v < 0 ? -v : v;
+      if (av > abs_peak) abs_peak = static_cast<int16_t>(av);
+    }
+    if (abs_peak >= 80 && abs_peak < 10000) {
+      const double gain = std::min(16.0, 18000.0 / static_cast<double>(abs_peak));
+      for (size_t i = 0; i < n; ++i) {
+        const double scaled = static_cast<double>(s[i]) * gain;
+        s[i] = static_cast<int16_t>(std::clamp(scaled, -32767.0, 32767.0));
+      }
+    }
+    return pcm;
+  }
+
   void maybe_submit_preview(lws* wsi, RealtimeSession* session) {
     if (!session->ready || session->close_after_write) return;
     if (!session->request_id.empty()) return;
@@ -1016,8 +1037,8 @@ class RealtimeApi::Impl {
       if (!session->turn_speaker_verified) {
         if (turn_bytes < 25600) return;
         const size_t nbytes = turn_bytes & ~size_t{1};
-        const std::string slice =
-            session->audio.substr(session->turn_audio_start, nbytes);
+        const std::string slice = normalize_quiet_pcm16_copy(
+            session->audio.substr(session->turn_audio_start, nbytes));
         duplex::SpeakerMatch match{};
         if (atd_client_.verify_speaker_sync(session->unified_session, slice,
                                             match) &&
@@ -1135,8 +1156,8 @@ class RealtimeApi::Impl {
     bytes &= ~size_t{1};
     duplex::SpeakerMatch match{};
     if (use_neural) {
-      const std::string raw_slice =
-          bytes != 0 ? session->audio.substr(begin, bytes) : std::string();
+      const std::string raw_slice = normalize_quiet_pcm16_copy(
+          bytes != 0 ? session->audio.substr(begin, bytes) : std::string());
       if (!atd_client_.verify_speaker_sync(session->unified_session, raw_slice,
                                            match)) {
         match.accepted = false;
