@@ -748,31 +748,12 @@ final class SkyLiveController: ObservableObject {
             return
         }
 
-        final class OnceFlag: @unchecked Sendable {
-            var consumed = false
-        }
-        inputNode.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { [weak self] buffer, _ in
-            let ratio = 16_000.0 / hwFormat.sampleRate
-            let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
-                return
-            }
-            var error: NSError?
-            let once = OnceFlag()
-            converter.convert(to: outBuf, error: &error) { _, outStatus in
-                if once.consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                once.consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            guard error == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else {
-                return
-            }
-            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
-            let pcmData = Data(bytes: ch[0], count: byteCount)
+        SkyMicTapInstaller.install(
+            on: inputNode,
+            hwFormat: hwFormat,
+            targetFormat: targetFormat,
+            converter: converter
+        ) { [weak self] pcmData in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, self.isMicEnabled else { return }
                 if let msg = try? SkyRealtimeWire.encodeJSON([
@@ -799,6 +780,48 @@ final class SkyLiveController: ObservableObject {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             audioEngine = nil
+        }
+    }
+}
+
+/// Non-isolated CoreAudio tap installer so Swift 6 never injects a `@MainActor`
+/// executor assertion (`_swift_task_checkIsolatedSwift`) on the realtime audio thread.
+private enum SkyMicTapInstaller {
+    private final class OnceFlag: @unchecked Sendable {
+        var consumed = false
+    }
+
+    static func install(
+        on inputNode: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        targetFormat: AVAudioFormat,
+        converter: AVAudioConverter,
+        onPCM16: @escaping @Sendable (Data) -> Void
+    ) {
+        let hwRate = hwFormat.sampleRate
+        inputNode.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { buffer, _ in
+            let ratio = 16_000.0 / hwRate
+            let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
+                return
+            }
+            var error: NSError?
+            let once = OnceFlag()
+            converter.convert(to: outBuf, error: &error) { _, outStatus in
+                if once.consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                once.consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard error == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else {
+                return
+            }
+            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+            let pcmData = Data(bytes: ch[0], count: byteCount)
+            onPCM16(pcmData)
         }
     }
 }
