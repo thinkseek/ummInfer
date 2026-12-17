@@ -517,6 +517,40 @@ struct Engine::Impl {
   };
   std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
   std::string live_visual_session_id_;
+  struct PendingLiveVisualFrame {
+    std::string session_id;
+    std::vector<int> frame_token_ids;
+    ImageInput image;
+    uint64_t seq = 0;
+  };
+  std::mutex live_frame_mu_;
+  std::atomic<bool> has_live_frame_{false};
+  PendingLiveVisualFrame pending_live_frame_;
+  uint64_t next_live_frame_seq_{0};
+
+  uint64_t enqueue_live_visual_frame(const std::string& session_id,
+                                     std::vector<int> frame_token_ids,
+                                     ImageInput frame_image) {
+    std::lock_guard<std::mutex> lk(live_frame_mu_);
+    pending_live_frame_.session_id = session_id;
+    pending_live_frame_.frame_token_ids = std::move(frame_token_ids);
+    pending_live_frame_.image = std::move(frame_image);
+    pending_live_frame_.seq = ++next_live_frame_seq_;
+    has_live_frame_.store(true, std::memory_order_release);
+    return pending_live_frame_.seq;
+  }
+
+  bool take_pending_live_frame(const std::string& session_id,
+                               PendingLiveVisualFrame& out) {
+    if (!has_live_frame_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(live_frame_mu_);
+    if (!has_live_frame_.load(std::memory_order_relaxed)) return false;
+    if (pending_live_frame_.session_id != session_id) return false;
+    out = std::move(pending_live_frame_);
+    pending_live_frame_ = PendingLiveVisualFrame{};
+    has_live_frame_.store(false, std::memory_order_release);
+    return true;
+  }
   VisualScoreTap* visual_tap_ = nullptr;
   float* d_vis_scores_ = nullptr;
   size_t d_vis_scores_cap_ = 0;
@@ -4057,7 +4091,9 @@ struct Engine::Impl {
 
   void run_decode_loop(int first_tok, int max_new_tokens, bool use_mtp,
                        GenResult& res, const TokenCallback& on_token,
-                       const AbortCallback& abort_cb) {
+                       const AbortCallback& abort_cb,
+                       const std::string* live_session_id = nullptr,
+                       const Engine::LiveFrameCallback& on_live_frame = nullptr) {
     if (max_new_tokens <= 0) {
       res.peak_bytes = peak_bytes_;
       return;
@@ -4096,6 +4132,28 @@ struct Engine::Impl {
         const bool want_abort = (abort_cb && abort_cb());
         if (ftp_abort_sync_ ? ftp_abort_sync_->sync_check(want_abort) : want_abort) {
           throw GenerationAborted("aborted during m=1 decode");
+        }
+        if (live_session_id != nullptr && ftp_world_ == 1 &&
+            has_live_frame_.load(std::memory_order_acquire)) {
+          PendingLiveVisualFrame live_f;
+          if (take_pending_live_frame(*live_session_id, live_f)) {
+            int next_tok = -1;
+            if (inject_live_frame_mid_decode(*live_session_id, cur_tok, live_f,
+                                             /*run_mtp=*/false, next_tok) &&
+                next_tok >= 0) {
+              if (on_live_frame) {
+                on_live_frame(visual_sessions_.at(*live_session_id).stats);
+              }
+              cur_tok = next_tok;
+              res.ids.push_back(cur_tok);
+              ++res.decode_steps;
+              if (cur_tok == kEosId) break;
+              if (on_token && !on_token(cur_tok)) {
+                throw GenerationAborted("aborted by stream callback after live frame");
+              }
+              continue;
+            }
+          }
         }
         cur_tok = step_decode_m1(cur_tok);
         res.ids.push_back(cur_tok);
@@ -4166,6 +4224,28 @@ struct Engine::Impl {
         if (ftp_abort_sync_ ? ftp_abort_sync_->sync_check(want_abort) : want_abort) {
           INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
           throw GenerationAborted("aborted during MTP decode");
+        }
+        if (live_session_id != nullptr && ftp_world_ == 1 &&
+            has_live_frame_.load(std::memory_order_acquire)) {
+          PendingLiveVisualFrame live_f;
+          if (take_pending_live_frame(*live_session_id, live_f)) {
+            int next_tok = -1;
+            if (inject_live_frame_mid_decode(*live_session_id, cur_tok, live_f,
+                                             /*run_mtp=*/true, next_tok) &&
+                next_tok >= 0) {
+              if (on_live_frame) {
+                on_live_frame(visual_sessions_.at(*live_session_id).stats);
+              }
+              cur_tok = next_tok;
+              res.ids.push_back(cur_tok);
+              ++res.decode_steps;
+              if (cur_tok == kEosId) break;
+              if (on_token && !on_token(cur_tok)) {
+                throw GenerationAborted("aborted by stream callback after live frame");
+              }
+              continue;
+            }
+          }
         }
 
         if (!mtp_active) {
@@ -4897,31 +4977,56 @@ struct Engine::Impl {
       }
     }
 
-    // Wave 134: Compact/realign MTP 3-layer ctx KV so stream_visual_query can
-    // run lossless MTP speculative decoding over compacted visual memory!
-    if (compact_mtp && enable_mtp_ && mw_.loaded && !dflash2_.w.loaded) {
-      for (int i = 0; i < kMtpLayers; ++i) {
-        dev_bf16* ck_base = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
-        dev_bf16* cv_base = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
-        if (mtp_kv_mask_[i] == 0) {
-          launch_flat_kv_compact_bf16(ck_base, d_vis_keep_cols_, keep_count,
-                                      kKVWidth, d_kv_compact_k_, stream_);
-          launch_flat_kv_compact_bf16(cv_base, d_vis_keep_cols_, keep_count,
-                                      kKVWidth, d_kv_compact_k_, stream_);
-        } else {
-          launch_flat_kv_realign_swa_bf16(ck_base, old_len, keep_count,
-                                          kSwaWindow, mtp_kv_mask_[i], kKVWidth,
+    // Wave 134: Compact/realign MTP 3-layer ctx KV (or DFlash2 5-layer SWA ring)
+    // so stream_visual_query stays aligned over compacted visual memory!
+    if (compact_mtp && enable_mtp_) {
+      if (dflash2_.w.loaded) {
+        ensure_kv_compact_scratch(std::max(keep_count, dflash2::kWindow));
+        const int kv_w = dflash2_.w.kv_width_loc;
+        for (int i = 0; i < dflash2::kLayers; ++i) {
+          dev_bf16* ck_ring =
+              dflash2_.ctx_k + static_cast<size_t>(i) * dflash2::kWindow * kv_w;
+          dev_bf16* cv_ring =
+              dflash2_.ctx_v + static_cast<size_t>(i) * dflash2::kWindow * kv_w;
+          launch_flat_kv_realign_swa_bf16(ck_ring, old_len, keep_count,
+                                          dflash2::kWindow,
+                                          dflash2::kWindow - 1, kv_w,
                                           d_kv_compact_k_, stream_);
-          launch_flat_kv_realign_swa_bf16(cv_base, old_len, keep_count,
-                                          kSwaWindow, mtp_kv_mask_[i], kKVWidth,
+          launch_flat_kv_realign_swa_bf16(cv_ring, old_len, keep_count,
+                                          dflash2::kWindow,
+                                          dflash2::kWindow - 1, kv_w,
                                           d_kv_compact_k_, stream_);
         }
-      }
-      mtp_ctx_len_ = keep_count;
-      if (d_mtp_ctx_len_ != nullptr) {
-        INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
-                                       sizeof(int), cudaMemcpyHostToDevice,
-                                       stream_));
+        mtp_ctx_len_ = keep_count;
+        if (d_mtp_ctx_len_ != nullptr) {
+          INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                         sizeof(int), cudaMemcpyHostToDevice,
+                                         stream_));
+        }
+      } else if (mw_.loaded) {
+        for (int i = 0; i < kMtpLayers; ++i) {
+          dev_bf16* ck_base = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
+          dev_bf16* cv_base = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
+          if (mtp_kv_mask_[i] == 0) {
+            launch_flat_kv_compact_bf16(ck_base, d_vis_keep_cols_, keep_count,
+                                        kKVWidth, d_kv_compact_k_, stream_);
+            launch_flat_kv_compact_bf16(cv_base, d_vis_keep_cols_, keep_count,
+                                        kKVWidth, d_kv_compact_k_, stream_);
+          } else {
+            launch_flat_kv_realign_swa_bf16(ck_base, old_len, keep_count,
+                                            kSwaWindow, mtp_kv_mask_[i], kKVWidth,
+                                            d_kv_compact_k_, stream_);
+            launch_flat_kv_realign_swa_bf16(cv_base, old_len, keep_count,
+                                            kSwaWindow, mtp_kv_mask_[i], kKVWidth,
+                                            d_kv_compact_k_, stream_);
+          }
+        }
+        mtp_ctx_len_ = keep_count;
+        if (d_mtp_ctx_len_ != nullptr) {
+          INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                         sizeof(int), cudaMemcpyHostToDevice,
+                                         stream_));
+        }
       }
     }
     INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -5289,6 +5394,113 @@ struct Engine::Impl {
     return run_mtp;
   }
 
+  static bool is_degenerate_repetition(const std::vector<int>& ids) {
+    if (ids.size() < 4) return false;
+    int run = 1;
+    int max_run = 1;
+    for (size_t i = 1; i < ids.size(); ++i) {
+      if (ids[i] == ids[i - 1]) {
+        if (++run > max_run) max_run = run;
+      } else {
+        run = 1;
+      }
+    }
+    return max_run >= 4;
+  }
+
+  // Wave 140: Mid-decode live video frame injection on single-GPU path.
+  // Appends the last emitted un-forwarded token + <|end_message|> + new frame
+  // tokens directly onto cur_pos_ with ZERO re-prefill, syncs DFlash2/MTP KV,
+  // and returns the next continuation token from the updated KV logits.
+  bool inject_live_frame_mid_decode(const std::string& session_id, int cur_tok,
+                                    const PendingLiveVisualFrame& live_f,
+                                    bool run_mtp, int& next_tok_out) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) return false;
+    StreamVisualSession& sess = it->second;
+    std::vector<int> bridge_ids;
+    bridge_ids.reserve(live_f.frame_token_ids.size() + 4);
+    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId) {
+      bridge_ids.push_back(cur_tok);
+    }
+    bridge_ids.push_back(kKvEndMessageId);
+    bridge_ids.insert(bridge_ids.end(), live_f.frame_token_ids.begin(),
+                      live_f.frame_token_ids.end());
+
+    const std::vector<ImageInput> imgs{live_f.image};
+    const auto pv = prepare_vision_inputs(bridge_ids, imgs);
+    const int m = static_cast<int>(pv.expanded_ids.size());
+    if (cur_pos_ + m + 32 > max_seq_) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    moe_grouped_prefill_ = true;
+    ensure_workspace(std::max(m, kMtpBlockSize));
+    const int start_pos = cur_pos_;
+    std::vector<int> pos_h(m);
+    for (int i = 0; i < m; ++i) pos_h[i] = start_pos + i;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, pv.expanded_ids.data(),
+                                   m * sizeof(int), cudaMemcpyHostToDevice,
+                                   stream_));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(), m * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    forward_body(m, start_pos, nullptr, false, run_mtp, false, false,
+                 vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
+    if (run_mtp) mtp_inject_ctx(start_pos, m);
+    INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream_));
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cur_pos_ = start_pos + m;
+    const double prefill_ms = ms_since(t0);
+
+    if (sess.ctrl) {
+      const int ctrl_prev = sess.live_len;
+      const int prefix_added = std::max(0, start_pos - ctrl_prev);
+      if (prefix_added > 0) {
+        std::vector<int> pad_ids(static_cast<size_t>(prefix_added),
+                                 kKvEndMessageId);
+        (void)sess.ctrl->begin_chunk(pad_ids);
+      }
+      (void)sess.ctrl->begin_chunk(pv.expanded_ids);
+      const auto plans = sess.ctrl->step_evict(nullptr);
+      if (!plans.empty() && plans[0].changed) {
+        const auto& keep_cols = plans[0].keep_cols[0];
+        const int old_len = cur_pos_;
+        compact_live_kv_with_keep_cols(keep_cols, old_len, run_mtp);
+        sess.stats.compactions += 1;
+        sess.stats.evicted_tokens +=
+            std::max(0, old_len - static_cast<int>(keep_cols.size()));
+      }
+    }
+    sess.live_len = cur_pos_;
+    live_visual_session_id_ = session_id;
+    sess.stats.frames_ingested += 1;
+    sess.stats.live_frames_injected += 1;
+    sess.stats.cur_tokens = cur_pos_;
+    sess.stats.last_vision_ms = pv.vision_ms;
+    sess.stats.last_prefill_ms = prefill_ms;
+    sess.stats.over_base_max = sess.ctrl ? sess.ctrl->stats().over_base_max : 0;
+    next_tok_out = *h_pinned_argmax_;
+    return true;
+  }
+
+  void rollback_visual_turn_to_live_len(const std::string& session_id,
+                                        bool run_mtp) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) return;
+    StreamVisualSession& sess = it->second;
+    cur_pos_ = sess.live_len;
+    if (run_mtp) {
+      mtp_ctx_len_ = cur_pos_;
+      if (d_mtp_ctx_len_ != nullptr) {
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                       sizeof(int), cudaMemcpyHostToDevice,
+                                       stream_));
+      }
+    }
+    live_visual_session_id_ = session_id;
+    sess.stats.cur_tokens = cur_pos_;
+  }
+
   // Finalize an in-place committed turn into the unified live KV stream so the
   // next turn reuses ALL prior visual + text + assistant KV with 0 re-prefill.
   void commit_visual_turn_end(const std::string& session_id,
@@ -5300,6 +5512,30 @@ struct Engine::Impl {
     StreamVisualSession& sess = it->second;
     const int base_len = sess.live_len;
     const int q_len = static_cast<int>(query_token_ids.size());
+    // Poison guard: if generation collapsed into repeated tokens (e.g. "!!!!!!"),
+    // roll back cur_pos_ to before the degenerate generated tokens so the live
+    // KV cache is never poisoned into an infinite repeat attractor.
+    if (is_degenerate_repetition(gen_ids)) {
+      cur_pos_ = std::min(cur_pos_, base_len + q_len);
+      if (run_mtp) {
+        mtp_ctx_len_ = cur_pos_;
+        if (d_mtp_ctx_len_ != nullptr) {
+          INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                         sizeof(int), cudaMemcpyHostToDevice,
+                                         stream_));
+        }
+      }
+      std::vector<int> closing{kKvEndMessageId};
+      if (cur_pos_ + 16 < max_seq_) {
+        ensure_workspace(kMtpBlockSize);
+        (void)prefill_slice(closing.data(), cur_pos_, 1, run_mtp);
+      }
+      sess.live_len = cur_pos_;
+      live_visual_session_id_ = session_id;
+      sess.stats.cur_tokens = cur_pos_;
+      sess.stats.committed_turns += 1;
+      return;
+    }
     // Sync host mtp_ctx_len_ with cur_pos_ after graph decode.
     if (run_mtp) {
       mtp_ctx_len_ = cur_pos_;
@@ -5312,9 +5548,8 @@ struct Engine::Impl {
     // Append closing <|end_message|> (and final un-forwarded token if needed)
     // so the next turn starts cleanly on a message boundary.
     std::vector<int> closing;
-    const int already_in_kv = std::max(0, cur_pos_ - (base_len + q_len));
-    if (already_in_kv < static_cast<int>(gen_ids.size())) {
-      const int tail_tok = gen_ids[static_cast<size_t>(already_in_kv)];
+    if (!gen_ids.empty()) {
+      const int tail_tok = gen_ids.back();
       if (tail_tok != kEosId && tail_tok != kKvEndMessageId) {
         closing.push_back(tail_tok);
       }
@@ -5368,25 +5603,42 @@ struct Engine::Impl {
                                 int max_new_tokens, bool use_mtp,
                                 const TokenCallback& on_token,
                                 const AbortCallback& abort_cb,
-                                bool commit_to_stream = false) {
+                                bool commit_to_stream = false,
+                                const Engine::LiveFrameCallback& on_live_frame = nullptr) {
     GenResult res;
     int first_tok = 0;
     const bool run_mtp = prefill_for_visual_query(
         session_id, query_token_ids, max_new_tokens, use_mtp, res, first_tok,
         abort_cb, commit_to_stream);
     bool callback_stopped = false;
+    bool external_aborted = false;
     try {
       run_decode_loop(first_tok, max_new_tokens, run_mtp, res, on_token,
-                      abort_cb);
+                      abort_cb, commit_to_stream ? &session_id : nullptr,
+                      on_live_frame);
     } catch (const GenerationAborted&) {
-      if (abort_cb && abort_cb()) throw;
-      callback_stopped = true;
+      if (abort_cb && abort_cb()) {
+        external_aborted = true;
+      } else {
+        callback_stopped = true;
+      }
     }
     if (commit_to_stream) {
+      if (external_aborted) {
+        // Wave 140: Full-duplex barge-in preserves exact partial output prefix
+        // in live KV instead of throwing it away!
+        if (!res.ids.empty() && !is_degenerate_repetition(res.ids)) {
+          commit_visual_turn_end(session_id, query_token_ids, res.ids, run_mtp,
+                                 /*update_ctrl=*/true);
+        } else {
+          rollback_visual_turn_to_live_len(session_id, run_mtp);
+        }
+        throw GenerationAborted("barge-in committed partial visual stream");
+      }
       commit_visual_turn_end(session_id, query_token_ids, res.ids, run_mtp,
                              /*update_ctrl=*/true);
       if (callback_stopped) return res;
-    } else if (callback_stopped) {
+    } else if (external_aborted || callback_stopped) {
       throw GenerationAborted("aborted by stream callback");
     }
     return res;
@@ -5645,7 +5897,9 @@ struct Engine::FullTpCluster {
   void run_decode_loop_fast(int first_tok, int max_new_tokens, bool use_mtp,
                             GenResult& res, const TokenCallback& on_token,
                             const AbortCallback& abort_cb,
-                            const std::vector<int>* seed_hist = nullptr) {
+                            const std::vector<int>* seed_hist = nullptr,
+                            const std::string* live_session_id = nullptr,
+                            const Engine::LiveFrameCallback& on_live_frame = nullptr) {
     if (max_new_tokens <= 0) {
       res.peak_bytes = ranks[0]->peak_bytes_;
       return;
@@ -5749,6 +6003,39 @@ struct Engine::FullTpCluster {
     while (static_cast<int>(res.ids.size()) < max_new_tokens) {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during decode");
+      }
+      // Wave 140: Full-duplex interruptible mid-decode video append!
+      // Checked in ~1 ns per decode block (~8 ms). When a live video frame
+      // arrives while generating, cleanly pause spin-sync, append the new
+      // frame directly onto live KV (~11.4 ms, 0 re-prefill), sync DFlash2,
+      // and seamlessly continue generating with immediate awareness of it!
+      if (live_session_id != nullptr &&
+          ranks[0]->has_live_frame_.load(std::memory_order_acquire)) {
+        Engine::Impl::PendingLiveVisualFrame live_f;
+        if (ranks[0]->take_pending_live_frame(*live_session_id, live_f)) {
+          fast_spin.store(false, std::memory_order_release);
+          sync_all_streams();
+          int next_tok = -1;
+          const bool ok = inject_live_frame_mid_decode(
+              *live_session_id, cur_tok, live_f, use_mtp, next_tok);
+          if (ok && next_tok >= 0) {
+            if (on_live_frame) {
+              on_live_frame(ranks[0]->visual_sessions_.at(*live_session_id).stats);
+            }
+            cur_tok = next_tok;
+            res.ids.push_back(cur_tok);
+            if (use_suffix) hist.push_back(cur_tok);
+            ++res.decode_steps;
+            if (cur_tok == kEosId) break;
+            if (on_token && !on_token(cur_tok)) {
+              throw GenerationAborted(
+                  "aborted by stream callback after live frame injection");
+            }
+            if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
+          }
+          fast_spin.store(true, std::memory_order_release);
+          INK_CUDA_CHECK(cudaSetDevice(gpus[0]));
+        }
       }
       if (fell_back_m1) {
         launch_parallel_step(cur_tok, 0, /*is_mtp=*/false);
@@ -6319,12 +6606,110 @@ struct Engine::FullTpCluster {
     return s0;
   }
 
+  // Wave 140: Full-duplex mid-decode live video frame injection across all TP
+  // ranks! Pauses decode for ~11.4 ms, appends [cur_tok, <|end_message|>, new
+  // frame tokens + ViT embeddings] directly onto cur_pos_ across GPUs 0..W-1
+  // with 0 re-prefill, syncs DFlash2 ctx KV, runs PR #1 visual_shared budget
+  // check, and returns the exact next continuation token from updated logits.
+  bool inject_live_frame_mid_decode(
+      const std::string& session_id, int cur_tok,
+      const Engine::Impl::PendingLiveVisualFrame& live_f, bool run_mtp,
+      int& next_tok_out) {
+    auto it0 = ranks[0]->visual_sessions_.find(session_id);
+    if (it0 == ranks[0]->visual_sessions_.end()) return false;
+    auto& sess0 = it0->second;
+
+    std::vector<int> bridge_ids;
+    bridge_ids.reserve(live_f.frame_token_ids.size() + 4);
+    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId) {
+      bridge_ids.push_back(cur_tok);
+    }
+    bridge_ids.push_back(kKvEndMessageId);
+    bridge_ids.insert(bridge_ids.end(), live_f.frame_token_ids.begin(),
+                      live_f.frame_token_ids.end());
+
+    INK_CUDA_CHECK(cudaSetDevice(gpus[0]));
+    const std::vector<ImageInput> imgs{live_f.image};
+    const auto pv = ranks[0]->prepare_vision_inputs(bridge_ids, imgs);
+    const int m = static_cast<int>(pv.expanded_ids.size());
+    if (ranks[0]->cur_pos_ + m + 32 > ranks[0]->max_seq_) return false;
+    broadcast_vision_from_rank0(pv.num_vision_tokens);
+
+    const int start_pos = ranks[0]->cur_pos_;
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    int sampled_tok = -1;
+    run_parallel([&](int r) {
+      auto* impl = ranks[r];
+      impl->moe_grouped_prefill_ = true;
+      impl->ensure_workspace(std::max(m, kMtpBlockSize));
+      std::vector<int> pos_h(m);
+      for (int i = 0; i < m; ++i) pos_h[i] = start_pos + i;
+      INK_CUDA_CHECK(cudaMemcpyAsync(impl->d_ids_, pv.expanded_ids.data(),
+                                     m * sizeof(int), cudaMemcpyHostToDevice,
+                                     impl->stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(impl->d_pos_, pos_h.data(),
+                                     m * sizeof(int), cudaMemcpyHostToDevice,
+                                     impl->stream_));
+      impl->forward_body(m, start_pos, nullptr, false, run_mtp, false, false,
+                         impl->vision_embeds_dev_, impl->vision_pos_dev_,
+                         pv.num_vision_tokens);
+      if (run_mtp) impl->mtp_inject_ctx(start_pos, m);
+      if (r == 0) {
+        INK_CUDA_CHECK(cudaMemcpyAsync(impl->h_pinned_argmax_, impl->d_argmax_,
+                                       sizeof(int), cudaMemcpyDeviceToHost,
+                                       impl->stream_));
+      }
+      INK_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+      impl->cur_pos_ = start_pos + m;
+      auto& sr = impl->visual_sessions_.at(session_id);
+      sr.live_len = impl->cur_pos_;
+      impl->live_visual_session_id_ = session_id;
+      if (r == 0) sampled_tok = *impl->h_pinned_argmax_;
+    });
+    const double prefill_ms = ms_since(t_pre0);
+
+    if (sess0.ctrl) {
+      const int ctrl_prev = sess0.stats.cur_tokens;
+      const int prefix_added = std::max(0, start_pos - ctrl_prev);
+      if (prefix_added > 0) {
+        std::vector<int> pad_ids(static_cast<size_t>(prefix_added),
+                                 kKvEndMessageId);
+        (void)sess0.ctrl->begin_chunk(pad_ids);
+      }
+      (void)sess0.ctrl->begin_chunk(pv.expanded_ids);
+      const auto plans = sess0.ctrl->step_evict(nullptr);
+      if (!plans.empty() && plans[0].changed) {
+        const auto& keep_cols = plans[0].keep_cols[0];
+        const int old_len = ranks[0]->cur_pos_;
+        run_parallel([&](int r) {
+          ranks[r]->compact_live_kv_with_keep_cols(keep_cols, old_len, run_mtp);
+          auto& sr = ranks[r]->visual_sessions_.at(session_id);
+          sr.live_len = ranks[r]->cur_pos_;
+          ranks[r]->live_visual_session_id_ = session_id;
+        });
+        sess0.stats.compactions += 1;
+        sess0.stats.evicted_tokens +=
+            std::max(0, old_len - static_cast<int>(keep_cols.size()));
+      }
+    }
+    sess0.stats.frames_ingested += 1;
+    sess0.stats.live_frames_injected += 1;
+    sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+    sess0.stats.last_vision_ms = pv.vision_ms;
+    sess0.stats.last_prefill_ms = prefill_ms;
+    sess0.stats.over_base_max =
+        sess0.ctrl ? sess0.ctrl->stats().over_base_max : 0;
+    next_tok_out = sampled_tok;
+    return true;
+  }
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp,
                                 const TokenCallback& on_token,
                                 const AbortCallback& abort_cb,
-                                bool commit_to_stream = false) {
+                                bool commit_to_stream = false,
+                                const Engine::LiveFrameCallback& on_live_frame = nullptr) {
     if (!ranks[0]->use_cuda_graph_) {
       const bool need_sync = (on_token != nullptr || abort_cb != nullptr);
       bind_abort_sync(need_sync);
@@ -6334,7 +6719,8 @@ struct Engine::FullTpCluster {
           GenResult rr = ranks[r]->stream_visual_query(
               session_id, query_token_ids, max_new_tokens, use_mtp,
               (r == 0) ? on_token : TokenCallback{},
-              (r == 0) ? abort_cb : AbortCallback{}, commit_to_stream);
+              (r == 0) ? abort_cb : AbortCallback{}, commit_to_stream,
+              (r == 0) ? on_live_frame : Engine::LiveFrameCallback{});
           if (r == 0) r0 = std::move(rr);
         });
       } catch (...) {
@@ -6366,17 +6752,32 @@ struct Engine::FullTpCluster {
       }
     });
     bool callback_stopped = false;
+    bool external_aborted = false;
     try {
       run_decode_loop_fast(first_tok, clamped_max_new, run_mtp, r0, on_token,
-                           abort_cb);
+                           abort_cb, nullptr,
+                           commit_to_stream ? &session_id : nullptr,
+                           on_live_frame);
     } catch (const GenerationAborted&) {
-      if (abort_cb && abort_cb()) throw;
-      callback_stopped = true;
+      if (abort_cb && abort_cb()) {
+        external_aborted = true;
+      } else {
+        callback_stopped = true;
+      }
     }
     if (commit_to_stream) {
-      // Commit closing token across all ranks in parallel, update rank 0's
-      // controller, and compact across all ranks only if budget is exceeded.
-      const int prev_cur = ranks[0]->visual_sessions_.at(session_id).stats.cur_tokens;
+      if (external_aborted &&
+          (r0.ids.empty() || Engine::Impl::is_degenerate_repetition(r0.ids))) {
+        run_parallel([&](int r) {
+          ranks[r]->rollback_visual_turn_to_live_len(session_id, run_mtp);
+        });
+        throw GenerationAborted("barge-in rolled back empty/degenerate turn");
+      }
+      // Commit closing token across all ranks in parallel (INCLUDING graceful
+      // partial-output commit on human barge-in so nothing spoken/shown is lost!),
+      // update rank 0's controller, and compact across all ranks only if needed.
+      const int prev_cur =
+          ranks[0]->visual_sessions_.at(session_id).stats.cur_tokens;
       run_parallel([&](int r) {
         ranks[r]->commit_visual_turn_end(session_id, query_token_ids, r0.ids,
                                          run_mtp, /*update_ctrl=*/false);
@@ -6419,8 +6820,11 @@ struct Engine::FullTpCluster {
       sess0.stats.cur_tokens = ranks[0]->cur_pos_;
       sess0.stats.over_base_max =
           sess0.ctrl ? sess0.ctrl->stats().over_base_max : 0;
+      if (external_aborted) {
+        throw GenerationAborted("barge-in committed partial visual stream");
+      }
       if (callback_stopped) return r0;
-    } else if (callback_stopped) {
+    } else if (external_aborted || callback_stopped) {
       throw GenerationAborted("aborted by stream callback");
     }
     return r0;
@@ -6578,20 +6982,29 @@ Engine::StreamVisualMemoryStats Engine::stream_visual_offload(
   return impl_->stream_visual_offload(session_id, spill_to_l3);
 }
 
+uint64_t Engine::enqueue_live_visual_frame(const std::string& session_id,
+                                           std::vector<int> frame_token_ids,
+                                           ImageInput frame_image) {
+  return impl_->enqueue_live_visual_frame(session_id, std::move(frame_token_ids),
+                                          std::move(frame_image));
+}
+
 GenResult Engine::stream_visual_query(const std::string& session_id,
                                       const std::vector<int>& query_token_ids,
                                       int max_new_tokens, bool use_mtp,
                                       TokenCallback on_token,
                                       AbortCallback abort_cb,
-                                      bool commit_to_stream) {
+                                      bool commit_to_stream,
+                                      LiveFrameCallback on_live_frame) {
   if (full_tp_) {
     return full_tp_->stream_visual_query(session_id, query_token_ids,
                                          max_new_tokens, use_mtp, on_token,
-                                         abort_cb, commit_to_stream);
+                                         abort_cb, commit_to_stream,
+                                         std::move(on_live_frame));
   }
   return impl_->stream_visual_query(session_id, query_token_ids, max_new_tokens,
                                     use_mtp, on_token, abort_cb,
-                                    commit_to_stream);
+                                    commit_to_stream, std::move(on_live_frame));
 }
 
 Engine::StreamVisualMemoryStats Engine::stream_visual_stats(

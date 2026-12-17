@@ -34,8 +34,9 @@ struct SkyPendingGuardian: Identifiable, Equatable, Sendable {
 
 struct SkyVisualMemoryHUD: Equatable, Sendable {
     var framesIngested: Int = 0
+    var liveFramesInjected: Int = 0
     var curTokens: Int = 0
-    var budgetTokens: Int = 4096
+    var budgetTokens: Int = 1_044_480
     var compactions: Int = 0
     var evictedTokens: Int = 0
     var overBaseMax: Int = 0
@@ -43,7 +44,9 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
     var lastCompactMs: Double = 0
 
     var compactSummary: String {
-        "visual_shared: \(framesIngested)f · \(curTokens)/\(budgetTokens) tok · \(compactions) cmp · over=\(overBaseMax)"
+        let budgetStr = budgetTokens >= 1_000_000 ? "1M" : "\(budgetTokens)"
+        let inj = liveFramesInjected > 0 ? " · live+\(liveFramesInjected)" : ""
+        return "visual_shared: \(framesIngested)f\(inj) · \(curTokens)/\(budgetStr) tok · \(compactions) cmp · over=\(overBaseMax)"
     }
 }
 
@@ -98,10 +101,27 @@ enum SkyRealtimeWire {
         return String(decoding: data, as: UTF8.self)
     }
 
+    static func encodeSpeakerEnroll(
+        pcm16Data: Data?,
+        threshold: Double = 0.50
+    ) throws -> String {
+        if let pcm = pcm16Data, !pcm.isEmpty {
+            return try encodeJSON([
+                "type": "input_audio_buffer.enroll_speaker",
+                "audio": pcm.base64EncodedString(),
+                "threshold": threshold,
+            ])
+        }
+        return try encodeJSON([
+            "type": "input_audio_buffer.enroll_speaker",
+            "audio": NSNull(),
+        ])
+    }
+
     static func encodeSessionUpdate(
         screenWidth: Int,
         screenHeight: Int,
-        visualBudgetTokens: Int = 4096,
+        visualBudgetTokens: Int = 131_072,
         maxSteps: Int = 12,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil
@@ -174,6 +194,14 @@ final class SkyLiveController: ObservableObject {
     @Published var hasScreenPermission: Bool = SkyScreenCapture.hasScreenRecordingPermission()
     @Published var hasAccessibilityPermission: Bool = SkyDesktopExecutor.hasAccessibilityPermission(prompt: false)
     @Published var resolvedModelName: String = ""
+    @Published var voiceprintEnrolled: Bool = false
+    @Published var isEnrollingVoiceprint: Bool = false
+    @Published var voiceprintProgress: Double = 0.0
+    @Published var voiceprintBackend: String = "CAM++"
+    @Published var bystanderBlockedCount: Int = 0
+    @Published var micLevel: Double = 0.0
+
+    static let voiceprintSamplePrompt = "「今天天气很不错，帮我打开浏览器查一下最新消息，谢谢。」"
 
     private let screenCapture = SkyScreenCapture()
     private let executor = SkyDesktopExecutor()
@@ -186,6 +214,16 @@ final class SkyLiveController: ObservableObject {
     private var voiceName: String = "vivian"
     private var activeAudioResponseID: String = ""
     private var permissionPollTask: Task<Void, Never>?
+    private var enrollPCMBuffer = Data()
+    private static let enrollTargetBytes = 128_000  // 4.0s @ 16 kHz mono PCM16
+    private static let voiceprintThreshold = 0.42
+    private static let voiceprintStorageURL: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let dir = base.appendingPathComponent("ummmlx", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("voiceprint_16k.pcm")
+    }()
 
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
@@ -355,6 +393,9 @@ final class SkyLiveController: ObservableObject {
         isActive = false
         isMicEnabled = false
         isExecutingActions = false
+        isEnrollingVoiceprint = false
+        voiceprintProgress = 0.0
+        enrollPCMBuffer.removeAll(keepingCapacity: false)
         pendingGuardian = nil
         activeAssistantLogID = nil
         activeAssistantResponseID = nil
@@ -437,6 +478,9 @@ final class SkyLiveController: ObservableObject {
         executor.abortCurrentBatch()
         humanGuard.setAgentExecuting(false)
         isExecutingActions = false
+        isEnrollingVoiceprint = false
+        voiceprintProgress = 0.0
+        enrollPCMBuffer.removeAll(keepingCapacity: false)
         pendingGuardian = nil
         status = "Paused (\(reason))"
         appendLog(.system, "Interrupted by user (\(reason)) — you have full control.")
@@ -512,9 +556,43 @@ final class SkyLiveController: ObservableObject {
         switch type {
         case "transcription_session.updated":
             status = "Live · Watching screen"
+            autoEnrollSavedVoiceprintIfPresent()
+
+        case "speaker.enrolled":
+            voiceprintEnrolled = true
+            isEnrollingVoiceprint = false
+            voiceprintProgress = 1.0
+            let backend = (root["backend"] as? String) ?? "campplus"
+            voiceprintBackend = backend.uppercased()
+            let thr = (root["threshold"] as? NSNumber)?.doubleValue ?? 0.50
+            status = "声纹已锁 (\(voiceprintBackend))"
+            appendLog(.system, String(format: "声纹锁定成功（%@，阈值 %.2f），已自动过滤旁人声音", voiceprintBackend, thr))
+            syncOverlay()
+
+        case "speaker.cleared":
+            voiceprintEnrolled = false
+            isEnrollingVoiceprint = false
+            voiceprintProgress = 0.0
+            status = "Live · Watching screen"
+            appendLog(.system, "声纹锁已清除")
+            syncOverlay()
+
+        case "speaker.enroll_failed":
+            isEnrollingVoiceprint = false
+            voiceprintProgress = 0.0
+            let err = (root["error"] as? String) ?? "enrollment failed"
+            lastError = "声纹录入失败：\(err)"
+            appendLog(.system, "声纹录入失败（\(err)），请靠近麦克风正常说满 3 秒重试")
+            syncOverlay()
+
+        case "input_audio_buffer.speaker_rejected", "speaker.rejected":
+            bystanderBlockedCount += 1
+            status = "已过滤旁人语音 (#\(bystanderBlockedCount))"
+            syncOverlay()
 
         case "screen.memory.updated":
             memoryHUD.framesIngested = (root["frames_ingested"] as? NSNumber)?.intValue ?? memoryHUD.framesIngested
+            memoryHUD.liveFramesInjected = (root["live_frames_injected"] as? NSNumber)?.intValue ?? memoryHUD.liveFramesInjected
             memoryHUD.curTokens = (root["cur_tokens"] as? NSNumber)?.intValue ?? memoryHUD.curTokens
             memoryHUD.budgetTokens = (root["budget_tokens"] as? NSNumber)?.intValue ?? memoryHUD.budgetTokens
             memoryHUD.compactions = (root["compactions"] as? NSNumber)?.intValue ?? memoryHUD.compactions
@@ -810,9 +888,14 @@ final class SkyLiveController: ObservableObject {
             hwFormat: hwFormat,
             targetFormat: targetFormat,
             converter: converter
-        ) { [weak self] pcmData in
+        ) { [weak self] pcmData, level in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive, self.isMicEnabled else { return }
+                self.micLevel = level
+                if self.isEnrollingVoiceprint {
+                    self.consumeVoiceprintChunk(pcmData)
+                    return
+                }
                 if let msg = try? SkyRealtimeWire.encodeJSON([
                     "type": "input_audio_buffer.append",
                     "audio": pcmData.base64EncodedString(),
@@ -832,6 +915,71 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
+    func beginVoiceprintEnrollment() {
+        guard isActive else { return }
+        lastError = nil
+        enrollPCMBuffer.removeAll(keepingCapacity: true)
+        voiceprintProgress = 0.0
+        isEnrollingVoiceprint = true
+        status = "请朗读下方示例句录声纹 (4s)…"
+        appendLog(.system, "开始录制 4 秒个人声纹（CAM++），请用正常语速朗读：\(Self.voiceprintSamplePrompt)")
+        if !isMicEnabled {
+            setMicEnabled(true)
+        }
+    }
+
+    func cancelVoiceprintEnrollment() {
+        isEnrollingVoiceprint = false
+        voiceprintProgress = 0.0
+        enrollPCMBuffer.removeAll(keepingCapacity: false)
+        status = voiceprintEnrolled ? "声纹已锁 (\(voiceprintBackend))" : "Live · Watching screen"
+    }
+
+    func clearVoiceprint() {
+        isEnrollingVoiceprint = false
+        voiceprintProgress = 0.0
+        enrollPCMBuffer.removeAll(keepingCapacity: false)
+        try? FileManager.default.removeItem(at: Self.voiceprintStorageURL)
+        voiceprintEnrolled = false
+        Task { [weak self] in
+            guard let self, self.isActive else { return }
+            if let msg = try? SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: nil) {
+                try? await self.sendText(msg)
+            }
+        }
+    }
+
+    private func consumeVoiceprintChunk(_ pcmData: Data) {
+        enrollPCMBuffer.append(pcmData)
+        voiceprintProgress = min(1.0, Double(enrollPCMBuffer.count) / Double(Self.enrollTargetBytes))
+        let secsLeft = max(0.0, Double(Self.enrollTargetBytes - enrollPCMBuffer.count) / 32_000.0)
+        status = String(format: "录声纹中 %.1fs…", secsLeft)
+        guard enrollPCMBuffer.count >= Self.enrollTargetBytes else { return }
+        let captured = Data(enrollPCMBuffer.prefix(Self.enrollTargetBytes))
+        enrollPCMBuffer.removeAll(keepingCapacity: false)
+        isEnrollingVoiceprint = false
+        voiceprintProgress = 1.0
+        status = "正在绑定 CAM++ 声纹…"
+        try? captured.write(to: Self.voiceprintStorageURL, options: .atomic)
+        Task { [weak self] in
+            guard let self, self.isActive else { return }
+            if let msg = try? SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: captured, threshold: Self.voiceprintThreshold) {
+                try? await self.sendText(msg)
+            }
+        }
+    }
+
+    private func autoEnrollSavedVoiceprintIfPresent() {
+        guard let saved = try? Data(contentsOf: Self.voiceprintStorageURL),
+              saved.count >= 12_800 else { return }
+        Task { [weak self] in
+            guard let self, self.isActive else { return }
+            if let msg = try? SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: saved, threshold: Self.voiceprintThreshold) {
+                try? await self.sendText(msg)
+            }
+        }
+    }
+
     private func stopMicrophone() {
         if let engine = audioEngine {
             engine.inputNode.removeTap(onBus: 0)
@@ -848,13 +996,14 @@ private enum SkyMicTapInstaller {
         let converter: AVAudioConverter
         let targetFormat: AVAudioFormat
         var pending = Data()
-        let onPCM16: @Sendable (Data) -> Void
+        var smoothGain: Double = 6.0
+        let onPCM16: @Sendable (Data, Double) -> Void
         static let chunkBytes = 3_200  // exact 100 ms at 16 kHz mono PCM16
 
         init(
             converter: AVAudioConverter,
             targetFormat: AVAudioFormat,
-            onPCM16: @escaping @Sendable (Data) -> Void
+            onPCM16: @escaping @Sendable (Data, Double) -> Void
         ) {
             self.converter = converter
             self.targetFormat = targetFormat
@@ -869,6 +1018,49 @@ private enum SkyMicTapInstaller {
                 buf = nil
                 return v
             }
+        }
+
+        private func applyCleanAGC(_ rawChunk: Data) -> (Data, Double) {
+            let n = rawChunk.count / 2
+            guard n > 0 else { return (rawChunk, 0.0) }
+            var out = Data(count: rawChunk.count)
+            var sumSq: Double = 0.0
+            rawChunk.withUnsafeBytes { rawBuf in
+                let src = rawBuf.bindMemory(to: Int16.self)
+                for i in 0..<n {
+                    let s = Double(src[i]) / 32768.0
+                    sumSq += s * s
+                }
+            }
+            let rms = sqrt(sumSq / Double(n))
+            // Smooth speech AGC: lift quiet laptop mics (-30..-20 dBFS) cleanly
+            // toward -20 dBFS (target RMS 0.09) without blowing up pure silence.
+            if rms > 0.0025 {
+                let targetGain = min(12.0, max(1.0, 0.09 / rms))
+                let alpha = targetGain < smoothGain ? 0.45 : 0.18
+                smoothGain = smoothGain + alpha * (targetGain - smoothGain)
+            } else {
+                smoothGain = max(1.0, smoothGain * 0.96)
+            }
+            let g = smoothGain
+            var outSq: Double = 0.0
+            rawChunk.withUnsafeBytes { rawBuf in
+                out.withUnsafeMutableBytes { dstBuf in
+                    let src = rawBuf.bindMemory(to: Int16.self)
+                    let dst = dstBuf.bindMemory(to: Int16.self)
+                    for i in 0..<n {
+                        let v = (Double(src[i]) / 32768.0) * g
+                        // Soft tanh limiter prevents hard clipping on sudden loud syllables.
+                        let limited = tanh(v * 1.15) / 1.15
+                        outSq += limited * limited
+                        let q = max(-32767.0, min(32767.0, limited * 32767.0))
+                        dst[i] = Int16(q)
+                    }
+                }
+            }
+            let outRms = sqrt(outSq / Double(n))
+            let level = min(1.0, outRms * 5.0)
+            return (out, level)
         }
 
         func process(_ buffer: AVAudioPCMBuffer) {
@@ -899,7 +1091,8 @@ private enum SkyMicTapInstaller {
             while pending.count >= Self.chunkBytes {
                 let slice = Data(pending.prefix(Self.chunkBytes))
                 pending.removeFirst(Self.chunkBytes)
-                onPCM16(slice)
+                let (norm, level) = applyCleanAGC(slice)
+                onPCM16(norm, level)
             }
         }
     }
@@ -909,7 +1102,7 @@ private enum SkyMicTapInstaller {
         hwFormat: AVAudioFormat,
         targetFormat: AVAudioFormat,
         converter: AVAudioConverter,
-        onPCM16: @escaping @Sendable (Data) -> Void
+        onPCM16: @escaping @Sendable (Data, Double) -> Void
     ) {
         let state = TapState(converter: converter, targetFormat: targetFormat, onPCM16: onPCM16)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { buffer, _ in
@@ -939,16 +1132,6 @@ struct SkyLivePanelView: View {
                     .background(Color.primary.opacity(0.06))
                     .clipShape(Capsule())
                 Button {
-                    sky.setVoiceReplyEnabled(!sky.isVoiceReplyEnabled)
-                } label: {
-                    Label(sky.isVoiceReplyEnabled ? "Voice On" : "Text Only",
-                          systemImage: sky.isVoiceReplyEnabled ? "speaker.wave.2.fill" : "text.bubble")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .tint(sky.isVoiceReplyEnabled ? .mint : .secondary)
-                .controlSize(.small)
-                Button {
                     sky.setMicEnabled(!sky.isMicEnabled)
                 } label: {
                     Label(sky.isMicEnabled ? "Mic On" : "Mic Off",
@@ -958,12 +1141,96 @@ struct SkyLivePanelView: View {
                 .buttonStyle(.bordered)
                 .tint(sky.isMicEnabled ? .cyan : .secondary)
                 .controlSize(.small)
+                if sky.isEnrollingVoiceprint {
+                    Button {
+                        sky.cancelVoiceprintEnrollment()
+                    } label: {
+                        Label(String(format: "录声纹 %d%%", Int(sky.voiceprintProgress * 100)),
+                              systemImage: "waveform.badge.mic")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .controlSize(.small)
+                } else if sky.voiceprintEnrolled {
+                    Menu {
+                        Button("重新录制声纹 (4s)") {
+                            sky.beginVoiceprintEnrollment()
+                        }
+                        Button("清除声纹锁", role: .destructive) {
+                            sky.clearVoiceprint()
+                        }
+                    } label: {
+                        Label("声纹已锁", systemImage: "person.wave.2.fill")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .menuStyle(.borderedButton)
+                    .tint(.green)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        sky.beginVoiceprintEnrollment()
+                    } label: {
+                        Label("录声纹", systemImage: "person.wave.2")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.purple)
+                    .controlSize(.small)
+                }
                 Button("Stop (2×Esc)") {
                     sky.triggerHumanInterrupt(reason: "stop_button")
                 }
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
+            }
+
+            if sky.isEnrollingVoiceprint {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: "waveform.badge.mic")
+                            .foregroundStyle(.purple)
+                        Text("正在录制个人声纹（CAM++）— 请用平时正常语速朗读下面这句话：")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Button("取消") {
+                            sky.cancelVoiceprintEnrollment()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Text(SkyLiveController.voiceprintSamplePrompt)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.purple.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    HStack(spacing: 12) {
+                        ProgressView(value: sky.voiceprintProgress)
+                            .tint(.purple)
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(sky.micLevel > 0.08 ? .green : .orange)
+                            ProgressView(value: sky.micLevel)
+                                .frame(width: 72)
+                                .tint(sky.micLevel > 0.08 ? .green : .orange)
+                            Text(sky.micLevel > 0.08 ? "音量正常" : "请大声一点")
+                                .font(.system(size: 10))
+                                .foregroundStyle(sky.micLevel > 0.08 ? .green : .orange)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Color.purple.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.purple.opacity(0.45), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if !sky.hasScreenPermission || !sky.hasAccessibilityPermission {
@@ -1059,21 +1326,80 @@ struct SkyLivePanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(alignment: .top, spacing: 8) {
-                if let preview = sky.latestPreviewImage {
-                    Image(nsImage: preview)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 150, height: 94)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let preview = sky.latestPreviewImage {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 210, height: 132)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(Color.cyan.opacity(0.40), lineWidth: 1)
+                            )
+                    } else {
+                        VStack(spacing: 6) {
+                            Image(systemName: sky.hasScreenPermission ? "display" : "lock.shield")
+                                .font(.system(size: 22))
+                                .foregroundStyle(sky.hasScreenPermission ? .cyan : .orange)
+                            Text(sky.hasScreenPermission ? "实时画面就绪中…" : "待授权录屏")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(width: 210, height: 132)
+                        .background(Color.primary.opacity(0.04))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
                         )
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(
+                            sky.hasScreenPermission ? "录屏权限：已就绪" : "录屏权限：未授权",
+                            systemImage: sky.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(sky.hasScreenPermission ? .green : .orange)
+                        Label(
+                            sky.hasAccessibilityPermission ? "键鼠操控：已就绪" : "键鼠操控：未授权",
+                            systemImage: sky.hasAccessibilityPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(sky.hasAccessibilityPermission ? .green : .orange)
+                        Label(
+                            sky.voiceprintEnrolled
+                                ? "声纹锁：\(sky.voiceprintBackend)（已过滤 \(sky.bystanderBlockedCount) 次）"
+                                : "声纹锁：未开启",
+                            systemImage: sky.voiceprintEnrolled ? "person.wave.2.fill" : "person.wave.2"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(sky.voiceprintEnrolled ? .green : .secondary)
+                    }
+                    .padding(8)
+                    .frame(width: 210, alignment: .leading)
+                    .background(Color.primary.opacity(0.03))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Spacer(minLength: 0)
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
+                            if sky.logs.isEmpty {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "waveform.and.magnifyingglass")
+                                        .font(.system(size: 28))
+                                        .foregroundStyle(.cyan.opacity(0.75))
+                                    Text("边看屏幕 · 边说边做")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("直接开口说话，或在下方输入指令让 Sky 实时操控你的 Mac。")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 64)
+                            }
                             ForEach(sky.logs) { item in
                                 SkyLogRowView(item: item, roleColor: color(for: item.role))
                                     .id(item.id)
@@ -1082,9 +1408,9 @@ struct SkyLivePanelView: View {
                                 .frame(height: 1)
                                 .id("sky-log-bottom")
                         }
-                        .padding(6)
+                        .padding(8)
                     }
-                    .frame(minHeight: 200, maxHeight: 340)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onChange(of: sky.logs.count) { _, _ in
@@ -1097,6 +1423,7 @@ struct SkyLivePanelView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack(spacing: 8) {
                 TextField("边说边做：直接说话，或输入指令让 Sky 操作电脑…", text: $sky.draftPrompt)

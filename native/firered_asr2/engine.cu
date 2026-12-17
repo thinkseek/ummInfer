@@ -1644,8 +1644,16 @@ std::vector<int> FireRedAsr2Engine::transcribe_tokens(
   out.reserve(limit);
   int cur_pos = L0;
 
+  int repeat_run = 0;
+  int last_tok = -1;
   for (int step = 0; step < limit; ++step) {
     if (impl_->is_eos(next_tok)) break;
+    if (next_tok == last_tok) {
+      if (++repeat_run >= 4) break;
+    } else {
+      last_tok = next_tok;
+      repeat_run = 1;
+    }
     out.push_back(next_tok);
     if (static_cast<int>(out.size()) >= limit) break;
     if (aborted && aborted()) throw RequestAborted("decode_step");

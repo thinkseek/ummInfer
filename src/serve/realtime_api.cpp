@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -58,6 +59,135 @@ constexpr size_t kPreRollBytes = 16000 * 2 * 300 / 1000;
 // Bounded idle audio retention (2 s of 16 kHz PCM16) when Fish ATD drives turn
 // detection so an open idle session stays O(1) memory while keeping full pre-roll.
 constexpr size_t kAtdIdleKeepBytes = 16000 * 2 * 2;
+
+// Wave 140: Non-blocking ZMQ REQ/REP worker pushing live video frames straight
+// into InklingControlServer (`visual_live_append`) WITHOUT blocking the
+// libwebsockets loop or waiting for an active generation turn to finish!
+class LiveVisualCtrlClient {
+ public:
+  struct FrameJob {
+    std::string session_id;
+    std::string image_url;
+    std::string meta;
+    std::string system_prompt;
+    int budget_tokens = 1044480;
+  };
+  using ReplyCallback = std::function<void(std::string session_id, json reply)>;
+
+  bool start(std::string endpoint, ReplyCallback on_reply) {
+    stop();
+    if (endpoint.empty()) return false;
+    endpoint_ = std::move(endpoint);
+    on_reply_ = std::move(on_reply);
+    stop_flag_.store(false, std::memory_order_release);
+    enabled_.store(true, std::memory_order_release);
+    worker_ = std::thread([this]() { run_loop(); });
+    return true;
+  }
+
+  void stop() {
+    if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
+    stop_flag_.store(true, std::memory_order_release);
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  bool enabled() const { return enabled_.load(std::memory_order_acquire); }
+  const std::string& endpoint() const { return endpoint_; }
+
+  // Coalesces per session so rapid screen/camera frames always push the freshest
+  // frame without growing a backlog.
+  void enqueue(FrameJob job) {
+    if (!enabled()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const std::string sid = job.session_id;
+      if (pending_by_sid_.find(sid) == pending_by_sid_.end()) {
+        order_.push_back(sid);
+      }
+      pending_by_sid_[sid] = std::move(job);
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void run_loop() {
+    void* ctx = zmq_ctx_new();
+    void* sock = nullptr;
+    auto reset_sock = [&]() {
+      if (sock) {
+        zmq_close(sock);
+        sock = nullptr;
+      }
+      sock = zmq_socket(ctx, ZMQ_REQ);
+      const int linger = 0;
+      const int rcv_to = 3000;
+      const int snd_to = 1500;
+      zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));
+      zmq_setsockopt(sock, ZMQ_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+      zmq_setsockopt(sock, ZMQ_SNDTIMEO, &snd_to, sizeof(snd_to));
+      zmq_connect(sock, endpoint_.c_str());
+    };
+    reset_sock();
+    while (!stop_flag_.load(std::memory_order_acquire)) {
+      FrameJob job;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this]() {
+          return stop_flag_.load(std::memory_order_acquire) || !order_.empty();
+        });
+        if (stop_flag_.load(std::memory_order_acquire)) break;
+        const std::string sid = std::move(order_.front());
+        order_.pop_front();
+        auto it = pending_by_sid_.find(sid);
+        if (it == pending_by_sid_.end()) continue;
+        job = std::move(it->second);
+        pending_by_sid_.erase(it);
+      }
+      json req = {
+          {"op", "visual_live_append"},
+          {"session_id", job.session_id},
+          {"image_url", job.image_url},
+          {"meta", job.meta},
+          {"system_prompt", job.system_prompt},
+          {"budget_tokens", job.budget_tokens},
+      };
+      const std::string body = req.dump();
+      if (zmq_send(sock, body.data(), body.size(), 0) < 0) {
+        reset_sock();
+        continue;
+      }
+      zmq_msg_t msg;
+      zmq_msg_init(&msg);
+      const int rc = zmq_msg_recv(&msg, sock, 0);
+      if (rc <= 0) {
+        zmq_msg_close(&msg);
+        reset_sock();
+        continue;
+      }
+      std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
+                      static_cast<size_t>(rc));
+      zmq_msg_close(&msg);
+      try {
+        json rep = json::parse(raw);
+        if (on_reply_) on_reply_(job.session_id, std::move(rep));
+      } catch (...) {
+      }
+    }
+    if (sock) zmq_close(sock);
+    if (ctx) zmq_ctx_term(ctx);
+  }
+
+  std::string endpoint_;
+  ReplyCallback on_reply_;
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> stop_flag_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> order_;
+  std::unordered_map<std::string, FrameJob> pending_by_sid_;
+  std::thread worker_;
+};
 
 struct RealtimeSession {
   std::string incoming;
@@ -306,9 +436,40 @@ class RealtimeApi::Impl {
                   << "\n";
       }
     }
+    // Wave 140: Connect to InklingControlServer (`visual_live_append`) for
+    // full-duplex non-blocking mid-decode streaming video injection!
+    std::string vis_ctrl_ep;
+    if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
+        env_ep != nullptr && *env_ep != '\0') {
+      vis_ctrl_ep = env_ep;
+    } else if (config_.atd_endpoint.rfind("ipc://", 0) == 0) {
+      const size_t slash = config_.atd_endpoint.rfind('/');
+      if (slash != std::string::npos && slash > 6) {
+        const std::string cand_path =
+            config_.atd_endpoint.substr(6, slash - 5) + "inkling2-ctrl";
+        std::error_code ec;
+        if (std::filesystem::exists(cand_path, ec)) {
+          vis_ctrl_ep = "ipc://" + cand_path;
+        }
+      }
+    }
+    if (!vis_ctrl_ep.empty()) {
+      live_visual_ctrl_.start(vis_ctrl_ep, [this](std::string sid, json rep) {
+        {
+          std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
+          if (live_vis_replies_.size() < 128) {
+            live_vis_replies_.emplace_back(std::move(sid), std::move(rep));
+          }
+        }
+        if (running_ && context_) lws_cancel_service(context_);
+      });
+      std::cerr << "realtime live streaming-video control channel enabled endpoint="
+                << vis_ctrl_ep << "\n";
+    }
   }
 
   ~Impl() {
+    live_visual_ctrl_.stop();
     atd_client_.stop();
     if (context_) lws_context_destroy(context_);
   }
@@ -666,11 +827,15 @@ class RealtimeApi::Impl {
         slice_offset = session->audio.size() - kMaxPreviewSpanBytes;
         if ((slice_offset - session->turn_audio_start) % 2 != 0) ++slice_offset;
       }
-      // Prefer GTCRN-denoised PCM16 for ASR only when it preserves speech energy
-      // (guard against GTCRN over-suppressing quiet/external mic voices).
+      // Feed raw PCM16 (+ clean adaptive gain below) directly to FireRedASR2-LLM
+      // 8.3B by default: aggressive DNS3 denoising (GTCRN) smears soft Mandarin
+      // consonants on quiet laptop mics. Opt in via UMM_ASR_USE_GTCRN=1 if needed.
       std::string raw_pcm = session->audio.substr(slice_offset);
       std::string asr_pcm;
-      if (atd_denoise_enabled_ && !session->clean_audio.empty()) {
+      const char* use_gtcrn_env = std::getenv("UMM_ASR_USE_GTCRN");
+      const bool use_gtcrn_for_asr =
+          (use_gtcrn_env != nullptr && std::string_view(use_gtcrn_env) == "1");
+      if (use_gtcrn_for_asr && atd_denoise_enabled_ && !session->clean_audio.empty()) {
         const size_t abs_begin = session->audio_base_offset + slice_offset;
         const size_t abs_end =
             session->audio_base_offset + session->audio.size();
@@ -1617,6 +1782,7 @@ class RealtimeApi::Impl {
   void poll_sessions() {
     drain_atd();
     drain_partials();
+    drain_live_visual_replies();
     drain_unified();
     const auto now = Clock::now();
     for (lws* wsi : sessions_) {
@@ -1801,11 +1967,31 @@ class RealtimeApi::Impl {
     }
   }
 
+  void drain_live_visual_replies() {
+    std::deque<std::pair<std::string, json>> batch;
+    {
+      std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
+      batch.swap(live_vis_replies_);
+    }
+    for (auto& [sid, rep] : batch) {
+      if (rep.value("status", "") != "ok") continue;
+      for (lws* wsi : sessions_) {
+        auto* session = static_cast<RealtimeSession*>(lws_wsi_user(wsi));
+        if (session == nullptr || session->close_after_write ||
+            session->unified_session != sid) {
+          continue;
+        }
+        rep["type"] = "screen.memory.updated";
+        send(wsi, session, rep);
+        break;
+      }
+    }
+  }
+
   void submit_background_visual_ingest(RealtimeSession* session) {
     if (unified_ == nullptr || !session->computer_use) return;
     if (!session->visual_ingest_request_id.empty()) return;
     if (!session->response_request_id.empty()) return;
-    if (session->speech_open) return;
     if (!session->latest_screen_dirty || session->latest_screen_image_url.empty()) {
       return;
     }
@@ -1865,8 +2051,26 @@ class RealtimeApi::Impl {
     update_screen_context_from_json(session->screen_ctx, event);
     session->latest_screen_image_url = data_url;
     session->latest_screen_dirty = true;
+    const bool want_interrupt = event.value("interrupt", false);
+    if (want_interrupt && !session->response_request_id.empty()) {
+      barge_in_response(wsi, session);
+    }
+    if (live_visual_ctrl_.enabled()) {
+      LiveVisualCtrlClient::FrameJob job;
+      job.session_id = session->unified_session;
+      job.image_url = data_url;
+      job.meta = format_screen_meta(session->screen_ctx);
+      job.system_prompt = serve_detail::default_sky_system_prompt(
+          session->screen_ctx.width, session->screen_ctx.height,
+          session->audio_output);
+      job.budget_tokens =
+          session->visual_budget_tokens <= 4096 ? 1044480 : session->visual_budget_tokens;
+      live_visual_ctrl_.enqueue(std::move(job));
+      session->latest_screen_dirty = false;
+      session->visual_memory_active = true;
+      return;
+    }
     submit_background_visual_ingest(session);
-    (void)wsi;
   }
 
   void handle_input_text(lws* wsi, RealtimeSession* session,
@@ -2700,6 +2904,9 @@ class RealtimeApi::Impl {
   serve_detail::AtdClient atd_client_;
   std::mutex atd_mu_;
   std::deque<serve_detail::AtdStepResult> atd_queue_;
+  LiveVisualCtrlClient live_visual_ctrl_;
+  std::mutex live_vis_reply_mu_;
+  std::deque<std::pair<std::string, json>> live_vis_replies_;
   int bound_port_ = -1;
 };
 
