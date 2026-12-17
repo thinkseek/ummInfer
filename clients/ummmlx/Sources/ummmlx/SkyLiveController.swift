@@ -182,6 +182,7 @@ final class SkyLiveController: ObservableObject {
     private let audioPlayer = LiveAudioStreamPlayer()
     private var activeScreenW: Int = 1440
     private var activeScreenH: Int = 900
+    private var lastEndpoint: String = "http://127.0.0.1:30000"
     private var voiceName: String = "vivian"
     private var activeAudioResponseID: String = ""
     private var permissionPollTask: Task<Void, Never>?
@@ -192,6 +193,8 @@ final class SkyLiveController: ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var activeAssistantLogID: UUID?
     private var currentVoicePartialID: UUID?
+
+    var currentEndpoint: String { lastEndpoint }
 
     func refreshPermissions() {
         let hadScreen = hasScreenPermission
@@ -232,6 +235,18 @@ final class SkyLiveController: ObservableObject {
         )
     }
 
+    func relaunchApp(endpoint: String) {
+        let bundlePath = Bundle.main.bundlePath
+        guard bundlePath.hasSuffix(".app") else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", bundlePath, "--args", "--auto-sky", "--endpoint", endpoint]
+        try? proc.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            NSApp.terminate(nil)
+        }
+    }
+
     func start(
         endpoint: String,
         model: String,
@@ -242,19 +257,12 @@ final class SkyLiveController: ObservableObject {
         lastError = nil
         refreshPermissions()
 
-        if !hasScreenPermission {
-            _ = SkyScreenCapture.requestScreenRecordingPermission()
-        }
-        if !hasAccessibilityPermission {
-            _ = SkyDesktopExecutor.hasAccessibilityPermission(prompt: true)
-        }
-        refreshPermissions()
-
         let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let screenW = Int(screenFrame.width)
         let screenH = Int(screenFrame.height)
         self.activeScreenW = screenW
         self.activeScreenH = screenH
+        self.lastEndpoint = endpoint
         self.isActive = true
         self.status = "Discovering server model…"
 
@@ -380,7 +388,8 @@ final class SkyLiveController: ObservableObject {
             guard let self else { return }
             // Capture one fresh frame right before sending the prompt so visual
             // memory includes the latest screen state immediately!
-            if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+            if self.hasScreenPermission,
+               let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
                 self.sendScreenFrame(fresh)
             }
             do {
@@ -684,7 +693,9 @@ final class SkyLiveController: ObservableObject {
             let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
             let settleNs: UInt64 = launchedAppOrURL ? 1_100_000_000 : 280_000_000
             try? await Task.sleep(nanoseconds: settleNs)
-            let postFrame = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false)
+            let postFrame = self.hasScreenPermission
+                ? (try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false))
+                : nil
 
             var payload: [String: Any] = [
                 "type": "computer.command.results",
@@ -904,6 +915,11 @@ struct SkyLivePanelView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.green)
                     }
+                    Button("勾选后点此重启生效") {
+                        sky.relaunchApp(endpoint: sky.currentEndpoint)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     Spacer()
                 }
                 .padding(8)

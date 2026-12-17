@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-17T05:42:06Z",
+  "updated_at": "2026-12-17T05:45:21Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -6927,9 +6927,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/SkyScreenCapture.swift": {
       "role": "index",
-      "sha256": "bcce7776bd1669e55bfc4ccfbcf2966ce77a16bab37fabdfc7378f9d43002421",
-      "size": 13347,
-      "normalized_sha256": "bcce7776bd1669e55bfc4ccfbcf2966ce77a16bab37fabdfc7378f9d43002421"
+      "sha256": "a9aa744b672adbce64c40a0e0fa6add80eab85e38acbd94d3399b2265615c7c8",
+      "size": 13892,
+      "normalized_sha256": "a9aa744b672adbce64c40a0e0fa6add80eab85e38acbd94d3399b2265615c7c8"
     },
     "clients/ummmlx/Sources/ummmlx/SkyDesktopExecutor.swift": {
       "role": "index",
@@ -6951,9 +6951,9 @@
     },
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "role": "index",
-      "sha256": "6f1d5f61e933070b4a7e168200a6ab8f4276d54d4a4c8fc774bf1f7852ba3dc7",
-      "size": 41646,
-      "normalized_sha256": "6f1d5f61e933070b4a7e168200a6ab8f4276d54d4a4c8fc774bf1f7852ba3dc7"
+      "sha256": "1d30d7834f535635be7a0fd0f16f1b91938ae8eb5138715795e49707d60d645a",
+      "size": 42349,
+      "normalized_sha256": "1d30d7834f535635be7a0fd0f16f1b91938ae8eb5138715795e49707d60d645a"
     },
     "clients/ummmlx/Tests/ummmlxTests/SkyClientTests.swift": {
       "role": "index",
