@@ -1642,6 +1642,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               << " generated_tokens=" << gen.ids.size()
               << " thinking_tokens=" << thinking_tokens
               << " visible_tokens=" << visible_ids.size()
+              << " mtp_rounds=" << gen.mtp_rounds
+              << " mtp_acc=" << gen.mtp_accepted
               << " prefill_ms=" << gen.prefill_ms
               << " decode_ms=" << gen.decode_ms
               << " decode_tok_s=" << tok_s
