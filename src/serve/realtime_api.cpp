@@ -41,6 +41,41 @@ namespace {
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
+// Truncate a UTF-8 string to at most `max_bytes` WITHOUT ever slicing a
+// multi-byte Chinese/Unicode code point in half (which crashes strict UTF-8
+// JSON serializers like nlohmann::json::dump() with type_error.316!).
+inline void utf8_truncate_safe(std::string& s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return;
+  size_t n = max_bytes;
+  // Walk back over any UTF-8 continuation bytes (10xxxxxx).
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
+    --n;
+  }
+  // Verify the code point starting at the last lead byte fits within max_bytes.
+  if (n > 0) {
+    // Check if s[n - 1] starts a multi-byte sequence truncated at max_bytes.
+    size_t lead = n;
+    while (lead > 0 && (static_cast<unsigned char>(s[lead - 1]) & 0xC0) == 0x80) {
+      --lead;
+    }
+    if (lead > 0) {
+      const unsigned char b = static_cast<unsigned char>(s[lead - 1]);
+      size_t need = 1;
+      if ((b & 0xE0) == 0xC0) need = 2;
+      else if ((b & 0xF0) == 0xE0) need = 3;
+      else if ((b & 0xF8) == 0xF0) need = 4;
+      if ((lead - 1) + need > n) {
+        n = lead - 1;
+      }
+    }
+  }
+  s.resize(n);
+}
+
+inline std::string json_dump_safe(const json& j) {
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 constexpr size_t kMaxMessageBytes = 1u << 20;
 constexpr size_t kMaxAudioBytes = 64u << 20;
 // 200 ms of PCM16 mono 16 kHz. A preview request is submitted for every window
@@ -199,17 +234,24 @@ class LiveVisualCtrlClient {
         }
         inflight_cv_.notify_all();
       };
-      json req = {
-          {"op", "visual_live_append"},
-          {"session_id", job.session_id},
-          {"image_url", job.image_url},
-          {"meta", job.meta},
-          {"system_prompt", job.system_prompt},
-          {"tools_json", job.tools_json},
-          {"budget_tokens", job.budget_tokens},
-          {"frame_seq", job.frame_seq},
-      };
-      const std::string body = req.dump();
+      std::string body;
+      try {
+        json req = {
+            {"op", "visual_live_append"},
+            {"session_id", job.session_id},
+            {"image_url", job.image_url},
+            {"meta", job.meta},
+            {"system_prompt", job.system_prompt},
+            {"tools_json", job.tools_json},
+            {"budget_tokens", job.budget_tokens},
+            {"frame_seq", job.frame_seq},
+        };
+        body = json_dump_safe(req);
+      } catch (const std::exception& e) {
+        std::cerr << "realtime LiveVisualCtrlClient serialize error: " << e.what() << "\n";
+        clear_inflight(false);
+        continue;
+      }
       if (zmq_send(sock, body.data(), body.size(), 0) < 0) {
         clear_inflight(false);
         reset_sock();
@@ -922,7 +964,7 @@ class RealtimeApi::Impl {
       session->close_after_write = true;
       return false;
     }
-    std::string frame = event.dump();
+    std::string frame = json_dump_safe(event);
     // A held warmup response is speculative: buffer its frames server-side
     // until the final ASR confirms the intent. The client never sees a
     // provisional response id or any of its audio/text.
@@ -2171,7 +2213,7 @@ class RealtimeApi::Impl {
     }
     if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
       std::string ax = event["ax_elements"].get<std::string>();
-      if (ax.size() > 420) ax.resize(420);
+      utf8_truncate_safe(ax, 420);
       ctx.ax_elements = std::move(ax);
     }
     if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
@@ -2487,7 +2529,7 @@ class RealtimeApi::Impl {
         }
         if (!merged_out.empty() && total_out_chars < 2200) {
           const size_t avail = std::min<size_t>(1100, 2200 - total_out_chars);
-          if (merged_out.size() > avail) merged_out.resize(avail);
+          utf8_truncate_safe(merged_out, avail);
           total_out_chars += merged_out.size();
           item["output"] = merged_out;
         }
@@ -2570,7 +2612,7 @@ class RealtimeApi::Impl {
             : "Observe the updated screenshot and tool outputs above. Invoke the next "
               "tool(s) immediately to advance the goal, or call finish_task(summary) "
               "only when the goal is visibly complete.";
-    start_response(wsi, session, obs.dump(), /*role_override=*/"tool",
+    start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
                    primary_tool);
   }
 
@@ -3196,7 +3238,7 @@ class RealtimeApi::Impl {
                     body.pop_back();
                   }
                   if (body.empty()) return;
-                  if (body.size() > 220) body.resize(220);
+                  utf8_truncate_safe(body, 220);
                   session->sky_history.emplace_back(role, std::move(body));
                   while (session->sky_history.size() > 6) {
                     session->sky_history.erase(session->sky_history.begin());
@@ -3224,7 +3266,7 @@ class RealtimeApi::Impl {
                 const auto& perrs = session->sky_filter.parse_errors();
                 std::string prev = session->response_text;
                 std::replace(prev.begin(), prev.end(), '\n', ' ');
-                if (prev.size() > 72) prev.resize(72);
+                utf8_truncate_safe(prev, 72);
                 std::cerr << "realtime sky_turn sid=" << session->unified_session
                           << " req=" << event.request_id
                           << " step=" << session->computer_step_count << "/"
@@ -3286,18 +3328,17 @@ class RealtimeApi::Impl {
                         err_summary += pe;
                       }
                       auto_nudge_tool = "tool_error";
-                      auto_nudge_prompt =
+                      auto_nudge_prompt = json_dump_safe(
                           json{{"error", "Tool invocation parse failed: " + err_summary},
                                {"goal", session->last_user_goal},
                                {"screen", format_screen_meta(session->screen_ctx)},
                                {"next_instruction",
                                 "Invoke a valid declared tool now (e.g. open_app, "
                                 "open_url, click, drag, draw_strokes, fill_fields, "
-                                "type_text, hotkey, press_key, web_search, finish_task)."}}
-                              .dump();
+                                "type_text, hotkey, press_key, web_search, finish_task)."}});
                     } else if (mid_task_stall || action_prose_stall) {
                       auto_nudge_tool = "agent_loop";
-                      auto_nudge_prompt =
+                      auto_nudge_prompt = json_dump_safe(
                           json{{"status", "no_tool_called"},
                                {"goal", session->last_user_goal},
                                {"step", session->computer_step_count},
@@ -3306,8 +3347,7 @@ class RealtimeApi::Impl {
                                 "You responded with text only and invoked no tool. "
                                 "Call the exact tool(s) now to carry out the action, "
                                 "or call finish_task(summary) if the goal is already "
-                                "complete or cannot proceed."}}
-                              .dump();
+                                "complete or cannot proceed."}});
                     }
                   } else if (has_parse_err || mid_task_stall || action_prose_stall) {
                     // Retries exhausted: NEVER die silently — report exact failure

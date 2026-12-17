@@ -5694,10 +5694,8 @@
       "size": 7727
     },
     "src/serve/realtime_api.cpp": {
-      "normalized_sha256": "df47edf3fc5f19c3e1ef0b7a9015270a1feb151aae5979318d1a93e2d89591f6",
-      "role": "index",
-      "sha256": "ec69d924ddee868ea54001d15991f7ce82602e71f7cf7617f369389a1ab17535",
-      "size": 161691
+      "sha256": "56b00079e2d28826cf59b6e4685461a09f5623dfa9c17461895ddfddd7531b8a",
+      "size": 163110
     },
     "src/serve/upstream_proxy.cpp": {
       "normalized_sha256": "5f6bd01b5e78881f7f2709e6b5d7d64b89c6d8546afabb29e4601432acffbd24",
@@ -6784,10 +6782,8 @@
       "size": 79884
     },
     "tests/unified_contract/domain_realtime.cpp": {
-      "normalized_sha256": "0a64f01efe26cab56fc8fd62b121e05b94c59b39462bcd3667143d2492d927a0",
-      "role": "index",
-      "sha256": "b50c5c119a83505678746d07cc8bc0074a123b06008e57e7fe80d08df225b2f5",
-      "size": 139257
+      "sha256": "5ad3978acb2e2436f6ab687549d8a4294e7d03aa6aed47869299d62d348d9dc0",
+      "size": 139622
     },
     "tests/unified_contract/domain_session.cpp": {
       "normalized_sha256": "7d2c0a787e1bc4480623d07a87d82461f99c05a683738d274702c82484a9c572",
