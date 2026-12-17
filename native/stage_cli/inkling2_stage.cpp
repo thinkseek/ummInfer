@@ -1141,13 +1141,35 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             break;
           }
         }
+        const std::string vs_sys = param_str("visual_system_prompt");
+        const std::string vs_meta = param_str("visual_frame_meta");
+        const bool is_sky_mode = (vs_sys.find("<sky_cmd>") != std::string::npos);
         for (size_t i = start_idx; i < turns.size(); ++i) {
           const std::string& role = turns[i].first;
           const std::string& body = turns[i].second;
           if (role == "assistant") {
             qrendered += "<|message_model|><|content_text|>" + body + "<|end_message|>";
           } else {
-            qrendered += "<|message_user|><|content_text|>" + body + "<|end_message|>";
+            // Re-anchor compact <sky_cmd> syntax + latest screen AX metadata
+            // inside the final user turn so all 40 SWA layers (window=1024)
+            // retain exact tool-calling syntax even after dozens of visual_shared
+            // compactions at cur_tokens=4096!
+            if (is_sky_mode && i + 1 == turns.size()) {
+              std::string anchor =
+                  "[Sky Action Mode — ALWAYS act via `<sky_cmd>...</sky_cmd>`! "
+                  "Write 1 short sentence, then emit `<sky_cmd>` with 1-3 lines from: "
+                  "open_url https://... | open_app Safari | open_app Google Chrome | "
+                  "click X,Y | type TEXT | hotkey cmd+l | press return | scroll DY | "
+                  "web_search QUERY | done SUMMARY. "
+                  "Example: 我来打开浏览器。\n<sky_cmd>\nopen_app Safari\n</sky_cmd>]";
+              if (!vs_meta.empty()) {
+                anchor += "\n" + vs_meta;
+              }
+              qrendered += "<|message_user|><|content_text|>" + anchor + "\n" +
+                           body + "<|end_message|>";
+            } else {
+              qrendered += "<|message_user|><|content_text|>" + body + "<|end_message|>";
+            }
           }
         }
         const int tok_model = tokenizer->id_of("<|message_model|>");
@@ -1187,13 +1209,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           // long compacted visual streams).
           const size_t vn = visible_ids.size();
           size_t repeat_k = 0;
-          const size_t max_k = std::min<size_t>(32, vn / 3);
-          for (size_t k = 3; k <= max_k; ++k) {
+          // Catch 2x consecutive sentence-level repeats (k=7..32) OR 3x short
+          // phrase repeats (k=3..32) so greedy decoding never loops on long streams.
+          const size_t max_k2 = std::min<size_t>(32, vn / 2);
+          for (size_t k = 7; k <= max_k2; ++k) {
             bool match = true;
             for (size_t j = 0; j < k; ++j) {
-              const int a = visible_ids[vn - k + j];
-              if (a != visible_ids[vn - 2 * k + j] ||
-                  a != visible_ids[vn - 3 * k + j]) {
+              if (visible_ids[vn - k + j] != visible_ids[vn - 2 * k + j]) {
                 match = false;
                 break;
               }
@@ -1201,6 +1223,24 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             if (match) {
               repeat_k = k;
               break;
+            }
+          }
+          if (repeat_k == 0) {
+            const size_t max_k3 = std::min<size_t>(32, vn / 3);
+            for (size_t k = 3; k <= max_k3; ++k) {
+              bool match = true;
+              for (size_t j = 0; j < k; ++j) {
+                const int a = visible_ids[vn - k + j];
+                if (a != visible_ids[vn - 2 * k + j] ||
+                    a != visible_ids[vn - 3 * k + j]) {
+                  match = false;
+                  break;
+                }
+              }
+              if (match) {
+                repeat_k = k;
+                break;
+              }
             }
           }
           if (repeat_k > 0) {
