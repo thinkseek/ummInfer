@@ -551,6 +551,15 @@ struct Engine::Impl {
     has_live_frame_.store(false, std::memory_order_release);
     return true;
   }
+
+  void clear_pending_live_frame(const std::string& session_id) {
+    if (!has_live_frame_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(live_frame_mu_);
+    if (pending_live_frame_.session_id == session_id) {
+      pending_live_frame_ = PendingLiveVisualFrame{};
+      has_live_frame_.store(false, std::memory_order_release);
+    }
+  }
   VisualScoreTap* visual_tap_ = nullptr;
   float* d_vis_scores_ = nullptr;
   size_t d_vis_scores_cap_ = 0;
@@ -4134,6 +4143,7 @@ struct Engine::Impl {
           throw GenerationAborted("aborted during m=1 decode");
         }
         if (live_session_id != nullptr && ftp_world_ == 1 &&
+            res.decode_steps >= 1 &&
             has_live_frame_.load(std::memory_order_acquire)) {
           PendingLiveVisualFrame live_f;
           if (take_pending_live_frame(*live_session_id, live_f)) {
@@ -4226,6 +4236,7 @@ struct Engine::Impl {
           throw GenerationAborted("aborted during MTP decode");
         }
         if (live_session_id != nullptr && ftp_world_ == 1 &&
+            res.decode_steps >= 1 &&
             has_live_frame_.load(std::memory_order_acquire)) {
           PendingLiveVisualFrame live_f;
           if (take_pending_live_frame(*live_session_id, live_f)) {
@@ -5127,6 +5138,7 @@ struct Engine::Impl {
       throw std::runtime_error("stream_visual_append_frame: unknown session " +
                                session_id);
     }
+    clear_pending_live_frame(session_id);
     StreamVisualSession& sess = it->second;
     moe_grouped_prefill_ = true;
 
@@ -5356,6 +5368,7 @@ struct Engine::Impl {
     if (abort_cb && abort_cb()) {
       throw GenerationAborted("aborted before stream_visual_query");
     }
+    clear_pending_live_frame(session_id);
     StreamVisualSession& sess = it->second;
     moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
     const bool run_mtp =
@@ -5420,10 +5433,14 @@ struct Engine::Impl {
     StreamVisualSession& sess = it->second;
     std::vector<int> bridge_ids;
     bridge_ids.reserve(live_f.frame_token_ids.size() + 4);
-    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId) {
+    constexpr int kKvModelId = 200001;  // <|message_model|>
+    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId &&
+        cur_tok != kKvModelId) {
       bridge_ids.push_back(cur_tok);
+      bridge_ids.push_back(kKvEndMessageId);
+    } else if (cur_tok != kKvModelId) {
+      bridge_ids.push_back(kKvEndMessageId);
     }
-    bridge_ids.push_back(kKvEndMessageId);
     bridge_ids.insert(bridge_ids.end(), live_f.frame_token_ids.begin(),
                       live_f.frame_token_ids.end());
 
@@ -5545,17 +5562,25 @@ struct Engine::Impl {
                                        stream_));
       }
     }
-    // Append closing <|end_message|> (and final un-forwarded token if needed)
-    // so the next turn starts cleanly on a message boundary.
+    // Append exact Inkling-2-Mini turn boundary so the next turn starts cleanly:
+    // - If generation naturally stopped at kEosId (<|content_model_end_sampling|>),
+    //   forward kEosId into KV (chat_template.jinja ends assistant turns with
+    //   `<|end_message|><|content_model_end_sampling|>` — never append an extra
+    //   stray `<|end_message|>` after kEosId!).
+    // - Otherwise (stopped early by cap/callback), flush tail_tok + `<|end_message|>`.
     std::vector<int> closing;
-    if (!gen_ids.empty()) {
-      const int tail_tok = gen_ids.back();
-      if (tail_tok != kEosId && tail_tok != kKvEndMessageId) {
-        closing.push_back(tail_tok);
+    if (!gen_ids.empty() && gen_ids.back() == kEosId) {
+      closing.push_back(kEosId);
+    } else {
+      if (!gen_ids.empty()) {
+        const int tail_tok = gen_ids.back();
+        if (tail_tok != kEosId && tail_tok != kKvEndMessageId) {
+          closing.push_back(tail_tok);
+        }
       }
-    }
-    if (gen_ids.empty() || gen_ids.back() != kKvEndMessageId) {
-      closing.push_back(kKvEndMessageId);
+      if (gen_ids.empty() || gen_ids.back() != kKvEndMessageId) {
+        closing.push_back(kKvEndMessageId);
+      }
     }
     if (!closing.empty() && cur_pos_ + static_cast<int>(closing.size()) + 16 < max_seq_) {
       ensure_workspace(std::max(static_cast<int>(closing.size()), kMtpBlockSize));
@@ -6009,7 +6034,7 @@ struct Engine::FullTpCluster {
       // arrives while generating, cleanly pause spin-sync, append the new
       // frame directly onto live KV (~11.4 ms, 0 re-prefill), sync DFlash2,
       // and seamlessly continue generating with immediate awareness of it!
-      if (live_session_id != nullptr &&
+      if (live_session_id != nullptr && res.decode_steps >= 1 &&
           ranks[0]->has_live_frame_.load(std::memory_order_acquire)) {
         Engine::Impl::PendingLiveVisualFrame live_f;
         if (ranks[0]->take_pending_live_frame(*live_session_id, live_f)) {
@@ -6365,6 +6390,7 @@ struct Engine::FullTpCluster {
       throw std::runtime_error("stream_visual_append_frame: unknown session " +
                                session_id);
     }
+    ranks[0]->clear_pending_live_frame(session_id);
     auto& sess0 = it0->second;
     INK_CUDA_CHECK(cudaSetDevice(gpus[0]));
     const std::vector<ImageInput> imgs{frame_image};
@@ -6621,10 +6647,14 @@ struct Engine::FullTpCluster {
 
     std::vector<int> bridge_ids;
     bridge_ids.reserve(live_f.frame_token_ids.size() + 4);
-    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId) {
+    constexpr int kKvModelId = 200001;  // <|message_model|>
+    if (cur_tok >= 0 && cur_tok != kEosId && cur_tok != kKvEndMessageId &&
+        cur_tok != kKvModelId) {
       bridge_ids.push_back(cur_tok);
+      bridge_ids.push_back(kKvEndMessageId);
+    } else if (cur_tok != kKvModelId) {
+      bridge_ids.push_back(kKvEndMessageId);
     }
-    bridge_ids.push_back(kKvEndMessageId);
     bridge_ids.insert(bridge_ids.end(), live_f.frame_token_ids.begin(),
                       live_f.frame_token_ids.end());
 
@@ -6733,6 +6763,7 @@ struct Engine::FullTpCluster {
     if (abort_cb && abort_cb()) {
       throw GenerationAborted("aborted before stream_visual_query");
     }
+    ranks[0]->clear_pending_live_frame(session_id);
     GenResult r0;
     int first_tok = 0;
     bool run_mtp = false;

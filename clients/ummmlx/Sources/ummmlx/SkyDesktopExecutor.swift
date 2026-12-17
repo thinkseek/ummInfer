@@ -218,6 +218,33 @@ final class SkyDesktopExecutor {
         return NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
     }
 
+    /// Resolves & clamps coordinates to the active display's logical point
+    /// space `[0..W-1, 0..H-1]`, automatically scaling normalized `(0..1, 0..1)`
+    /// coordinates if a model ever emits them.
+    nonisolated static func resolveLogicalPoint(
+        x: Double,
+        y: Double,
+        screenWidth: Double,
+        screenHeight: Double
+    ) -> CGPoint {
+        let w = max(1.0, screenWidth)
+        let h = max(1.0, screenHeight)
+        var rx = x
+        var ry = y
+        if rx > 0.0 && rx <= 1.0 && ry > 0.0 && ry <= 1.0 {
+            rx *= w
+            ry *= h
+        }
+        rx = min(max(0.0, rx), w - 1.0)
+        ry = min(max(0.0, ry), h - 1.0)
+        return CGPoint(x: rx, y: ry)
+    }
+
+    private func mainScreenLogicalSize() -> (Double, Double) {
+        let f = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        return (Double(f.width), Double(f.height))
+    }
+
     private func currentFrontAppName() -> String {
         let myPID = ProcessInfo.processInfo.processIdentifier
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -236,14 +263,54 @@ final class SkyDesktopExecutor {
         var outcomes: [SkyCommandExecOutcome] = []
         var hasDone = false
 
-        for (idx, cmd) in commands.enumerated() {
+        var idx = 0
+        while idx < commands.count {
             if isAborted || Task.isCancelled {
                 return (outcomes, true, hasDone)
             }
+            let cmd = commands[idx]
             if cmd.kind == "done" {
                 hasDone = true
                 outcomes.append(SkyCommandExecOutcome(index: idx, kind: cmd.kind, ok: true, output: cmd.summary, error: nil))
                 break
+            }
+            // Coalesce connected consecutive `drag` segments (e.g. from native
+            // `draw_strokes`) into one continuous mouse-down polyline stroke so
+            // canvas freehand drawings stay buttery-smooth and 3x faster!
+            if cmd.kind == "drag",
+               let sx = cmd.x, let sy = cmd.y, let ex = cmd.x2, let ey = cmd.y2 {
+                let (sw, sh) = mainScreenLogicalSize()
+                var chainPts: [CGPoint] = [
+                    Self.resolveLogicalPoint(x: sx, y: sy, screenWidth: sw, screenHeight: sh),
+                    Self.resolveLogicalPoint(x: ex, y: ey, screenWidth: sw, screenHeight: sh),
+                ]
+                var endIdx = idx
+                while endIdx + 1 < commands.count && commands[endIdx + 1].kind == "drag" {
+                    let nxt = commands[endIdx + 1]
+                    guard let nx1 = nxt.x, let ny1 = nxt.y, let nx2 = nxt.x2, let ny2 = nxt.y2 else { break }
+                    let pStart = Self.resolveLogicalPoint(x: nx1, y: ny1, screenWidth: sw, screenHeight: sh)
+                    let pEnd = Self.resolveLogicalPoint(x: nx2, y: ny2, screenWidth: sw, screenHeight: sh)
+                    let prevEnd = chainPts.last!
+                    if hypot(prevEnd.x - pStart.x, prevEnd.y - pStart.y) > 4.0 {
+                        break
+                    }
+                    chainPts.append(pEnd)
+                    endIdx += 1
+                }
+                if endIdx > idx {
+                    await executePolylineDrag(points: chainPts, speed: cmd.speed, overlay: overlay)
+                    for j in idx...endIdx {
+                        outcomes.append(SkyCommandExecOutcome(
+                            index: j,
+                            kind: "drag",
+                            ok: !isAborted,
+                            output: j == endIdx ? "Drew continuous stroke (\(chainPts.count) pts)" : nil,
+                            error: nil
+                        ))
+                    }
+                    idx = endIdx + 1
+                    continue
+                }
             }
             do {
                 let output = try await executeOne(cmd, overlay: overlay)
@@ -251,8 +318,39 @@ final class SkyDesktopExecutor {
             } catch {
                 outcomes.append(SkyCommandExecOutcome(index: idx, kind: cmd.kind, ok: false, output: nil, error: error.localizedDescription))
             }
+            idx += 1
         }
         return (outcomes, isAborted, hasDone)
+    }
+
+    private func executePolylineDrag(
+        points: [CGPoint],
+        speed: String,
+        overlay: SkyOverlayController?
+    ) async {
+        guard points.count >= 2 else { return }
+        let start = points[0]
+        await stepAsideIfOwnWindowCovers(start)
+        await smoothMove(to: start, speed: speed, overlay: overlay)
+        guard !isAborted else { return }
+        postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
+        try? await Task.sleep(nanoseconds: 24_000_000)
+        for seg in 0..<(points.count - 1) {
+            if isAborted { break }
+            let p0 = points[seg]
+            let p1 = points[seg + 1]
+            let subSteps = max(3, min(8, Int(hypot(p1.x - p0.x, p1.y - p0.y) / 14.0)))
+            for i in 1...subSteps {
+                if isAborted { break }
+                let t = Double(i) / Double(subSteps)
+                let pt = CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t)
+                postMouse(.leftMouseDragged, at: pt, button: .left, clickState: 1)
+                overlay?.moveCursor(to: pt)
+                try? await Task.sleep(nanoseconds: 7_000_000)
+            }
+        }
+        postMouse(.leftMouseUp, at: points.last!, button: .left, clickState: 1)
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
 
     private func executeOne(_ cmd: SkyParsedCommand, overlay: SkyOverlayController?) async throws -> String? {
@@ -316,13 +414,16 @@ final class SkyDesktopExecutor {
 
         case "move":
             guard let x = cmd.x, let y = cmd.y else { return nil }
-            await smoothMove(to: CGPoint(x: x, y: y), speed: cmd.speed, overlay: overlay)
-            return "Moved cursor to (\(Int(x)),\(Int(y)))"
+            let (sw, sh) = mainScreenLogicalSize()
+            let pt = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
+            await smoothMove(to: pt, speed: cmd.speed, overlay: overlay)
+            return "Moved cursor to (\(Int(pt.x)),\(Int(pt.y)))"
 
         case "click", "double_click", "right_click":
             let target: CGPoint
             if let x = cmd.x, let y = cmd.y {
-                target = CGPoint(x: x, y: y)
+                let (sw, sh) = mainScreenLogicalSize()
+                target = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
                 await stepAsideIfOwnWindowCovers(target)
                 await smoothMove(to: target, speed: cmd.speed, overlay: overlay)
             } else {
@@ -333,36 +434,37 @@ final class SkyDesktopExecutor {
             overlay?.pulseCursor(at: target)
             if cmd.kind == "right_click" {
                 postMouse(.rightMouseDown, at: target, button: .right, clickState: 1)
-                try? await Task.sleep(nanoseconds: 35_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000)
                 postMouse(.rightMouseUp, at: target, button: .right, clickState: 1)
             } else if cmd.kind == "double_click" {
                 for state in 1...2 {
                     postMouse(.leftMouseDown, at: target, button: .left, clickState: Int64(state))
-                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    try? await Task.sleep(nanoseconds: 22_000_000)
                     postMouse(.leftMouseUp, at: target, button: .left, clickState: Int64(state))
-                    if state == 1 { try? await Task.sleep(nanoseconds: 45_000_000) }
+                    if state == 1 { try? await Task.sleep(nanoseconds: 40_000_000) }
                 }
             } else {
                 postMouse(.leftMouseDown, at: target, button: .left, clickState: 1)
-                try? await Task.sleep(nanoseconds: 35_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000)
                 postMouse(.leftMouseUp, at: target, button: .left, clickState: 1)
             }
             // Wait briefly so the clicked window/text field finishes taking focus
             // before a chained `type` or `hotkey` runs in the same batch!
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            try? await Task.sleep(nanoseconds: 75_000_000)
             let frontName = currentFrontAppName()
             return "\(cmd.kind) at (\(Int(target.x)),\(Int(target.y))) on \(frontName)"
 
         case "drag":
             guard let x1 = cmd.x, let y1 = cmd.y, let x2 = cmd.x2, let y2 = cmd.y2 else { return nil }
-            let start = CGPoint(x: x1, y: y1)
-            let end = CGPoint(x: x2, y: y2)
+            let (sw, sh) = mainScreenLogicalSize()
+            let start = Self.resolveLogicalPoint(x: x1, y: y1, screenWidth: sw, screenHeight: sh)
+            let end = Self.resolveLogicalPoint(x: x2, y: y2, screenWidth: sw, screenHeight: sh)
             await stepAsideIfOwnWindowCovers(start)
             await smoothMove(to: start, speed: cmd.speed, overlay: overlay)
             guard !isAborted else { return nil }
             postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            let steps = 16
+            try? await Task.sleep(nanoseconds: 28_000_000)
+            let steps = 12
             for i in 1...steps {
                 if isAborted { break }
                 let t = Double(i) / Double(steps)
@@ -372,10 +474,10 @@ final class SkyDesktopExecutor {
                 )
                 postMouse(.leftMouseDragged, at: pt, button: .left, clickState: 1)
                 overlay?.moveCursor(to: pt)
-                try? await Task.sleep(nanoseconds: 14_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000)
             }
             postMouse(.leftMouseUp, at: end, button: .left, clickState: 1)
-            return "Dragged (\(Int(x1)),\(Int(y1)))->(\(Int(x2)),\(Int(y2)))"
+            return "Dragged (\(Int(start.x)),\(Int(start.y)))->(\(Int(end.x)),\(Int(end.y)))"
 
         case "scroll":
             let dy = Int32((cmd.dy ?? 0).rounded())

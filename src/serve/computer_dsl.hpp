@@ -167,12 +167,24 @@ inline std::string lower_ascii(std::string_view s) {
 }
 
 inline bool parse_xy_pair(std::string_view tok, double& x, double& y) {
-  const size_t comma = tok.find(',');
-  if (comma == std::string_view::npos) return false;
+  std::string s(tok);
+  // Normalize full-width Chinese comma and optional surrounding parens/brackets.
+  for (size_t p = s.find("\xEF\xBC\x8C"); p != std::string::npos;
+       p = s.find("\xEF\xBC\x8C", p)) {
+    s.replace(p, 3, ",");
+  }
+  s = trim_ascii(s);
+  if (s.size() >= 2 &&
+      ((s.front() == '(' && s.back() == ')') ||
+       (s.front() == '[' && s.back() == ']'))) {
+    s = trim_ascii(std::string_view(s).substr(1, s.size() - 2));
+  }
+  const size_t comma = s.find(',');
+  if (comma == std::string::npos) return false;
   try {
     size_t p1 = 0, p2 = 0;
-    const std::string sx = trim_ascii(tok.substr(0, comma));
-    const std::string sy = trim_ascii(tok.substr(comma + 1));
+    const std::string sx = trim_ascii(std::string_view(s).substr(0, comma));
+    const std::string sy = trim_ascii(std::string_view(s).substr(comma + 1));
     if (sx.empty() || sy.empty()) return false;
     const double vx = std::stod(sx, &p1);
     const double vy = std::stod(sy, &p2);
@@ -186,9 +198,606 @@ inline bool parse_xy_pair(std::string_view tok, double& x, double& y) {
   }
 }
 
+inline bool parse_double_strict(std::string_view tok, double& out) {
+  std::string s = trim_ascii(tok);
+  while (!s.empty() &&
+         (s.front() == '(' || s.front() == '[' || s.front() == ',')) {
+    s.erase(s.begin());
+  }
+  while (!s.empty() &&
+         (s.back() == ')' || s.back() == ']' || s.back() == ',')) {
+    s.pop_back();
+  }
+  if (s.empty()) return false;
+  try {
+    size_t p = 0;
+    const double v = std::stod(s, &p);
+    if (p != s.size() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool json_to_double(const nlohmann::json& j, double& out) {
+  if (j.is_number()) {
+    const double v = j.get<double>();
+    if (!std::isfinite(v)) return false;
+    out = v;
+    return true;
+  }
+  if (j.is_string()) {
+    return parse_double_strict(j.get_ref<const std::string&>(), out);
+  }
+  return false;
+}
+
+inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
+  auto fmt_num = [](double v) {
+    std::ostringstream o;
+    if (std::fabs(v - std::round(v)) < 1e-3) {
+      o << static_cast<long long>(std::llround(v));
+    } else {
+      o << v;
+    }
+    return o.str();
+  };
+  switch (cmd.kind) {
+    case SkyCommandKind::kMove:
+      return "move " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + " " + cmd.speed;
+    case SkyCommandKind::kClick:
+      return cmd.has_coords
+                 ? ("click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
+                 : "click";
+    case SkyCommandKind::kDoubleClick:
+      return cmd.has_coords
+                 ? ("double_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
+                 : "double_click";
+    case SkyCommandKind::kRightClick:
+      return cmd.has_coords
+                 ? ("right_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
+                 : "right_click";
+    case SkyCommandKind::kDrag:
+      return "drag " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + "->" +
+             fmt_num(cmd.x2) + "," + fmt_num(cmd.y2);
+    case SkyCommandKind::kScroll:
+      return "scroll " + fmt_num(cmd.dy) + "," + fmt_num(cmd.dx);
+    case SkyCommandKind::kType: {
+      std::string clean = cmd.text;
+      std::replace(clean.begin(), clean.end(), '\n', ' ');
+      std::replace(clean.begin(), clean.end(), '\r', ' ');
+      return "type " + clean;
+    }
+    case SkyCommandKind::kHotkey:
+      return "hotkey " + cmd.text;
+    case SkyCommandKind::kPress:
+      return "press " + cmd.text;
+    case SkyCommandKind::kWait:
+      return "wait " + std::to_string(cmd.wait_ms);
+    case SkyCommandKind::kAnnotate:
+      if (cmd.shape == "clear") return "annotate clear";
+      if (cmd.shape == "circle") {
+        return "annotate circle " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) +
+               "," + fmt_num(cmd.radius) +
+               (cmd.label.empty() ? "" : (" " + cmd.label));
+      }
+      if (cmd.shape == "rect") {
+        return "annotate rect " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + "," +
+               fmt_num(cmd.width) + "," + fmt_num(cmd.height) +
+               (cmd.label.empty() ? "" : (" " + cmd.label));
+      }
+      if (cmd.shape == "label") {
+        return "annotate label " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + " " +
+               cmd.label;
+      }
+      return "annotate clear";
+    case SkyCommandKind::kWebSearch:
+      return "web_search " + cmd.text;
+    case SkyCommandKind::kFetchUrl:
+      return "fetch_url " + cmd.text;
+    case SkyCommandKind::kOpenUrl:
+      return "open_url " + cmd.text;
+    case SkyCommandKind::kOpenApp:
+      return "open_app " + cmd.text;
+    case SkyCommandKind::kShell:
+      return "shell " + cmd.text;
+    case SkyCommandKind::kDone: {
+      std::string clean = cmd.text;
+      std::replace(clean.begin(), clean.end(), '\n', ' ');
+      std::replace(clean.begin(), clean.end(), '\r', ' ');
+      return clean.empty() ? "done" : ("done " + clean);
+    }
+  }
+  return cmd.raw;
+}
+
+// Parse Inkling-2-Mini native JSON tool invocation
+// (`{"name":"...","args":{...}}`) or OpenAI-style `{"name":"...","arguments":{...}}`
+// into 1 or more strongly-typed SkyCommands.
+inline bool parse_sky_tool_call_json(std::string_view name_hint,
+                                     std::string_view json_body,
+                                     std::vector<SkyCommand>& out_cmds,
+                                     std::string& out_err) {
+  out_err.clear();
+  std::string body = trim_ascii(json_body);
+  if (body.empty()) {
+    out_err = "empty tool call JSON body";
+    return false;
+  }
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(body);
+  } catch (const std::exception& e) {
+    // Recover if extra trailing characters follow the closing '}'.
+    const size_t lb = body.find('{');
+    const size_t rb = body.rfind('}');
+    if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+      try {
+        root = nlohmann::json::parse(body.substr(lb, rb - lb + 1));
+      } catch (...) {
+        out_err = std::string("malformed JSON tool call: ") + e.what();
+        return false;
+      }
+    } else {
+      out_err = std::string("malformed JSON tool call: ") + e.what();
+      return false;
+    }
+  }
+  if (!root.is_object()) {
+    out_err = "tool call JSON must be an object";
+    return false;
+  }
+  std::string name = lower_ascii(trim_ascii(name_hint));
+  if (root.contains("name") && root["name"].is_string() &&
+      !root["name"].get_ref<const std::string&>().empty()) {
+    name = lower_ascii(trim_ascii(root["name"].get_ref<const std::string&>()));
+  } else if (root.contains("tool") && root["tool"].is_string()) {
+    name = lower_ascii(trim_ascii(root["tool"].get_ref<const std::string&>()));
+  }
+  if (name.empty()) {
+    out_err = "missing tool name in JSON tool call";
+    return false;
+  }
+
+  nlohmann::json args = nlohmann::json::object();
+  if (root.contains("args") && root["args"].is_object()) {
+    args = root["args"];
+  } else if (root.contains("arguments") && root["arguments"].is_object()) {
+    args = root["arguments"];
+  } else if (root.contains("arguments") && root["arguments"].is_string()) {
+    try {
+      const auto parsed_args =
+          nlohmann::json::parse(root["arguments"].get_ref<const std::string&>());
+      if (parsed_args.is_object()) args = parsed_args;
+    } catch (...) {
+    }
+  } else if (root.contains("parameters") && root["parameters"].is_object()) {
+    args = root["parameters"];
+  } else {
+    args = root;
+  }
+
+  auto push_cmd = [&](SkyCommand c) {
+    c.raw = sky_command_to_canonical_dsl(c);
+    out_cmds.push_back(std::move(c));
+  };
+  auto get_str = [&](std::initializer_list<const char*> keys) -> std::string {
+    for (const char* k : keys) {
+      if (args.contains(k) && args[k].is_string()) {
+        std::string s = trim_ascii(args[k].get_ref<const std::string&>());
+        if (!s.empty()) return s;
+      }
+    }
+    return {};
+  };
+  auto get_xy = [&](const char* kx, const char* ky, double& vx,
+                    double& vy) -> bool {
+    if (args.contains(kx) && args.contains(ky) &&
+        json_to_double(args[kx], vx) && json_to_double(args[ky], vy)) {
+      return true;
+    }
+    if (args.contains("point") && args["point"].is_array() &&
+        args["point"].size() >= 2 && json_to_double(args["point"][0], vx) &&
+        json_to_double(args["point"][1], vy)) {
+      return true;
+    }
+    return false;
+  };
+
+  if (name == "open_app" || name == "launch_app" || name == "open_application") {
+    const std::string app = get_str({"app", "name", "app_name", "application"});
+    if (app.empty()) {
+      out_err = "open_app requires string argument `app`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kOpenApp;
+    c.text = app;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "open_url" || name == "navigate" || name == "goto_url") {
+    const std::string url = get_str({"url", "href", "link"});
+    if (url.empty()) {
+      out_err = "open_url requires string argument `url`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kOpenUrl;
+    c.text = url;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "click" || name == "double_click" || name == "right_click" ||
+      name == "mouse_click") {
+    SkyCommand c;
+    const std::string btn = lower_ascii(get_str({"button", "click_type"}));
+    if (name == "double_click" || btn == "double") {
+      c.kind = SkyCommandKind::kDoubleClick;
+    } else if (name == "right_click" || btn == "right") {
+      c.kind = SkyCommandKind::kRightClick;
+    } else {
+      c.kind = SkyCommandKind::kClick;
+    }
+    if (get_xy("x", "y", c.x, c.y)) {
+      c.has_coords = true;
+    }
+    const std::string spd = lower_ascii(get_str({"speed"}));
+    if (spd == "deliberate" || spd == "balanced" || spd == "fast") c.speed = spd;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "move" || name == "move_cursor" || name == "mouse_move") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kMove;
+    if (!get_xy("x", "y", c.x, c.y)) {
+      out_err = "move requires numeric `x` and `y`";
+      return false;
+    }
+    c.has_coords = true;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "drag" || name == "mouse_drag") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kDrag;
+    const bool ok1 = get_xy("x1", "y1", c.x, c.y) ||
+                     get_xy("start_x", "start_y", c.x, c.y) ||
+                     get_xy("x", "y", c.x, c.y);
+    const bool ok2 = get_xy("x2", "y2", c.x2, c.y2) ||
+                     get_xy("end_x", "end_y", c.x2, c.y2);
+    if (!ok1 || !ok2) {
+      out_err = "drag requires numeric `x1`, `y1`, `x2`, `y2`";
+      return false;
+    }
+    c.has_coords = true;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "draw_strokes" || name == "draw_path") {
+    if (!args.contains("strokes") || !args["strokes"].is_array()) {
+      out_err = "draw_strokes requires array `strokes` of point lists [[x,y],...]";
+      return false;
+    }
+    int emitted = 0;
+    for (const auto& stroke : args["strokes"]) {
+      if (!stroke.is_array() || stroke.size() < 2) continue;
+      for (size_t i = 0; i + 1 < stroke.size() && emitted < 16; ++i) {
+        const auto& p0 = stroke[i];
+        const auto& p1 = stroke[i + 1];
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (p0.is_array() && p0.size() >= 2 && p1.is_array() && p1.size() >= 2 &&
+            json_to_double(p0[0], x1) && json_to_double(p0[1], y1) &&
+            json_to_double(p1[0], x2) && json_to_double(p1[1], y2)) {
+          SkyCommand c;
+          c.kind = SkyCommandKind::kDrag;
+          c.x = x1;
+          c.y = y1;
+          c.x2 = x2;
+          c.y2 = y2;
+          c.has_coords = true;
+          push_cmd(std::move(c));
+          ++emitted;
+        }
+      }
+    }
+    if (emitted == 0) {
+      out_err = "draw_strokes contained no valid [x,y] point segments";
+      return false;
+    }
+    return true;
+  }
+  if (name == "fill_fields" || name == "fill_form") {
+    if (!args.contains("fields") || !args["fields"].is_array()) {
+      out_err = "fill_fields requires array `fields` of {x, y, text}";
+      return false;
+    }
+    int emitted = 0;
+    for (const auto& item : args["fields"]) {
+      if (!item.is_object() || emitted >= 12) continue;
+      double fx = 0, fy = 0;
+      if (!item.contains("x") || !item.contains("y") ||
+          !json_to_double(item["x"], fx) || !json_to_double(item["y"], fy)) {
+        continue;
+      }
+      if (!item.contains("text") || !item["text"].is_string()) continue;
+      const std::string val = trim_ascii(item["text"].get_ref<const std::string&>());
+      if (val.empty()) continue;
+      SkyCommand ck;
+      ck.kind = SkyCommandKind::kClick;
+      ck.x = fx;
+      ck.y = fy;
+      ck.has_coords = true;
+      push_cmd(std::move(ck));
+      SkyCommand tp;
+      tp.kind = SkyCommandKind::kType;
+      tp.text = val;
+      push_cmd(std::move(tp));
+      if (item.contains("press_enter") && item["press_enter"].is_boolean() &&
+          item["press_enter"].get<bool>()) {
+        SkyCommand ent;
+        ent.kind = SkyCommandKind::kPress;
+        ent.text = "return";
+        push_cmd(std::move(ent));
+      }
+      ++emitted;
+    }
+    if (emitted == 0) {
+      out_err = "fill_fields contained no valid {x, y, text} items";
+      return false;
+    }
+    return true;
+  }
+  if (name == "type_text" || name == "type" || name == "input_text") {
+    const std::string text = get_str({"text", "content", "value"});
+    if (text.empty()) {
+      out_err = "type_text requires non-empty string `text`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kType;
+    c.text = text;
+    push_cmd(std::move(c));
+    if (args.contains("press_enter") && args["press_enter"].is_boolean() &&
+        args["press_enter"].get<bool>()) {
+      SkyCommand ent;
+      ent.kind = SkyCommandKind::kPress;
+      ent.text = "return";
+      push_cmd(std::move(ent));
+    }
+    return true;
+  }
+  if (name == "hotkey" || name == "shortcut") {
+    std::string keys = lower_ascii(get_str({"keys", "combo", "shortcut"}));
+    keys.erase(std::remove(keys.begin(), keys.end(), ' '), keys.end());
+    if (keys.empty()) {
+      out_err = "hotkey requires string `keys` (e.g. cmd+l)";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kHotkey;
+    c.text = keys;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "press_key" || name == "press" || name == "key") {
+    const std::string key = lower_ascii(get_str({"key", "name"}));
+    if (key.empty()) {
+      out_err = "press_key requires string `key` (e.g. return, escape, tab)";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kPress;
+    c.text = key;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "scroll") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kScroll;
+    double dy = 0.0, dx = 0.0;
+    const bool has_dy = args.contains("dy") && json_to_double(args["dy"], dy);
+    const bool has_dx = args.contains("dx") && json_to_double(args["dx"], dx);
+    if (!has_dy && !has_dx) {
+      out_err = "scroll requires numeric `dy` (or `dx`)";
+      return false;
+    }
+    c.dy = dy;
+    c.dx = dx;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "wait" || name == "sleep") {
+    double ms_d = 500.0;
+    if (args.contains("ms")) (void)json_to_double(args["ms"], ms_d);
+    else if (args.contains("seconds") && json_to_double(args["seconds"], ms_d)) {
+      ms_d *= 1000.0;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kWait;
+    c.wait_ms = std::clamp(static_cast<int>(std::llround(ms_d)), 10, 10000);
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "web_search" || name == "search") {
+    const std::string q = get_str({"query", "q", "text"});
+    if (q.empty()) {
+      out_err = "web_search requires string `query`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kWebSearch;
+    c.text = q;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "fetch_url" || name == "fetch") {
+    const std::string url = get_str({"url"});
+    if (url.empty()) {
+      out_err = "fetch_url requires string `url`";
+      return false;
+    }
+    SkyCommand c;
+    c.kind = SkyCommandKind::kFetchUrl;
+    c.text = url;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "annotate") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kAnnotate;
+    c.shape = lower_ascii(get_str({"shape"}));
+    if (c.shape.empty()) c.shape = "circle";
+    if (c.shape != "clear") {
+      if (!get_xy("x", "y", c.x, c.y)) {
+        out_err = "annotate requires numeric `x` and `y`";
+        return false;
+      }
+      c.has_coords = true;
+      double r = 28.0, w = 80.0, h = 40.0;
+      if (args.contains("radius") && json_to_double(args["radius"], r)) {
+        c.radius = std::clamp(r, 6.0, 400.0);
+      }
+      if (args.contains("width") && json_to_double(args["width"], w)) c.width = w;
+      if (args.contains("height") && json_to_double(args["height"], h)) c.height = h;
+      c.label = get_str({"label", "text"});
+    }
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "finish_task" || name == "done" || name == "stop" ||
+      name == "complete") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kDone;
+    c.text = get_str({"summary", "message", "result", "text"});
+    push_cmd(std::move(c));
+    return true;
+  }
+  out_err = "unknown tool name '" + name + "'";
+  return false;
+}
+
+// Canonical Inkling-2-Mini native tool declarations (`chat_template.jinja`:
+// `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`).
+// Compact sorted-key JSON keeps prefix_tokens lean inside the 8K rolling window.
+inline std::string sky_native_tool_specs_json() {
+  static const std::string kSpecs = []() {
+    auto fn = [](const char* name, const char* desc, nlohmann::json props,
+                 nlohmann::json req) {
+      return nlohmann::json{
+          {"description", desc},
+          {"name", name},
+          {"parameters",
+           {{"properties", std::move(props)},
+            {"required", std::move(req)},
+            {"type", "object"}}},
+          {"type", "function"},
+      };
+    };
+    nlohmann::json arr = nlohmann::json::array({
+        fn("open_app", "Open or focus a macOS application by name.",
+           {{"app", {{"description", "App name e.g. Google Chrome, Safari, Notes, TextEdit, Terminal, Finder"}, {"type", "string"}}}},
+           {"app"}),
+        fn("open_url", "Open an HTTP(S) URL directly in the browser.",
+           {{"url", {{"description", "Full https:// URL to open"}, {"type", "string"}}}},
+           {"url"}),
+        fn("click", "Click a logical screen coordinate (x,y) on the current display.",
+           {{"button", {{"enum", {"left", "double", "right"}}, {"type", "string"}}},
+            {"x", {{"description", "Logical X coordinate (0..screen_width)"}, {"type", "number"}}},
+            {"y", {{"description", "Logical Y coordinate (0..screen_height)"}, {"type", "number"}}}},
+           {"x", "y"}),
+        fn("drag", "Click and drag smoothly from (x1,y1) to (x2,y2) (for drawing strokes or dragging UI).",
+           {{"x1", {{"type", "number"}}},
+            {"x2", {{"type", "number"}}},
+            {"y1", {{"type", "number"}}},
+            {"y2", {{"type", "number"}}}},
+           {"x1", "y1", "x2", "y2"}),
+        fn("draw_strokes", "Draw freehand polyline strokes on a canvas in one call (select freehand pencil e.g. press_key '7' first; for an Ellipse/Rect shape tool use a single drag). Each stroke is a list of [x,y] logical points.",
+           {{"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
+           {"strokes"}),
+        fn("fill_fields", "Click and fill multiple visible form input fields in ONE single batch using their exact AX/screen (x,y) coordinates.",
+           {{"fields", {{"items", {{"properties", {{"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"x", "y", "text"}}, {"type", "object"}}}, {"type", "array"}}}},
+           {"fields"}),
+        fn("type_text", "Type Unicode/Chinese/English text into the currently focused input field.",
+           {{"press_enter", {{"description", "Press Return immediately after typing"}, {"type", "boolean"}}},
+            {"text", {{"type", "string"}}}},
+           {"text"}),
+        fn("hotkey", "Press a macOS keyboard shortcut such as cmd+l, cmd+t, cmd+a, cmd+z, cmd+space.",
+           {{"keys", {{"type", "string"}}}},
+           {"keys"}),
+        fn("press_key", "Press a single key such as return, escape, tab, delete, up, down, left, right, or a tool shortcut digit 1..9.",
+           {{"key", {{"type", "string"}}}},
+           {"key"}),
+        fn("scroll", "Scroll at the current pointer location (negative dy scrolls down, positive scrolls up).",
+           {{"dx", {{"type", "number"}}}, {"dy", {{"type", "number"}}}},
+           {"dy"}),
+        fn("wait", "Wait briefly for a page or animation to settle (100-5000 ms).",
+           {{"ms", {{"type", "integer"}}}},
+           {"ms"}),
+        fn("web_search", "Search the web and return top results immediately without clicking a browser.",
+           {{"query", {{"type", "string"}}}},
+           {"query"}),
+        fn("annotate", "Draw a temporary highlight circle/rect/label on screen to point something out.",
+           {{"height", {{"type", "number"}}},
+            {"label", {{"type", "string"}}},
+            {"radius", {{"type", "number"}}},
+            {"shape", {{"enum", {"circle", "rect", "label", "clear"}}, {"type", "string"}}},
+            {"width", {{"type", "number"}}},
+            {"x", {{"type", "number"}}},
+            {"y", {{"type", "number"}}}},
+           {"shape"}),
+        fn("finish_task", "Call when the user's goal is visually confirmed complete or cannot proceed further.",
+           {{"summary", {{"description", "Concise summary of what was completed"}, {"type", "string"}}}},
+           {"summary"}),
+    });
+    return arr.dump();
+  }();
+  return kSpecs;
+}
+
 inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
-  const std::string line = trim_ascii(raw_line);
+  std::string line = trim_ascii(raw_line);
   if (line.empty() || line[0] == '#') return false;
+  // Strip common markdown bullets/numbering/backticks so minor formatting
+  // jitter never causes silent tool drops.
+  if (line.size() >= 2 && (line[0] == '-' || line[0] == '*') &&
+      std::isspace(static_cast<unsigned char>(line[1]))) {
+    line = trim_ascii(std::string_view(line).substr(2));
+  } else if (std::isdigit(static_cast<unsigned char>(line[0]))) {
+    size_t k = 0;
+    while (k < line.size() && std::isdigit(static_cast<unsigned char>(line[k]))) ++k;
+    if (k < line.size() && (line[k] == '.' || line[k] == ')') &&
+        k + 1 < line.size() && std::isspace(static_cast<unsigned char>(line[k + 1]))) {
+      line = trim_ascii(std::string_view(line).substr(k + 2));
+    }
+  }
+  if (line.size() >= 2 && line.front() == '`' && line.back() == '`') {
+    line = trim_ascii(std::string_view(line).substr(1, line.size() - 2));
+  }
+  if (line.empty() || line[0] == '#') return false;
+
+  // Support function-call syntax like `click(640, 360)` or `open_app("Chrome")`.
+  if (line.back() == ')') {
+    const size_t lp = line.find('(');
+    if (lp != std::string::npos && lp > 0) {
+      bool ident = true;
+      for (size_t i = 0; i < lp; ++i) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (!(std::isalnum(c) || c == '_')) {
+          ident = false;
+          break;
+        }
+      }
+      if (ident) {
+        const std::string fn_name = line.substr(0, lp);
+        const std::string fn_args =
+            trim_ascii(std::string_view(line).substr(lp + 1, line.size() - lp - 2));
+        line = fn_args.empty() ? fn_name : (fn_name + " " + fn_args);
+      }
+    }
+  }
+
   out = SkyCommand{};
   out.raw = line;
 
@@ -203,74 +812,117 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
     const std::string s = lower_ascii(trim_ascii(tail));
     if (s == "deliberate" || s == "balanced" || s == "fast") speed = s;
   };
+  auto parse_two_coords = [](std::string_view text, double& x, double& y,
+                             std::string& speed_out) -> bool {
+    std::string norm(text);
+    for (size_t p = norm.find("\xEF\xBC\x8C"); p != std::string::npos;
+         p = norm.find("\xEF\xBC\x8C", p)) {
+      norm.replace(p, 3, ",");
+    }
+    std::istringstream iss(norm);
+    std::string t1, t2, t3;
+    if (!(iss >> t1)) return false;
+    if (parse_xy_pair(t1, x, y)) {
+      if (iss >> t2) {
+        const std::string s = lower_ascii(t2);
+        if (s == "deliberate" || s == "balanced" || s == "fast") speed_out = s;
+      }
+      return true;
+    }
+    // Accept `640, 360` or `640 360` or `x=640 y=360`
+    auto strip_kv = [](std::string s) {
+      const size_t eq = s.find('=');
+      return eq == std::string::npos ? s : s.substr(eq + 1);
+    };
+    if (iss >> t2) {
+      double vx = 0, vy = 0;
+      if (parse_double_strict(strip_kv(t1), vx) &&
+          parse_double_strict(strip_kv(t2), vy)) {
+        x = vx;
+        y = vy;
+        if (iss >> t3) {
+          const std::string s = lower_ascii(t3);
+          if (s == "deliberate" || s == "balanced" || s == "fast") speed_out = s;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
 
-  if (verb == "move") {
+  if (verb == "move" || verb == "move_cursor") {
     out.kind = SkyCommandKind::kMove;
-    std::istringstream iss(rest);
-    std::string xy, spd;
-    if (!(iss >> xy) || !parse_xy_pair(xy, out.x, out.y)) return false;
+    if (!parse_two_coords(rest, out.x, out.y, out.speed)) return false;
     out.has_coords = true;
-    if (iss >> spd) parse_speed_tail(spd, out.speed);
     return true;
   }
-  if (verb == "click" || verb == "double_click" || verb == "right_click") {
-    out.kind = verb == "click"
-                   ? SkyCommandKind::kClick
-                   : (verb == "double_click" ? SkyCommandKind::kDoubleClick
-                                             : SkyCommandKind::kRightClick);
+  if (verb == "click" || verb == "double_click" || verb == "right_click" ||
+      verb == "mouse_click") {
+    out.kind = (verb == "double_click")
+                   ? SkyCommandKind::kDoubleClick
+                   : (verb == "right_click" ? SkyCommandKind::kRightClick
+                                            : SkyCommandKind::kClick);
     if (!rest.empty()) {
-      std::istringstream iss(rest);
-      std::string tok, spd;
-      if (iss >> tok) {
-        if (parse_xy_pair(tok, out.x, out.y)) {
-          out.has_coords = true;
-          if (iss >> spd) parse_speed_tail(spd, out.speed);
-        } else {
-          parse_speed_tail(tok, out.speed);
-        }
+      if (parse_two_coords(rest, out.x, out.y, out.speed)) {
+        out.has_coords = true;
+      } else {
+        parse_speed_tail(rest, out.speed);
       }
     }
     return true;
   }
-  if (verb == "drag") {
+  if (verb == "drag" || verb == "mouse_drag") {
     out.kind = SkyCommandKind::kDrag;
-    const size_t arrow = rest.find("->");
+    std::string norm = rest;
+    for (size_t p = norm.find("\xEF\xBC\x8C"); p != std::string::npos;
+         p = norm.find("\xEF\xBC\x8C", p)) {
+      norm.replace(p, 3, ",");
+    }
+    size_t arrow = norm.find("->");
+    size_t sep_len = 2;
+    if (arrow == std::string::npos) {
+      arrow = norm.find(" to ");
+      sep_len = 4;
+    }
     if (arrow != std::string::npos) {
-      const std::string lhs = trim_ascii(std::string_view(rest).substr(0, arrow));
-      std::istringstream rhs(trim_ascii(std::string_view(rest).substr(arrow + 2)));
-      std::string xy2, spd;
-      if (!parse_xy_pair(lhs, out.x, out.y)) return false;
-      if (!(rhs >> xy2) || !parse_xy_pair(xy2, out.x2, out.y2)) return false;
-      if (rhs >> spd) parse_speed_tail(spd, out.speed);
+      const std::string lhs = trim_ascii(std::string_view(norm).substr(0, arrow));
+      const std::string rhs =
+          trim_ascii(std::string_view(norm).substr(arrow + sep_len));
+      std::string dummy_spd;
+      if (!parse_two_coords(lhs, out.x, out.y, dummy_spd)) return false;
+      if (!parse_two_coords(rhs, out.x2, out.y2, out.speed)) return false;
       out.has_coords = true;
       return true;
     }
-    std::istringstream iss(rest);
-    std::string xy1, xy2, spd;
-    if (!(iss >> xy1 >> xy2) || !parse_xy_pair(xy1, out.x, out.y) ||
-        !parse_xy_pair(xy2, out.x2, out.y2)) {
-      return false;
+    std::istringstream iss(norm);
+    std::string t1, t2, t3, t4, t5;
+    if (iss >> t1 >> t2) {
+      if (parse_xy_pair(t1, out.x, out.y) && parse_xy_pair(t2, out.x2, out.y2)) {
+        if (iss >> t3) parse_speed_tail(t3, out.speed);
+        out.has_coords = true;
+        return true;
+      }
+      if (iss >> t3 >> t4 && parse_double_strict(t1, out.x) &&
+          parse_double_strict(t2, out.y) && parse_double_strict(t3, out.x2) &&
+          parse_double_strict(t4, out.y2)) {
+        if (iss >> t5) parse_speed_tail(t5, out.speed);
+        out.has_coords = true;
+        return true;
+      }
     }
-    if (iss >> spd) parse_speed_tail(spd, out.speed);
-    out.has_coords = true;
-    return true;
+    return false;
   }
   if (verb == "scroll") {
     out.kind = SkyCommandKind::kScroll;
     if (rest.empty()) return false;
     if (parse_xy_pair(rest, out.dy, out.dx)) return true;
-    try {
-      size_t p = 0;
-      const double dy = std::stod(rest, &p);
-      if (p != rest.size() || !std::isfinite(dy)) return false;
-      out.dy = dy;
+    if (parse_double_strict(rest, out.dy)) {
       out.dx = 0.0;
       return true;
-    } catch (...) {
-      return false;
     }
+    return false;
   }
-  if (verb == "type") {
+  if (verb == "type" || verb == "type_text" || verb == "input_text") {
     out.kind = SkyCommandKind::kType;
     if (rest.empty()) return false;
     // Strip optional matching surrounding quotes.
@@ -283,14 +935,26 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
     }
     return !out.text.empty();
   }
-  if (verb == "hotkey") {
+  if (verb == "hotkey" || verb == "shortcut") {
     out.kind = SkyCommandKind::kHotkey;
     out.text = lower_ascii(rest);
+    out.text.erase(std::remove(out.text.begin(), out.text.end(), ' '),
+                   out.text.end());
+    if (out.text.size() >= 2 &&
+        ((out.text.front() == '"' && out.text.back() == '"') ||
+         (out.text.front() == '\'' && out.text.back() == '\''))) {
+      out.text = out.text.substr(1, out.text.size() - 2);
+    }
     return !out.text.empty();
   }
-  if (verb == "press") {
+  if (verb == "press" || verb == "press_key" || verb == "key") {
     out.kind = SkyCommandKind::kPress;
     out.text = lower_ascii(rest);
+    if (out.text.size() >= 2 &&
+        ((out.text.front() == '"' && out.text.back() == '"') ||
+         (out.text.front() == '\'' && out.text.back() == '\''))) {
+      out.text = out.text.substr(1, out.text.size() - 2);
+    }
     return !out.text.empty();
   }
   if (verb == "web_search" || verb == "search") {
@@ -406,7 +1070,8 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
     }
     return false;
   }
-  if (verb == "done" || verb == "stop") {
+  if (verb == "done" || verb == "stop" || verb == "finish_task" ||
+      verb == "finish") {
     out.kind = SkyCommandKind::kDone;
     out.text = rest;
     return true;
@@ -414,18 +1079,45 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
   return false;
 }
 
-// Parse all lines inside one <sky_cmd>...</sky_cmd> block.
-inline std::vector<SkyCommand> parse_sky_command_block(std::string_view block) {
+// Parse all lines (or JSON tool objects) inside one <sky_cmd> or <tool_call> block.
+inline std::vector<SkyCommand> parse_sky_command_block(
+    std::string_view block, std::vector<std::string>* parse_errors = nullptr) {
   std::vector<SkyCommand> out;
+  const std::string trimmed_block = trim_ascii(block);
+  if (trimmed_block.empty()) return out;
+  // Whole-block JSON tool call (e.g. `<tool_call>{"name":"click","args":{...}}</tool_call>`).
+  if (trimmed_block.front() == '{' && trimmed_block.back() == '}') {
+    std::string err;
+    if (parse_sky_tool_call_json("", trimmed_block, out, err)) {
+      return out;
+    }
+    if (parse_errors && !err.empty()) parse_errors->push_back(err);
+    return out;
+  }
   size_t pos = 0;
   while (pos < block.size()) {
     size_t nl = block.find('\n', pos);
     if (nl == std::string_view::npos) nl = block.size();
-    SkyCommand cmd;
-    if (parse_sky_command_line(block.substr(pos, nl - pos), cmd)) {
-      if (out.empty() || out.back().kind != cmd.kind ||
-          out.back().raw != cmd.raw) {
-        out.push_back(std::move(cmd));
+    const std::string line = trim_ascii(block.substr(pos, nl - pos));
+    if (!line.empty() && line[0] != '#') {
+      if (line.front() == '{' && line.back() == '}') {
+        std::string err;
+        std::vector<SkyCommand> jcmds;
+        if (parse_sky_tool_call_json("", line, jcmds, err)) {
+          for (auto& c : jcmds) out.push_back(std::move(c));
+        } else if (parse_errors && !err.empty()) {
+          parse_errors->push_back(err);
+        }
+      } else {
+        SkyCommand cmd;
+        if (parse_sky_command_line(line, cmd)) {
+          if (out.empty() || out.back().kind != cmd.kind ||
+              out.back().raw != cmd.raw) {
+            out.push_back(std::move(cmd));
+          }
+        } else if (parse_errors) {
+          parse_errors->push_back("unrecognized command: " + line.substr(0, 80));
+        }
       }
     }
     pos = nl + 1;
@@ -434,17 +1126,23 @@ inline std::vector<SkyCommand> parse_sky_command_block(std::string_view block) {
 }
 
 // Incremental stream filter separating human-facing prose from
-// `<sky_cmd>...</sky_cmd>` action blocks without leaking partial tags.
+// `<sky_cmd>...</sky_cmd>`, `<tool_call>...</tool_call>`, and
+// `<sky_cmd_error>...</sky_cmd_error>` blocks without leaking partial tags.
 class SkyTagStreamFilter {
  public:
   static constexpr std::string_view kOpenTag = "<sky_cmd>";
   static constexpr std::string_view kCloseTag = "</sky_cmd>";
+  static constexpr std::string_view kToolOpenTag = "<tool_call>";
+  static constexpr std::string_view kToolCloseTag = "</tool_call>";
+  static constexpr std::string_view kErrOpenTag = "<sky_cmd_error>";
+  static constexpr std::string_view kErrCloseTag = "</sky_cmd_error>";
 
   void reset() {
-    in_cmd_ = false;
+    in_tag_ = TagKind::kNone;
     pending_.clear();
     cmd_buf_.clear();
     commands_.clear();
+    parse_errors_.clear();
   }
 
   // Feed next streamed text chunk; returns clean visible prose safe to emit
@@ -453,17 +1151,32 @@ class SkyTagStreamFilter {
     pending_.append(chunk);
     std::string visible;
     while (!pending_.empty()) {
-      if (!in_cmd_) {
-        const size_t open_pos = pending_.find(kOpenTag);
-        if (open_pos != std::string::npos) {
-          visible.append(pending_, 0, open_pos);
-          pending_.erase(0, open_pos + kOpenTag.size());
-          in_cmd_ = true;
+      if (in_tag_ == TagKind::kNone) {
+        size_t best_pos = std::string::npos;
+        TagKind best_kind = TagKind::kNone;
+        size_t best_len = 0;
+        auto consider = [&](std::string_view tag, TagKind k) {
+          const size_t p = pending_.find(tag);
+          if (p != std::string::npos && p < best_pos) {
+            best_pos = p;
+            best_kind = k;
+            best_len = tag.size();
+          }
+        };
+        consider(kOpenTag, TagKind::kSkyCmd);
+        consider(kToolOpenTag, TagKind::kToolCall);
+        consider(kErrOpenTag, TagKind::kError);
+        if (best_pos != std::string::npos) {
+          visible.append(pending_, 0, best_pos);
+          pending_.erase(0, best_pos + best_len);
+          in_tag_ = best_kind;
           cmd_buf_.clear();
           continue;
         }
-        // Keep trailing suffix that could be a partial `<sky_cmd>` prefix.
-        const size_t keep = partial_suffix_len(pending_, kOpenTag);
+        // Keep trailing suffix that could be a partial opening tag prefix.
+        size_t keep = partial_suffix_len(pending_, kOpenTag);
+        keep = std::max(keep, partial_suffix_len(pending_, kToolOpenTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kErrOpenTag));
         const size_t emit = pending_.size() - keep;
         if (emit > 0) {
           visible.append(pending_, 0, emit);
@@ -471,19 +1184,16 @@ class SkyTagStreamFilter {
         }
         break;
       } else {
-        const size_t close_pos = pending_.find(kCloseTag);
+        const std::string_view close_tag = close_tag_for(in_tag_);
+        const size_t close_pos = pending_.find(close_tag);
         if (close_pos != std::string::npos) {
           cmd_buf_.append(pending_, 0, close_pos);
-          pending_.erase(0, close_pos + kCloseTag.size());
-          auto parsed = parse_sky_command_block(cmd_buf_);
-          commands_.insert(commands_.end(),
-                           std::make_move_iterator(parsed.begin()),
-                           std::make_move_iterator(parsed.end()));
-          cmd_buf_.clear();
-          in_cmd_ = false;
+          pending_.erase(0, close_pos + close_tag.size());
+          flush_current_block();
+          in_tag_ = TagKind::kNone;
           continue;
         }
-        const size_t keep = partial_suffix_len(pending_, kCloseTag);
+        const size_t keep = partial_suffix_len(pending_, close_tag);
         const size_t take = pending_.size() - keep;
         if (take > 0) {
           cmd_buf_.append(pending_, 0, take);
@@ -498,23 +1208,22 @@ class SkyTagStreamFilter {
   // Flush any buffered remainder at end of generation.
   std::string finish() {
     std::string visible;
-    if (!in_cmd_) {
+    if (in_tag_ == TagKind::kNone) {
       visible = std::move(pending_);
       pending_.clear();
     } else {
       cmd_buf_.append(pending_);
       pending_.clear();
-      auto parsed = parse_sky_command_block(cmd_buf_);
-      commands_.insert(commands_.end(),
-                       std::make_move_iterator(parsed.begin()),
-                       std::make_move_iterator(parsed.end()));
-      cmd_buf_.clear();
-      in_cmd_ = false;
+      flush_current_block();
+      in_tag_ = TagKind::kNone;
     }
     return visible;
   }
 
   const std::vector<SkyCommand>& commands() const noexcept { return commands_; }
+  const std::vector<std::string>& parse_errors() const noexcept {
+    return parse_errors_;
+  }
   bool has_done_command() const noexcept {
     for (const auto& c : commands_) {
       if (c.kind == SkyCommandKind::kDone) return true;
@@ -523,6 +1232,30 @@ class SkyTagStreamFilter {
   }
 
  private:
+  enum class TagKind { kNone, kSkyCmd, kToolCall, kError };
+
+  static std::string_view close_tag_for(TagKind k) {
+    switch (k) {
+      case TagKind::kSkyCmd: return kCloseTag;
+      case TagKind::kToolCall: return kToolCloseTag;
+      case TagKind::kError: return kErrCloseTag;
+      default: return kCloseTag;
+    }
+  }
+
+  void flush_current_block() {
+    if (in_tag_ == TagKind::kError) {
+      const std::string err = trim_ascii(cmd_buf_);
+      if (!err.empty()) parse_errors_.push_back(err);
+    } else {
+      auto parsed = parse_sky_command_block(cmd_buf_, &parse_errors_);
+      commands_.insert(commands_.end(),
+                       std::make_move_iterator(parsed.begin()),
+                       std::make_move_iterator(parsed.end()));
+    }
+    cmd_buf_.clear();
+  }
+
   static size_t partial_suffix_len(std::string_view s, std::string_view tag) {
     const size_t max_k = std::min(s.size(), tag.size() - 1);
     for (size_t k = max_k; k > 0; --k) {
@@ -531,58 +1264,54 @@ class SkyTagStreamFilter {
     return 0;
   }
 
-  bool in_cmd_ = false;
+  TagKind in_tag_ = TagKind::kNone;
   std::string pending_;
   std::string cmd_buf_;
   std::vector<SkyCommand> commands_;
+  std::vector<std::string> parse_errors_;
 };
 
 inline std::string default_sky_system_prompt(int screen_w, int screen_h,
                                              bool voice_output = false) {
   std::ostringstream oss;
-  oss << "You are ummInfer Sky, an intelligent real-time macOS computer-use agent "
-         "watching the user's live screen ("
-      << screen_w << "x" << screen_h << " logical points) through an 8K streaming visual window. ";
+  oss << "You are ummInfer Sky, a real-time macOS computer-use agent watching the "
+         "user's live screen ("
+      << screen_w << "x" << screen_h
+      << " logical points, center=" << (screen_w / 2) << "," << (screen_h / 2)
+      << ") in an 8K rolling visual window. ";
   if (voice_output) {
-    oss << "Speak naturally and concisely in the user's language (1-2 short spoken "
-           "sentences, no Markdown). ";
+    oss << "Speak naturally and concisely in the user's language (1 short sentence, no Markdown). ";
   } else {
-    oss << "Reply concisely in the user's language (text only, no Markdown, no JSON). ";
+    oss << "Reply concisely in the user's language (1 short sentence, no Markdown). ";
   }
-  oss << "Your primary job is to accurately observe the LATEST screen frame and "
-         "AUTONOMOUSLY OPERATE THE USER'S MAC (opening apps/URLs, clicking, typing, "
-         "scrolling, searching) to complete tasks directly on screen.\n"
-         "When taking action, write 1 short sentence first, then emit ONE "
-         "`<sky_cmd>...</sky_cmd>` block with 1-5 lines from:\n"
-         "  open_url https://...\n"
-         "  open_app APP_NAME  (e.g. Google Chrome, Safari, TextEdit, Notes, Terminal, Finder, Calculator, System Settings)\n"
-         "  move X,Y [deliberate|balanced|fast]\n"
-         "  click X,Y | double_click X,Y | right_click X,Y\n"
-         "  drag X1,Y1->X2,Y2\n"
-         "  scroll DY[,DX]\n"
-         "  type TEXT\n"
-         "  hotkey cmd+l (or cmd+space, cmd+t, cmd+w, cmd+a, cmd+c, cmd+v, cmd+n)\n"
-         "  press return (or escape, tab, delete)\n"
-         "  wait MS\n"
-         "  annotate circle X,Y,R LABEL | annotate rect X,Y,W,H LABEL | annotate clear\n"
-         "  web_search QUERY\n"
-         "  done SUMMARY\n"
-         "Example:\n"
-         "我先帮你打开浏览器搜索三亚机票。\n"
-         "<sky_cmd>\n"
-         "open_url https://flights.ctrip.com\n"
-         "</sky_cmd>\n"
-         "Rules:\n"
-         "1. ALWAYS ground answers and coordinates in the LATEST `[CURRENT SCREEN Frame #N]` "
-         "and its `AX=[...]` coordinates — ignore stale older frames once the screen changed.\n"
-         "2. If the user only asks a question about what is on screen (no desktop action needed), "
-         "answer clearly and directly without emitting `<sky_cmd>`.\n"
-         "3. When filling an input or search box, batch `click X,Y`, `type TEXT`, and `press return` "
-         "together inside ONE `<sky_cmd>` block.\n"
-         "4. After opening a page/app or clicking, inspect the updated screen on the next step before "
-         "emitting `done`. NEVER repeat the exact same command if the previous step had no effect — "
-         "check `app=`/`title=`/`AX=[...]` and adjust coordinates or use `open_url`/`hotkey` instead.\n"
-         "5. Emit `done SUMMARY` as soon as the user's goal is achieved. Never output raw JSON.";
+  oss << "You operate the Mac autonomously using your declared tools (`open_app`, "
+         "`open_url`, `click`, `drag`, `draw_strokes`, `type_text`, `hotkey`, "
+         "`press_key`, `scroll`, `wait`, `web_search`, `annotate`, `finish_task`).\n"
+         "Operating Rules:\n"
+         "1. ACT DIRECTLY WITH TOOLS: When the user asks you to perform ANY task "
+         "(open app/site, search, fill form, click, draw on a canvas), invoke the "
+         "appropriate tool(s) immediately — NEVER just describe what you plan to do "
+         "without calling a tool.\n"
+         "2. ACCURATE COORDINATES: Every screenshot is in logical points 0.."
+      << screen_w << " (X left->right) x 0.." << screen_h
+      << " (Y top->bottom) with coordinate ruler ticks along the top and left edges. "
+         "Use exact `AX=[...]` coordinates when the target UI element is listed, or "
+         "read exact visual coordinates from the top/left ruler for canvas/web targets. "
+         "Never click window close/minimize traffic-light buttons near the top-left corner "
+         "unless asked to close a window.\n"
+         "3. FAST MULTI-TOOL BATCHING: Use `fill_fields(fields=[{x,y,text},...])` to "
+         "fill ALL visible form fields in ONE single call, or invoke multiple tools in "
+         "one turn (e.g. `click` + `type_text(press_enter=true)`, or `draw_strokes` for "
+         "canvas sketching). For web drawing apps like Excalidraw, prefer `open_url "
+         "https://excalidraw.com`, select a tool (`press_key 7` for pencil or `press_key 4` "
+         "for ellipse), then draw.\n"
+         "4. OBSERVE & ADAPT: After every tool execution you receive the tool result and "
+         "a fresh screenshot. Inspect the latest frame, never repeat the exact same failed "
+         "action, and continue step-by-step until the goal is visibly complete.\n"
+         "5. FINISH OR ANSWER: Call `finish_task(summary)` (with summary in the user's "
+         "language) as soon as the task is complete. If the user ONLY asks a question "
+         "about what is on screen (or says not to call tools), answer directly in text "
+         "without calling any tool.";
   return oss.str();
 }
 

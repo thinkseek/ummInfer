@@ -43,6 +43,7 @@
 // binary is owned by umm_native_common's image_preprocess_common.cpp (same
 // JPEG/PNG/BMP feature set), which also supplies smart_resize for video decode.
 #include "common/stb_image.h"
+#include "serve/computer_dsl.hpp"
 
 #include "inkling2/inkling2_logic_plugin.hpp"
 // The stage target does not compile inkling2_logic_plugin.cpp yet. Include the
@@ -663,6 +664,28 @@ class InklingControlServer {
   InklingControlServer& operator=(const InklingControlServer&) = delete;
 
  private:
+  static std::vector<int> build_system_prefix_ids(
+      const inkling2::InklingTokenizer& tokenizer,
+      const std::string& sys_prompt, const std::string& tools_json,
+      float effort) {
+    std::string rendered;
+    if (!tools_json.empty()) {
+      rendered += "<|message_system|>tool_declare<|content_xml|>" + tools_json +
+                  "<|end_message|>";
+    }
+    rendered +=
+        "<|message_system|><|content_text|>" + sys_prompt + "<|end_message|>";
+    char num[32];
+    if (effort == 0.0f) {
+      std::snprintf(num, sizeof(num), "0");
+    } else {
+      std::snprintf(num, sizeof(num), "%g", static_cast<double>(effort));
+    }
+    rendered += "<|message_system|><|content_text|>Thinking effort level: " +
+                std::string(num) + "<|end_message|>";
+    return tokenizer.encode(rendered);
+  }
+
   void run() {
     (void)cudaSetDevice(gpu_);
     zmq_pollitem_t item{sock_, 0, ZMQ_POLLIN, 0};
@@ -874,6 +897,7 @@ class InklingControlServer {
           const std::string sys_prompt = req.value(
               "system_prompt",
               "You are a real-time multimodal assistant watching the user's live screen.");
+          const std::string tools_json = req.value("tools_json", "");
           if (sid.empty() || image_url.empty()) {
             throw std::runtime_error(
                 "visual_live_append requires non-empty session_id and image_url");
@@ -897,10 +921,8 @@ class InklingControlServer {
           std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
           if (lk.owns_lock()) {
             if (engine_->stream_visual_stats(sid).session_id.empty()) {
-              inkling2::ChatMessage cm;
-              cm.role = "system";
-              cm.parts.push_back(inkling2::ChatPart{"text", sys_prompt});
-              const auto sys_ids = tokenizer_->render_chat({cm}, effort_);
+              const auto sys_ids = build_system_prefix_ids(
+                  *tokenizer_, sys_prompt, tools_json, effort_);
               inkling2::Engine::StreamVisualMemoryConfig cfg;
               int req_budget = req.value("budget_tokens", 8192);
               const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
@@ -1186,15 +1208,32 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         if (sys.empty()) {
           sys = "You are a real-time macOS computer assistant watching the user's live screen.";
         }
-        inkling2::ChatMessage cm;
-        cm.role = "system";
-        cm.parts.push_back(inkling2::ChatPart{"text", sys});
-        return tokenizer->render_chat({cm}, effort);
+        const std::string tools_json = param_str("visual_tools_json");
+        std::string rendered;
+        if (!tools_json.empty()) {
+          rendered += "<|message_system|>tool_declare<|content_xml|>" +
+                      tools_json + "<|end_message|>";
+        }
+        rendered +=
+            "<|message_system|><|content_text|>" + sys + "<|end_message|>";
+        char num[32];
+        if (effort == 0.0f) {
+          std::snprintf(num, sizeof(num), "0");
+        } else {
+          std::snprintf(num, sizeof(num), "%g", static_cast<double>(effort));
+        }
+        rendered += "<|message_system|><|content_text|>Thinking effort level: " +
+                    std::string(num) + "<|end_message|>";
+        return tokenizer->encode(rendered);
       };
-      auto build_frame_ids = [&](const std::string& meta) {
-        std::string s = "<|message_user|><|content_image|><|unused_200054|><|end_message|>";
+      auto build_frame_ids = [&](const std::string& meta,
+                                 const std::string& tool_role_name = "") {
+        std::string rtok = tool_role_name.empty()
+                               ? std::string("<|message_user|>")
+                               : ("<|message_tool|>" + tool_role_name);
+        std::string s = rtok + "<|content_image|><|unused_200054|><|end_message|>";
         if (!meta.empty()) {
-          s += "<|message_user|><|content_text|>" + meta + "<|end_message|>";
+          s += rtok + "<|content_text|>" + meta + "<|end_message|>";
         }
         return tokenizer->encode(s);
       };
@@ -1292,7 +1331,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         std::vector<std::pair<std::string, std::string>> turns;
         for (const auto& msg : input.messages) {
           if (msg.role == "system" || msg.text.empty()) continue;
-          if (msg.role == "user" || msg.role == "assistant") {
+          if (msg.role == "user" || msg.role == "assistant" || msg.role == "tool") {
             turns.emplace_back(msg.role, msg.text);
           }
         }
@@ -1302,7 +1341,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             qtext = "Describe what you see and take the next step.";
           }
           turns.emplace_back("user", std::move(qtext));
-        } else if (!input.text.empty() && turns.back().first != "user") {
+        } else if (!input.text.empty() && turns.back().first != "user" &&
+                   turns.back().first != "tool") {
           turns.emplace_back("user", input.text);
         }
         const bool stream_commit = param_int("visual_stream_commit", 1) != 0;
@@ -1329,23 +1369,40 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         }
         const std::string vs_sys = param_str("visual_system_prompt");
         const std::string vs_meta = param_str("visual_frame_meta");
-        const bool is_sky_mode = (vs_sys.find("<sky_cmd>") != std::string::npos);
+        const std::string vs_tools = param_str("visual_tools_json");
+        const std::string vs_tool_name = param_str("visual_tool_name");
+        const bool has_native_tools = !vs_tools.empty();
+        const bool is_sky_mode =
+            has_native_tools || (vs_sys.find("<sky_cmd>") != std::string::npos);
         for (size_t i = start_idx; i < turns.size(); ++i) {
           const std::string& role = turns[i].first;
           const std::string& body = turns[i].second;
           if (role == "assistant") {
-            qrendered += "<|message_model|><|content_text|>" + body + "<|end_message|>";
+            qrendered += "<|message_model|><|content_text|>" + body +
+                         "<|end_message|><|content_model_end_sampling|>";
+          } else if (role == "tool" ||
+                     (i + 1 == turns.size() && !vs_tool_name.empty())) {
+            const std::string tname =
+                vs_tool_name.empty() ? std::string("desktop") : vs_tool_name;
+            qrendered += "<|message_tool|>" + tname + "<|content_text|>" + body;
+            if (i + 1 == turns.size() && !vs_meta.empty() &&
+                body.find("[CURRENT SCREEN") == std::string::npos) {
+              qrendered += "\n" + vs_meta;
+            }
+            qrendered += "<|end_message|>";
           } else {
-            // Re-anchor compact <sky_cmd> syntax + latest screen AX metadata
-            // inside the final user turn so all 40 SWA layers (window=1024)
-            // retain exact tool-calling syntax even after dozens of visual_shared
-            // compactions at cur_tokens=4096!
+            // Re-anchor compact latest screen AX metadata inside the final user
+            // turn so all 40 SWA layers (window=1024) stay grounded in exact
+            // current coordinates even after dozens of visual_shared compactions.
             if (is_sky_mode && i + 1 == turns.size()) {
               std::string anchor =
-                  "[Sky: base your observation and coordinates strictly on the LATEST screen frame below, "
-                  "verify previous action results, never repeat the exact same failed action, "
-                  "and reply 1 short sentence + <sky_cmd>...</sky_cmd> "
-                  "(open_app/open_url/click X,Y/type/hotkey/press/scroll/web_search/done)]";
+                  has_native_tools
+                      ? "[Sky: inspect the LATEST screen frame & ruler/AX coordinates below. "
+                        "If desktop action is needed, invoke declared tool(s) immediately; "
+                        "only answer in pure text for pure visual Q&A.]"
+                      : "[Sky: base your observation and coordinates strictly on the LATEST screen frame below, "
+                        "verify previous action results, never repeat the exact same failed action, "
+                        "and reply 1 short sentence + <sky_cmd>...</sky_cmd>]";
               if (!vs_meta.empty()) {
                 anchor += "\n" + vs_meta;
               }
@@ -1360,6 +1417,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int tok_text = tokenizer->id_of("<|content_text|>");
         const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
         const int tok_end_msg = tokenizer->id_of("<|end_message|>");
+        const int tok_invoke_tool_json =
+            tokenizer->id_of("<|content_invoke_tool_json|>");
+        const int tok_invoke_tool_text =
+            tokenizer->id_of("<|content_invoke_tool_text|>");
         // Enable Inkling-2-Mini's native bounded thinking whenever effort > 0
         // (unless UMM_SKY_DIRECT_ANSWER=1 forces instant zero-thinking replies).
         const char* direct_env = std::getenv("UMM_SKY_DIRECT_ANSWER");
@@ -1375,55 +1436,159 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
         }
         std::vector<int> q_ids = tokenizer->encode(qrendered);
-        if (direct_sky && tok_model >= 0 && tok_text >= 0) {
+        if (direct_sky && !has_native_tools && tok_model >= 0 && tok_text >= 0) {
           q_ids.push_back(tok_model);
           q_ids.push_back(tok_text);
         }
 
+        enum class InkChannel {
+          kNone,
+          kModelHeader,
+          kThinking,
+          kText,
+          kToolJson,
+          kToolText,
+        };
+        InkChannel channel = (direct_sky && !has_native_tools)
+                                 ? InkChannel::kText
+                                 : InkChannel::kNone;
         std::string pending_utf8;
+        std::string model_header_buf;
+        std::string tool_payload_buf;
+        std::string emitted_tool_blocks;
         std::string sky_tail;
         std::vector<int> visible_ids;
         int thinking_tokens = 0;
-        bool in_thinking = false;
+        int tool_tokens = 0;
+        int tool_calls_emitted = 0;
         bool visible_cap_reached = false;
         bool thinking_capped = false;
         const StreamFn stream = bound_stream_fn();
-        auto emit_token = [&tokenizer, &pending_utf8, &sky_tail, &visible_ids,
-                           &thinking_tokens, &in_thinking, &visible_cap_reached,
-                           &thinking_capped, &tracker, stream, req_id, tok_model,
-                           tok_thinking, tok_text, tok_end_msg, max_new_tokens,
-                           max_thinking_tokens, effort,
-                           is_sky_mode](int id) -> bool {
+        auto emit_stream_text = [&](const std::string& out_chunk) {
+          if (out_chunk.empty()) return;
+          Value::Map chunk;
+          chunk["text"] = Value(out_chunk);
+          Value value(std::move(chunk));
+          if (stream) {
+            stream(req_id, std::move(value));
+          } else {
+            emit_stage_stream(std::move(value));
+          }
+        };
+        auto flush_native_tool_call = [&]() {
+          const std::string name_hint =
+              umminfer::serve_detail::trim_ascii(model_header_buf);
+          const std::string payload =
+              umminfer::serve_detail::trim_ascii(tool_payload_buf);
+          model_header_buf.clear();
+          tool_payload_buf.clear();
+          if (payload.empty() && name_hint.empty()) return;
+          std::vector<umminfer::serve_detail::SkyCommand> parsed_cmds;
+          std::string parse_err;
+          if (umminfer::serve_detail::parse_sky_tool_call_json(
+                  name_hint, payload, parsed_cmds, parse_err) &&
+              !parsed_cmds.empty()) {
+            std::string block = "\n<sky_cmd>\n";
+            for (const auto& c : parsed_cmds) {
+              block += c.raw + "\n";
+            }
+            block += "</sky_cmd>\n";
+            emitted_tool_blocks += block;
+            tool_calls_emitted += static_cast<int>(parsed_cmds.size());
+            emit_stream_text(block);
+          } else {
+            // Never silently drop malformed tool invocations: forward explicit
+            // error tag so realtime_api's Agent Loop self-repairs immediately.
+            std::string err_block =
+                "\n<sky_cmd_error>" +
+                (parse_err.empty() ? "invalid tool invocation" : parse_err) +
+                "</sky_cmd_error>\n";
+            emitted_tool_blocks += err_block;
+            emit_stream_text(err_block);
+          }
+        };
+
+        auto emit_token = [&](int id) -> bool {
           if (tracker()) return false;
-          if (id == tok_end_msg && !visible_ids.empty()) {
-            visible_cap_reached = true;
-            return false;
+          if (id == tok_end_msg) {
+            if (channel == InkChannel::kToolJson ||
+                channel == InkChannel::kToolText) {
+              flush_native_tool_call();
+            } else if (!pending_utf8.empty()) {
+              const size_t safe = utf8_complete_prefix(pending_utf8);
+              if (safe > 0) {
+                emit_stream_text(pending_utf8.substr(0, safe));
+              }
+              pending_utf8.clear();
+            }
+            // Legacy direct-answer non-tool turns end on first <|end_message|>.
+            // Native tool-calling & thinking turns can have multiple blocks
+            // (<|content_thinking|> -> <|content_text|> -> <|content_invoke_tool_json|>)
+            // and terminate cleanly on <|content_model_end_sampling|> (kEosId)!
+            if (!has_native_tools && direct_sky && !visible_ids.empty()) {
+              visible_cap_reached = true;
+              return false;
+            }
+            channel = InkChannel::kNone;
+            model_header_buf.clear();
+            tool_payload_buf.clear();
+            return true;
+          }
+          if (id == tok_model) {
+            channel = InkChannel::kModelHeader;
+            model_header_buf.clear();
+            return true;
           }
           if (id == tok_thinking) {
-            in_thinking = true;
-          } else if (id == tok_text || id == tok_end_msg) {
-            in_thinking = false;
+            channel = InkChannel::kThinking;
+            return true;
           }
-          if (id == tok_model || id == tok_thinking || id == tok_text ||
-              id == tok_end_msg || in_thinking) {
-            if (in_thinking && id != tok_thinking) {
-              ++thinking_tokens;
-              if (thinking_tokens >= max_thinking_tokens) {
-                thinking_capped = true;
-                visible_cap_reached = true;
-                return false;
-              }
+          if (id == tok_text) {
+            channel = InkChannel::kText;
+            return true;
+          }
+          if (tok_invoke_tool_json >= 0 && id == tok_invoke_tool_json) {
+            channel = InkChannel::kToolJson;
+            tool_payload_buf.clear();
+            return true;
+          }
+          if (tok_invoke_tool_text >= 0 && id == tok_invoke_tool_text) {
+            channel = InkChannel::kToolText;
+            tool_payload_buf.clear();
+            return true;
+          }
+          if (channel == InkChannel::kModelHeader) {
+            const std::string piece = tokenizer->decode({id}, /*skip_special=*/true);
+            if (model_header_buf.size() < 96) model_header_buf += piece;
+            return true;
+          }
+          if (channel == InkChannel::kThinking) {
+            ++thinking_tokens;
+            if (thinking_tokens >= max_thinking_tokens) {
+              thinking_capped = true;
+              visible_cap_reached = true;
+              return false;
             }
             return true;
           }
+          if (channel == InkChannel::kToolJson ||
+              channel == InkChannel::kToolText) {
+            ++tool_tokens;
+            const std::string piece = tokenizer->decode({id}, /*skip_special=*/true);
+            tool_payload_buf += piece;
+            if (tool_tokens >= 512) {
+              flush_native_tool_call();
+              visible_cap_reached = true;
+              return false;
+            }
+            return true;
+          }
+
           visible_ids.push_back(id);
           // Repetition-loop guard: abort immediately if the tail repeats any
-          // 3..32-token span 3 consecutive times (prevents greedy collapse on
-          // long compacted visual streams).
+          // 7..32-token span 2x OR 3..32-token span 3x.
           const size_t vn = visible_ids.size();
           size_t repeat_k = 0;
-          // Catch 2x consecutive sentence-level repeats (k=7..32) OR 3x short
-          // phrase repeats (k=3..32) so greedy decoding never loops on long streams.
           const size_t max_k2 = std::min<size_t>(32, vn / 2);
           for (size_t k = 7; k <= max_k2; ++k) {
             bool match = true;
@@ -1466,14 +1631,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           const size_t safe = utf8_complete_prefix(pending_utf8);
           if (safe > 0) {
             const std::string out_chunk = pending_utf8.substr(0, safe);
-            Value::Map chunk;
-            chunk["text"] = Value(out_chunk);
-            Value value(std::move(chunk));
-            if (stream) {
-              stream(req_id, std::move(value));
-            } else {
-              emit_stage_stream(std::move(value));
-            }
+            emit_stream_text(out_chunk);
             if (is_sky_mode) {
               sky_tail += out_chunk;
               if (sky_tail.size() > 32) {
@@ -1482,7 +1640,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             }
             pending_utf8.erase(0, safe);
           }
-          if (is_sky_mode && sky_tail.find("</sky_cmd>") != std::string::npos) {
+          if (is_sky_mode && !has_native_tools &&
+              sky_tail.find("</sky_cmd>") != std::string::npos) {
             visible_cap_reached = true;
             return false;
           }
@@ -1495,8 +1654,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         };
 
         const int gen_max_tokens =
-            (!direct_sky) ? (max_new_tokens + max_thinking_tokens + 16)
-                          : max_new_tokens;
+            (!direct_sky || has_native_tools)
+                ? (max_new_tokens + max_thinking_tokens + 192)
+                : max_new_tokens;
         inkling2::GenResult gen;
         inkling2::Engine::StreamVisualMemoryStats after_st;
         try {
@@ -1506,10 +1666,22 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
           if (has_attached) {
             const std::string meta = param_str("visual_frame_meta", "[CURRENT SCREEN]");
-            engine->stream_visual_append_frame(sid, build_frame_ids(meta), attached_img);
+            const bool is_tool_turn =
+                !vs_tool_name.empty() ||
+                (!turns.empty() && turns.back().first == "tool");
+            const std::string frame_tool_role =
+                is_tool_turn
+                    ? (vs_tool_name.empty() ? std::string("desktop") : vs_tool_name)
+                    : std::string("");
+            // For tool turns, image is attached under <|message_tool|> with empty
+            // meta here because the tool result JSON already carries screen meta.
+            engine->stream_visual_append_frame(
+                sid, build_frame_ids(is_tool_turn ? "" : meta, frame_tool_role),
+                attached_img);
           }
           auto abort_cb = [&tracker]() { return tracker(); };
-          auto on_live_frame = [stream, req_id, &pending_utf8, &in_thinking](
+          auto on_live_frame = [stream, req_id, &pending_utf8, &channel,
+                                &model_header_buf, &tool_payload_buf](
                                    const inkling2::Engine::StreamVisualMemoryStats& lst) {
             std::cerr << "inkling2 visual_shared live_inject sid=" << lst.session_id
                       << " frames=" << lst.frames_ingested
@@ -1518,9 +1690,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                       << " vision_ms=" << std::fixed << std::setprecision(2)
                       << lst.last_vision_ms << " prefill_ms=" << lst.last_prefill_ms
                       << "\n";
-            // live_s ends with <|message_model|><|content_text|>, so exit thinking.
-            in_thinking = false;
+            // live_s ends with <|message_model|><|content_text|>, so enter text channel.
+            channel = InkChannel::kText;
             pending_utf8.clear();
+            model_header_buf.clear();
+            tool_payload_buf.clear();
             Value::Map chunk;
             chunk["text"] = Value("\n");
             chunk["live_frame_injected"] = Value(true);
@@ -1545,11 +1719,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             if (!visible_cap_reached || tracker()) throw;
           }
           // Zero-empty-reply thinking-cap recovery: if bounded thinking filled
-          // max_thinking_tokens before emitting <|content_text|>, force-open
-          // the visible answer channel right on top of the committed thoughts!
-          if (thinking_capped && visible_ids.empty() && !tracker() &&
-              tok_model >= 0 && tok_text >= 0) {
-            in_thinking = false;
+          // max_thinking_tokens before emitting text or a tool call, open the
+          // model text/tool response right on top of the committed thoughts!
+          if (thinking_capped && visible_ids.empty() && tool_calls_emitted == 0 &&
+              !tracker() && tok_model >= 0 && tok_text >= 0) {
+            channel = InkChannel::kText;
             thinking_capped = false;
             visible_cap_reached = false;
             std::vector<int> ans_bridge;
@@ -1560,7 +1734,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             ans_bridge.push_back(tok_text);
             try {
               auto gen2 = engine->stream_visual_query(
-                  sid, ans_bridge, max_new_tokens, /*use_mtp=*/use_mtp,
+                  sid, ans_bridge, max_new_tokens + 128, /*use_mtp=*/use_mtp,
                   emit_token, abort_cb, stream_commit, on_live_frame);
               gen.decode_ms += gen2.decode_ms;
               gen.decode_steps += gen2.decode_steps;
@@ -1571,6 +1745,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               if (!visible_cap_reached || tracker()) throw;
             }
           }
+          // Flush any trailing unterminated native tool call if stopped by length.
+          if ((channel == InkChannel::kToolJson ||
+               channel == InkChannel::kToolText) &&
+              !tool_payload_buf.empty()) {
+            flush_native_tool_call();
+          }
           after_st = engine->stream_visual_stats(sid);
         } catch (const inkling2::GenerationAborted& err) {
           if (!visible_cap_reached || tracker()) {
@@ -1578,12 +1758,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
         }
         if (tracker()) throw RequestAborted("aborted during visual_shared query");
-        const std::string text = tokenizer->decode(visible_ids, true);
+        const std::string visible_text = tokenizer->decode(visible_ids, true);
+        const std::string text = visible_text + emitted_tool_blocks;
         const bool stopped_eos =
             !gen.ids.empty() && gen.ids.back() == tokenizer->eos_id();
         const double tok_s = gen.decode_ms > 0.0
                                  ? gen.decode_steps * 1000.0 / gen.decode_ms
                                  : 0.0;
+        std::string preview = visible_text;
+        std::replace(preview.begin(), preview.end(), '\n', ' ');
+        if (preview.size() > 72) preview.resize(72);
         std::cerr << "inkling2 visual_shared query sid=" << sid
                   << " cached_visual_kv=" << gen.prefix_cache_hit_tokens
                   << " query_tokens=" << gen.prefill_tokens
@@ -1596,9 +1780,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                   << " decode_ms=" << gen.decode_ms
                   << " visible_tokens=" << visible_ids.size()
                   << " thinking_tokens=" << thinking_tokens
+                  << " tool_calls=" << tool_calls_emitted
                   << " mtp_rounds=" << gen.mtp_rounds
                   << " mtp_acc=" << gen.mtp_accepted
-                  << " decode_tok_s=" << tok_s << "\n";
+                  << " decode_tok_s=" << tok_s
+                  << " preview=\"" << preview << "\"\n";
         return omni_result(text, static_cast<int>(gen.ids.size()),
                            gen.prefill_ms, gen.decode_ms,
                            stopped_eos ? "stop" : "length");

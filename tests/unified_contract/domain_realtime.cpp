@@ -2243,6 +2243,56 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
               f.commands()[2].shape == "circle" && f.commands()[2].label == "Run",
           "W133 annotate circle parse mismatch");
 
+    // Wave 141: Native Inkling-2-Mini JSON tool calls (`draw_strokes`,
+    // `type_text` with `press_enter`), tolerant DSL syntax (`click(640, 360)`,
+    // Chinese comma, bullets), and `<sky_cmd_error>` self-repair tracking.
+    {
+      std::vector<serve_detail::SkyCommand> jcmds;
+      std::string jerr;
+      check(serve_detail::parse_sky_tool_call_json(
+                "draw_strokes",
+                R"({"name":"draw_strokes","args":{"strokes":[[[400,300],[600,300],[600,500]]]}})",
+                jcmds, jerr) &&
+                jcmds.size() == 2 &&
+                jcmds[0].kind == serve_detail::SkyCommandKind::kDrag &&
+                jcmds[1].x2 == 600.0 && jcmds[1].y2 == 500.0,
+            "W141 native draw_strokes JSON tool parse failed");
+      jcmds.clear();
+      check(serve_detail::parse_sky_tool_call_json(
+                "fill_fields",
+                R"({"name":"fill_fields","args":{"fields":[{"x":390,"y":154,"text":"张明"},{"x":390,"y":238,"text":"北京"}]}})",
+                jcmds, jerr) &&
+                jcmds.size() == 4 &&
+                jcmds[0].kind == serve_detail::SkyCommandKind::kClick &&
+                jcmds[1].kind == serve_detail::SkyCommandKind::kType &&
+                jcmds[1].text == "张明" &&
+                jcmds[3].text == "北京",
+            "W141 native fill_fields JSON tool parse failed");
+      jcmds.clear();
+      check(serve_detail::parse_sky_tool_call_json(
+                "type_text",
+                R"({"name":"type_text","args":{"text":"excalidraw","press_enter":true}})",
+                jcmds, jerr) &&
+                jcmds.size() == 2 &&
+                jcmds[0].kind == serve_detail::SkyCommandKind::kType &&
+                jcmds[1].kind == serve_detail::SkyCommandKind::kPress &&
+                jcmds[1].text == "return",
+            "W141 native type_text+press_enter JSON tool parse failed");
+      serve_detail::SkyCommand tol_cmd;
+      check(serve_detail::parse_sky_command_line("- click(640，360)", tol_cmd) &&
+                tol_cmd.kind == serve_detail::SkyCommandKind::kClick &&
+                tol_cmd.x == 640.0 && tol_cmd.y == 360.0,
+            "W141 tolerant click(x,y) parse failed");
+      serve_detail::SkyTagStreamFilter ef;
+      const std::string evis =
+          ef.feed("尝试调用。<sky_cmd_error>unknown tool</sky_cmd_error>") +
+          ef.finish();
+      check(evis == "尝试调用。" && ef.parse_errors().size() == 1,
+            "W141 SkyTagStreamFilter failed to capture <sky_cmd_error>");
+      check(!serve_detail::sky_native_tool_specs_json().empty(),
+            "W141 sky_native_tool_specs_json empty");
+    }
+
     serve_detail::ScreenContext sec_ctx;
     sec_ctx.front_app = "1Password";
     sec_ctx.secure_input = true;

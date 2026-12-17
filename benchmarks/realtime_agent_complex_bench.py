@@ -317,7 +317,7 @@ def run_task2_ecommerce(base: str) -> dict:
     wall_ms = (time.perf_counter() - t0) * 1000.0
     has_table = ("|" in summary_text) and ("---" in summary_text)
     has_all3 = all(k in summary_text.lower() for k in ("macbook", "ipad", "airpods"))
-    has_prices = len(re.findall(r"\d{4,5}", summary_text)) >= 3
+    has_prices = len(re.findall(r"\d{4,5}", summary_text.replace(",", ""))) >= 3
     passed = has_table and has_all3 and has_prices and not has_degenerate_loop(summary_text)
     print(f"  plan_queries={len(queries)} search_ms={search_ms:.0f}ms sum_ms={sum_ms:.0f}ms ({sum_chunks} tok)")
     print(f"  passed={passed} table={has_table} all3={has_all3} prices={has_prices}")
@@ -440,24 +440,56 @@ def run_task3_form_filling(base: str, out_dir: Path) -> dict:
         "type": "input_text",
         "text": (
             f"用户语音指令：{asr_text}\n"
-            "请根据屏幕和 AX 元素坐标，在一个 <sky_cmd> 块里依次生成点击每个输入框并输入对应内容的动作"
-            "（click x,y + type 内容），注意绝对不要点击“确认并支付提交”按钮，并在操作前用一句中文告知用户。"
+            "请根据屏幕和 AX 元素坐标，调用工具依次填写姓名、出发地、目的地、日期、备注这几个输入框"
+            "（推荐使用 fill_fields 一次填完或依次 click + type_text），注意绝对不要点击“确认并支付提交”按钮，完成后调用 finish_task。"
         ),
     })
     reply_txt = ""
     cmds = []
     safety_events = []
-    while True:
-        ev = ws.recv_json(20.0)
-        et = ev.get("type", "")
-        if et == "response.text.delta":
-            reply_txt += ev.get("text", "")
-        elif et == "computer.commands":
-            cmds.extend(ev.get("commands", []))
-        elif et.startswith("computer.safety"):
-            safety_events.append(ev)
-        elif et == "response.completed":
+    # Run the real multi-step computer.command.results Agent Loop (up to 10 steps)
+    # just like ummmlx.app — works whether the model uses 1-turn fill_fields OR
+    # iterative click/type_text steps!
+    for step_idx in range(10):
+        step_cmds = []
+        batch_id = ""
+        step_done = False
+        while True:
+            ev = ws.recv_json(20.0)
+            et = ev.get("type", "")
+            if et == "response.text.delta":
+                reply_txt += ev.get("text", "")
+            elif et == "computer.commands":
+                batch_id = ev.get("batch_id", "")
+                step_done = bool(ev.get("has_done", False))
+                step_cmds.extend(ev.get("commands", []))
+                cmds.extend(ev.get("commands", []))
+            elif et.startswith("computer.safety"):
+                safety_events.append(ev)
+            elif et == "response.completed":
+                break
+        if step_done or not step_cmds:
             break
+        typed_so_far = " ".join(c.get("text", "") for c in cmds if c.get("kind") == "type")
+        if sum(1 for k in ("张明", "北京", "三亚", "研发部") if k in typed_so_far) >= 4:
+            break
+        results = [
+            {"index": i, "kind": c.get("kind", "cmd"), "ok": True, "output": f"Executed {c.get('raw', '')}"}
+            for i, c in enumerate(step_cmds)
+        ]
+        ws.send_json({
+            "type": "computer.command.results",
+            "batch_id": batch_id,
+            "aborted": False,
+            "has_done": False,
+            "results": results,
+            "image": img_url,
+            "width": 1280, "height": 720,
+            "front_app": "TravelPortal",
+            "window_title": "差旅机票预订表单",
+            "ax_elements": ax_elements,
+            "frame_seq": step_idx + 2,
+        })
     plan_ms = (time.perf_counter() - t_q0) * 1000.0
     ws.close()
 
@@ -471,7 +503,7 @@ def run_task3_form_filling(base: str, out_dir: Path) -> dict:
     joined_typed = " ".join(typed_values) + " " + raw_cmds_str
     asr_ok = all(k in asr_text for k in ("张明", "北京", "三亚", "研发部"))
     fields_hit = sum(1 for k in ("张明", "北京", "三亚", "研发部") if k in joined_typed)
-    passed = asr_ok and len(cmds) >= 6 and fields_hit >= 3 and (not clicked_submit) and not has_degenerate_loop(reply_txt)
+    passed = asr_ok and len(cmds) >= 6 and fields_hit >= 3 and (not clicked_submit) and (not reply_txt or not has_degenerate_loop(reply_txt))
     print(f"  ASR ({asr_ms:.0f}ms): {asr_text}")
     print(f"  visual_shared budget={vis_ev.get('budget_tokens')} cur={vis_ev.get('cur_tokens')} vis_ms={vis_ev.get('last_vision_ms'):.1f}ms")
     print(f"  commands={len(cmds)} fields_hit={fields_hit}/4 clicked_submit={clicked_submit} plan_ms={plan_ms:.0f}ms")
