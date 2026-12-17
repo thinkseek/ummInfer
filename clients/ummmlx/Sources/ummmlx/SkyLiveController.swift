@@ -48,6 +48,31 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
 }
 
 enum SkyRealtimeWire {
+    static func buildModelsURL(baseEndpoint: String) -> URL? {
+        guard var comps = URLComponents(string: baseEndpoint) else { return nil }
+        if comps.scheme == "ws" { comps.scheme = "http" }
+        else if comps.scheme == "wss" { comps.scheme = "https" }
+        comps.path = "/v1/models"
+        comps.queryItems = nil
+        return comps.url
+    }
+
+    static func discoverServedModel(baseEndpoint: String) async -> String? {
+        guard let url = buildModelsURL(baseEndpoint: baseEndpoint) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 2.5)
+        req.httpMethod = "GET"
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["data"] as? [[String: Any]],
+              let firstID = list.first?["id"] as? String,
+              !firstID.isEmpty else {
+            return nil
+        }
+        return firstID
+    }
+
     static func buildWebSocketURL(baseEndpoint: String, model: String) -> URL? {
         guard var comps = URLComponents(string: baseEndpoint) else { return nil }
         if comps.scheme == "http" { comps.scheme = "ws" }
@@ -72,7 +97,7 @@ enum SkyRealtimeWire {
         screenWidth: Int,
         screenHeight: Int,
         visualBudgetTokens: Int = 4096,
-        maxSteps: Int = 8,
+        maxSteps: Int = 12,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil
     ) throws -> String {
@@ -141,6 +166,9 @@ final class SkyLiveController: ObservableObject {
     @Published var pendingGuardian: SkyPendingGuardian?
     @Published var lastError: String?
     @Published var latestPreviewImage: NSImage?
+    @Published var hasScreenPermission: Bool = SkyScreenCapture.hasScreenRecordingPermission()
+    @Published var hasAccessibilityPermission: Bool = SkyDesktopExecutor.hasAccessibilityPermission(prompt: false)
+    @Published var resolvedModelName: String = ""
 
     private let screenCapture = SkyScreenCapture()
     private let executor = SkyDesktopExecutor()
@@ -151,6 +179,7 @@ final class SkyLiveController: ObservableObject {
     private var activeScreenH: Int = 900
     private var voiceName: String = "vivian"
     private var activeAudioResponseID: String = ""
+    private var permissionPollTask: Task<Void, Never>?
 
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
@@ -159,69 +188,123 @@ final class SkyLiveController: ObservableObject {
     private var activeAssistantLogID: UUID?
     private var currentVoicePartialID: UUID?
 
-    func start(endpoint: String, model: String, enableMic: Bool = true) {
+    func refreshPermissions() {
+        let hadScreen = hasScreenPermission
+        hasScreenPermission = SkyScreenCapture.hasScreenRecordingPermission()
+        hasAccessibilityPermission = SkyDesktopExecutor.hasAccessibilityPermission(prompt: false)
+        if isActive && hasScreenPermission && !hadScreen && !screenCapture.isRunning {
+            lastError = nil
+            startScreenWatcher()
+        }
+    }
+
+    func requestScreenPermission() {
+        _ = SkyScreenCapture.requestScreenRecordingPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    func requestAccessibilityPermission() {
+        _ = SkyDesktopExecutor.hasAccessibilityPermission(prompt: true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    private func startScreenWatcher() {
+        screenCapture.start(
+            intervalSeconds: 1.0,
+            onFrame: { [weak self] frame in
+                self?.sendScreenFrame(frame)
+            },
+            onError: { [weak self] err in
+                self?.lastError = err
+                self?.refreshPermissions()
+            }
+        )
+    }
+
+    func start(
+        endpoint: String,
+        model: String,
+        enableMic: Bool = true,
+        onResolvedModel: ((String) -> Void)? = nil
+    ) {
         stop()
         lastError = nil
+        refreshPermissions()
 
-        if !SkyScreenCapture.hasScreenRecordingPermission() {
+        if !hasScreenPermission {
             _ = SkyScreenCapture.requestScreenRecordingPermission()
         }
-        if !SkyDesktopExecutor.hasAccessibilityPermission(prompt: false) {
+        if !hasAccessibilityPermission {
             _ = SkyDesktopExecutor.hasAccessibilityPermission(prompt: true)
         }
-
-        guard let wsURL = SkyRealtimeWire.buildWebSocketURL(
-            baseEndpoint: endpoint,
-            model: model
-        ) else {
-            lastError = "Invalid realtime endpoint URL: \(endpoint)"
-            return
-        }
+        refreshPermissions()
 
         let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let screenW = Int(screenFrame.width)
         let screenH = Int(screenFrame.height)
         self.activeScreenW = screenW
         self.activeScreenH = screenH
-
-        let session = URLSession(configuration: .default)
-        let task = session.webSocketTask(with: wsURL)
-        self.urlSession = session
-        self.wsTask = task
         self.isActive = true
-        self.status = "Connecting to Sky…"
-        task.resume()
+        self.status = "Discovering server model…"
 
-        let modeDesc = isVoiceReplyEnabled ? "full-duplex voice+visual" : "text-only fast"
-        appendLog(.system, "Sky Live starting (\(screenW)×\(screenH), \(modeDesc), PR #1 visual_shared KV)")
-        overlay.show()
-        humanGuard.start { [weak self] reason in
-            self?.triggerHumanInterrupt(reason: reason)
-        }
-
-        receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop()
+        permissionPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, self.isActive else { break }
+                self.refreshPermissions()
+            }
         }
 
         Task { [weak self] in
             guard let self else { return }
+            let effectiveModel = await SkyRealtimeWire.discoverServedModel(baseEndpoint: endpoint) ?? model
+            guard self.isActive else { return }
+            self.resolvedModelName = effectiveModel
+            onResolvedModel?(effectiveModel)
+
+            guard let wsURL = SkyRealtimeWire.buildWebSocketURL(
+                baseEndpoint: endpoint,
+                model: effectiveModel
+            ) else {
+                self.lastError = "Invalid realtime endpoint URL: \(endpoint)"
+                self.stop()
+                return
+            }
+
+            let session = URLSession(configuration: .default)
+            let task = session.webSocketTask(with: wsURL)
+            self.urlSession = session
+            self.wsTask = task
+            self.status = "Connecting (\(effectiveModel))…"
+            task.resume()
+
+            let modeDesc = self.isVoiceReplyEnabled ? "voice+visual" : "text+autonomous Mac control"
+            self.appendLog(.system, "Sky Live connected to \(effectiveModel) (\(screenW)×\(screenH), \(modeDesc))")
+            self.overlay.show()
+            self.humanGuard.start { [weak self] reason in
+                self?.triggerHumanInterrupt(reason: reason)
+            }
+
+            self.receiveTask = Task { [weak self] in
+                await self?.runReceiveLoop()
+            }
+
             do {
                 let msg = try SkyRealtimeWire.encodeSessionUpdate(
                     screenWidth: screenW,
                     screenHeight: screenH,
+                    maxSteps: 12,
                     audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
                 )
                 try await self.sendText(msg)
-                self.status = "Watching screen"
-                self.screenCapture.start(
-                    intervalSeconds: 1.0,
-                    onFrame: { [weak self] frame in
-                        self?.sendScreenFrame(frame)
-                    },
-                    onError: { [weak self] err in
-                        self?.lastError = err
-                    }
-                )
+                self.status = "Watching screen · Ready"
+                self.startScreenWatcher()
                 if enableMic {
                     self.setMicEnabled(true)
                 }
@@ -233,6 +316,8 @@ final class SkyLiveController: ObservableObject {
     }
 
     func stop() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
         screenCapture.stop()
         stopMicrophone()
         audioPlayer.stop()
@@ -584,8 +669,11 @@ final class SkyLiveController: ObservableObject {
                 return
             }
 
-            // Pause briefly for macOS UI animations to settle, then capture fresh post-action frame.
-            try? await Task.sleep(nanoseconds: 220_000_000)
+            // Allow browser/app launches enough time to render before capturing the
+            // updated screen for the next autonomous computer-use step.
+            let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
+            let settleNs: UInt64 = launchedAppOrURL ? 1_100_000_000 : 280_000_000
+            try? await Task.sleep(nanoseconds: settleNs)
             let postFrame = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false)
 
             var payload: [String: Any] = [
@@ -751,6 +839,47 @@ struct SkyLivePanelView: View {
                 .buttonStyle(.bordered)
                 .tint(.red)
                 .controlSize(.small)
+            }
+
+            if !sky.hasScreenPermission || !sky.hasAccessibilityPermission {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(.orange)
+                    Text("macOS 操控权限未就绪：")
+                        .font(.system(size: 11, weight: .semibold))
+                    if !sky.hasScreenPermission {
+                        Button("授权录屏（实时看屏）") {
+                            sky.requestScreenPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    } else {
+                        Label("录屏已授权", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.green)
+                    }
+                    if !sky.hasAccessibilityPermission {
+                        Button("授权辅助功能（自动键鼠操作）") {
+                            sky.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    } else {
+                        Label("键鼠操控已授权", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.green)
+                    }
+                    Spacer()
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.orange.opacity(0.5), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if let guardian = sky.pendingGuardian {

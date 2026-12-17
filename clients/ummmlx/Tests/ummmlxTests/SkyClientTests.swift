@@ -163,5 +163,8 @@ struct SkyLiveTests {
         #expect(extracted.count == 1)
         #expect(extracted[0].title == "三亚春节机票价格查询")
         #expect(extracted[0].snippet.contains("1800"))
+
+        let modelsURL = try #require(SkyRealtimeWire.buildModelsURL(baseEndpoint: "http://127.0.0.1:30000/v1"))
+        #expect(modelsURL.absoluteString == "http://127.0.0.1:30000/v1/models")
     }
 }

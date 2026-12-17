@@ -171,12 +171,17 @@ struct RootView: View {
             if automation == nil {
                 automation = Automation.requested(model: model, appearance: appearanceBinding)
             }
-            if ProcessInfo.processInfo.arguments.contains("--auto-sky") && !sky.isActive {
-                let args = ProcessInfo.processInfo.arguments
-                if let idx = args.firstIndex(of: "--endpoint"), idx + 1 < args.count {
-                    model.endpoint = args[idx + 1]
+            let args = ProcessInfo.processInfo.arguments
+            if let idx = args.firstIndex(of: "--endpoint"), idx + 1 < args.count {
+                model.endpoint = args[idx + 1]
+            }
+            if !isAutomation {
+                model.autoDiscoverServedModel()
+            }
+            if args.contains("--auto-sky") && !sky.isActive {
+                sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
+                    model.model = resolved
                 }
-                sky.start(endpoint: model.endpoint, model: model.model, enableMic: true)
             }
         }
     }
@@ -224,7 +229,9 @@ struct RootView: View {
                 if sky.isActive {
                     sky.stop()
                 } else {
-                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true)
+                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
+                        model.model = resolved
+                    }
                 }
             } label: {
                 HStack(spacing: 5) {
