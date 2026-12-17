@@ -75,6 +75,12 @@ final class SkyScreenCapture {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
+                // Never call SCShareableContent in a loop without Screen Recording
+                // access — macOS shows a modal system alert on every denied call.
+                guard Self.hasScreenRecordingPermission() else {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
                 do {
                     if let frame = try await self.captureSingleFrame(
                         maxWidth: maxWidth,
@@ -83,9 +89,12 @@ final class SkyScreenCapture {
                     ) {
                         onFrame(frame)
                     }
+                } catch SkyScreenCaptureError.permissionDenied {
+                    onError(SkyScreenCaptureError.permissionDenied.localizedDescription)
+                    // Stop polling SCShareableContent so macOS never spams popups.
+                    break
                 } catch {
                     onError(error.localizedDescription)
-                    // Back off slightly on transient capture errors.
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
                 let ns = UInt64(max(0.35, intervalSeconds) * 1_000_000_000.0)
