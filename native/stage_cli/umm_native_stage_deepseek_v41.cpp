@@ -610,7 +610,10 @@ class Dsv41ControlServer {
           const auto idle_ids = build_visual_frame_ids(*tokenizer_, meta, false);
           const auto live_ids = build_live_mid_decode_ids(*tokenizer_, meta);
 
-          std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
+          const bool wait_idle = req.value("wait_idle", false);
+          std::unique_lock<std::mutex> lk(*engine_mu_, std::defer_lock);
+          if (wait_idle) lk.lock();
+          else (void)lk.try_lock();
           if (lk.owns_lock()) {
             if (engine_->stream_visual_stats(sid).session_id.empty()) {
               const auto sys_ids = build_visual_system_prefix_ids(
@@ -1031,6 +1034,10 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         std::string pending_utf8;
         std::string visible_accum;
         std::vector<int> visible_ids;
+        // TTFT: stage compute entry (~ZMQ recv) -> first non-empty visible text
+        // chunk handed to the stream sink. -1 when no visible token was emitted.
+        double first_visible_ttft_ms = -1.0;
+        const auto ttft_start = started;
 
         auto emit_token = [&](int id) -> bool {
           if (tracker()) return false;
@@ -1067,6 +1074,12 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             const std::string vis = sky_filter.feed(chunk_str);
             if (!vis.empty()) {
               visible_accum += vis;
+              if (first_visible_ttft_ms < 0.0) {
+                first_visible_ttft_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ttft_start)
+                        .count();
+              }
               emit_stream_text(vis);
             }
           }
@@ -1211,11 +1224,21 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                   << " cmds=" << sky_filter.commands().size()
                   << " dspark_rounds=" << gen.mtp_rounds
                   << " dspark_acc=" << gen.mtp_accepted
-                  << " decode_tok_s=" << std::fixed << std::setprecision(1)
+                  << " prefill_ms=" << std::fixed << std::setprecision(2)
+                  << gen.prefill_ms
+                  << " ttft_ms=" << std::setprecision(2)
+                  << (first_visible_ttft_ms >= 0.0 ? first_visible_ttft_ms
+                                                   : gen.prefill_ms)
+                  << " decode_tok_s=" << std::setprecision(1)
                   << tok_s << "\n";
-        return omni_result(final_text, static_cast<int>(gen.ids.size()),
-                           gen.prefill_ms, gen.decode_ms,
-                           stopped_eos ? "stop" : "length");
+        Value result = omni_result(final_text, static_cast<int>(gen.ids.size()),
+                                   gen.prefill_ms, gen.decode_ms,
+                                   stopped_eos ? "stop" : "length");
+        // Exact stage-recv -> first visible token latency for the TTFT gate.
+        result["ttft_ms"] = Value(first_visible_ttft_ms >= 0.0
+                                      ? first_visible_ttft_ms
+                                      : gen.prefill_ms);
+        return result;
       }
       throw ProtocolError("unsupported visual_session_op: " + vs_op);
     }

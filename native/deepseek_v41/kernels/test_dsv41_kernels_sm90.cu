@@ -219,7 +219,10 @@ bool test_dense_mxfp8(cudaStream_t stream) {
   ok &= run_case("wo_b TP4 M=6", 6, 5120, 2048, 0, 0);
   ok &= run_case("shared_w2 TP4 M=6", 6, 5120, 576, 0, 0);
   ok &= run_case("prefill wqa M=32", 32, 1792, 5120, 0, 0);
+  ok &= run_case("prefill wqa M=64", 64, 1792, 5120, 0, 0);
+  ok &= run_case("prefill sh13 M=64", 64, 1152, 5120, 0, 0);
   ok &= run_case("prefill wo_a M=36", 36, 2048, 4096, 1024, 4096);
+  ok &= run_case("prefill wo_a M=40", 40, 2048, 4096, 1024, 4096);
 
   CK(cudaFree(ws.part));
   CK(cudaFree(ws.counters));
@@ -457,6 +460,7 @@ bool test_moe_mxfp4(cudaStream_t stream) {
   ok &= run_moe_case("backbone M=6 + VL", 6, 64, 6, 576, true);
   ok &= run_moe_case("DSpark M=5 E=128 K=3", 5, 128, 3, 576, false);
   ok &= run_moe_case("prefill M=16 E=64 K=6", 16, 64, 6, 576, false);
+  ok &= run_moe_case("prefill M=72 E=64 K=6", 72, 64, 6, 576, false);
   return ok;
 }
 
@@ -2165,6 +2169,217 @@ void run_h20_microbench(cudaStream_t stream) {
               ms_graph_step, 4.2f / (ms_graph_step * 1e-3f), 4.3f / (ms_graph_step * 1e-3f));
 }
 
+// ---- A1 Track: prefill microbench at M=32/64/512 (real TP4 shapes) -------
+//
+// H=5120, inter_loc=576, E=64, topk=6, n_heads_loc=16, swa_k=128, comp_k=512.
+// All timings are single-launch GPU µs (CUDA events, 10 warmup / 50 timed).
+
+void run_a1_prefill_bench(cudaStream_t stream) {
+  std::printf("\n=== A1 Prefill Microbench (TP4 H=5120 inter=576 E=64 K=6 Hloc=16 "
+              "swa128 comp512) ===\n");
+  constexpr int kMs[3] = {32, 64, 512};
+  constexpr int kMaxM = 512;
+  constexpr int kHcFnFloats = 24 * 4 * 5120;  // hc_fn [24, 4*5120]
+
+  DenseSplitKWorkspace dws{};
+  dws.max_tiles = 512;
+  dws.max_sk = 8;
+  CK(cudaMalloc(&dws.part, static_cast<size_t>(512) * 8 * 8 * 64 * sizeof(float)));
+  CK(cudaMalloc(&dws.counters, 512 * sizeof(int)));
+  CK(cudaMemset(dws.counters, 0, 512 * sizeof(int)));
+
+  bf16 *dx, *dy;
+  CK(cudaMalloc(&dx, static_cast<size_t>(kMaxM) * 8192 * sizeof(bf16)));
+  CK(cudaMalloc(&dy, static_cast<size_t>(kMaxM) * 8192 * sizeof(bf16)));
+  CK(cudaMemset(dx, 0, static_cast<size_t>(kMaxM) * 8192 * sizeof(bf16)));
+
+  auto alloc_fp8 = [&](int n, int k) {
+    Mxfp8TcWeight w{};
+    w.n = n;
+    w.k = k;
+    CK(cudaMalloc(&w.w_tc, static_cast<size_t>(n) * k));
+    CK(cudaMalloc(&w.scale_tc, static_cast<size_t>(n / 32) * (k / 32)));
+    CK(cudaMemset(w.w_tc, 0, static_cast<size_t>(n) * k));
+    CK(cudaMemset(w.scale_tc, 127, static_cast<size_t>(n / 32) * (k / 32)));
+    return w;
+  };
+
+  std::printf("%-28s %10s %10s %10s\n", "kernel", "M=32", "M=64", "M=512");
+
+  // ---- hc_mixes (2x per layer) ----
+  {
+    MhcWorkspace hcws{};
+    hcws.max_m = kMaxM;
+    hcws.max_splits = 32;
+    CK(cudaMalloc(&hcws.mix_part, static_cast<size_t>(32) * kMaxM * 24 * sizeof(float)));
+    CK(cudaMalloc(&hcws.sqr_part, static_cast<size_t>(32) * kMaxM * sizeof(float)));
+    CK(cudaMalloc(&hcws.pre, kMaxM * 4 * sizeof(float)));
+    CK(cudaMalloc(&hcws.post, kMaxM * 4 * sizeof(float)));
+    CK(cudaMalloc(&hcws.comb, kMaxM * 16 * sizeof(float)));
+    bf16* d_res;
+    float *d_hcfn, *d_hcs, *d_hcb;
+    CK(cudaMalloc(&d_res, static_cast<size_t>(kMaxM) * 4 * 5120 * sizeof(bf16)));
+    CK(cudaMalloc(&d_hcfn, kHcFnFloats * sizeof(float)));
+    CK(cudaMalloc(&d_hcs, 3 * sizeof(float)));
+    CK(cudaMalloc(&d_hcb, 24 * sizeof(float)));
+    CK(cudaMemset(d_hcfn, 0, kHcFnFloats * sizeof(float)));
+    CK(cudaMemset(d_hcs, 0, 3 * sizeof(float)));
+    CK(cudaMemset(d_hcb, 0, 24 * sizeof(float)));
+    std::printf("%-28s", "hc_mixes");
+    for (int m : kMs) {
+      const float us = bench_us(
+          [&]() {
+            launch_dsv41_hc_mixes(d_res, d_hcfn, d_hcs, d_hcb, m, 1e-20f, 1e-6f,
+                                  20, hcws, stream);
+          },
+          stream, 10, 50);
+      std::printf(" %9.2fus", us);
+    }
+    std::printf("\n");
+  }
+
+  // ---- Dense MXFP8 projections ----
+  struct DenseShape {
+    const char* name;
+    int n, k, ldx, n_group, x_gstride;
+  };
+  const DenseShape shapes[] = {
+      {"wqa_wkv 5120->1792", 1792, 5120, 5120, 0, 0},
+      {"wq_b 1280->8192", 8192, 1280, 1280, 0, 0},
+      {"wo_a grp 8192->2048", 2048, 4096, 8192, 1024, 4096},
+      {"wo_b 2048->5120", 5120, 2048, 2048, 0, 0},
+      {"shared_w13 5120->1152", 1152, 5120, 5120, 0, 0},
+      {"shared_w2 576->5120", 5120, 576, 576, 0, 0},
+  };
+  for (const auto& s : shapes) {
+    Mxfp8TcWeight w = alloc_fp8(s.n, s.k);
+    std::printf("%-28s", s.name);
+    for (int m : kMs) {
+      const float us = bench_us(
+          [&]() {
+            launch_dsv41_mxfp8_gemm(dx, s.ldx, w, dy, s.n, m, dws, stream,
+                                    s.n_group, s.x_gstride);
+          },
+          stream, 10, 50);
+      std::printf(" %9.2fus", us);
+    }
+    std::printf("\n");
+  }
+
+  // ---- MoE routed (E=64, topk=6, TP4 inter=576) ----
+  {
+    constexpr int E = 64, TK = 6, H = 5120, IL = 576;
+    Mxfp4MoeTcWeight mw{};
+    mw.num_experts = E;
+    mw.hidden = H;
+    mw.inter_loc = IL;
+    CK(cudaMalloc(&mw.w13_tc, static_cast<size_t>(E) * IL * H));
+    CK(cudaMalloc(&mw.s13_tc, static_cast<size_t>(E) * 1152 * 160));
+    CK(cudaMalloc(&mw.w2_tc, static_cast<size_t>(E) * H * 288));
+    CK(cudaMalloc(&mw.s2_tc, static_cast<size_t>(E) * H * 18));
+    CK(cudaMemset(mw.w13_tc, 0, static_cast<size_t>(E) * IL * H));
+    CK(cudaMemset(mw.s13_tc, 127, static_cast<size_t>(E) * 1152 * 160));
+    CK(cudaMemset(mw.w2_tc, 0, static_cast<size_t>(E) * H * 288));
+    CK(cudaMemset(mw.s2_tc, 127, static_cast<size_t>(E) * H * 18));
+
+    MoeWorkspace mws{};
+    mws.max_m = kMaxM;
+    mws.inter_loc = IL;
+    CK(cudaMalloc(&mws.topk_ids, static_cast<size_t>(kMaxM) * TK * sizeof(int)));
+    CK(cudaMalloc(&mws.topk_weights, static_cast<size_t>(kMaxM) * TK * sizeof(float)));
+    CK(cudaMalloc(&mws.expert_counts, E * sizeof(int)));
+    CK(cudaMalloc(&mws.expert_offsets, (E + 1) * sizeof(int)));
+    CK(cudaMalloc(&mws.token_map, static_cast<size_t>(kMaxM) * TK * sizeof(int)));
+    CK(cudaMalloc(&mws.weight_slot, static_cast<size_t>(kMaxM) * TK * sizeof(int)));
+    CK(cudaMalloc(&mws.prefill_x,
+                  static_cast<size_t>(kMaxM) * TK * H * sizeof(bf16)));
+    CK(cudaMalloc(&mws.prefill_h,
+                  static_cast<size_t>(kMaxM) * TK * IL * sizeof(bf16)));
+    CK(cudaMalloc(&mws.prefill_y,
+                  static_cast<size_t>(kMaxM) * TK * H * sizeof(bf16)));
+    std::vector<int> h_ids(kMaxM * TK);
+    std::vector<float> h_wts(kMaxM * TK, 0.25f);
+    for (int i = 0; i < kMaxM * TK; ++i) h_ids[i] = i % E;  // uniform 3/6/48 per expert
+    CK(cudaMemcpy(mws.topk_ids, h_ids.data(), h_ids.size() * sizeof(int),
+                  cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(mws.topk_weights, h_wts.data(), h_wts.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    bf16 *d_shared, *d_out;
+    CK(cudaMalloc(&d_shared, static_cast<size_t>(kMaxM) * H * sizeof(bf16)));
+    CK(cudaMalloc(&d_out, static_cast<size_t>(kMaxM) * H * sizeof(bf16)));
+    CK(cudaMemset(d_shared, 0, static_cast<size_t>(kMaxM) * H * sizeof(bf16)));
+
+    std::printf("%-28s", "moe_routed E64 K6");
+    for (int m : kMs) {
+      const float us = bench_us(
+          [&]() {
+            launch_dsv41_moe_routed(dx, mw, d_shared, d_out, m, TK, 10.0f, mws,
+                                    stream);
+          },
+          stream, 10, 50);
+      std::printf(" %9.2fus", us);
+    }
+    std::printf("\n");
+  }
+
+  // ---- Sparse MLA (SWA-128 + Comp-512, 16 local heads) ----
+  {
+    SwaKvRecord* d_swa;
+    CompKvRecord* d_comp;
+    int *d_swa_idx, *d_comp_idx;
+    float *d_sink, *d_cs;
+    int64_t* d_pos;
+    bf16 *d_q, *d_o;
+    CK(cudaMalloc(&d_swa, 128 * sizeof(SwaKvRecord)));
+    CK(cudaMalloc(&d_comp, 512 * sizeof(CompKvRecord)));
+    CK(cudaMalloc(&d_swa_idx, static_cast<size_t>(kMaxM) * 128 * sizeof(int)));
+    CK(cudaMalloc(&d_comp_idx, static_cast<size_t>(kMaxM) * 512 * sizeof(int)));
+    CK(cudaMalloc(&d_sink, 16 * sizeof(float)));
+    CK(cudaMalloc(&d_cs, 4096 * 64 * sizeof(float)));
+    CK(cudaMalloc(&d_pos, kMaxM * sizeof(int64_t)));
+    CK(cudaMalloc(&d_q, static_cast<size_t>(kMaxM) * 16 * 512 * sizeof(bf16)));
+    CK(cudaMalloc(&d_o, static_cast<size_t>(kMaxM) * 16 * 512 * sizeof(bf16)));
+    CK(cudaMemset(d_swa, 0, 128 * sizeof(SwaKvRecord)));
+    CK(cudaMemset(d_comp, 0, 512 * sizeof(CompKvRecord)));
+    CK(cudaMemset(d_sink, 0, 16 * sizeof(float)));
+    CK(cudaMemset(d_cs, 0, 4096 * 64 * sizeof(float)));
+    CK(cudaMemset(d_pos, 0, kMaxM * sizeof(int64_t)));
+    std::vector<int> h_swa(kMaxM * 128), h_comp(kMaxM * 512);
+    for (int t = 0; t < kMaxM; ++t) {
+      for (int j = 0; j < 128; ++j) h_swa[t * 128 + j] = j % 128;
+      for (int j = 0; j < 512; ++j) h_comp[t * 512 + j] = j % 512;
+    }
+    CK(cudaMemcpy(d_swa_idx, h_swa.data(), h_swa.size() * sizeof(int),
+                  cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_comp_idx, h_comp.data(), h_comp.size() * sizeof(int),
+                  cudaMemcpyHostToDevice));
+
+    MlaWorkspace mla_ws{};
+    mla_ws.max_m = kMaxM;
+    mla_ws.max_splits = 16;
+    CK(cudaMalloc(&mla_ws.work_o,
+                  static_cast<size_t>(kMaxM) * 16 * 16 * 512 * sizeof(float)));
+    CK(cudaMalloc(&mla_ws.work_ml,
+                  static_cast<size_t>(kMaxM) * 16 * 16 * 2 * sizeof(float)));
+
+    std::printf("%-28s", "sparse_mla 128+512");
+    for (int m : kMs) {
+      const float us = bench_us(
+          [&]() {
+            launch_dsv41_sparse_mla(d_q, d_swa, d_swa_idx, 128, d_comp,
+                                    d_comp_idx, 512, d_sink,
+                                    1.0f / std::sqrt(512.0f), d_pos, d_cs, d_o, m,
+                                    16, mla_ws, stream);
+          },
+          stream, 10, 50);
+      std::printf(" %9.2fus", us);
+    }
+    std::printf("\n");
+  }
+  CK(cudaStreamSynchronize(stream));
+  std::printf("=== end A1 ===\n");
+}
+
 // ---- W1b SSD: fused wq_b+RoPE, 32-token prefill MoE, 1M indexer select ------
 
 bool test_w1b_ssd_kernels(cudaStream_t stream) {
@@ -2466,6 +2681,7 @@ int main() {
   }
   std::printf("\nALL 5 KERNEL GROUPS PASSED NUMERICAL PARITY!\n");
   run_h20_microbench(stream);
+  run_a1_prefill_bench(stream);
   CK(cudaStreamDestroy(stream));
   return 0;
 }

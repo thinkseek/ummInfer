@@ -422,17 +422,23 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
 __global__ void __launch_bounds__(256, 2) mxfp8_gemm_prefill_kernel(
     const bf16* __restrict__ x, int ldx, const uint4* __restrict__ w_tc,
     const uint8_t* __restrict__ s_tc, bf16* __restrict__ y, int ldy, int m,
-    int n, int k, int n_group, int x_gstride) {
+    int n, int k, int n_group, int x_gstride, int sk,
+    float* __restrict__ part, int* __restrict__ counters) {
   constexpr int kBM = 32;
   constexpr int kBN = 128;
   constexpr int kNT = 4;  // 32 / 8
 
   const int tile_n = blockIdx.x;  // 128-row tile (4 rb32 blocks)
   const int tile_m = blockIdx.y;  // 32-token tile
+  const int split = blockIdx.z;   // K split (sk == 1 -> full K)
   const int m0 = tile_m * kBM;
   const int rb_base = tile_n * 4;
   const int n_blocks = n >> 5;
+  const int n_tiles = (n + kBN - 1) / kBN;
   const int k_groups = k >> 5;
+  const int n_steps = (k_groups + 1) >> 1;
+  const int step_lo = (sk > 1) ? split * n_steps / sk : 0;
+  const int step_hi = (sk > 1) ? (split + 1) * n_steps / sk : n_steps;
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -469,7 +475,8 @@ __global__ void __launch_bounds__(256, 2) mxfp8_gemm_prefill_kernel(
   const int s_local = sub >> 1;       // 0..3 (which 16-K slab)
   const int hi_local = sub & 1;       // 0 or 1
 
-  for (int g_step = 0; g_step < k_groups; g_step += 2) {
+  for (int st = step_lo; st < step_hi; ++st) {
+    const int g_step = st * 2;
     const int k_base = g_step * 32;
     const bool has_g1 = (g_step + 1 < k_groups);
     const int step_k_len = has_g1 ? 64 : 32;
@@ -602,19 +609,49 @@ __global__ void __launch_bounds__(256, 2) mxfp8_gemm_prefill_kernel(
         const int t1 = nt * 8 + 2 * c + 1;
         const int col0 = rb_base * 32 + row;
         const int col1 = col0 + 8;
-        if (m0 + t0 < m) {
-          y[static_cast<size_t>(m0 + t0) * ldy + col0] =
-              __float2bfloat16_rn(sm_red[t0][row] + acc[ti][nt][0]);
-          y[static_cast<size_t>(m0 + t0) * ldy + col1] =
-              __float2bfloat16_rn(sm_red[t0][row + 8] + acc[ti][nt][2]);
-        }
-        if (m0 + t1 < m) {
-          y[static_cast<size_t>(m0 + t1) * ldy + col0] =
-              __float2bfloat16_rn(sm_red[t1][row] + acc[ti][nt][1]);
-          y[static_cast<size_t>(m0 + t1) * ldy + col1] =
-              __float2bfloat16_rn(sm_red[t1][row + 8] + acc[ti][nt][3]);
+        if (sk <= 1) {
+          if (m0 + t0 < m) {
+            y[static_cast<size_t>(m0 + t0) * ldy + col0] =
+                __float2bfloat16_rn(sm_red[t0][row] + acc[ti][nt][0]);
+            y[static_cast<size_t>(m0 + t0) * ldy + col1] =
+                __float2bfloat16_rn(sm_red[t0][row + 8] + acc[ti][nt][2]);
+          }
+          if (m0 + t1 < m) {
+            y[static_cast<size_t>(m0 + t1) * ldy + col0] =
+                __float2bfloat16_rn(sm_red[t1][row] + acc[ti][nt][1]);
+            y[static_cast<size_t>(m0 + t1) * ldy + col1] =
+                __float2bfloat16_rn(sm_red[t1][row + 8] + acc[ti][nt][3]);
+          }
+        } else {
+          // FP32 partial slot [32 tokens][128 cols], dense per output tile.
+          float* slot = part +
+              (static_cast<size_t>(tile_m * n_tiles + tile_n) * sk + split) *
+                  (kBM * kBN);
+          slot[t0 * kBN + row] = sm_red[t0][row] + acc[ti][nt][0];
+          slot[t0 * kBN + row + 8] = sm_red[t0][row + 8] + acc[ti][nt][2];
+          slot[t1 * kBN + row] = sm_red[t1][row] + acc[ti][nt][1];
+          slot[t1 * kBN + row + 8] = sm_red[t1][row + 8] + acc[ti][nt][3];
         }
       }
+    }
+  }
+
+  if (sk > 1) {
+    __syncthreads();
+    const int tile_idx = tile_m * n_tiles + tile_n;
+    if (!arrive_last_cta(counters + tile_idx, sk)) return;
+    // Last CTA sums the sk FP32 partials and writes BF16 output once.
+    const float* base =
+        part + static_cast<size_t>(tile_idx) * sk * (kBM * kBN);
+    for (int idx = threadIdx.x; idx < kBM * kBN; idx += 256) {
+      const int t = idx / kBN;
+      const int lc = idx - t * kBN;
+      if (m0 + t >= m || tile_n * kBN + lc >= n) continue;
+      float sum = 0.0f;
+      for (int s = 0; s < sk; ++s)
+        sum += base[static_cast<size_t>(s) * kBM * kBN + idx];
+      y[static_cast<size_t>(m0 + t) * ldy + tile_n * kBN + lc] =
+          __float2bfloat16_rn(sum);
     }
   }
 }
@@ -1112,10 +1149,32 @@ void launch_dsv41_mxfp8_gemm(const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y,
   }
 
   // Prefill (M > 8) or N % 64 != 0: BM=32, BN=128 tiled m16n8k16 kernel.
-  dim3 grid((w.n + 127) / 128, (m + 31) / 32, 1);
+  const int n_tiles = (w.n + 127) / 128;
+  const int m_tiles = (m + 31) / 32;
   dim3 block(256, 1, 1);
-  mxfp8_gemm_prefill_kernel<<<grid, block, 0, stream>>>(
-      x, ldx, w.w_tc, w.scale_tc, y, ldy, m, w.n, w.k, n_group, x_gstride);
+
+  // Small/medium prefill is grid-starved: M=32,N=1792 launches only 14 CTAs
+  // against 78 SMs. Split K into extra CTAs; the last CTA reduces FP32 parts.
+  // Only split when the base grid is thin AND K is deep enough to amortize the
+  // split/reduce overhead (short-K large-N shapes already cover the SMs).
+  int sk = 1;
+  if (m <= 64 && ws.part != nullptr && ws.counters != nullptr) {
+    const int n_steps = (w.k / 32 + 1) / 2;
+    const size_t cap_floats =
+        static_cast<size_t>(ws.max_tiles) * ws.max_sk * (8 * 64);
+    const int cap_slots = static_cast<int>(cap_floats / (32 * 128));
+    const int base_ctas = m_tiles * n_tiles;
+    if (base_ctas < 128 && n_steps >= 16) {
+      int want = (192 + base_ctas - 1) / base_ctas;  // ~2 resident waves
+      want = std::min(want, n_steps / 8);             // >= 8 K-steps/split
+      want = std::min(want, cap_slots / base_ctas);   // fit the part buffer
+      sk = std::max(1, want);
+    }
+  }
+
+  mxfp8_gemm_prefill_kernel<<<dim3(n_tiles, m_tiles, sk), block, 0, stream>>>(
+      x, ldx, w.w_tc, w.scale_tc, y, ldy, m, w.n, w.k, n_group, x_gstride,
+      sk, ws.part, ws.counters);
 }
 
 void launch_dsv41_mxfp8_gemm_q_rope(

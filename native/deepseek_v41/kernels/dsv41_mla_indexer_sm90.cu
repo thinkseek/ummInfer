@@ -607,18 +607,28 @@ __global__ void __launch_bounds__(256, 2) sparse_mla_split_kernel(
       const uint2 raw =
           ldg_cg_u2(reinterpret_cast<const uint2*>(rec.fp4 + blk * 8));
       const uint32_t ws[2] = {raw.x, raw.y};
+      // Branchless E2M1 unpack: each half holds v*2^-14 (exact). ksc folds
+      // 2^14 into sc; the single fp32 multiply rounds identically to the LUT
+      // path's v*sc, so the BF16 output is bit-identical.
+      const float ksc = 16384.0f * sc;
 #pragma unroll
       for (int w = 0; w < 2; ++w) {
-        uint32_t bytes = ws[w];
+        uint32_t a[4];
+        dequant_e2m1(ws[w], a);
+        const float2 e0 =
+            __half22float2(*reinterpret_cast<const __half2*>(&a[0]));  // n0,n4
+        const float2 e1 =
+            __half22float2(*reinterpret_cast<const __half2*>(&a[1]));  // n2,n6
+        const float2 e2 =
+            __half22float2(*reinterpret_cast<const __half2*>(&a[2]));  // n1,n5
+        const float2 e3 =
+            __half22float2(*reinterpret_cast<const __half2*>(&a[3]));  // n3,n7
         uint4 out_bf;
         uint32_t* o = reinterpret_cast<uint32_t*>(&out_bf);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const uint8_t by = static_cast<uint8_t>((bytes >> (8 * j)) & 0xFFu);
-          const float v0 = dequant_e2m1_scalar(by & 0xFu) * sc;
-          const float v1 = dequant_e2m1_scalar(by >> 4) * sc;
-          o[j] = pack_bf16x2(v0, v1);
-        }
+        o[0] = pack_bf16x2(e0.x * ksc, e2.x * ksc);  // n0,n1
+        o[1] = pack_bf16x2(e1.x * ksc, e3.x * ksc);  // n2,n3
+        o[2] = pack_bf16x2(e0.y * ksc, e2.y * ksc);  // n4,n5
+        o[3] = pack_bf16x2(e1.y * ksc, e3.y * ksc);  // n6,n7
         reinterpret_cast<uint4*>(dst_k + b * 16 + w * 8)[0] = out_bf;
       }
     }
