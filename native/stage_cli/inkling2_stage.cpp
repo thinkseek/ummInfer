@@ -1156,12 +1156,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             // compactions at cur_tokens=4096!
             if (is_sky_mode && i + 1 == turns.size()) {
               std::string anchor =
-                  "[Sky Action Mode — ALWAYS act via `<sky_cmd>...</sky_cmd>`! "
-                  "Write 1 short sentence, then emit `<sky_cmd>` with 1-3 lines from: "
-                  "open_url https://... | open_app Safari | open_app Google Chrome | "
-                  "click X,Y | type TEXT | hotkey cmd+l | press return | scroll DY | "
-                  "web_search QUERY | done SUMMARY. "
-                  "Example: 我来打开浏览器。\n<sky_cmd>\nopen_app Safari\n</sky_cmd>]";
+                  "[Sky: reply 1 short sentence + <sky_cmd>...</sky_cmd> "
+                  "(open_app/open_url/click X,Y/type/hotkey/press/scroll/web_search/done)]";
               if (!vs_meta.empty()) {
                 anchor += "\n" + vs_meta;
               }
@@ -1176,23 +1172,34 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int tok_text = tokenizer->id_of("<|content_text|>");
         const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
         const int tok_end_msg = tokenizer->id_of("<|end_message|>");
+        // Real-time Sky mode uses direct-answer prefill (<|message_model|><|content_text|>)
+        // so long-context queries never stall inside 600-token silent thinking loops!
+        const char* direct_env = std::getenv("UMM_SKY_DIRECT_ANSWER");
+        const bool direct_sky =
+            is_sky_mode && (direct_env == nullptr || std::string_view(direct_env) != "0");
         std::vector<int> q_ids = tokenizer->encode(qrendered);
-        if (effort == 0.0f && tok_model >= 0 && tok_text >= 0) {
+        if ((effort == 0.0f || direct_sky) && tok_model >= 0 && tok_text >= 0) {
           q_ids.push_back(tok_model);
           q_ids.push_back(tok_text);
         }
 
         std::string pending_utf8;
+        std::string sky_tail;
         std::vector<int> visible_ids;
         int thinking_tokens = 0;
         bool in_thinking = false;
         bool visible_cap_reached = false;
         const StreamFn stream = bound_stream_fn();
-        auto emit_token = [&tokenizer, &pending_utf8, &visible_ids,
+        auto emit_token = [&tokenizer, &pending_utf8, &sky_tail, &visible_ids,
                            &thinking_tokens, &in_thinking, &visible_cap_reached,
                            &tracker, stream, req_id, tok_thinking, tok_text,
-                           tok_end_msg, max_new_tokens, effort](int id) -> bool {
+                           tok_end_msg, max_new_tokens, effort,
+                           is_sky_mode](int id) -> bool {
           if (tracker()) return false;
+          if (id == tok_end_msg && !visible_ids.empty()) {
+            visible_cap_reached = true;
+            return false;
+          }
           if (id == tok_thinking) {
             in_thinking = true;
           } else if (id == tok_text || id == tok_end_msg) {
@@ -1200,7 +1207,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
           if (id == tok_thinking || id == tok_text || id == tok_end_msg ||
               in_thinking) {
-            if (in_thinking && id != tok_thinking) ++thinking_tokens;
+            if (in_thinking && id != tok_thinking) {
+              ++thinking_tokens;
+              if (thinking_tokens >= 256) {
+                visible_cap_reached = true;
+                return false;
+              }
+            }
             return true;
           }
           visible_ids.push_back(id);
@@ -1248,18 +1261,30 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             visible_cap_reached = true;
             return false;
           }
-          pending_utf8 += tokenizer->decode({id}, /*skip_special=*/true);
+          const std::string piece = tokenizer->decode({id}, /*skip_special=*/true);
+          pending_utf8 += piece;
           const size_t safe = utf8_complete_prefix(pending_utf8);
           if (safe > 0) {
+            const std::string out_chunk = pending_utf8.substr(0, safe);
             Value::Map chunk;
-            chunk["text"] = Value(pending_utf8.substr(0, safe));
+            chunk["text"] = Value(out_chunk);
             Value value(std::move(chunk));
             if (stream) {
               stream(req_id, std::move(value));
             } else {
               emit_stage_stream(std::move(value));
             }
+            if (is_sky_mode) {
+              sky_tail += out_chunk;
+              if (sky_tail.size() > 32) {
+                sky_tail.erase(0, sky_tail.size() - 32);
+              }
+            }
             pending_utf8.erase(0, safe);
+          }
+          if (is_sky_mode && sky_tail.find("</sky_cmd>") != std::string::npos) {
+            visible_cap_reached = true;
+            return false;
           }
           if (effort > 0.0f &&
               static_cast<int>(visible_ids.size()) >= max_new_tokens) {
@@ -1269,10 +1294,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           return true;
         };
 
-        constexpr int kThinkingTokenHeadroom = 384;
         const int gen_max_tokens =
-            effort > 0.0f ? (max_new_tokens + kThinkingTokenHeadroom)
-                          : max_new_tokens;
+            (effort > 0.0f && !direct_sky) ? (max_new_tokens + 256)
+                                           : max_new_tokens;
         inkling2::GenResult gen;
         try {
           std::lock_guard<std::mutex> lock(*engine_mu);
@@ -1285,7 +1309,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
           auto abort_cb = [&tracker]() { return tracker(); };
           gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
-                                            /*use_mtp=*/false, emit_token,
+                                            /*use_mtp=*/use_mtp, emit_token,
                                             abort_cb);
         } catch (const inkling2::GenerationAborted& err) {
           if (!visible_cap_reached || tracker()) {
@@ -1304,8 +1328,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                   << " query_tokens=" << gen.prefill_tokens
                   << " prefill_ms=" << std::fixed << std::setprecision(2)
                   << gen.prefill_ms
+                  << " decode_ms=" << gen.decode_ms
                   << " visible_tokens=" << visible_ids.size()
                   << " thinking_tokens=" << thinking_tokens
+                  << " mtp_rounds=" << gen.mtp_rounds
+                  << " mtp_acc=" << gen.mtp_accepted
                   << " decode_tok_s=" << tok_s << "\n";
         return omni_result(text, static_cast<int>(gen.ids.size()),
                            gen.prefill_ms, gen.decode_ms,

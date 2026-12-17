@@ -844,8 +844,64 @@ final class SkyLiveController: ObservableObject {
 /// Non-isolated CoreAudio tap installer so Swift 6 never injects a `@MainActor`
 /// executor assertion (`_swift_task_checkIsolatedSwift`) on the realtime audio thread.
 private enum SkyMicTapInstaller {
-    private final class OnceFlag: @unchecked Sendable {
-        var consumed = false
+    private final class TapState: @unchecked Sendable {
+        let converter: AVAudioConverter
+        let targetFormat: AVAudioFormat
+        var pending = Data()
+        let onPCM16: @Sendable (Data) -> Void
+        static let chunkBytes = 3_200  // exact 100 ms at 16 kHz mono PCM16
+
+        init(
+            converter: AVAudioConverter,
+            targetFormat: AVAudioFormat,
+            onPCM16: @escaping @Sendable (Data) -> Void
+        ) {
+            self.converter = converter
+            self.targetFormat = targetFormat
+            self.onPCM16 = onPCM16
+        }
+
+        private final class OnceBox: @unchecked Sendable {
+            var buf: AVAudioPCMBuffer?
+            init(_ b: AVAudioPCMBuffer) { self.buf = b }
+            func take() -> AVAudioPCMBuffer? {
+                let v = buf
+                buf = nil
+                return v
+            }
+        }
+
+        func process(_ buffer: AVAudioPCMBuffer) {
+            let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
+            let capacity = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 512)
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+                return
+            }
+            var error: NSError?
+            let box = OnceBox(buffer)
+            let status = converter.convert(to: outBuf, error: &error) { _, outStatus in
+                guard let next = box.take() else {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return next
+            }
+            guard status != .error, error == nil, outBuf.frameLength > 0,
+                  let ch = outBuf.int16ChannelData else {
+                return
+            }
+            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+            pending.append(UnsafeBufferPointer(
+                start: UnsafeRawPointer(ch[0]).assumingMemoryBound(to: UInt8.self),
+                count: byteCount
+            ))
+            while pending.count >= Self.chunkBytes {
+                let slice = Data(pending.prefix(Self.chunkBytes))
+                pending.removeFirst(Self.chunkBytes)
+                onPCM16(slice)
+            }
+        }
     }
 
     static func install(
@@ -855,30 +911,9 @@ private enum SkyMicTapInstaller {
         converter: AVAudioConverter,
         onPCM16: @escaping @Sendable (Data) -> Void
     ) {
-        let hwRate = hwFormat.sampleRate
-        inputNode.installTap(onBus: 0, bufferSize: 1600, format: hwFormat) { buffer, _ in
-            let ratio = 16_000.0 / hwRate
-            let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
-                return
-            }
-            var error: NSError?
-            let once = OnceFlag()
-            converter.convert(to: outBuf, error: &error) { _, outStatus in
-                if once.consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                once.consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            guard error == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData else {
-                return
-            }
-            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
-            let pcmData = Data(bytes: ch[0], count: byteCount)
-            onPCM16(pcmData)
+        let state = TapState(converter: converter, targetFormat: targetFormat, onPCM16: onPCM16)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { buffer, _ in
+            state.process(buffer)
         }
     }
 }
