@@ -10,11 +10,11 @@
 @preconcurrency import AudioToolbox
 import AppKit
 import CoreAudio
+import CoreMedia
 import Foundation
 import SwiftUI
 
 struct SkyAudioInputDevice: Identifiable, Equatable, Sendable {
-    let deviceID: AudioDeviceID
     let uid: String
     let name: String
     let isVirtual: Bool
@@ -23,94 +23,23 @@ struct SkyAudioInputDevice: Identifiable, Equatable, Sendable {
 
 enum SkyAudioInputDevices {
     static func list() -> [SkyAudioInputDevice] {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio,
+            position: .unspecified
         )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size
-        ) == noErr, size > 0 else { return [] }
-        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
-        var ids = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids
-        ) == noErr else { return [] }
-
-        var out: [SkyAudioInputDevice] = []
-        for dev in ids {
-            guard inputChannelCount(dev) > 0,
-                  let name = stringProperty(dev, selector: kAudioObjectPropertyName),
-                  let uid = stringProperty(dev, selector: kAudioDevicePropertyDeviceUID) else {
-                continue
-            }
-            let transport = transportType(dev)
-            let isVirt = (transport == kAudioDeviceTransportTypeVirtual) ||
-                         (transport == kAudioDeviceTransportTypeAggregate) ||
-                         name.localizedCaseInsensitiveContains("BlackHole")
-            out.append(SkyAudioInputDevice(deviceID: dev, uid: uid, name: name, isVirtual: isVirt))
-        }
-        return out.sorted { lhs, rhs in
-            priorityScore(lhs) > priorityScore(rhs)
+        return discovery.devices.map { dev in
+            let isVirt = dev.localizedName.localizedCaseInsensitiveContains("BlackHole") ||
+                         dev.modelID.localizedCaseInsensitiveContains("Virtual")
+            return SkyAudioInputDevice(uid: dev.uniqueID, name: dev.localizedName, isVirtual: isVirt)
         }
     }
 
-    static func preferredDefault(from devices: [SkyAudioInputDevice]) -> SkyAudioInputDevice? {
-        devices.first(where: { !$0.isVirtual }) ?? devices.first
-    }
-
-    private static func priorityScore(_ d: SkyAudioInputDevice) -> Int {
-        if d.isVirtual { return -100 }
-        let n = d.name.lowercased()
-        if n.contains("wireless") || n.contains("dji") || n.contains("usb") { return 100 }
-        if n.contains("macbook") || n.contains("built-in") || n.contains("内置") { return 80 }
-        if n.contains("外置麦克风") || n.contains("external") { return 10 }
-        return 50
-    }
-
-    private static func inputChannelCount(_ dev: AudioDeviceID) -> Int {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(dev, &addr, 0, nil, &size) == noErr, size > 0 else {
-            return 0
+    static func resolveDevice(uid: String) -> AVCaptureDevice? {
+        if !uid.isEmpty, let exact = AVCaptureDevice(uniqueID: uid) {
+            return exact
         }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, raw) == noErr else { return 0 }
-        let bl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        return bl.reduce(0) { $0 + Int($1.mNumberChannels) }
-    }
-
-    private static func stringProperty(_ dev: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var cfStr: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &cfStr) == noErr,
-              let s = cfStr?.takeRetainedValue() as String? else {
-            return nil
-        }
-        return s
-    }
-
-    private static func transportType(_ dev: AudioDeviceID) -> UInt32 {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var val: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        _ = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &val)
-        return val
+        return AVCaptureDevice.default(for: .audio)
     }
 }
 
@@ -304,29 +233,33 @@ final class SkyLiveController: ObservableObject {
     @Published var bystanderBlockedCount: Int = 0
     @Published var micLevel: Double = 0.0
     @Published var availableMics: [SkyAudioInputDevice] = []
-    @Published var selectedMicUID: String = UserDefaults.standard.string(forKey: "sky.selectedMicUID") ?? ""
+    @Published var selectedMicUID: String = UserDefaults.standard.string(forKey: "sky.captureMicUID") ?? ""
     @Published var lastVoiceprintTranscript: String = ""
 
     static let voiceprintSamplePrompt = "「今天天气很不错，帮我打开浏览器查一下最新消息，谢谢。」"
 
     var selectedMicName: String {
-        availableMics.first(where: { $0.uid == selectedMicUID })?.name ?? "系统默认麦克风"
+        if selectedMicUID.isEmpty {
+            if let def = AVCaptureDevice.default(for: .audio) {
+                return "系统默认 (\(def.localizedName))"
+            }
+            return "系统默认麦克风"
+        }
+        return availableMics.first(where: { $0.uid == selectedMicUID })?.name ?? "系统默认麦克风"
     }
 
     func refreshAudioInputDevices() {
         let devs = SkyAudioInputDevices.list()
         availableMics = devs
-        if selectedMicUID.isEmpty || !devs.contains(where: { $0.uid == selectedMicUID }) {
-            if let pref = SkyAudioInputDevices.preferredDefault(from: devs) {
-                selectedMicUID = pref.uid
-                UserDefaults.standard.set(pref.uid, forKey: "sky.selectedMicUID")
-            }
+        if !selectedMicUID.isEmpty && !devs.contains(where: { $0.uid == selectedMicUID }) {
+            selectedMicUID = ""
+            UserDefaults.standard.set("", forKey: "sky.captureMicUID")
         }
     }
 
     func selectMicrophone(uid: String) {
         selectedMicUID = uid
-        UserDefaults.standard.set(uid, forKey: "sky.selectedMicUID")
+        UserDefaults.standard.set(uid, forKey: "sky.captureMicUID")
         appendLog(.system, "已切换麦克风：\(selectedMicName)")
         if isActive && isMicEnabled {
             startMicrophone()
@@ -358,7 +291,7 @@ final class SkyLiveController: ObservableObject {
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
-    private var audioEngine: AVAudioEngine?
+    private var micSession: SkyCaptureMicSession?
     private var activeAssistantLogID: UUID?
     private var activeAssistantResponseID: String?
     private var assistantBubbleByResponseID: [String: UUID] = [:]
@@ -992,72 +925,60 @@ final class SkyLiveController: ObservableObject {
         syncOverlay()
     }
 
-    // Continuous 16 kHz mono PCM16 mic tap -> `input_audio_buffer.append` for
-    // real-time "边说边做" alongside screen watching (zero TTS output!).
+    // Continuous 16 kHz mono PCM16 capture via AVCaptureSession -> works cleanly
+    // across ALL macOS mics (USB 48 kHz 2ch, Built-in 44.1 kHz, headsets, AirPods)
+    // without AUHAL sample-rate mismatch or silence!
     private func startMicrophone() {
         stopMicrophone()
         refreshAudioInputDevices()
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        if let chosen = availableMics.first(where: { $0.uid == selectedMicUID }),
-           let au = inputNode.audioUnit {
-            var devID = chosen.deviceID
-            let st = AudioUnitSetProperty(
-                au,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &devID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            if st != noErr {
-                appendLog(.system, "麦克风切换失败 (status=\(st))，回退系统默认设备")
-            }
-        }
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 else {
-            lastError = "No active microphone input device."
-            return
-        }
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: true
-        ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-            lastError = "Failed to configure 16 kHz PCM16 microphone converter."
-            return
-        }
 
-        SkyMicTapInstaller.install(
-            on: inputNode,
-            hwFormat: hwFormat,
-            targetFormat: targetFormat,
-            converter: converter
-        ) { [weak self] pcmData, level in
-            Task { @MainActor [weak self] in
-                guard let self, self.isActive, self.isMicEnabled else { return }
-                self.micLevel = level
-                if self.isEnrollingVoiceprint {
-                    self.consumeVoiceprintChunk(pcmData)
-                    return
-                }
-                if let msg = try? SkyRealtimeWire.encodeJSON([
-                    "type": "input_audio_buffer.append",
-                    "audio": pcmData.base64EncodedString(),
-                ]) {
-                    try? await self.sendText(msg)
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        if auth == .notDetermined {
+            Task { [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                await MainActor.run {
+                    guard let self, self.isActive else { return }
+                    if granted {
+                        self.startMicrophone()
+                    } else {
+                        self.lastError = "麦克风权限被拒绝，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 ummmlx。"
+                    }
                 }
             }
+            return
+        }
+        guard auth == .authorized else {
+            lastError = "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 ummmlx。"
+            return
+        }
+        guard let device = SkyAudioInputDevices.resolveDevice(uid: selectedMicUID) else {
+            lastError = "未找到可用的麦克风设备。"
+            return
         }
 
         do {
-            try engine.start()
-            self.audioEngine = engine
+            let cap = try SkyCaptureMicSession(device: device) { [weak self] pcmData, level in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive, self.isMicEnabled else { return }
+                    self.micLevel = level
+                    if self.isEnrollingVoiceprint {
+                        self.consumeVoiceprintChunk(pcmData)
+                        return
+                    }
+                    if let msg = try? SkyRealtimeWire.encodeJSON([
+                        "type": "input_audio_buffer.append",
+                        "audio": pcmData.base64EncodedString(),
+                    ]) {
+                        try? await self.sendText(msg)
+                    }
+                }
+            }
+            cap.start()
+            self.micSession = cap
             self.isMicEnabled = true
+            self.lastError = nil
         } catch {
-            inputNode.removeTap(onBus: 0)
-            lastError = "Microphone start failed: \(error.localizedDescription)"
+            self.lastError = "麦克风启动失败（\(device.localizedName)）：\(error.localizedDescription)"
         }
     }
 
@@ -1185,145 +1106,155 @@ final class SkyLiveController: ObservableObject {
     }
 
     private func stopMicrophone() {
-        if let engine = audioEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            audioEngine = nil
+        if let cap = micSession {
+            cap.stop()
+            micSession = nil
         }
+        micLevel = 0.0
     }
 }
 
-/// Non-isolated CoreAudio tap installer so Swift 6 never injects a `@MainActor`
-/// executor assertion (`_swift_task_checkIsolatedSwift`) on the realtime audio thread.
-private enum SkyMicTapInstaller {
-    private final class TapState: @unchecked Sendable {
-        let converter: AVAudioConverter
-        let targetFormat: AVAudioFormat
-        var pending = Data()
-        var smoothGain: Double = 2.0
-        var noiseFloor: Double = 0.003
-        var hpPrevX: Double = 0.0
-        var hpPrevY: Double = 0.0
-        let onPCM16: @Sendable (Data, Double) -> Void
-        static let chunkBytes = 3_200  // exact 100 ms at 16 kHz mono PCM16
+/// Studio-grade AVCaptureSession microphone pipeline outputting clean 16 kHz
+/// mono PCM16 chunks regardless of hardware sample rate (44.1 / 48 kHz) or
+/// channel count (1ch / 2ch USB wireless mics).
+private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "dev.umminfer.sky.mic", qos: .userInteractive)
+    private let onPCM16: @Sendable (Data, Double) -> Void
+    private var pending = Data()
+    private var smoothGain: Double = 2.0
+    private var noiseFloor: Double = 0.003
+    private var hpPrevX: Double = 0.0
+    private var hpPrevY: Double = 0.0
+    private static let chunkBytes = 3_200  // exact 100 ms @ 16 kHz mono PCM16
 
-        init(
-            converter: AVAudioConverter,
-            targetFormat: AVAudioFormat,
-            onPCM16: @escaping @Sendable (Data, Double) -> Void
-        ) {
-            self.converter = converter
-            self.targetFormat = targetFormat
-            self.onPCM16 = onPCM16
+    init(device: AVCaptureDevice, onPCM16: @escaping @Sendable (Data, Double) -> Void) throws {
+        self.onPCM16 = onPCM16
+        super.init()
+        session.beginConfiguration()
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            throw NSError(domain: "SkyCaptureMic", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法添加音频输入设备"])
         }
+        session.addInput(input)
 
-        private final class OnceBox: @unchecked Sendable {
-            var buf: AVAudioPCMBuffer?
-            init(_ b: AVAudioPCMBuffer) { self.buf = b }
-            func take() -> AVAudioPCMBuffer? {
-                let v = buf
-                buf = nil
-                return v
-            }
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw NSError(domain: "SkyCaptureMic", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法配置 16 kHz 音频输出"])
         }
+        session.addOutput(output)
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.commitConfiguration()
+    }
 
-        private func applyCleanAGC(_ rawChunk: Data) -> (Data, Double) {
-            let n = rawChunk.count / 2
-            guard n > 0 else { return (rawChunk, 0.0) }
-            // Step 1: 100 Hz 1-pole high-pass filter to strip low-frequency desk/fan
-            // hum BEFORE AGC & ATD so silence never keeps turn detection stuck open!
-            var hp = [Double](repeating: 0.0, count: n)
-            var sumSq: Double = 0.0
-            rawChunk.withUnsafeBytes { rawBuf in
-                let src = rawBuf.bindMemory(to: Int16.self)
-                var px = hpPrevX
-                var py = hpPrevY
-                for i in 0..<n {
-                    let x = Double(src[i]) / 32768.0
-                    let y = 0.96 * (py + x - px)
-                    px = x
-                    py = y
-                    hp[i] = y
-                    sumSq += y * y
-                }
-                hpPrevX = px
-                hpPrevY = py
-            }
-            let rms = sqrt(sumSq / Double(n))
-            // Track ambient noise floor slowly when quiet; only boost real speech.
-            if rms < noiseFloor * 1.8 {
-                noiseFloor = 0.92 * noiseFloor + 0.08 * max(0.001, rms)
-            }
-            let speechGate = max(0.006, noiseFloor * 2.4)
-            if rms > speechGate {
-                let targetGain = min(6.0, max(1.0, 0.08 / rms))
-                let alpha = targetGain < smoothGain ? 0.50 : 0.22
-                smoothGain = smoothGain + alpha * (targetGain - smoothGain)
-            } else {
-                smoothGain = max(1.0, smoothGain * 0.90)
-            }
-            let g = smoothGain
-            var out = Data(count: rawChunk.count)
-            var outSq: Double = 0.0
-            out.withUnsafeMutableBytes { dstBuf in
-                let dst = dstBuf.bindMemory(to: Int16.self)
-                for i in 0..<n {
-                    let v = hp[i] * g
-                    let limited = tanh(v * 1.15) / 1.15
-                    outSq += limited * limited
-                    let q = max(-32767.0, min(32767.0, limited * 32767.0))
-                    dst[i] = Int16(q)
-                }
-            }
-            let outRms = sqrt(outSq / Double(n))
-            let level = min(1.0, outRms * 5.0)
-            return (out, level)
-        }
-
-        func process(_ buffer: AVAudioPCMBuffer) {
-            let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
-            let capacity = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64, 512)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-                return
-            }
-            var error: NSError?
-            let box = OnceBox(buffer)
-            let status = converter.convert(to: outBuf, error: &error) { _, outStatus in
-                guard let next = box.take() else {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                outStatus.pointee = .haveData
-                return next
-            }
-            guard status != .error, error == nil, outBuf.frameLength > 0,
-                  let ch = outBuf.int16ChannelData else {
-                return
-            }
-            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
-            pending.append(UnsafeBufferPointer(
-                start: UnsafeRawPointer(ch[0]).assumingMemoryBound(to: UInt8.self),
-                count: byteCount
-            ))
-            while pending.count >= Self.chunkBytes {
-                let slice = Data(pending.prefix(Self.chunkBytes))
-                pending.removeFirst(Self.chunkBytes)
-                let (norm, level) = applyCleanAGC(slice)
-                onPCM16(norm, level)
+    func start() {
+        queue.async { [session] in
+            if !session.isRunning {
+                session.startRunning()
             }
         }
     }
 
-    static func install(
-        on inputNode: AVAudioInputNode,
-        hwFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat,
-        converter: AVAudioConverter,
-        onPCM16: @escaping @Sendable (Data, Double) -> Void
+    func stop() {
+        queue.async { [session] in
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
+
+    private func applyCleanAGC(_ rawChunk: Data) -> (Data, Double) {
+        let n = rawChunk.count / 2
+        guard n > 0 else { return (rawChunk, 0.0) }
+        var hp = [Double](repeating: 0.0, count: n)
+        var sumSq: Double = 0.0
+        rawChunk.withUnsafeBytes { rawBuf in
+            let src = rawBuf.bindMemory(to: Int16.self)
+            var px = hpPrevX
+            var py = hpPrevY
+            for i in 0..<n {
+                let x = Double(src[i]) / 32768.0
+                let y = 0.96 * (py + x - px)
+                px = x
+                py = y
+                hp[i] = y
+                sumSq += y * y
+            }
+            hpPrevX = px
+            hpPrevY = py
+        }
+        let rms = sqrt(sumSq / Double(n))
+        if rms < noiseFloor * 1.8 {
+            noiseFloor = 0.92 * noiseFloor + 0.08 * max(0.001, rms)
+        }
+        let speechGate = max(0.006, noiseFloor * 2.4)
+        if rms > speechGate {
+            let targetGain = min(6.0, max(1.0, 0.08 / rms))
+            let alpha = targetGain < smoothGain ? 0.50 : 0.22
+            smoothGain = smoothGain + alpha * (targetGain - smoothGain)
+        } else {
+            smoothGain = max(1.0, smoothGain * 0.90)
+        }
+        let g = smoothGain
+        var out = Data(count: rawChunk.count)
+        var outSq: Double = 0.0
+        out.withUnsafeMutableBytes { dstBuf in
+            let dst = dstBuf.bindMemory(to: Int16.self)
+            for i in 0..<n {
+                let v = hp[i] * g
+                let limited = tanh(v * 1.15) / 1.15
+                outSq += limited * limited
+                let q = max(-32767.0, min(32767.0, limited * 32767.0))
+                dst[i] = Int16(q)
+            }
+        }
+        let outRms = sqrt(outSq / Double(n))
+        let level = min(1.0, outRms * 5.0)
+        return (out, level)
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
     ) {
-        let state = TapState(converter: converter, targetFormat: targetFormat, onPCM16: onPCM16)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { buffer, _ in
-            state.process(buffer)
+        var blockBuffer: CMBlockBuffer?
+        var audioBufferList = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: 0, mData: nil)
+        )
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: &audioBufferList,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr,
+              let ptr = audioBufferList.mBuffers.mData,
+              audioBufferList.mBuffers.mDataByteSize > 0 else {
+            return
+        }
+        pending.append(ptr.assumingMemoryBound(to: UInt8.self), count: Int(audioBufferList.mBuffers.mDataByteSize))
+        while pending.count >= Self.chunkBytes {
+            let slice = Data(pending.prefix(Self.chunkBytes))
+            pending.removeFirst(Self.chunkBytes)
+            let (norm, level) = applyCleanAGC(slice)
+            onPCM16(norm, level)
         }
     }
 }
@@ -1349,6 +1280,17 @@ struct SkyLivePanelView: View {
                     .background(Color.primary.opacity(0.06))
                     .clipShape(Capsule())
                 Menu {
+                    Button {
+                        sky.selectMicrophone(uid: "")
+                    } label: {
+                        HStack {
+                            Text("跟随系统默认")
+                            if sky.selectedMicUID.isEmpty {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Divider()
                     ForEach(sky.availableMics) { dev in
                         Button {
                             sky.selectMicrophone(uid: dev.uid)
@@ -1368,17 +1310,17 @@ struct SkyLivePanelView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(sky.micLevel > 0.08 ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 6, height: 6)
+                            .fill(sky.micLevel > 0.04 ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 7, height: 7)
                         Text(sky.selectedMicName)
                             .font(.system(size: 11))
                             .lineLimit(1)
-                            .frame(maxWidth: 115)
+                            .frame(maxWidth: 135)
                     }
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
-                .help("选择麦克风输入设备（推荐 DJI Wireless Mic Rx 或 MacBook Pro 麦克风）")
+                .help("选择麦克风输入设备（默认跟随系统，支持任意 USB / 无线 / 内置麦克风）")
                 Button {
                     sky.setMicEnabled(!sky.isMicEnabled)
                 } label: {
