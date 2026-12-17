@@ -2369,7 +2369,13 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                     "visual_shared",
             "W133 session.updated missing visual_shared computer_use descriptor");
 
-      // 1. Live screen frame -> background visual_session_op="append_frame".
+      // 1. Live screen frame -> background visual_session_op="append_frame",
+      // including a >420-byte Chinese UTF-8 ax_elements string that must be
+      // safely truncated on a UTF-8 codepoint boundary (never slicing 3-byte CJK!).
+      std::string long_zh_ax;
+      for (int k = 0; k < 25; ++k) {
+        long_zh_ax += "Button \"打开浏览器搜索桃子\" (640,360); ";
+      }
       client.send(json{{"type", "input_screen_frame"},
                        {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
                        {"width", 1440},
@@ -2377,6 +2383,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                        {"cursor_x", 500},
                        {"cursor_y", 300},
                        {"front_app", "Xcode"},
+                       {"ax_elements", long_zh_ax},
                        {"frame_seq", 1}});
       const auto ingest_req = h4.next_submit(h4.vlm_recv);
       check(ingest_req.has_value(),
