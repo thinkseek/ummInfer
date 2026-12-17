@@ -259,5 +259,86 @@ struct SkyLiveTests {
         #expect(SkyDesktopExecutor.resolveAppName("Chrome") == "Google Chrome")
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "f5") != nil)
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "home") != nil)
+        #expect(cu["max_steps"] as? Int == 24)
+    }
+
+    @Test("UTF-8 URL normalization, RFC-3986 search encoding, and 128x72 action pixel-diff verification")
+    func utf8UrlNormalizationAndActionPixelDiff() throws {
+        // Raw Chinese UTF-8 URL must encode cleanly to %E6%A1%83 ("桃"), never fail or garble!
+        let zhURL = try #require(SkyDesktopExecutor.normalizeHTTPURL("https://zh.wikipedia.org/wiki/桃"))
+        #expect(zhURL.absoluteString == "https://zh.wikipedia.org/wiki/%E6%A1%83")
+
+        // Already-encoded URL must NOT double-encode (%25E6)!
+        let preEnc = try #require(SkyDesktopExecutor.normalizeHTTPURL("https://zh.wikipedia.org/wiki/%E6%A1%83"))
+        #expect(preEnc.absoluteString == "https://zh.wikipedia.org/wiki/%E6%A1%83")
+
+        // Mixed spaces + Chinese + query parameters
+        let searchURL = try #require(SkyDesktopExecutor.normalizeHTTPURL("https://www.google.com/search?q=桃子 图片&hl=zh-CN"))
+        #expect(searchURL.absoluteString.contains("%E6%A1%83%E5%AD%90%20%E5%9B%BE%E7%89%87"))
+        #expect(searchURL.absoluteString.contains("&hl=zh-CN"))
+
+        // Reject non-HTTP(S) schemes
+        #expect(SkyDesktopExecutor.normalizeHTTPURL("javascript:alert(1)") == nil)
+        #expect(SkyDesktopExecutor.normalizeHTTPURL("file:///etc/passwd") == nil)
+
+        // Search feed builder prioritizes general Bing Web RSS with zh-CN locale for CJK and escapes &, + safely
+        let feeds = SkyDesktopExecutor.buildSearchFeedURLs(query: "桃子 & 苹果+价格")
+        #expect(feeds.count >= 2)
+        #expect(feeds[0].host == "www.bing.com")
+        #expect(feeds[0].path == "/search")
+        #expect(feeds[0].absoluteString.contains("%E6%A1%83%E5%AD%90"))
+        #expect(feeds[0].absoluteString.contains("%26"))
+        #expect(feeds[0].absoluteString.contains("mkt=zh-CN"))
+        #expect(feeds[0].absoluteString.contains("setlang=zh-hans"))
+
+        // Action pixel-diff verification on 128x72 fine grid:
+        // 1) Cursor-only shift (3 cells) -> screenChanged == false
+        let blankFine = [UInt8](repeating: 250, count: 128 * 72)
+        let blankCoarse = [UInt8](repeating: 250, count: 64 * 36)
+        var cursorOnly = blankFine
+        cursorOnly[10 * 128 + 10] = 20
+        cursorOnly[10 * 128 + 11] = 20
+        cursorOnly[50 * 128 + 60] = 20
+        let dCursor = SkyScreenCapture.evaluateActionVisualDiff(
+            beforeFine: blankFine, afterFine: cursorOnly,
+            beforeCoarse: blankCoarse, afterCoarse: blankCoarse,
+            beforeApp: "Google Chrome", afterApp: "Google Chrome",
+            beforeTitle: "Excalidraw", afterTitle: "Excalidraw"
+        )
+        #expect(dCursor.screenChanged == false)
+        #expect(dCursor.changedCells == 3)
+
+        // 2) Thin pencil stroke across 18 fine cells -> screenChanged == true!
+        var withStroke = blankFine
+        for x in 40..<58 {
+            withStroke[30 * 128 + x] = 220  // delta = 30 >= 6
+        }
+        let dStroke = SkyScreenCapture.evaluateActionVisualDiff(
+            beforeFine: blankFine, afterFine: withStroke,
+            beforeCoarse: blankCoarse, afterCoarse: blankCoarse,
+            beforeApp: "Google Chrome", afterApp: "Google Chrome",
+            beforeTitle: "Excalidraw", afterTitle: "Excalidraw"
+        )
+        #expect(dStroke.screenChanged == true)
+        #expect(dStroke.changedCells == 18)
+
+        // 3) Window title switch alone -> screenChanged == true!
+        let dTitle = SkyScreenCapture.evaluateActionVisualDiff(
+            beforeFine: blankFine, afterFine: blankFine,
+            beforeCoarse: blankCoarse, afterCoarse: blankCoarse,
+            beforeApp: "Google Chrome", afterApp: "Google Chrome",
+            beforeTitle: "New Tab", afterTitle: "Excalidraw"
+        )
+        #expect(dTitle.screenChanged == true)
+        #expect(dTitle.windowTitleChanged == true)
+
+        // Nested server error object unwrapping (`{"error":{"code":...,"message":...}}`)
+        let nestedErr: [String: Any] = ["type": "error", "error": ["code": "request_error", "message": "realtime message exceeds 1 MiB"]]
+        #expect(SkyRealtimeWire.extractServerErrorMessage(from: nestedErr) == "realtime message exceeds 1 MiB")
+        let strErr: [String: Any] = ["type": "response.failed", "error": "stage timeout"]
+        #expect(SkyRealtimeWire.extractServerErrorMessage(from: strErr) == "stage timeout")
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "del") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "bksp") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "nonexistent_key_xyz") == nil)
     }
 }

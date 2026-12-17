@@ -908,13 +908,16 @@ class InklingControlServer {
           if (!meta.empty()) {
             idle_s += "<|message_user|><|content_text|>" + meta + "<|end_message|>";
           }
+          // Always close any in-progress thinking/text block with `<|end_message|>`
+          // BEFORE injecting the live screen update so raw chain-of-thought can
+          // NEVER leak into the resumed `<|content_text|>` channel!
           std::string live_s =
-              "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+              "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>"
               "<|message_user|><|content_text|>[CURRENT SCREEN UPDATED LIVE";
           if (!meta.empty()) live_s += ": " + meta;
           live_s +=
               "] The screen just changed! Immediately acknowledge this new frame's content "
-              "(any new alert/text/color/UI) and continue responding based on the new frame."
+              "(any new alert/text/color/UI) in the user's language and continue responding."
               "<|end_message|><|message_model|><|content_text|>";
           const int64_t frame_seq = req.value("frame_seq", int64_t{0});
 
@@ -1397,9 +1400,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             if (is_sky_mode && i + 1 == turns.size()) {
               std::string anchor =
                   has_native_tools
-                      ? "[Sky: inspect the LATEST screen frame & ruler/AX coordinates below. "
-                        "If desktop action is needed, invoke declared tool(s) immediately; "
-                        "only answer in pure text for pure visual Q&A.]"
+                      ? "[Sky: inspect the LATEST screen frame, ruler/AX coordinates, and any "
+                        "screen_changed telemetry. Pass raw UTF-8 URLs (never %XX hex), batch "
+                        "tools cleanly, never hallucinate unseen edits, and invoke tools immediately "
+                        "unless this is pure visual Q&A.]"
                       : "[Sky: base your observation and coordinates strictly on the LATEST screen frame below, "
                         "verify previous action results, never repeat the exact same failed action, "
                         "and reply 1 short sentence + <sky_cmd>...</sky_cmd>]";
@@ -1576,7 +1580,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             ++tool_tokens;
             const std::string piece = tokenizer->decode({id}, /*skip_special=*/true);
             tool_payload_buf += piece;
-            if (tool_tokens >= 512) {
+            if (tool_tokens >= 1024) {
               flush_native_tool_call();
               visible_cap_reached = true;
               return false;
@@ -1655,7 +1659,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 
         const int gen_max_tokens =
             (!direct_sky || has_native_tools)
-                ? (max_new_tokens + max_thinking_tokens + 192)
+                ? (max_new_tokens + max_thinking_tokens + 512)
                 : max_new_tokens;
         inkling2::GenResult gen;
         inkling2::Engine::StreamVisualMemoryStats after_st;
@@ -1681,7 +1685,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           }
           auto abort_cb = [&tracker]() { return tracker(); };
           auto on_live_frame = [stream, req_id, &pending_utf8, &channel,
-                                &model_header_buf, &tool_payload_buf](
+                                &model_header_buf, &tool_payload_buf,
+                                &visible_ids](
                                    const inkling2::Engine::StreamVisualMemoryStats& lst) {
             std::cerr << "inkling2 visual_shared live_inject sid=" << lst.session_id
                       << " frames=" << lst.frames_ingested
@@ -1690,13 +1695,14 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                       << " vision_ms=" << std::fixed << std::setprecision(2)
                       << lst.last_vision_ms << " prefill_ms=" << lst.last_prefill_ms
                       << "\n";
-            // live_s ends with <|message_model|><|content_text|>, so enter text channel.
+            // live_s closed the prior block with <|end_message|> and opened
+            // <|message_model|><|content_text|>, so enter text channel cleanly.
             channel = InkChannel::kText;
             pending_utf8.clear();
             model_header_buf.clear();
             tool_payload_buf.clear();
             Value::Map chunk;
-            chunk["text"] = Value("\n");
+            chunk["text"] = Value(visible_ids.empty() ? "" : "\n");
             chunk["live_frame_injected"] = Value(true);
             chunk["frames_ingested"] = Value(static_cast<int64_t>(lst.frames_ingested));
             chunk["live_frames_injected"] =

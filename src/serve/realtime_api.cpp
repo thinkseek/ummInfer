@@ -162,8 +162,8 @@ class LiveVisualCtrlClient {
       }
       sock = zmq_socket(ctx, ZMQ_REQ);
       const int linger = 0;
-      const int rcv_to = 3000;
-      const int snd_to = 1500;
+      const int rcv_to = 12000;
+      const int snd_to = 5000;
       zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));
       zmq_setsockopt(sock, ZMQ_RCVTIMEO, &rcv_to, sizeof(rcv_to));
       zmq_setsockopt(sock, ZMQ_SNDTIMEO, &snd_to, sizeof(snd_to));
@@ -340,7 +340,7 @@ struct RealtimeSession {
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
   int visual_budget_tokens = 8192;
-  int max_computer_steps = 8;
+  int max_computer_steps = 20;
   int computer_step_count = 0;
   serve_detail::ScreenContext screen_ctx;
   std::string latest_screen_image_url;
@@ -357,11 +357,15 @@ struct RealtimeSession {
   std::vector<std::pair<std::string, std::string>> sky_history;
   std::string last_sky_batch_sig;
   int consecutive_repeat_batches = 0;
+  int consecutive_no_change_batches = 0;
   bool repeat_batch_warning_pending = false;
   // Mature ReAct / tool-calling Agent Loop state machine.
   bool agent_task_active = false;
   bool agent_waiting_tools = false;
   int agent_nudge_count = 0;
+  int agent_retry_count = 0;
+  std::string last_response_role = "user";
+  std::string last_response_tool;
   std::vector<std::string> executed_steps_summary;
 };
 
@@ -396,11 +400,38 @@ inline bool sky_wants_no_tools(std::string_view text) {
 inline bool sky_looks_like_action_goal(std::string_view text) {
   if (sky_wants_no_tools(text)) return false;
   std::string low = serve_detail::lower_ascii(text);
+  // Pure visual Q&A questions (e.g. "你能看见你画的东西吗", "你觉得像吗")
+  // must NOT be forced into action nudges even if they contain the noun "画".
+  static const char* kPureQuestionKw[] = {
+      "你能看见", "你觉得", "像不像", "像吗", "是什么", "有什么",
+      "画得怎么样", "画的好吗", "几个", "多少个", "can you see",
+      "what is on", "what do you see", "does it look"};
+  bool has_explicit_imperative =
+      text.find("帮我") != std::string_view::npos ||
+      text.find("请打开") != std::string_view::npos ||
+      text.find("打开") != std::string_view::npos ||
+      text.find("重新画") != std::string_view::npos ||
+      text.find("重画") != std::string_view::npos ||
+      text.find("搜索") != std::string_view::npos ||
+      text.find("对比一下") != std::string_view::npos ||
+      low.find("open ") != std::string::npos ||
+      low.find("draw ") != std::string::npos ||
+      low.find("search ") != std::string::npos ||
+      low.find("click ") != std::string::npos;
+  if (!has_explicit_imperative) {
+    for (const char* q : kPureQuestionKw) {
+      if (low.find(q) != std::string::npos ||
+          text.find(q) != std::string_view::npos) {
+        return false;
+      }
+    }
+  }
   static const char* kActionKw[] = {
-      "打开", "画", "点击", "点一下", "搜索", "搜一下", "查一下", "查找",
-      "输入", "填", "滚动", "切换", "关闭", "新建", "运行", "执行", "帮我",
-      "找一个", "找个", "继续", "open", "click", "draw", "search", "type",
-      "fill", "scroll", "launch", "run"};
+      "打开", "画", "重画", "点击", "点一下", "搜索", "搜一下", "查一下", "查找",
+      "对比", "填色", "上色", "修改", "改一下", "输入", "填", "滚动", "切换",
+      "关闭", "新建", "运行", "执行", "帮我", "找一个", "找个", "继续",
+      "open", "click", "draw", "sketch", "search", "compare", "type", "fill",
+      "scroll", "launch", "run", "navigate"};
   for (const char* kw : kActionKw) {
     if (low.find(kw) != std::string::npos ||
         text.find(kw) != std::string_view::npos) {
@@ -2140,7 +2171,7 @@ class RealtimeApi::Impl {
     }
     if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
       std::string ax = event["ax_elements"].get<std::string>();
-      if (ax.size() > 768) ax.resize(768);
+      if (ax.size() > 420) ax.resize(420);
       ctx.ax_elements = std::move(ax);
     }
     if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
@@ -2160,7 +2191,23 @@ class RealtimeApi::Impl {
       batch.swap(live_vis_replies_);
     }
     for (auto& [sid, rep] : batch) {
-      if (rep.value("status", "") != "ok") continue;
+      if (rep.value("status", "") != "ok") {
+        const std::string err = rep.value("error", std::string("visual ingest error"));
+        std::cerr << "realtime visual_live_append error sid=" << sid
+                  << " err=" << err << "\n";
+        for (lws* wsi : sessions_) {
+          auto* session = static_cast<RealtimeSession*>(lws_wsi_user(wsi));
+          if (session != nullptr && !session->close_after_write &&
+              session->unified_session == sid) {
+            send(wsi, session,
+                 {{"type", "computer.status"},
+                  {"phase", "visual_error"},
+                  {"detail", "屏幕帧注入失败：" + err}});
+            break;
+          }
+        }
+        continue;
+      }
       for (lws* wsi : sessions_) {
         auto* session = static_cast<RealtimeSession*>(lws_wsi_user(wsi));
         if (session == nullptr || session->close_after_write ||
@@ -2295,8 +2342,10 @@ class RealtimeApi::Impl {
     }
     session->last_sky_batch_sig.clear();
     session->consecutive_repeat_batches = 0;
+    session->consecutive_no_change_batches = 0;
     session->repeat_batch_warning_pending = false;
     session->agent_nudge_count = 0;
+    session->agent_retry_count = 0;
     session->agent_waiting_tools = false;
     session->pending_safety_check_id.clear();
     session->pending_safety_commands.clear();
@@ -2332,6 +2381,8 @@ class RealtimeApi::Impl {
       std::cerr << "realtime sky_loop_guard sid=" << session->unified_session
                 << " repeated_sig=\"" << sig << "\" count="
                 << (session->consecutive_repeat_batches + 1) << "\n";
+      session->agent_task_active = false;
+      session->agent_waiting_tools = false;
       send(wsi, session,
            {{"type", "computer.step_limit_reached"},
             {"steps", session->computer_step_count},
@@ -2389,29 +2440,63 @@ class RealtimeApi::Impl {
             {"max_steps", session->max_computer_steps}});
       return;
     }
+    // Compact consecutive identical tool results (e.g. 24 `drag` segments from
+    // `draw_strokes` -> 1 entry) to slash tool-turn query_tokens from ~1000 to ~160!
     json results_arr = json::array();
     std::string primary_tool = "desktop";
     std::string step_brief;
     size_t total_out_chars = 0;
+    bool ran_desktop_mutating = false;
     if (event.contains("results") && event["results"].is_array()) {
-      for (const auto& r : event["results"]) {
+      const auto& raw_res = event["results"];
+      size_t i = 0;
+      while (i < raw_res.size()) {
+        const auto& r = raw_res[i];
         const std::string kind = r.value("kind", std::string("cmd"));
         const bool ok = r.value("ok", true);
         primary_tool = kind;
-        json item = {{"index", r.value("index", 0)}, {"tool", kind}, {"ok", ok}};
+        if (kind == "click" || kind == "double_click" || kind == "right_click" ||
+            kind == "drag" || kind == "type" || kind == "press" ||
+            kind == "hotkey" || kind == "scroll") {
+          ran_desktop_mutating = true;
+        }
+        // Coalesce consecutive identical `ok` entries (especially `drag` stroke segments).
+        size_t j = i + 1;
+        std::string merged_out = r.value("output", std::string(""));
+        if (ok) {
+          while (j < raw_res.size() &&
+                 raw_res[j].value("kind", std::string("")) == kind &&
+                 raw_res[j].value("ok", false)) {
+            std::string jo = raw_res[j].value("output", std::string(""));
+            if (!jo.empty()) {
+              if (!merged_out.empty()) merged_out += "; ";
+              merged_out += jo;
+            }
+            ++j;
+          }
+        }
+        const size_t count = j - i;
+        json item = {{"tool", kind}, {"ok", ok}};
+        if (count > 1) {
+          item["count"] = count;
+        } else {
+          item["index"] = r.value("index", static_cast<int>(i));
+        }
         if (!ok) {
           item["error"] = r.value("error", std::string("failed"));
         }
-        std::string out = r.value("output", std::string(""));
-        if (!out.empty() && total_out_chars < 2400) {
-          const size_t avail = std::min<size_t>(1200, 2400 - total_out_chars);
-          if (out.size() > avail) out.resize(avail);
-          total_out_chars += out.size();
-          item["output"] = out;
+        if (!merged_out.empty() && total_out_chars < 2200) {
+          const size_t avail = std::min<size_t>(1100, 2200 - total_out_chars);
+          if (merged_out.size() > avail) merged_out.resize(avail);
+          total_out_chars += merged_out.size();
+          item["output"] = merged_out;
         }
         if (!step_brief.empty()) step_brief += "; ";
-        step_brief += kind + (ok ? ":ok" : ":err");
+        step_brief += kind;
+        if (count > 1) step_brief += "x" + std::to_string(count);
+        step_brief += (ok ? ":ok" : ":err");
         results_arr.push_back(std::move(item));
+        i = j;
       }
     }
     if (!step_brief.empty()) {
@@ -2422,6 +2507,15 @@ class RealtimeApi::Impl {
             session->executed_steps_summary.begin());
       }
     }
+    const bool has_visual_diff =
+        event.contains("screen_changed") && event["screen_changed"].is_boolean();
+    const bool screen_changed =
+        has_visual_diff ? event["screen_changed"].get<bool>() : true;
+    if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
+      session->consecutive_no_change_batches += 1;
+    } else if (screen_changed) {
+      session->consecutive_no_change_batches = 0;
+    }
     json obs = {
         {"batch_id", event.value("batch_id", std::string(""))},
         {"step", session->computer_step_count},
@@ -2430,8 +2524,37 @@ class RealtimeApi::Impl {
         {"results", std::move(results_arr)},
         {"screen", format_screen_meta(session->screen_ctx)},
     };
+    if (has_visual_diff) {
+      obs["screen_changed"] = screen_changed;
+      if (event.contains("changed_cells") &&
+          event["changed_cells"].is_number_integer()) {
+        obs["changed_cells"] = event["changed_cells"].get<int64_t>();
+      }
+      if (event.contains("pixel_diff_mad") &&
+          event["pixel_diff_mad"].is_number()) {
+        obs["pixel_diff_mad"] = event["pixel_diff_mad"].get<double>();
+      }
+    }
     if (!session->executed_steps_summary.empty()) {
       obs["completed_steps"] = session->executed_steps_summary;
+    }
+    if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
+      std::string vw =
+          "WARNING: ZERO visible screen pixels changed after your desktop action! "
+          "The click/drag/key did NOT take effect (unfocused window/canvas, wrong "
+          "drawing tool, or missed coordinates). NEVER claim the action or drawing "
+          "succeeded — visually inspect the screenshot, focus the target canvas/input "
+          "first (or set reselect_key='7' for Excalidraw), and retry differently.";
+      if (session->consecutive_no_change_batches >= 2) {
+        vw += " Two consecutive actions produced zero pixel change: verify front_app, "
+              "window_title, and exact ruler/AX coordinates before acting.";
+      }
+      obs["visual_warning"] = std::move(vw);
+      send(wsi, session,
+           {{"type", "computer.status"},
+            {"phase", "no_pixel_change"},
+            {"step", session->computer_step_count},
+            {"detail", "操作未引起屏幕像素变化，正在自动校准焦点/工具重试…"}});
     }
     if (session->repeat_batch_warning_pending) {
       session->repeat_batch_warning_pending = false;
@@ -2441,9 +2564,12 @@ class RealtimeApi::Impl {
           "or call finish_task if complete/blocked.";
     }
     obs["next_instruction"] =
-        "Observe the updated screenshot and tool outputs above. Invoke the next "
-        "tool(s) immediately to advance the goal, or call finish_task(summary) "
-        "if the goal is visibly complete.";
+        (has_visual_diff && ran_desktop_mutating && !screen_changed)
+            ? "Screen pixels did NOT change! Do NOT call finish_task claiming success; "
+              "diagnose why the action had no effect and invoke corrective tool(s) now."
+            : "Observe the updated screenshot and tool outputs above. Invoke the next "
+              "tool(s) immediately to advance the goal, or call finish_task(summary) "
+              "only when the goal is visibly complete.";
     start_response(wsi, session, obs.dump(), /*role_override=*/"tool",
                    primary_tool);
   }
@@ -2472,6 +2598,13 @@ class RealtimeApi::Impl {
           {"outcome", allow ? "allowed" : "blocked"}});
     if (allow && !cmds.empty()) {
       emit_sky_commands(wsi, session, resp_id, cmds);
+    } else if (!allow) {
+      session->agent_task_active = false;
+      session->agent_waiting_tools = false;
+      send(wsi, session,
+           {{"type", "computer.status"},
+            {"phase", "safety_blocked"},
+            {"detail", "已按你的决定拦截该敏感操作，任务已安全暂停。"}});
     }
   }
 
@@ -2493,9 +2626,11 @@ class RealtimeApi::Impl {
             {"outcome", "cancelled"}});
     }
     session->computer_step_count = 0;
+    session->consecutive_no_change_batches = 0;
     session->agent_task_active = false;
     session->agent_waiting_tools = false;
     session->agent_nudge_count = 0;
+    session->agent_retry_count = 0;
     send(wsi, session,
          {{"type", "computer.interrupted"},
           {"reason", reason},
@@ -2536,13 +2671,17 @@ class RealtimeApi::Impl {
           session->last_user_goal = text;
           session->last_sky_batch_sig.clear();
           session->consecutive_repeat_batches = 0;
+          session->consecutive_no_change_batches = 0;
           session->repeat_batch_warning_pending = false;
           session->executed_steps_summary.clear();
           session->agent_nudge_count = 0;
+          session->agent_retry_count = 0;
           session->agent_task_active = sky_looks_like_action_goal(text);
         }
       }
       session->active_sky_user_text = effective_text;
+      session->last_response_role = role_override;
+      session->last_response_tool = tool_name;
     }
     Value::Map inputs;
     Value::Array messages;
@@ -2666,8 +2805,14 @@ class RealtimeApi::Impl {
                 << " request=" << session->response_request_id << "\n";
     } catch (const std::exception& error) {
       session->response_request_id.clear();
+      session->agent_task_active = false;
+      session->agent_waiting_tools = false;
       reset_response_tracking(session);
       std::cerr << "realtime response_start failed: " << error.what() << "\n";
+      send(wsi, session,
+           {{"type", "response.failed"},
+            {"segment_id", session->segment_id},
+            {"error", std::string("推理提交失败：") + error.what()}});
     }
   }
 
@@ -3090,6 +3235,7 @@ class RealtimeApi::Impl {
                           << " text=\"" << prev << "\"\n";
                 if (!cmds.empty()) {
                   session->agent_nudge_count = 0;
+                  session->agent_retry_count = 0;
                   const bool has_done = session->sky_filter.has_done_command();
                   session->agent_task_active = !has_done;
                   session->agent_waiting_tools = !has_done;
@@ -3118,9 +3264,7 @@ class RealtimeApi::Impl {
                   } else {
                     emit_sky_commands(wsi, session, event.request_id, cmds);
                   }
-                } else if (session->agent_nudge_count < 2 &&
-                           session->computer_step_count <
-                               session->max_computer_steps) {
+                } else {
                   const bool has_parse_err = !perrs.empty();
                   const bool mid_task_stall =
                       (session->computer_step_count > 0 &&
@@ -3132,35 +3276,60 @@ class RealtimeApi::Impl {
                        (session->response_text.empty() ||
                         sky_looks_like_unexecuted_action_promise(
                             session->response_text)));
-                  if (has_parse_err) {
-                    std::string err_summary;
-                    for (const auto& pe : perrs) {
-                      if (!err_summary.empty()) err_summary += "; ";
-                      err_summary += pe;
+                  if (session->agent_nudge_count < 2 &&
+                      session->computer_step_count <
+                          session->max_computer_steps) {
+                    if (has_parse_err) {
+                      std::string err_summary;
+                      for (const auto& pe : perrs) {
+                        if (!err_summary.empty()) err_summary += "; ";
+                        err_summary += pe;
+                      }
+                      auto_nudge_tool = "tool_error";
+                      auto_nudge_prompt =
+                          json{{"error", "Tool invocation parse failed: " + err_summary},
+                               {"goal", session->last_user_goal},
+                               {"screen", format_screen_meta(session->screen_ctx)},
+                               {"next_instruction",
+                                "Invoke a valid declared tool now (e.g. open_app, "
+                                "open_url, click, drag, draw_strokes, fill_fields, "
+                                "type_text, hotkey, press_key, web_search, finish_task)."}}
+                              .dump();
+                    } else if (mid_task_stall || action_prose_stall) {
+                      auto_nudge_tool = "agent_loop";
+                      auto_nudge_prompt =
+                          json{{"status", "no_tool_called"},
+                               {"goal", session->last_user_goal},
+                               {"step", session->computer_step_count},
+                               {"screen", format_screen_meta(session->screen_ctx)},
+                               {"next_instruction",
+                                "You responded with text only and invoked no tool. "
+                                "Call the exact tool(s) now to carry out the action, "
+                                "or call finish_task(summary) if the goal is already "
+                                "complete or cannot proceed."}}
+                              .dump();
                     }
-                    auto_nudge_tool = "tool_error";
-                    auto_nudge_prompt =
-                        json{{"error", "Tool invocation parse failed: " + err_summary},
-                             {"goal", session->last_user_goal},
-                             {"screen", format_screen_meta(session->screen_ctx)},
-                             {"next_instruction",
-                              "Invoke a valid declared tool now (e.g. open_app, "
-                              "open_url, click, drag, draw_strokes, type_text, "
-                              "hotkey, press_key, web_search, finish_task)."}}
-                            .dump();
-                  } else if (mid_task_stall || action_prose_stall) {
-                    auto_nudge_tool = "agent_loop";
-                    auto_nudge_prompt =
-                        json{{"status", "no_tool_called"},
-                             {"goal", session->last_user_goal},
-                             {"step", session->computer_step_count},
-                             {"screen", format_screen_meta(session->screen_ctx)},
-                             {"next_instruction",
-                              "You responded with text only and invoked no tool. "
-                              "Call the exact tool(s) now to carry out the action, "
-                              "or call finish_task(summary) if the goal is already "
-                              "complete or cannot proceed."}}
-                            .dump();
+                  } else if (has_parse_err || mid_task_stall || action_prose_stall) {
+                    // Retries exhausted: NEVER die silently — report exact failure
+                    // reason both as structured computer.status and visible prose!
+                    session->agent_task_active = false;
+                    session->agent_waiting_tools = false;
+                    std::string reason = has_parse_err
+                        ? ("工具调用格式连续重试失败：" + perrs.front())
+                        : "连续 2 次提醒后未发出下一步工具调用，已暂停当前任务（可说「继续」重试）";
+                    send(wsi, session,
+                         {{"type", "computer.status"},
+                          {"phase", "stopped_after_retries"},
+                          {"detail", reason}});
+                    if (session->response_text.empty()) {
+                      const std::string fallback = "⚠️ " + reason;
+                      session->response_text = fallback;
+                      send(wsi, session,
+                           {{"type", "response.text.delta"},
+                            {"response_id", event.request_id},
+                            {"segment_id", segment},
+                            {"text", fallback}});
+                    }
                   }
                 }
               }
@@ -3189,6 +3358,17 @@ class RealtimeApi::Impl {
                 std::cerr << "realtime sky_nudge sid=" << session->unified_session
                           << " reason=" << auto_nudge_tool
                           << " attempt=" << session->agent_nudge_count << "\n";
+                send(wsi, session,
+                     {{"type", "computer.status"},
+                      {"phase", auto_nudge_tool == "tool_error"
+                                    ? "nudging_parse_error"
+                                    : "nudging_stall"},
+                      {"attempt", session->agent_nudge_count},
+                      {"detail", auto_nudge_tool == "tool_error"
+                                     ? "检测到工具参数格式异常，正在自动修正重试 (#" +
+                                           std::to_string(session->agent_nudge_count) + ")…"
+                                     : "任务尚未完成，正在自动推进下一步工具调用 (#" +
+                                           std::to_string(session->agent_nudge_count) + ")…"}});
                 start_response(wsi, session, auto_nudge_prompt,
                                /*role_override=*/"tool", auto_nudge_tool);
                 break;
@@ -3230,16 +3410,41 @@ class RealtimeApi::Impl {
             }
             break;
           }
-          case UnifiedEvent::Kind::kError:
-            send(wsi, session, {{"type", "response.failed"},
-                                {"response_id", event.request_id},
-                                {"segment_id", segment},
-                                {"error", event.error}});
+          case UnifiedEvent::Kind::kError: {
+            const std::string err_text =
+                event.error.empty() ? "VLM stage returned an error" : event.error;
             if (unified_ != nullptr) unified_->release(event.request_id);
             disown_unified_response(event.request_id);
             session->response_request_id.clear();
             reset_response_tracking(session);
+            // Automatic 1x retry on transient inference error during active Sky
+            // computer_use turns — with explicit user-visible status notification!
+            if (session->computer_use && !session->playback_ack &&
+                session->agent_retry_count < 1 &&
+                !session->active_sky_user_text.empty()) {
+              session->agent_retry_count += 1;
+              const std::string retry_text = session->active_sky_user_text;
+              const std::string retry_role = session->last_response_role;
+              const std::string retry_tool = session->last_response_tool;
+              std::cerr << "realtime sky_error_retry sid=" << session->unified_session
+                        << " attempt=" << session->agent_retry_count
+                        << " err=\"" << err_text << "\"\n";
+              send(wsi, session,
+                   {{"type", "computer.status"},
+                    {"phase", "retrying_error"},
+                    {"attempt", session->agent_retry_count},
+                    {"detail", "推理阶段出现瞬时错误（" + err_text + "），正在自动重试…"}});
+              start_response(wsi, session, retry_text, retry_role, retry_tool);
+              break;
+            }
+            session->agent_task_active = false;
+            session->agent_waiting_tools = false;
+            send(wsi, session, {{"type", "response.failed"},
+                                {"response_id", event.request_id},
+                                {"segment_id", segment},
+                                {"error", err_text}});
             break;
+          }
           case UnifiedEvent::Kind::kCancelled:
             if (unified_ != nullptr) unified_->release(event.request_id);
             disown_unified_response(event.request_id);

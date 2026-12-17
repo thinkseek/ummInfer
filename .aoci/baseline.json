@@ -1403,8 +1403,8 @@
     "clients/ummmlx/Sources/ummmlx/SkyDesktopExecutor.swift": {
       "normalized_sha256": "e73a9fd4132e51754c2e80f2bcc80f631c0836834fa89c0840d3c749e4477c97",
       "role": "index",
-      "sha256": "fcd4798c046a4c6d90e6fe8a3b157cfd4a03b1491b012912bdf1b2242b7b03ef",
-      "size": 26321
+      "sha256": "0b126bc5389f561ae2f784e5234984f504ff9fe15df203725d060458257aa840",
+      "size": 52494
     },
     "clients/ummmlx/Sources/ummmlx/SkyHumanPriorityGuard.swift": {
       "normalized_sha256": "9a36d7ff82be4d7ed1e75dab0645d887fc775137b5ce0b25f7b1cc148b11892e",
@@ -1415,8 +1415,8 @@
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "normalized_sha256": "f9c45ce5e728b8bf0699392088143ef2514d09d5794b4ef66afecb5fd570fcae",
       "role": "index",
-      "sha256": "e77b2ae3d650a6606c65f4ee59e17cbbe0c3b6ecc09dbd283b77172ff911b828",
-      "size": 72114
+      "sha256": "c26dc41b80239982e96bbebf9f36775d717b42984bc08156c86fb30f60e17e8b",
+      "size": 80152
     },
     "clients/ummmlx/Sources/ummmlx/SkyOverlayWindow.swift": {
       "normalized_sha256": "1e59c2c110e023ed3606822a67906a301f64a35e8f791fcc5210ade0be9df503",
@@ -1427,8 +1427,8 @@
     "clients/ummmlx/Sources/ummmlx/SkyScreenCapture.swift": {
       "normalized_sha256": "df95c596230991dfeea8aa975feb87fb4d17355e549cb89fc1d2d338f1e987c0",
       "role": "index",
-      "sha256": "c6f57c0e3f64433898562640c1ad35c8e0c731c58acc01d7d2a61fe1abcdc4e9",
-      "size": 14503
+      "sha256": "09f6945f6d46d3f044671e6283a2c88baafddc82421e4c4073a83e03fe10e4fc",
+      "size": 31692
     },
     "clients/ummmlx/Sources/ummmlx/Speech.swift": {
       "normalized_sha256": "e3c25dcb194704eafea5985d687939580796e2ed2c1ad286feb85afffcc32196",
@@ -1512,8 +1512,8 @@
     "clients/ummmlx/Tests/ummmlxTests/SkyClientTests.swift": {
       "normalized_sha256": "6124d426f166cb6dc0ac4ff0a77ad24c469f15d5f7afb151baa3c24c2de1a0c6",
       "role": "index",
-      "sha256": "86e407055dedd98d2669ec6459bc0c3762b92bed2618b1a3920ec116da59e521",
-      "size": 7750
+      "sha256": "25a2da7c7f35c5f1d64029320467d838224a2b8e75fa3fb6c444b01b6af4eade",
+      "size": 15824
     },
     "clients/ummmlx/Tests/ummmlxTests/SpeechControllerTests.swift": {
       "normalized_sha256": "7a621e5f3a3ea4fdd869a95345eab984d035ba54a0e7b66020e69888fb2d2569",
@@ -4490,8 +4490,8 @@
     "native/stage_cli/inkling2_stage.cpp": {
       "normalized_sha256": "46b64af7ac1be60ea77f7e078964a1434ce7a47873bfb1e76b490b3ad2ac499a",
       "role": "index",
-      "sha256": "f9a6a1dc2f7bcf441479601accab3ae91df94bc599622d068e81512fcc85b7c8",
-      "size": 75771
+      "sha256": "bb021debb8725658fc7ec895b4b06f4c6a4e5ed0bc688e887ab4ad3e3fe4a582",
+      "size": 90147
     },
     "native/stage_cli/inkling2_video_input_test.cpp": {
       "normalized_sha256": "f7ea2df2b7790214438629a1c8ced1128fa9f0951f0172a4d1cedfb0bc683900",
@@ -5629,8 +5629,8 @@
     "src/serve/computer_dsl.hpp": {
       "normalized_sha256": "3cda4051a4712270df458407f3aba3c380a3bd9657d3724bc15391d84551504d",
       "role": "index",
-      "sha256": "44022523279787c45e000243ac34d0468f5ed02ab91e585d6160fbb3315596f6",
-      "size": 18581
+      "sha256": "0075df6000c4914179fe0b6a8c425f80258b18ffc9d608488a990bf9da89c2de",
+      "size": 52947
     },
     "src/serve/computer_safety.hpp": {
       "normalized_sha256": "c9637aa93cf6be64df2f92994892d5ace6da100471478a1efa609cc6ba5883bb",
@@ -5696,8 +5696,8 @@
     "src/serve/realtime_api.cpp": {
       "normalized_sha256": "df47edf3fc5f19c3e1ef0b7a9015270a1feb151aae5979318d1a93e2d89591f6",
       "role": "index",
-      "sha256": "54a96c52b93c15fee91702a6619b4826c26b999397a1ff29a86a959169fdfb19",
-      "size": 133486
+      "sha256": "ec69d924ddee868ea54001d15991f7ce82602e71f7cf7617f369389a1ab17535",
+      "size": 161691
     },
     "src/serve/upstream_proxy.cpp": {
       "normalized_sha256": "5f6bd01b5e78881f7f2709e6b5d7d64b89c6d8546afabb29e4601432acffbd24",
@@ -6786,8 +6786,8 @@
     "tests/unified_contract/domain_realtime.cpp": {
       "normalized_sha256": "0a64f01efe26cab56fc8fd62b121e05b94c59b39462bcd3667143d2492d927a0",
       "role": "index",
-      "sha256": "bbe8cb6153a4392ac644ecc1108053f377e5cb52aa8c4b18c146b5ef62d6b68a",
-      "size": 134240
+      "sha256": "b50c5c119a83505678746d07cc8bc0074a123b06008e57e7fe80d08df225b2f5",
+      "size": 139257
     },
     "tests/unified_contract/domain_session.cpp": {
       "normalized_sha256": "7d2c0a787e1bc4480623d07a87d82461f99c05a683738d274702c82484a9c572",
@@ -6977,9 +6977,17 @@
       "sha256": "7630533563e4dd835a3dc10fbe4411a184145cb465aa37b1848d827e9f8054e0",
       "size": 107995
     },
-    "benchmarks/realtime_agent_complex_bench.py": "e7a8bdc8e1faa6ed5aa5cf28a8caf4eac3fca15c362ddd288d5eb73692730d9d",
+    "benchmarks/realtime_agent_complex_bench.py": {
+      "sha256": "124bf86cf59bd542355c1b9d501d839ed345dbb65a7924f8dfe76b79ea422594",
+      "size": 38160
+    },
     "docs/sky-agent-loop-postmortem-2026-12-17.md": {
-      "sha256": "416c782faddc057528856a7593ab064b389bb81ca77bea14059cf8b8eac2cc7d"
+      "sha256": "ea11f23952c8deab0ea9ea2eeb21e601263654e16f8aa87e9fe30c232c7a1ee3",
+      "size": 13242
+    },
+    "benchmarks/sky_agent_20case_suite.py": {
+      "sha256": "922d6f4a8b38c28ce8f32d4409b3516be56746c2a2a4a17d5b96971e2c6716e9",
+      "size": 79867
     }
   },
   "managed_scope": {
