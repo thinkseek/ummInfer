@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-18T16:35:17Z",
-  "updated_at": "2026-12-16T12:19:50Z",
+  "updated_at": "2026-12-17T03:41:05Z",
   "files": {
     ".aoci/.gitignore": "4a457e5d20243e12a3c978f371464e88d139115d4c5f84db9744a10e821d0a6f",
     ".aoci/config.json": "2ae7415957114fff61b8da1072fb221de23c5e8ba52298ecc3af3931ed682c3a",
@@ -2038,9 +2038,9 @@
     },
     "docs/feature-map.md": {
       "role": "index",
-      "sha256": "fc4fa0d0d32e6e124e91fe35ec591d7d1f1b5f13191624827418026d60e31abf",
-      "size": 251598,
-      "normalized_sha256": "8319934547b4b953bd371af47134293178e4017bbb53f13b8582ce8d973b2e6c"
+      "sha256": "c16ea6973600a40f3cbde083087b73e86ae2b4a9fe209f954694d58439857506",
+      "size": 256168,
+      "normalized_sha256": "c16ea6973600a40f3cbde083087b73e86ae2b4a9fe209f954694d58439857506"
     },
     "docs/flux2-i2v-continuity.md": {
       "role": "index",
@@ -3414,9 +3414,9 @@
     },
     "native/inkling2/engine.cu": {
       "role": "index",
-      "sha256": "975f73976d736cfc7814ef6489acab48eb2300f7a2258ce3372b4a19a1a7c9cf",
-      "size": 185352,
-      "normalized_sha256": "5e8ee34f154ce52621cb0d2963a0ba9ca4b147e10466bfed911cd3385e4eaaa3"
+      "sha256": "669d8cafa1c478a8151e5dffc933c21d7d85c67112ec4fb369c6a4022869c713",
+      "size": 252549,
+      "normalized_sha256": "669d8cafa1c478a8151e5dffc933c21d7d85c67112ec4fb369c6a4022869c713"
     },
     "native/inkling2/engine.hpp": {
       "role": "index",
@@ -3438,9 +3438,9 @@
     },
     "native/inkling2/inkling2_kernels.cu": {
       "role": "index",
-      "sha256": "1773dfe89fb34d630e4ad448a14498ad9a9a05f08ae097556547822c17450d77",
-      "size": 335591,
-      "normalized_sha256": "5200521085a2a3d40227ec7c45d555ec0fdeea0fcbcdcc0d0041210b3cbcb8f1"
+      "sha256": "8ca2cade01022a0aa67aeb9ea445efddd519457a2af34c28a664cafaf0d6ccca",
+      "size": 394041,
+      "normalized_sha256": "8ca2cade01022a0aa67aeb9ea445efddd519457a2af34c28a664cafaf0d6ccca"
     },
     "native/inkling2/inkling2_kv_layout.hpp": {
       "role": "index",
@@ -3462,15 +3462,15 @@
     },
     "native/inkling2/inkling2_m8_attn_chain.cuh": {
       "role": "index",
-      "sha256": "9ff505d9abad63eb58b8c8f34e2febe99cdc064fb7f8735456bea19a88288949",
-      "size": 46167,
-      "normalized_sha256": "54cb1bcf06dd340b83f4086de070b9ee72ec4713998a2f5936bf9476a0ed65e6"
+      "sha256": "4b6b6198b31bb820c3fbe112acd3b9da7b9b9656654ea2677ef91ba2f00d21d0",
+      "size": 49778,
+      "normalized_sha256": "4b6b6198b31bb820c3fbe112acd3b9da7b9b9656654ea2677ef91ba2f00d21d0"
     },
     "native/inkling2/inkling2_ops.cuh": {
       "role": "index",
-      "sha256": "e2a9f46b957867941e44fc042c79561bb81ab5d020c786605729ecf7b943a528",
-      "size": 39489,
-      "normalized_sha256": "012bb4f9db09c0b2888ac58d4ec5a187f8ffa10a6c565292267f485b61568aa8"
+      "sha256": "838c0f2e2f7f61232b424bbe086a8b1a3b77ffd7d5b1e8bb3cf54d49577fdaf8",
+      "size": 46332,
+      "normalized_sha256": "838c0f2e2f7f61232b424bbe086a8b1a3b77ffd7d5b1e8bb3cf54d49577fdaf8"
     },
     "native/inkling2/inkling2_rsi_verify.cpp": {
       "role": "index",
@@ -3504,9 +3504,9 @@
     },
     "native/inkling2/inkling2_tp.cuh": {
       "role": "index",
-      "sha256": "002ca94e71f8ae61ef893b57f153018f0ad0197fbc58a0f7b97c6b9b522b0c54",
-      "size": 22879,
-      "normalized_sha256": "39a7a879e27b396c9a6775887a80860cdf574d1f8bd0fd41c6792196e57d0b3a"
+      "sha256": "5f05e40a2ddeb47ae9b52417eb8e5bbfab3c0a2c698bc7f5832344fafc1e60c2",
+      "size": 43359,
+      "normalized_sha256": "5f05e40a2ddeb47ae9b52417eb8e5bbfab3c0a2c698bc7f5832344fafc1e60c2"
     },
     "native/inkling2/inkling2_weights.cpp": {
       "role": "index",
@@ -3522,9 +3522,9 @@
     },
     "native/inkling2/inkling2_weights_dev.cuh": {
       "role": "index",
-      "sha256": "59096984364fce80f5da2e14aa0e57dee25ee0287ce7026b75daf2f9a4f20d41",
-      "size": 6302,
-      "normalized_sha256": "59096984364fce80f5da2e14aa0e57dee25ee0287ce7026b75daf2f9a4f20d41"
+      "sha256": "3be5107f7764062d33dc61d8754fbf9a02196cec8bffdbec355584c884ab0e6a",
+      "size": 6560,
+      "normalized_sha256": "3be5107f7764062d33dc61d8754fbf9a02196cec8bffdbec355584c884ab0e6a"
     },
     "native/inkling2/inkling_quant.hpp": {
       "role": "index",
@@ -6960,6 +6960,12 @@
       "sha256": "d291962db4de7e4bbbbf7e0991816313dd396f5bda3352cb56566fe71fe47567",
       "size": 3392,
       "normalized_sha256": "d291962db4de7e4bbbbf7e0991816313dd396f5bda3352cb56566fe71fe47567"
+    },
+    "native/inkling2/inkling2_moe_tc_m8.cuh": {
+      "role": "index",
+      "sha256": "f9860fcf68939db8531e6c60c610ed42ab882e3ab69e17c0b6021a0df28193c8",
+      "size": 23540,
+      "normalized_sha256": "f9860fcf68939db8531e6c60c610ed42ab882e3ab69e17c0b6021a0df28193c8"
     }
   },
   "managed_scope": {

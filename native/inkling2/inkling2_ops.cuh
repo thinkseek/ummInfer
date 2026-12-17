@@ -491,6 +491,18 @@ void launch_attention_splitkv_m1(
     float* split_acc, float* split_ml, cudaStream_t st, int q_heads = 24,
     int kv_heads = 8);
 
+// Wave 135: Split-KV + M-batched KV-reuse PagedAttention for 2 <= m <= 8
+// (loads each K/V token ONCE for all m tokens across n_splits SMs + PDL!).
+void launch_attention_splitkv_m8(
+    const dev_bf16* q, const dev_bf16* k_pool, const dev_bf16* v_pool,
+    const int32_t* block_table, const dev_bf16* rel_s,
+    const dev_bf16* rel_proj_t, const dev_bf16* sinks,
+    const dev_bf16* gate_raw_or_null, dev_bf16* out, int m, int start_pos,
+    const int* d_pos, bool is_sliding, int swa_window, int rel_extent,
+    int kv_ring_mask, const dev_bf16* k_new, const dev_bf16* v_new,
+    float* split_acc, float* split_ml, cudaStream_t st, int q_heads = 24,
+    int kv_heads = 8);
+
 void launch_attention_fp8_splitkv_m1(
     const dev_bf16* q, const uint8_t* k_pool_fp8, const float* k_scale_pool,
     const uint8_t* v_pool_fp8, const float* v_scale_pool,
@@ -508,6 +520,11 @@ void launch_attention_fp8_splitkv_m1(
 void launch_router_topk_from_logits(const float* logits, const float* bias,
                                     int* topk_idx, float* topk_w, int m, int E,
                                     int K, float route_scale, cudaStream_t st);
+
+// Wave 135: 128-CTA BF16->F32 router GEMM for 2 <= m <= 8 (replaces 5.45 us
+// cuBLAS nvjet with ~2.0 us L2-broadcast GEMM).
+void launch_router_gemm_m8(const dev_bf16* mlp_in, const dev_bf16* router_w,
+                           float* router_logits, int m, cudaStream_t st);
 
 // Fused W13 + SoftcappedSwiGLU (interleaved gate=2j, up=2j+1 on disk):
 // x: [m, 2304] BF16, topk_idx: [m, 8] int32 -> inter: [m, 8, 1152] BF16.
@@ -562,6 +579,11 @@ void launch_moe_reduce_topk(const float* partial, dev_bf16* out, int m,
                             cudaStream_t st);
 void launch_moe_reduce_topk_f32(const float* partial, float* out_f32, int m,
                                 cudaStream_t st);
+void launch_moe_reduce_sconv_res(const float* partial,
+                                 const dev_bf16* mlp_sconv, float* conv_mlp,
+                                 float* conv_mlp_snap,
+                                 const float* residual_f32, dev_bf16* h_cur_out,
+                                 int m, cudaStream_t st);
 
 // Wave 134: Expert-sharded Turbo MoE (m == 1, TP=2/TP=4 -> FP32 partial [2304]).
 // Each rank executes k_count = 8 / world experts starting at k_base = rank * k_count.

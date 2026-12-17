@@ -122,19 +122,24 @@ struct TpMailbox {
 struct TpArBuf {
   bf16 bf[2][kArMaxElems];
   float f32[2][kArMaxElems];
-  float push_f32[2][kMaxWorld][kArMaxElems];
+  uint32_t lamport[3][kMaxWorld][kArMaxElems];  // FP32 bit-pattern, sentinel=0x80000000 (-0.0f)
 };
 
 struct TpCtl {
   uint32_t mk_seq;   // Markov launch epoch (advanced once per kernel chain)
-  uint32_t ar_seq;   // all-reduce launch epoch
+  uint32_t ar_seq;   // all-reduce launch epoch (bf16/prefill)
   uint32_t arg_seq;  // LM-head argmax exchange epoch
   uint32_t ar_tag[2];
-  uint32_t peer_tag[2][kMaxWorld];  // PUSH all-reduce local completion tags
-  int ar_bar[2];     // sense-reversing grid barrier for the all-reduce
+  int lam_m[3];      // dirty token count [0..8] per Lamport generation
+  int ar_bar[2];     // sense-reversing grid barrier for prefill/bf16 all-reduce
   uint32_t gbar_cnt;   // persistent-chain co-resident grid barrier count
   uint32_t gbar_sense; // persistent-chain barrier sense bit
 };
+
+__global__ void tp_lamport_init_kernel(uint32_t* buf, size_t n) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) buf[i] = 0x80000000u;  // FP32 -0.0f sentinel
+}
 
 struct TpRankRes {
   TpMailbox* mbox;
@@ -189,6 +194,11 @@ struct NvSwitchP2pGroup {
       TP_CK(cudaMemset(hres[r].mbox, 0, sizeof(TpMailbox)));
       TP_CK(cudaMemset(hres[r].ar, 0, sizeof(TpArBuf)));
       TP_CK(cudaMemset(hres[r].ctl, 0, sizeof(TpCtl)));
+      constexpr size_t kLamElems =
+          static_cast<size_t>(3) * kMaxWorld * kArMaxElems;
+      tp_lamport_init_kernel<<<(kLamElems + 255) / 256, 256>>>(
+          &hres[r].ar->lamport[0][0][0], kLamElems);
+      TP_CK(cudaDeviceSynchronize());
     }
     for (int r = 0; r < w; ++r) {
       TP_CK(cudaSetDevice(dev_id[r]));
@@ -328,168 +338,407 @@ inline void launch_p2p_allreduce_bf16(const NvSwitchP2pGroup& g, int rank,
       g.dres[rank], g.world, rank, in, out, n, clock_min);
 }
 
-// Wave 134 Opt B: Fused NVSwitch PUSH Exact-FP32 All-Reduce + static_sconv4
-// (+ optional snap) + residual (+ optional boundary copy) in ONE 9x256 kernel!
-// Uses fire-and-forget coalesced float4 NVSwitch PUSH writes to peers + parallel
-// local-L2 peer_tag spin + 100% local reads during reduction (zero remote NVLink reads!).
-// mode == 0 (Attention): residual_f32 = (bs_dst ? sc : h_cur + sc), optional bs_dst = h_cur
-// mode == 1 (MoE):       h_cur = bf16(residual_f32 + sc)
+// Wave 135 Big Move #1 (SuperInfer lamport_sum.cu / mnnvl_lamport.cuh):
+// Zero-barrier, zero-fence, zero-atomic, zero-SMEM Data-as-Flag 3-Buffer
+// Lamport NVSwitch PUSH All-Reduce + static_sconv4 + residual!
+// Grid: 18 CTAs x 32 threads (576 threads total, 1 float4 = 4 contiguous
+// channels per thread -> 2304 exact, 100% coalesced 512B NVSwitch transactions).
+// Every thread sanitizes -0.0f -> +0.0f, pushes float4 to the W-1 remote peers'
+// lamport[cur][rank], clears its own local lamport[prev][q!=rank] back to
+// 0x80000000u while NVSwitch is in flight, and immediately polls its own local
+// lamport[cur][q!=rank] via ld.volatile.global.v4.u32 until ready!
+__device__ __forceinline__ uint32_t tp_lamport_sanitize_f32(float v) {
+  const uint32_t u = __float_as_uint(v);
+  return (u == 0x80000000u) ? 0u : u;
+}
+
+__device__ __forceinline__ uint4 tp_ld_volatile_u4(const uint4* p) {
+  uint4 x;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w)
+               : "l"(p));
+  return x;
+}
+
+__device__ __forceinline__ bool tp_u4_has_negzero(uint4 x) {
+  return (x.x == 0x80000000u) | (x.y == 0x80000000u) |
+         (x.z == 0x80000000u) | (x.w == 0x80000000u);
+}
+
 __global__ void tp_allreduce_sconv_res_f32_kernel(
     const TpRankRes* __restrict__ res, int world, int rank,
     const float* __restrict__ in_partial, bool in_is_topk8,
     const bf16* __restrict__ sconv_w, float* __restrict__ conv_state,
     float* __restrict__ conv_snap, bf16* __restrict__ h_cur,
     float* __restrict__ residual_f32, bf16* __restrict__ bs_dst, int m,
-    int mode) {
+    int mode, int lam_slot) {
   constexpr int kH = 2304;
-  const int tid = threadIdx.x;  // 0..255
-  const int bid = blockIdx.x;   // 0..8
-  const int c = bid * 256 + tid;
+  constexpr int kVecsPerTok = kH / 4;  // 576
+  const int v_idx = blockIdx.x * 32 + threadIdx.x;  // 0..575
+  const int c0 = v_idx * 4;
+  const int cur = lam_slot;
+  const int prev = (lam_slot == 0) ? 2 : (lam_slot - 1);
   TpCtl* ctl = res[rank].ctl;
+  const int prev_m = ctl->lam_m[prev];
 
-  __shared__ uint32_t s_tag, s_par;
-  __shared__ alignas(16) float s_buf[8][256];
-  if (tid == 0) {
-    const uint32_t seq = ctl->ar_seq;
-    s_tag = seq + 1u;
-    s_par = seq & 1u;
+  // 0. Preload sconv weights & state while producer drains via Hopper PDL!
+  float w0[4], w1[4], w2[4], w3[4];
+  float s0[4], s1[4], s2[4], s3[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = c0 + k;
+    w0[k] = tp_b2f(sconv_w[c * 4 + 0]);
+    w1[k] = tp_b2f(sconv_w[c * 4 + 1]);
+    w2[k] = tp_b2f(sconv_w[c * 4 + 2]);
+    w3[k] = tp_b2f(sconv_w[c * 4 + 3]);
+    s0[k] = conv_state[c * 4 + 0];
+    s1[k] = conv_state[c * 4 + 1];
+    s2[k] = conv_state[c * 4 + 2];
+    s3[k] = conv_state[c * 4 + 3];
   }
-  __syncthreads();
-  const uint32_t tag = s_tag;
-  const uint32_t par = s_par;
+  const float inv_sqrt5 = rsqrtf(5.0f);
 
-  // Stage local partial in registers + shared memory (single sync for all m!).
-  float my_val[8];
-  for (int t = 0; t < m; ++t) {
-    float val;
-    if (!in_is_topk8) {
-      val = in_partial[t * kH + c];
-    } else {
-      const size_t base = static_cast<size_t>(t) * 8u * kH + c;
-      val = in_partial[base + 0u * kH] + in_partial[base + 1u * kH] +
-            in_partial[base + 2u * kH] + in_partial[base + 3u * kH] +
-            in_partial[base + 4u * kH] + in_partial[base + 5u * kH] +
-            in_partial[base + 6u * kH] + in_partial[base + 7u * kH];
-    }
-    my_val[t] = val;
-    s_buf[t][tid] = val;
-  }
-  __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;");
+#endif
 
-  // Coalesced float4 NVSwitch PUSH to remote peers only (q != rank);
-  // all 256 threads push across t=0..m-1 concurrently with a single sync!
-  float4* peer_dst[kMaxWorld];
+  // 1. Load local partial in coalesced float4s, sanitize -0.0f, and PUSH
+  //    immediately to the W-1 remote peers' lamport[cur][rank].
+  uint4* peer_dst[kMaxWorld];
 #pragma unroll
   for (int q = 0; q < kMaxWorld; ++q) {
     peer_dst[q] =
         (q < world && q != rank)
-            ? reinterpret_cast<float4*>(res[q].ar->push_f32[par][rank])
+            ? reinterpret_cast<uint4*>(res[q].ar->lamport[cur][rank])
             : nullptr;
   }
-  const int total_v = m * 64;
-  for (int i = tid; i < total_v; i += 256) {
-    const int t = i >> 6;
-    const int vc = i & 63;
-    const float4 v = reinterpret_cast<const float4*>(s_buf[t])[vc];
-    const int v_off = (t * kH + bid * 256) / 4 + vc;
+
+  float4 my_v[8];
+  const float4* inp4 = reinterpret_cast<const float4*>(in_partial);
+  for (int t = 0; t < m; ++t) {
+    float4 fv;
+    if (!in_is_topk8) {
+      fv = inp4[t * kVecsPerTok + v_idx];
+    } else {
+      const size_t base = static_cast<size_t>(t) * 8u * kVecsPerTok + v_idx;
+      fv = inp4[base];
+#pragma unroll
+      for (int k = 1; k < 8; ++k) {
+        const float4 p = inp4[base + static_cast<size_t>(k) * kVecsPerTok];
+        fv.x += p.x;
+        fv.y += p.y;
+        fv.z += p.z;
+        fv.w += p.w;
+      }
+    }
+    my_v[t] = fv;
+    const uint4 uv = make_uint4(
+        tp_lamport_sanitize_f32(fv.x), tp_lamport_sanitize_f32(fv.y),
+        tp_lamport_sanitize_f32(fv.z), tp_lamport_sanitize_f32(fv.w));
+    const int v_off = t * kVecsPerTok + v_idx;
 #pragma unroll
     for (int q = 0; q < kMaxWorld; ++q) {
-      if (q < world && q != rank) peer_dst[q][v_off] = v;
+      if (q < world && q != rank) peer_dst[q][v_off] = uv;
     }
   }
-  __syncthreads();
 
-  // Last arriver flushes and pushes sys-scope release tags to remote peers.
-  if (tid == 0) {
-    __threadfence_system();
-    const int old = atomicAdd(&ctl->ar_bar[par], 1);
-    if (old == gridDim.x - 1) {
-      atomicExch(&ctl->ar_bar[par], 0);
-      ctl->ar_seq = tag;
-      __threadfence_system();
-      for (int q = 0; q < world; ++q) {
-        if (q != rank) tp_st_rel_sys_u32(&res[q].ctl->peer_tag[par][rank], tag);
+  // 2. Clear previous Lamport slot while remote NVSwitch pushes are in flight!
+  const uint4 sent4 =
+      make_uint4(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u);
+  if (prev_m > 0) {
+    for (int q = 0; q < world; ++q) {
+      if (q == rank) continue;
+      uint4* lp = reinterpret_cast<uint4*>(res[rank].ar->lamport[prev][q]);
+      for (int t = 0; t < prev_m; ++t) {
+        lp[t * kVecsPerTok + v_idx] = sent4;
       }
     }
   }
-  // Parallel local-L2 wait on remote peers only (q != rank).
-  if (tid < world && tid != rank) {
-    const uint32_t* tp = &ctl->peer_tag[par][tid];
-    while (tp_ld_acq_sys_u32(tp) != tag) {
-    }
-  }
-  __syncthreads();
+  if (v_idx == 0) ctl->lam_m[cur] = m;
 
-  // 100% LOCAL reads + register self value in bit-identical (v0+v1)+(v2+v3) order!
-  const float* local_peers[kMaxWorld];
+  const uint4* local_cur[kMaxWorld];
 #pragma unroll
   for (int q = 0; q < kMaxWorld; ++q) {
-    local_peers[q] =
-        (q < world && q != rank) ? res[rank].ar->push_f32[par][q] : nullptr;
+    local_cur[q] =
+        (q < world && q != rank)
+            ? reinterpret_cast<const uint4*>(res[rank].ar->lamport[cur][q])
+            : nullptr;
   }
 
-  const float w0 = tp_b2f(sconv_w[c * 4 + 0]);
-  const float w1 = tp_b2f(sconv_w[c * 4 + 1]);
-  const float w2 = tp_b2f(sconv_w[c * 4 + 2]);
-  const float w3 = tp_b2f(sconv_w[c * 4 + 3]);
-  float s0 = conv_state[c * 4 + 0];
-  float s1 = conv_state[c * 4 + 1];
-  float s2 = conv_state[c * 4 + 2];
-  float s3 = conv_state[c * 4 + 3];
-  const float inv_sqrt5 = rsqrtf(5.0f);
-
+  // 4. Data-as-Flag poll per token t: reduce the instant our 4 channels arrive!
   for (int t = 0; t < m; ++t) {
-    const int off = t * kH + c;
-    const float v0 = (rank == 0) ? my_val[t] : local_peers[0][off];
-    const float v1 = (rank == 1) ? my_val[t] : local_peers[1][off];
-    float sum = v0 + v1;
-    if (world == 4) {
-      const float v2 = (rank == 2) ? my_val[t] : local_peers[2][off];
-      const float v3 = (rank == 3) ? my_val[t] : local_peers[3][off];
-      sum += (v2 + v3);
-    }
-    const float cur = tp_b2f(tp_f2b(sum));
-    const float conv = w0 * s1 + w1 * s2 + w2 * s3 + w3 * cur;
-    const bf16 sc_bf = tp_f2b((conv + cur) * inv_sqrt5);
-    const float sc = tp_b2f(sc_bf);
-    s0 = s1;
-    s1 = s2;
-    s2 = s3;
-    s3 = cur;
-    if (conv_snap != nullptr) {
-      float* sp = conv_snap + static_cast<size_t>(off) * 4;
-      sp[0] = s0;
-      sp[1] = s1;
-      sp[2] = s2;
-      sp[3] = s3;
-    }
-    if (mode == 0) {
-      const bf16 hv = h_cur[off];
-      if (bs_dst != nullptr) {
-        bs_dst[off] = hv;
-        residual_f32[off] = sc;
+    const int v_off = t * kVecsPerTok + v_idx;
+    float4 pv[kMaxWorld];
+#pragma unroll
+    for (int q = 0; q < kMaxWorld; ++q) {
+      if (q >= world) continue;
+      if (q == rank) {
+        pv[q] = my_v[t];
       } else {
-        residual_f32[off] = tp_b2f(hv) + sc;
+        uint4 raw = tp_ld_volatile_u4(local_cur[q] + v_off);
+        while (tp_u4_has_negzero(raw)) {
+          raw = tp_ld_volatile_u4(local_cur[q] + v_off);
+        }
+        pv[q] = make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y),
+                            __uint_as_float(raw.z), __uint_as_float(raw.w));
       }
-    } else {
-      h_cur[off] = tp_f2b(residual_f32[off] + sc);
+    }
+
+    float sum[4] = {pv[0].x + pv[1].x, pv[0].y + pv[1].y, pv[0].z + pv[1].z,
+                    pv[0].w + pv[1].w};
+    if (world == 4) {
+      sum[0] += (pv[2].x + pv[3].x);
+      sum[1] += (pv[2].y + pv[3].y);
+      sum[2] += (pv[2].z + pv[3].z);
+      sum[3] += (pv[2].w + pv[3].w);
+    }
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int off = t * kH + c0 + k;
+      const float cur_v = tp_b2f(tp_f2b(sum[k]));
+      const float conv = w0[k] * s1[k] + w1[k] * s2[k] + w2[k] * s3[k] +
+                         w3[k] * cur_v;
+      const float sc = tp_b2f(tp_f2b((conv + cur_v) * inv_sqrt5));
+      s0[k] = s1[k];
+      s1[k] = s2[k];
+      s2[k] = s3[k];
+      s3[k] = cur_v;
+      if (conv_snap != nullptr) {
+        float* sp = conv_snap + static_cast<size_t>(off) * 4;
+        sp[0] = s0[k];
+        sp[1] = s1[k];
+        sp[2] = s2[k];
+        sp[3] = s3[k];
+      }
+      if (mode == 0) {
+        const bf16 hv = h_cur[off];
+        if (bs_dst != nullptr) {
+          bs_dst[off] = hv;
+          residual_f32[off] = sc;
+        } else {
+          residual_f32[off] = tp_b2f(hv) + sc;
+        }
+      } else {
+        h_cur[off] = tp_f2b(residual_f32[off] + sc);
+      }
     }
   }
-  conv_state[c * 4 + 0] = s0;
-  conv_state[c * 4 + 1] = s1;
-  conv_state[c * 4 + 2] = s2;
-  conv_state[c * 4 + 3] = s3;
+
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int c = c0 + k;
+    conv_state[c * 4 + 0] = s0[k];
+    conv_state[c * 4 + 1] = s1[k];
+    conv_state[c * 4 + 2] = s2[k];
+    conv_state[c * 4 + 3] = s3[k];
+  }
+}
+
+// 72-CTA NVSwitch-Saturating Data-as-Flag Lamport All-Reduce + sconv4 +
+// residual + Hopper PDL for 2 <= m <= 8:
+//   72 CTAs (92% of H20's 78 SMs!) x round_up_32(8*m) threads:
+//   8 contiguous float4s (128B NVSwitch sector) x m tokens in parallel!
+__global__ void tp_allreduce_sconv_res_f32_m8_kernel(
+    const TpRankRes* __restrict__ res, int world, int rank,
+    const float* __restrict__ in_partial, bool in_is_topk8,
+    const bf16* __restrict__ sconv_w, float* __restrict__ conv_state,
+    float* __restrict__ conv_snap, bf16* __restrict__ h_cur,
+    float* __restrict__ residual_f32, bf16* __restrict__ bs_dst, int m,
+    int mode, int lam_slot) {
+  constexpr int kH = 2304;
+  constexpr int kVecsPerTok = kH / 4;  // 576 = 72 CTAs * 8 float4s/CTA
+  const int t = threadIdx.x >> 3;      // 0..m-1
+  const int lane8 = threadIdx.x & 7;   // 0..7
+  const int v_idx = blockIdx.x * 8 + lane8;  // 0..575
+  const int cur = lam_slot;
+  const int prev = (lam_slot == 0) ? 2 : (lam_slot - 1);
+  TpCtl* ctl = res[rank].ctl;
+  const int prev_m = ctl->lam_m[prev];
+
+  // 0. Preload sconv weights & state while producer drains via Hopper PDL!
+  float w0[4], w1[4], w2[4], w3[4];
+  float s0[4], s1[4], s2[4], s3[4];
+  if (t == 0) {
+    const int c0 = v_idx * 4;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = c0 + k;
+      w0[k] = tp_b2f(sconv_w[c * 4 + 0]);
+      w1[k] = tp_b2f(sconv_w[c * 4 + 1]);
+      w2[k] = tp_b2f(sconv_w[c * 4 + 2]);
+      w3[k] = tp_b2f(sconv_w[c * 4 + 3]);
+      s0[k] = conv_state[c * 4 + 0];
+      s1[k] = conv_state[c * 4 + 1];
+      s2[k] = conv_state[c * 4 + 2];
+      s3[k] = conv_state[c * 4 + 3];
+    }
+  }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;");
+#endif
+
+  __shared__ float4 s_cur[8][8];
+  if (t < m) {
+    const float4* inp4 = reinterpret_cast<const float4*>(in_partial);
+    float4 fv;
+    if (!in_is_topk8) {
+      fv = inp4[t * kVecsPerTok + v_idx];
+    } else {
+      const size_t base = static_cast<size_t>(t) * 8u * kVecsPerTok + v_idx;
+      fv = inp4[base];
+#pragma unroll
+      for (int k = 1; k < 8; ++k) {
+        const float4 p = inp4[base + static_cast<size_t>(k) * kVecsPerTok];
+        fv.x += p.x;
+        fv.y += p.y;
+        fv.z += p.z;
+        fv.w += p.w;
+      }
+    }
+    const uint4 uv = make_uint4(
+        tp_lamport_sanitize_f32(fv.x), tp_lamport_sanitize_f32(fv.y),
+        tp_lamport_sanitize_f32(fv.z), tp_lamport_sanitize_f32(fv.w));
+    const int v_off = t * kVecsPerTok + v_idx;
+#pragma unroll
+    for (int q = 0; q < kMaxWorld; ++q) {
+      if (q < world && q != rank) {
+        reinterpret_cast<uint4*>(res[q].ar->lamport[cur][rank])[v_off] = uv;
+      }
+    }
+
+    // Clear prev Lamport slot while NVSwitch pushes are in flight!
+    const uint4 sent4 =
+        make_uint4(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u);
+    if (prev_m > 0) {
+      for (int pt = t; pt < prev_m; pt += m) {
+        const int p_off = pt * kVecsPerTok + v_idx;
+#pragma unroll
+        for (int q = 0; q < kMaxWorld; ++q) {
+          if (q < world && q != rank) {
+            reinterpret_cast<uint4*>(res[rank].ar->lamport[prev][q])[p_off] =
+                sent4;
+          }
+        }
+      }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) ctl->lam_m[cur] = m;
+
+    float4 pv[kMaxWorld];
+#pragma unroll
+    for (int q = 0; q < kMaxWorld; ++q) {
+      if (q >= world) continue;
+      if (q == rank) {
+        pv[q] = fv;
+      } else {
+        const uint4* lp =
+            reinterpret_cast<const uint4*>(res[rank].ar->lamport[cur][q]) +
+            v_off;
+        uint4 raw = tp_ld_volatile_u4(lp);
+        while (tp_u4_has_negzero(raw)) {
+          raw = tp_ld_volatile_u4(lp);
+        }
+        pv[q] = make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y),
+                            __uint_as_float(raw.z), __uint_as_float(raw.w));
+      }
+    }
+
+    float4 sum4;
+    sum4.x = pv[0].x + pv[1].x;
+    sum4.y = pv[0].y + pv[1].y;
+    sum4.z = pv[0].z + pv[1].z;
+    sum4.w = pv[0].w + pv[1].w;
+    if (world == 4) {
+      sum4.x += (pv[2].x + pv[3].x);
+      sum4.y += (pv[2].y + pv[3].y);
+      sum4.z += (pv[2].z + pv[3].z);
+      sum4.w += (pv[2].w + pv[3].w);
+    }
+
+    s_cur[t][lane8] = make_float4(tp_b2f(tp_f2b(sum4.x)), tp_b2f(tp_f2b(sum4.y)),
+                                  tp_b2f(tp_f2b(sum4.z)), tp_b2f(tp_f2b(sum4.w)));
+  }
+  __syncthreads();
+
+  if (t == 0) {
+    const int c0 = v_idx * 4;
+    const float inv_sqrt5 = rsqrtf(5.0f);
+    for (int ti = 0; ti < m; ++ti) {
+      const float4 cv = s_cur[ti][lane8];
+      const float cur_a[4] = {cv.x, cv.y, cv.z, cv.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int off = ti * kH + c0 + k;
+        const float cur_v = cur_a[k];
+        const float conv =
+            w0[k] * s1[k] + w1[k] * s2[k] + w2[k] * s3[k] + w3[k] * cur_v;
+        const float sc = tp_b2f(tp_f2b((conv + cur_v) * inv_sqrt5));
+        s0[k] = s1[k];
+        s1[k] = s2[k];
+        s2[k] = s3[k];
+        s3[k] = cur_v;
+        if (conv_snap != nullptr) {
+          float* sp = conv_snap + static_cast<size_t>(off) * 4;
+          sp[0] = s0[k];
+          sp[1] = s1[k];
+          sp[2] = s2[k];
+          sp[3] = s3[k];
+        }
+        if (mode == 0) {
+          const bf16 hv = h_cur[off];
+          if (bs_dst != nullptr) {
+            bs_dst[off] = hv;
+            residual_f32[off] = sc;
+          } else {
+            residual_f32[off] = tp_b2f(hv) + sc;
+          }
+        } else {
+          h_cur[off] = tp_f2b(residual_f32[off] + sc);
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int c = c0 + k;
+      conv_state[c * 4 + 0] = s0[k];
+      conv_state[c * 4 + 1] = s1[k];
+      conv_state[c * 4 + 2] = s2[k];
+      conv_state[c * 4 + 3] = s3[k];
+    }
+  }
 }
 
 inline void launch_p2p_allreduce_sconv_res_f32(
     const NvSwitchP2pGroup& g, int rank, const float* in_partial,
     bool in_is_topk8, const bf16* sconv_w, float* conv_state, float* conv_snap,
     bf16* h_cur, float* residual_f32, bf16* bs_dst, int m, int mode,
-    cudaStream_t st) {
+    int lam_slot, cudaStream_t st) {
   TP_CK(cudaSetDevice(g.dev_id[rank]));
-  tp_allreduce_sconv_res_f32_kernel<<<9, 256, 0, st>>>(
-      g.dres[rank], g.world, rank, in_partial, in_is_topk8, sconv_w, conv_state,
-      conv_snap, h_cur, residual_f32, bs_dst, m, mode);
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = st;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  if (m == 1) {
+    cfg.gridDim = dim3(18, 1, 1);
+    cfg.blockDim = dim3(32, 1, 1);
+    cudaLaunchKernelEx(&cfg, tp_allreduce_sconv_res_f32_kernel, g.dres[rank],
+                       g.world, rank, in_partial, in_is_topk8, sconv_w,
+                       conv_state, conv_snap, h_cur, residual_f32, bs_dst, 1,
+                       mode, lam_slot);
+    return;
+  }
+  const int threads = ((8 * m + 31) / 32) * 32;
+  cfg.gridDim = dim3(72, 1, 1);
+  cfg.blockDim = dim3(threads, 1, 1);
+  cudaLaunchKernelEx(&cfg, tp_allreduce_sconv_res_f32_m8_kernel, g.dres[rank],
+                     g.world, rank, in_partial, in_is_topk8, sconv_w,
+                     conv_state, conv_snap, h_cur, residual_f32, bs_dst, m,
+                     mode, lam_slot);
 }
 
 // General FP32->BF16 P2P all-reduce for prefill (n <= kArMaxElems per chunk).

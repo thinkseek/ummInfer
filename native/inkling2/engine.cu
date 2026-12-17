@@ -35,6 +35,7 @@
 #include "inkling2_hotload.hpp"
 #include "inkling2_kv_layout.hpp"
 #include "inkling2_m8_attn_chain.cuh"
+#include "inkling2_moe_tc_m8.cuh"
 #include "inkling2_ops.cuh"
 #include "inkling2_tp.cuh"
 #include "inkling2_weights.hpp"
@@ -451,6 +452,10 @@ struct Engine::Impl {
   // W126-2: exact NVFP4->BF16 pre-scale expansion + cuBLAS grouped TC prefill.
   bool moe_tc_prefill_ = false;
   void* bf16_expand_arena_ = nullptr;
+  bool use_moe_tc_m8_ = true;
+  void* moe_tc_arena_ = nullptr;
+  uint4* moe_x_slabs_ = nullptr;
+  float* moe_x_inv_ = nullptr;
   dev_bf16* tc_gather_ = nullptr;  // [cap*8, H]
   float* tc_y_ = nullptr;          // [cap*8, 2I] F32
   dev_bf16* tc_inter_ = nullptr;   // [cap*8, I]
@@ -495,14 +500,18 @@ struct Engine::Impl {
   float* d_kv_compact_vs_ = nullptr;
   int d_kv_compact_cap_ = 0;
 
-  // CUDA Graphs (m=1 decode & m=8 MTP verify) guarded by O(1) CudaGraphGuard
-  // and P3b .cubin live hot-reload state.
+  // CUDA Graphs (m=1 decode, m=W Markov MTP round & m=W Suffix verify-only)
+  // guarded by O(1) CudaGraphGuard and P3b .cubin live hot-reload state.
   cudaGraph_t decode_graph_ = nullptr;
   cudaGraphExec_t decode_graph_exec_ = nullptr;
   umminfer::native_hot_reload::CudaGraphGuard decode_graph_guard_{};
   cudaGraph_t mtp_round_graph_ = nullptr;
   cudaGraphExec_t mtp_round_graph_exec_ = nullptr;
+  cudaGraph_t mtp_verify_only_graph_ = nullptr;
+  cudaGraphExec_t mtp_verify_only_graph_exec_ = nullptr;
   umminfer::native_hot_reload::CudaGraphGuard mtp_graph_guard_{};
+  bool suffix_draft_enabled_ = true;
+  bool adaptive_mtp_enabled_ = true;
 
   // ---- Optional zero-NCCL NVSwitch TP Markov head (P2-2 wiring) ----------
   // Rank 0 aliases the engine buffers/stream; peers own one compact arena.
@@ -768,6 +777,9 @@ struct Engine::Impl {
     // Skip 38 GiB BF16 pre-scale arena on TP ranks to stay lean (~17 GiB/GPU).
     moe_tc_prefill_ =
         (ftp_world_ == 1) && env_flag("UMM_INKLING2_MOE_TC_PREFILL", true);
+    use_moe_tc_m8_ = env_flag("UMM_INKLING2_MOE_TC_M8", true);
+    suffix_draft_enabled_ = env_flag("UMM_INKLING2_SUFFIX_DRAFT", true);
+    adaptive_mtp_enabled_ = env_flag("UMM_INKLING2_ADAPTIVE_MTP", true);
 
     INK_CUDA_CHECK(cudaSetDevice(gpu_));
     INK_CUDA_CHECK(
@@ -792,11 +804,15 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_val_, sizeof(float) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&argmax_part_idx_, sizeof(int) * arg_cap));
     INK_CUDA_CHECK(cudaMalloc(&attn_split_acc_,
-                              sizeof(float) * q_heads_ * 16 * kHeadDim));
-    INK_CUDA_CHECK(cudaMalloc(&attn_split_ml_, sizeof(float) * q_heads_ * 16 * 2));
+                              sizeof(float) * kMtpBlockSize * q_heads_ * 16 *
+                                  kHeadDim));
+    INK_CUDA_CHECK(
+        cudaMalloc(&attn_split_ml_, sizeof(float) * kMtpBlockSize * q_heads_ * 16 * 2));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_expert_id_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_cnt_, sizeof(int) * 128));
     INK_CUDA_CHECK(cudaMalloc(&moe_g_off_, sizeof(int) * 128));
+    INK_CUDA_CHECK(cudaMalloc(&moe_x_slabs_, sizeof(uint4) * 72 * 32));
+    INK_CUDA_CHECK(cudaMalloc(&moe_x_inv_, sizeof(float) * 8));
     // Compact flat pair list for the scalable m>8 layout (max_seq*topk);
     // the legacy m<=8 layout uses fixed u*64 strides (up to 128*64 entries).
     INK_CUDA_CHECK(cudaMalloc(
@@ -876,6 +892,7 @@ struct Engine::Impl {
     cf(fp8_weight_arena_);
     cf(weight_arena_);
     cf(bf16_expand_arena_);
+    cf(moe_tc_arena_);
     cf(d_argmax_);
     cf(d_vis_scores_);
     cf(d_vis_keep_cols_);
@@ -899,6 +916,8 @@ struct Engine::Impl {
     cf(moe_g_off_);
     cf(moe_g_pairs_);
     cf(moe_g_num_uniq_);
+    cf(moe_x_slabs_);
+    cf(moe_x_inv_);
     cf(logits_f32_);
     cf(vision_embeds_dev_);
     cf(vision_pos_dev_);
@@ -934,6 +953,14 @@ struct Engine::Impl {
     if (mtp_round_graph_) {
       cudaGraphDestroy(mtp_round_graph_);
       mtp_round_graph_ = nullptr;
+    }
+    if (mtp_verify_only_graph_exec_) {
+      cudaGraphExecDestroy(mtp_verify_only_graph_exec_);
+      mtp_verify_only_graph_exec_ = nullptr;
+    }
+    if (mtp_verify_only_graph_) {
+      cudaGraphDestroy(mtp_verify_only_graph_);
+      mtp_verify_only_graph_ = nullptr;
     }
     mtp_graph_guard_.reset();
     tp_destroy_round_graphs();
@@ -1313,6 +1340,50 @@ struct Engine::Impl {
                 total_bytes / (1024.0 * 1024 * 1024),
                 free_bytes / (1024.0 * 1024 * 1024));
         moe_tc_prefill_ = false;
+      }
+    }
+
+    // W135: Load-time kInter-sharded m16n8k16 register-direct TensorCore NVFP4
+    // repack for m=2..8 MTP verify (~2.80 GiB/GPU on TP=4, ~11.2 GiB on TP=1).
+    if (use_moe_tc_m8_) {
+      constexpr int kNvfp4Layers = 20;
+      const int kInter_loc = kMoeInter / ftp_world_;
+      const int rb_w13 = kInter_loc / 32;
+      const int slabs_w2 = kInter_loc / 16;
+      const size_t w13_tc_b =
+          align256(static_cast<size_t>(kExperts) * moetc::kW13Slabs * rb_w13 *
+                   32u * sizeof(uint4));
+      const size_t s13_tc_b =
+          align256(static_cast<size_t>(kExperts) * moetc::kW13Slabs * rb_w13 *
+                   8u * sizeof(uint2));
+      const size_t w2_tc_b =
+          align256(static_cast<size_t>(kExperts) * slabs_w2 *
+                   moetc::kW2RowBlocks * 32u * sizeof(uint4));
+      const size_t s2_tc_b =
+          align256(static_cast<size_t>(kExperts) * slabs_w2 *
+                   moetc::kW2RowBlocks * 8u * sizeof(uint2));
+      const size_t layer_b = w13_tc_b + s13_tc_b + w2_tc_b + s2_tc_b;
+      const size_t total_b = layer_b * kNvfp4Layers;
+      size_t free_bytes = 0, total_bytes_dev = 0;
+      INK_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes_dev));
+      if (free_bytes >= total_b + (4ull << 30)) {
+        INK_CUDA_CHECK(cudaMalloc(&moe_tc_arena_, total_b));
+        char* abase = static_cast<char*>(moe_tc_arena_);
+        for (int i = 0; i < kNvfp4Layers; ++i) {
+          ExpertWeights& ex = lw_[i].experts;
+          char* lb = abase + i * layer_b;
+          ex.w13_tc = reinterpret_cast<uint4*>(lb);
+          ex.s13_tc = reinterpret_cast<uint2*>(lb + w13_tc_b);
+          ex.w2_tc = reinterpret_cast<uint4*>(lb + w13_tc_b + s13_tc_b);
+          ex.s2_tc =
+              reinterpret_cast<uint2*>(lb + w13_tc_b + s13_tc_b + w2_tc_b);
+          moetc::launch_repack_nvfp4_tc_tp(
+              ex.w13, ex.w13_scale, ex.w13_tc, ex.s13_tc, ex.w2, ex.w2_scale,
+              ex.w2_tc, ex.s2_tc, ftp_rank_, ftp_world_, stream_);
+        }
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      } else {
+        use_moe_tc_m8_ = false;
       }
     }
 
@@ -1946,7 +2017,8 @@ struct Engine::Impl {
         tp::launch_p2p_allreduce_sconv_res_f32(
             *ftp_group_, ftp_rank_, tp_partial_f32_, /*in_is_topk8=*/false,
             lw.attn_sconv, ca, /*conv_snap=*/nullptr, h_cur_, residual_f32_,
-            bs_dst, /*m=*/1, /*mode=*/0, stream_);
+            bs_dst, /*m=*/1, /*mode=*/0, /*lam_slot=*/(slot * 2 + 0) % 3,
+            stream_);
       } else if (lw.wo_fp8 != nullptr) {
         launch_fused_wo_sconv_res_fp8_m1(attn_out_, lw.wo_fp8, lw.wo_scale,
                                          lw.attn_sconv, ca, h_cur_,
@@ -2146,11 +2218,19 @@ struct Engine::Impl {
       const dev_bf16* kn = defer_kv_write ? k_conv_ : nullptr;
       const dev_bf16* vn = defer_kv_write ? v_conv_ : nullptr;
       if (!fp8_kv_) {
-        launch_attention(q_buf_, k_pool_, v_pool_, slot_bt, rel_s_buf_,
-                         lw.rel_proj_t, sink_buf_, attn_out_, m, start_pos,
-                         d_pos_scalar, !lw.is_full, kSwaWindow, kRelExtent,
-                         stream_, gate_raw_, kv_ring_mask, kn, vn, q_heads_,
-                         kv_heads_);
+        if (m >= 2 && m <= kMtpBlockSize) {
+          launch_attention_splitkv_m8(
+              q_buf_, k_pool_, v_pool_, slot_bt, rel_s_buf_, lw.rel_proj_t,
+              sink_buf_, gate_raw_, attn_out_, m, start_pos, d_pos_scalar,
+              !lw.is_full, kSwaWindow, kRelExtent, kv_ring_mask, kn, vn,
+              attn_split_acc_, attn_split_ml_, stream_, q_heads_, kv_heads_);
+        } else {
+          launch_attention(q_buf_, k_pool_, v_pool_, slot_bt, rel_s_buf_,
+                           lw.rel_proj_t, sink_buf_, attn_out_, m, start_pos,
+                           d_pos_scalar, !lw.is_full, kSwaWindow, kRelExtent,
+                           stream_, gate_raw_, kv_ring_mask, kn, vn, q_heads_,
+                           kv_heads_);
+        }
       } else {
         launch_attention_fp8(q_buf_, k_pool_fp8_, k_scale_pool_, v_pool_fp8_,
                              v_scale_pool_, slot_bt, rel_s_buf_, lw.rel_proj_t,
@@ -2216,7 +2296,7 @@ struct Engine::Impl {
           tp::launch_p2p_allreduce_sconv_res_f32(
               *ftp_group_, ftp_rank_, tp_partial_f32_, /*in_is_topk8=*/false,
               lw.attn_sconv, ca, ca_snap, h_cur_, residual_f32_, bs_dst, m,
-              /*mode=*/0, stream_);
+              /*mode=*/0, /*lam_slot=*/(slot * 2 + 0) % 3, stream_);
           if (is_boundary) K_mlp = K_bs + 1;
         } else {
           launch_dequant_u8_rowwise_to_bf16(lw.wo_fp8, lw.wo_scale,
@@ -2342,14 +2422,28 @@ struct Engine::Impl {
         tp::launch_p2p_allreduce_sconv_res_f32(
             *ftp_group_, ftp_rank_, tp_partial_f32_, /*in_is_topk8=*/false,
             lw.mlp_sconv, cm, cm_snap, h_cur_, residual_f32_, nullptr, /*m=*/1,
-            /*mode=*/1, stream_);
+            /*mode=*/1, /*lam_slot=*/(slot * 2 + 1) % 3, stream_);
       } else {
-        launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
-                                  m, kHidden, kExperts, stream_);
+        if (m <= kMtpBlockSize) {
+          launch_router_gemm_m8(mlp_in_, lw.router_w, router_logits_, m,
+                                stream_);
+        } else {
+          launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w,
+                                    router_logits_, m, kHidden, kExperts,
+                                    stream_);
+        }
         launch_router_topk_from_logits(router_logits_, lw.router_bias,
                                        topk_idx_, topk_w_, m, kExperts, kTopK,
                                        kRouteScale, stream_);
-        if (lw.experts.nvfp4) {
+        if (lw.experts.nvfp4 && m <= kMtpBlockSize &&
+            lw.experts.w13_tc != nullptr) {
+          moetc::launch_moe_nvfp4_tc_m8_pdl(
+              mlp_in_, topk_idx_, topk_w_, lw.experts.w13_tc, lw.experts.s13_tc,
+              lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2_tc,
+              lw.experts.s2_tc, lw.experts.w2_amax, lw.experts.w2_denom,
+              moe_x_slabs_, moe_x_inv_, moe_inter_, moe_partial_, m, ftp_world_,
+              stream_);
+        } else if (lw.experts.nvfp4) {
           launch_moe_grouped_nvfp4_tp(
               mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
               lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2,
@@ -2368,7 +2462,7 @@ struct Engine::Impl {
           tp::launch_p2p_allreduce_sconv_res_f32(
               *ftp_group_, ftp_rank_, moe_partial_, /*in_is_topk8=*/true,
               lw.mlp_sconv, cm, cm_snap, h_cur_, residual_f32_, nullptr, m,
-              /*mode=*/1, stream_);
+              /*mode=*/1, /*lam_slot=*/(slot * 2 + 1) % 3, stream_);
         } else {
           launch_moe_reduce_topk_f32(moe_partial_, tp_partial_f32_, m, stream_);
           tp::launch_p2p_allreduce_f32_to_bf16_any(
@@ -2401,8 +2495,12 @@ struct Engine::Impl {
       // the m>8 prefill fast path. Compact pair lists reuse each expert's
       // weights across its tokens. UMM_INKLING2_GROUPED_TEXT=0 forces text
       // prefill through the exact reference token kernels below.
-      launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
-                                m, kHidden, kExperts, stream_);
+      if (m <= kMtpBlockSize) {
+        launch_router_gemm_m8(mlp_in_, lw.router_w, router_logits_, m, stream_);
+      } else {
+        launch_linear_bf16_f32out(cublas_, mlp_in_, lw.router_w, router_logits_,
+                                  m, kHidden, kExperts, stream_);
+      }
       launch_router_topk_from_logits(router_logits_, lw.router_bias, topk_idx_,
                                      topk_w_, m, kExperts, kTopK, kRouteScale,
                                      stream_);
@@ -2424,6 +2522,16 @@ struct Engine::Impl {
             lw.experts.w2_amax, lw.experts.w2_denom, moe_g_expert_id_,
             moe_g_cnt_, moe_g_off_, moe_g_pairs_, moe_g_num_uniq_, tc_gather_,
             tc_y_, tc_inter_, tc_z_, moe_partial_, m, m * kTopK, stream_);
+      } else if (lw.experts.nvfp4 && m <= kMtpBlockSize &&
+                 lw.experts.w13_tc != nullptr) {
+        moetc::launch_moe_nvfp4_tc_m8_pdl(
+            mlp_in_, topk_idx_, topk_w_, lw.experts.w13_tc, lw.experts.s13_tc,
+            lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2_tc,
+            lw.experts.s2_tc, lw.experts.w2_amax, lw.experts.w2_denom,
+            moe_x_slabs_, moe_x_inv_, moe_inter_, moe_partial_, m,
+            /*tp_world=*/1, stream_);
+        launch_moe_reduce_sconv_res(moe_partial_, lw.mlp_sconv, cm, cm_snap,
+                                    residual_f32_, h_cur_, m, stream_);
       } else if (lw.experts.nvfp4) {
         launch_moe_grouped_nvfp4_sconv_res(
             mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
@@ -2707,6 +2815,14 @@ struct Engine::Impl {
       INK_CUDA_CHECK(cudaGraphDestroy(mtp_round_graph_));
       mtp_round_graph_ = nullptr;
     }
+    if (mtp_verify_only_graph_exec_) {
+      INK_CUDA_CHECK(cudaGraphExecDestroy(mtp_verify_only_graph_exec_));
+      mtp_verify_only_graph_exec_ = nullptr;
+    }
+    if (mtp_verify_only_graph_) {
+      INK_CUDA_CHECK(cudaGraphDestroy(mtp_verify_only_graph_));
+      mtp_verify_only_graph_ = nullptr;
+    }
     INK_CUDA_CHECK(
         cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
     mtp_propose_dev();
@@ -2714,6 +2830,15 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_round_graph_));
     INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_round_graph_exec_,
                                         mtp_round_graph_, nullptr, nullptr, 0));
+    if (suffix_draft_enabled_) {
+      INK_CUDA_CHECK(
+          cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+      mtp_verify_tail_dev();
+      INK_CUDA_CHECK(cudaStreamEndCapture(stream_, &mtp_verify_only_graph_));
+      INK_CUDA_CHECK(cudaGraphInstantiate(&mtp_verify_only_graph_exec_,
+                                          mtp_verify_only_graph_, nullptr,
+                                          nullptr, 0));
+    }
     mtp_graph_guard_.mark_captured(gen, ep);
     ++graph_guard_stats_.captures;
   }
@@ -2734,6 +2859,35 @@ struct Engine::Impl {
       INK_CUDA_CHECK(cudaGraphLaunch(mtp_round_graph_exec_, stream_));
     } else {
       mtp_propose_dev();
+      mtp_verify_tail_dev();
+    }
+    if (record_done) {
+      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_mtp_out_, d_out_tokens_,
+                                     kMtpBlockSize * sizeof(int),
+                                     cudaMemcpyDeviceToHost, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_mtp_out_ + kMtpBlockSize,
+                                     d_commit_len_, sizeof(int),
+                                     cudaMemcpyDeviceToHost, stream_));
+      INK_CUDA_CHECK(cudaEventRecord(step_done_ev_, stream_));
+    }
+  }
+
+  // Wave 135 Big Move #4: Lossless Hybrid Suffix/N-gram verify-only round.
+  // Bypasses the 3-layer MTP draft + Markov chain completely (-0.65 ms/round)
+  // while keeping MTP KV cache & target verify 100% lossless and synchronized!
+  void launch_mtp_suffix_round_async(const int* draft_ids, int width,
+                                     int anchor_pos, bool record_done) {
+    std::memcpy(h_pinned_id_, draft_ids, static_cast<size_t>(width) * sizeof(int));
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, h_pinned_id_,
+                                   static_cast<size_t>(width) * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    *h_pinned_pos_ = anchor_pos;
+    INK_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos_, h_pinned_pos_, sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+    if (use_cuda_graph_ && mtp_verify_only_graph_exec_ != nullptr) {
+      ++graph_guard_stats_.replays;
+      INK_CUDA_CHECK(cudaGraphLaunch(mtp_verify_only_graph_exec_, stream_));
+    } else {
       mtp_verify_tail_dev();
     }
     if (record_done) {
@@ -4712,7 +4866,44 @@ struct Engine::FullTpCluster {
   int step_tok_arg = 0;
   int step_pos_arg = 0;
   bool step_is_mtp_arg = false;
+  bool step_is_suffix_arg = false;
+  int step_draft_width_arg = 0;
+  int step_draft_ids_arg[kMtpBlockSize]{};
   std::vector<std::exception_ptr> rank_exc;
+
+  // O(window) lossless high-confidence suffix/n-gram matcher (< 1.5 us on host):
+  // searches the last 2048 tokens for the most recent exact match of length 6 or
+  // 5 with at least `want_drafts` continuation tokens (high precision so it
+  // never steals novel rounds from the 3-layer Markov draft head).
+  static bool find_suffix_draft(const std::vector<int>& hist, int want_drafts,
+                                int* out_ids) {
+    const int n = static_cast<int>(hist.size());
+    if (n < 5 + want_drafts) return false;
+    const int lo = std::max(0, n - 2048);
+    const int last = hist[n - 1];
+    for (int len = 6; len >= 5; --len) {
+      const int tail = n - len;
+      const int max_p = std::min(n - len - want_drafts, tail - 1);
+      for (int p = max_p; p >= lo; --p) {
+        if (hist[p + len - 1] != last) continue;
+        bool ok = true;
+        for (int k = 0; k < len - 1; ++k) {
+          if (hist[p + k] != hist[tail + k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          out_ids[0] = last;
+          for (int k = 0; k < want_drafts; ++k) {
+            out_ids[k + 1] = hist[p + len + k];
+          }
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -4790,7 +4981,11 @@ struct Engine::FullTpCluster {
             seen_step = cur_step;
             rank_exc[r] = nullptr;
             try {
-              if (step_is_mtp_arg) {
+              if (step_is_suffix_arg) {
+                ranks[r]->launch_mtp_suffix_round_async(
+                    step_draft_ids_arg, step_draft_width_arg, step_pos_arg,
+                    /*record_done=*/false);
+              } else if (step_is_mtp_arg) {
                 ranks[r]->launch_mtp_round_async(step_tok_arg, step_pos_arg,
                                                  /*record_done=*/false);
               } else {
@@ -4877,7 +5072,8 @@ struct Engine::FullTpCluster {
   // busy-polling rank 0's completion event (<1 us wakeup).
   void run_decode_loop_fast(int first_tok, int max_new_tokens, bool use_mtp,
                             GenResult& res, const TokenCallback& on_token,
-                            const AbortCallback& abort_cb) {
+                            const AbortCallback& abort_cb,
+                            const std::vector<int>* seed_hist = nullptr) {
     if (max_new_tokens <= 0) {
       res.peak_bytes = ranks[0]->peak_bytes_;
       return;
@@ -4906,9 +5102,12 @@ struct Engine::FullTpCluster {
 
     // Pre-capture graphs on all ranks in parallel before step 0 so every
     // GPU's cudaGraphLaunch starts in <5 us lockstep on step 0 as well.
+    const bool use_suffix = use_mtp && ranks[0]->suffix_draft_enabled_;
+    const bool use_adaptive = use_mtp && ranks[0]->adaptive_mtp_enabled_;
     run_parallel([&](int r) {
       if (use_mtp) {
         ranks[r]->ensure_mtp_round_graph();
+        if (use_adaptive) ranks[r]->ensure_decode_m1_graph();
       } else {
         ranks[r]->ensure_decode_m1_graph();
       }
@@ -4917,15 +5116,28 @@ struct Engine::FullTpCluster {
     fast_spin.store(true, std::memory_order_release);
     INK_CUDA_CHECK(cudaSetDevice(gpus[0]));
 
-    auto launch_parallel_step = [&](int tok_arg, int pos_arg, bool is_mtp) {
+    auto launch_parallel_step = [&](int tok_arg, int pos_arg, bool is_mtp,
+                                    bool is_suffix = false,
+                                    const int* draft_ids = nullptr,
+                                    int draft_w = 0) {
       step_tok_arg = tok_arg;
       step_pos_arg = pos_arg;
       step_is_mtp_arg = is_mtp;
+      step_is_suffix_arg = is_suffix;
+      step_draft_width_arg = draft_w;
+      if (is_suffix && draft_ids != nullptr) {
+        std::memcpy(step_draft_ids_arg, draft_ids,
+                    static_cast<size_t>(draft_w) * sizeof(int));
+      }
       step_done_cnt.store(0, std::memory_order_relaxed);
       rank_exc[0] = nullptr;
       step_epoch.fetch_add(1, std::memory_order_release);
       try {
-        if (is_mtp) {
+        if (is_suffix) {
+          ranks[0]->launch_mtp_suffix_round_async(step_draft_ids_arg, draft_w,
+                                                  pos_arg,
+                                                  /*record_done=*/true);
+        } else if (is_mtp) {
           ranks[0]->launch_mtp_round_async(tok_arg, pos_arg,
                                            /*record_done=*/true);
         } else {
@@ -4943,11 +5155,23 @@ struct Engine::FullTpCluster {
     };
 
     const auto t_dec = std::chrono::steady_clock::now();
-    if (!use_mtp) {
-      while (static_cast<int>(res.ids.size()) < max_new_tokens) {
-        if (abort_cb && abort_cb()) {
-          throw GenerationAborted("aborted during m=1 decode");
-        }
+    std::vector<int> hist;
+    if (use_suffix) {
+      hist.reserve((seed_hist ? seed_hist->size() : 0) + max_new_tokens + 4);
+      if (seed_hist) hist.insert(hist.end(), seed_hist->begin(), seed_hist->end());
+      hist.push_back(cur_tok);
+    }
+
+    bool fell_back_m1 = !use_mtp;
+    int low_accept_rounds = 0;
+    int low_accept_commits = 0;
+    const int mtp_w = ranks[0]->p4_mtp_width_;
+
+    while (static_cast<int>(res.ids.size()) < max_new_tokens) {
+      if (abort_cb && abort_cb()) {
+        throw GenerationAborted("aborted during decode");
+      }
+      if (fell_back_m1) {
         launch_parallel_step(cur_tok, 0, /*is_mtp=*/false);
         while (true) {
           const cudaError_t e = cudaEventQuery(ranks[0]->step_done_ev_);
@@ -4963,49 +5187,77 @@ struct Engine::FullTpCluster {
           throw GenerationAborted(
               "aborted by stream callback during m=1 decode");
         }
+        continue;
       }
-    } else {
-      while (static_cast<int>(res.ids.size()) < max_new_tokens) {
-        if (abort_cb && abort_cb()) {
-          throw GenerationAborted("aborted during MTP decode");
-        }
-        const int anchor = cur_tok;
-        const int anchor_pos = ranks[0]->cur_pos_;
-        launch_parallel_step(anchor, anchor_pos, /*is_mtp=*/true);
-        while (true) {
-          const cudaError_t e = cudaEventQuery(ranks[0]->step_done_ev_);
-          if (e == cudaSuccess) break;
-          if (e != cudaErrorNotReady) INK_CUDA_CHECK(e);
-          cpu_relax();
-        }
-        int commit_len = ranks[0]->h_pinned_mtp_out_[kMtpBlockSize];
-        commit_len = std::max(1, std::min(commit_len, ranks[0]->p4_mtp_width_));
-        const int n_acc = commit_len - 1;
-        const int bonus = ranks[0]->h_pinned_mtp_out_[commit_len - 1];
-        for (int r = 0; r < world; ++r) {
-          ranks[r]->cur_pos_ = anchor_pos + commit_len;
-        }
-        ++res.mtp_rounds;
-        res.mtp_accepted += n_acc;
 
-        bool hit_eos = false;
-        for (int k = 0; k < commit_len; ++k) {
-          if (static_cast<int>(res.ids.size()) < max_new_tokens) {
-            const int tok = ranks[0]->h_pinned_mtp_out_[k];
-            res.ids.push_back(tok);
-            ++res.decode_steps;
-            if (tok == kEosId) {
-              hit_eos = true;
-              break;
-            }
-            if (on_token && !on_token(tok)) {
-              throw GenerationAborted(
-                  "aborted by stream callback during MTP accept");
-            }
+      const int anchor = cur_tok;
+      const int anchor_pos = ranks[0]->cur_pos_;
+      int suffix_ids[kMtpBlockSize];
+      const bool use_suf_round =
+          use_suffix && find_suffix_draft(hist, mtp_w - 1, suffix_ids);
+      if (use_suf_round) {
+        launch_parallel_step(anchor, anchor_pos, /*is_mtp=*/true,
+                             /*is_suffix=*/true, suffix_ids, mtp_w);
+      } else {
+        launch_parallel_step(anchor, anchor_pos, /*is_mtp=*/true);
+      }
+      while (true) {
+        const cudaError_t e = cudaEventQuery(ranks[0]->step_done_ev_);
+        if (e == cudaSuccess) break;
+        if (e != cudaErrorNotReady) INK_CUDA_CHECK(e);
+        cpu_relax();
+      }
+      int commit_len = ranks[0]->h_pinned_mtp_out_[kMtpBlockSize];
+      commit_len = std::max(1, std::min(commit_len, mtp_w));
+      const int n_acc = commit_len - 1;
+      const int bonus = ranks[0]->h_pinned_mtp_out_[commit_len - 1];
+      for (int r = 0; r < world; ++r) {
+        ranks[r]->cur_pos_ = anchor_pos + commit_len;
+      }
+      ++res.mtp_rounds;
+      res.mtp_accepted += n_acc;
+
+      bool hit_eos = false;
+      for (int k = 0; k < commit_len; ++k) {
+        if (static_cast<int>(res.ids.size()) < max_new_tokens) {
+          const int tok = ranks[0]->h_pinned_mtp_out_[k];
+          res.ids.push_back(tok);
+          if (use_suffix) hist.push_back(tok);
+          ++res.decode_steps;
+          if (tok == kEosId) {
+            hit_eos = true;
+            break;
+          }
+          if (on_token && !on_token(tok)) {
+            throw GenerationAborted(
+                "aborted by stream callback during MTP accept");
           }
         }
-        cur_tok = bonus;
-        if (hit_eos) break;
+      }
+      cur_tok = bonus;
+      if (hit_eos) break;
+
+      // Adaptive MTP fallback on TP: only drop to m=1 if 24 consecutive
+      // non-suffix rounds average strictly below 1.65 tok/round (pathological
+      // incompressible noise), never during normal thinking/code/tool turns.
+      if (use_adaptive) {
+        if (use_suf_round) {
+          low_accept_rounds = 0;
+          low_accept_commits = 0;
+        } else {
+          ++low_accept_rounds;
+          low_accept_commits += commit_len;
+          if (low_accept_rounds >= 24) {
+            const double avg_c =
+                static_cast<double>(low_accept_commits) / low_accept_rounds;
+            if (avg_c < 1.65) {
+              fell_back_m1 = true;
+              res.mtp_fallback_round = res.mtp_rounds;
+            }
+            low_accept_rounds = 0;
+            low_accept_commits = 0;
+          }
+        }
       }
     }
     res.decode_ms = ms_since(t_dec);
@@ -5054,7 +5306,7 @@ struct Engine::FullTpCluster {
       }
     });
     run_decode_loop_fast(first_tok, max_new_tokens, use_mtp, r0, on_token,
-                         abort_cb);
+                         abort_cb, &prompt_ids);
     return r0;
   }
 
