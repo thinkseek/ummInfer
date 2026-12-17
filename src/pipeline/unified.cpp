@@ -269,6 +269,13 @@ std::string UnifiedEngine::submit(StagePayload payload) {
     // directives before it reaches the sentence pipeline.
     record.tts_stream = stream != record.audio_options.end() &&
                         stream->second.is_bool() && stream->second.as_bool();
+    const auto vs_op = payload.request.params.find("visual_session_op");
+    const auto strip_p = payload.request.params.find("strip_sky_cmd_for_tts");
+    record.strip_sky_cmd_for_tts =
+        (vs_op != payload.request.params.end() && vs_op->second.is_str() &&
+         vs_op->second.as_str() == "query") ||
+        (strip_p != payload.request.params.end() && strip_p->second.is_bool() &&
+         strip_p->second.as_bool());
   }
   for (Value::Map* metadata : {&record.vlm_metadata, &payload.request.metadata}) {
     (*metadata)["request_type"] = Value("chat");
@@ -464,7 +471,13 @@ void UnifiedEngine::handle_stream(const StreamMessage& msg) {
           }
           record.vlm_text += delta;
           if (record.tts_stream && !record.tts_failed) {
-            record.sentence_buf += delta;
+            if (record.strip_sky_cmd_for_tts) {
+              record.tts_sky_fed = true;
+              const std::string spoken = record.sky_tts_stripper.feed(delta);
+              if (!spoken.empty()) record.sentence_buf += spoken;
+            } else {
+              record.sentence_buf += delta;
+            }
             try {
               drain_sentences_locked(unified_id, record);
             } catch (const std::exception& error) {

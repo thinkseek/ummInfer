@@ -88,4 +88,47 @@ struct SkyLiveTests {
         #expect(hud.compactSummary.contains("3920/4096 tok"))
         #expect(hud.compactSummary.contains("over=0"))
     }
+
+    @Test("Full-duplex session update enables voice playback_ack alongside computer_use")
+    func encodeSessionUpdateFullDuplex() throws {
+        let raw = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: 1440,
+            screenHeight: 900,
+            visualBudgetTokens: 4096,
+            maxSteps: 8,
+            audioOutputVoice: "vivian"
+        )
+        let obj = try #require(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        let sess = try #require(obj["session"] as? [String: Any])
+        let audio = try #require(sess["audio_output"] as? [String: Any])
+        #expect(audio["voice"] as? String == "vivian")
+        #expect(audio["playback_ack"] as? Bool == true)
+        let cu = try #require(sess["computer_use"] as? [String: Any])
+        #expect(cu["enabled"] as? Bool == true)
+    }
+
+    @Test("Screen frame wire payload includes Accessibility AX elements summary")
+    func encodeScreenFrameIncludesAxElements() throws {
+        let frame = SkyScreenFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF]),
+            logicalWidth: 1440,
+            logicalHeight: 900,
+            cursorX: 500,
+            cursorY: 300,
+            frontApp: "Safari",
+            windowTitle: "Docs",
+            focusedRole: "AXTextField",
+            axElements: "Button \"Settings\" (120,45); TextField \"Search\" (410,92)",
+            secureInput: false,
+            frameSeq: 7
+        )
+        let raw = try SkyRealtimeWire.encodeScreenFrame(frame)
+        let obj = try #require(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(obj["type"] as? String == "input_screen_frame")
+        #expect(obj["ax_elements"] as? String == "Button \"Settings\" (120,45); TextField \"Search\" (410,92)")
+    }
 }

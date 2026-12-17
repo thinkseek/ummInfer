@@ -19,6 +19,7 @@ struct ScreenContext {
   std::string front_app;
   std::string window_title;
   std::string focused_role;
+  std::string ax_elements;  // compact clickable Accessibility UI tree summary
   bool secure_input = false;
   int64_t frame_seq = 0;
 };

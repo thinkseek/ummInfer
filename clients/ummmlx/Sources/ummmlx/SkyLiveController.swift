@@ -73,9 +73,19 @@ enum SkyRealtimeWire {
         screenHeight: Int,
         visualBudgetTokens: Int = 4096,
         maxSteps: Int = 8,
-        silenceMs: Int = 450
+        silenceMs: Int = 450,
+        audioOutputVoice: String? = nil
     ) throws -> String {
-        try encodeJSON([
+        let audioOutput: Any
+        if let voice = audioOutputVoice, !voice.isEmpty {
+            audioOutput = [
+                "voice": voice,
+                "playback_ack": true,
+            ]
+        } else {
+            audioOutput = NSNull()
+        }
+        return try encodeJSON([
             "type": "session.update",
             "session": [
                 "input_audio_format": "pcm16",
@@ -83,7 +93,7 @@ enum SkyRealtimeWire {
                     "type": "server_vad",
                     "silence_ms": silenceMs,
                 ],
-                "audio_output": NSNull(),
+                "audio_output": audioOutput,
                 "max_new_tokens": 256,
                 "computer_use": [
                     "enabled": true,
@@ -98,7 +108,7 @@ enum SkyRealtimeWire {
 
     static func encodeScreenFrame(_ frame: SkyScreenFrame) throws -> String {
         let dataURL = "data:image/jpeg;base64," + frame.jpegData.base64EncodedString()
-        return try encodeJSON([
+        var obj: [String: Any] = [
             "type": "input_screen_frame",
             "image": dataURL,
             "width": frame.logicalWidth,
@@ -110,7 +120,11 @@ enum SkyRealtimeWire {
             "focused_role": frame.focusedRole,
             "secure_input": frame.secureInput,
             "frame_seq": frame.frameSeq,
-        ])
+        ]
+        if !frame.axElements.isEmpty {
+            obj["ax_elements"] = frame.axElements
+        }
+        return try encodeJSON(obj)
     }
 }
 
@@ -118,6 +132,7 @@ enum SkyRealtimeWire {
 final class SkyLiveController: ObservableObject {
     @Published var isActive: Bool = false
     @Published var isMicEnabled: Bool = false
+    @Published var isVoiceReplyEnabled: Bool = true
     @Published var isExecutingActions: Bool = false
     @Published var status: String = "Idle"
     @Published var draftPrompt: String = ""
@@ -125,11 +140,17 @@ final class SkyLiveController: ObservableObject {
     @Published var memoryHUD = SkyVisualMemoryHUD()
     @Published var pendingGuardian: SkyPendingGuardian?
     @Published var lastError: String?
+    @Published var latestPreviewImage: NSImage?
 
     private let screenCapture = SkyScreenCapture()
     private let executor = SkyDesktopExecutor()
     private let humanGuard = SkyHumanPriorityGuard()
     private let overlay = SkyOverlayController()
+    private let audioPlayer = LiveAudioStreamPlayer()
+    private var activeScreenW: Int = 1440
+    private var activeScreenH: Int = 900
+    private var voiceName: String = "vivian"
+    private var activeAudioResponseID: String = ""
 
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
@@ -160,6 +181,8 @@ final class SkyLiveController: ObservableObject {
         let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let screenW = Int(screenFrame.width)
         let screenH = Int(screenFrame.height)
+        self.activeScreenW = screenW
+        self.activeScreenH = screenH
 
         let session = URLSession(configuration: .default)
         let task = session.webSocketTask(with: wsURL)
@@ -169,7 +192,8 @@ final class SkyLiveController: ObservableObject {
         self.status = "Connecting to Sky…"
         task.resume()
 
-        appendLog(.system, "Sky Live starting (\(screenW)×\(screenH), text-only, PR #1 visual_shared KV)")
+        let modeDesc = isVoiceReplyEnabled ? "full-duplex voice+visual" : "text-only fast"
+        appendLog(.system, "Sky Live starting (\(screenW)×\(screenH), \(modeDesc), PR #1 visual_shared KV)")
         overlay.show()
         humanGuard.start { [weak self] reason in
             self?.triggerHumanInterrupt(reason: reason)
@@ -184,7 +208,8 @@ final class SkyLiveController: ObservableObject {
             do {
                 let msg = try SkyRealtimeWire.encodeSessionUpdate(
                     screenWidth: screenW,
-                    screenHeight: screenH
+                    screenHeight: screenH,
+                    audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
                 )
                 try await self.sendText(msg)
                 self.status = "Watching screen"
@@ -210,6 +235,8 @@ final class SkyLiveController: ObservableObject {
     func stop() {
         screenCapture.stop()
         stopMicrophone()
+        audioPlayer.stop()
+        activeAudioResponseID = ""
         executor.abortCurrentBatch()
         humanGuard.stop()
         overlay.hide()
@@ -225,7 +252,27 @@ final class SkyLiveController: ObservableObject {
         pendingGuardian = nil
         activeAssistantLogID = nil
         currentVoicePartialID = nil
+        latestPreviewImage = nil
         status = "Idle"
+    }
+
+    func setVoiceReplyEnabled(_ enabled: Bool) {
+        isVoiceReplyEnabled = enabled
+        if !enabled {
+            audioPlayer.stop()
+            activeAudioResponseID = ""
+        }
+        guard isActive else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
+                screenWidth: self.activeScreenW,
+                screenHeight: self.activeScreenH,
+                audioOutputVoice: enabled ? self.voiceName : nil
+            ) {
+                try? await self.sendText(msg)
+            }
+        }
     }
 
     func sendTypedPrompt() {
@@ -275,6 +322,8 @@ final class SkyLiveController: ObservableObject {
 
     func triggerHumanInterrupt(reason: String) {
         guard isActive else { return }
+        audioPlayer.stop()
+        activeAudioResponseID = ""
         executor.abortCurrentBatch()
         humanGuard.setAgentExecuting(false)
         isExecutingActions = false
@@ -304,6 +353,9 @@ final class SkyLiveController: ObservableObject {
 
     private func sendScreenFrame(_ frame: SkyScreenFrame) {
         guard isActive else { return }
+        if let img = NSImage(data: frame.jpegData) {
+            self.latestPreviewImage = img
+        }
         Task { [weak self] in
             guard let self else { return }
             if let json = try? SkyRealtimeWire.encodeScreenFrame(frame) {
@@ -430,7 +482,68 @@ final class SkyLiveController: ObservableObject {
             appendLog(.action, summary)
             runCommandBatch(batchID: batchID, commands: parsed)
 
+        case "input_audio_buffer.speech_started":
+            audioPlayer.stop()
+            activeAudioResponseID = ""
+            status = "Listening…"
+
+        case "audio.delta":
+            guard isVoiceReplyEnabled,
+                  let b64 = root["audio"] as? String,
+                  let pcm = Data(base64Encoded: b64) else { return }
+            let respID = (root["response_id"] as? String) ?? ""
+            let rate = (root["sample_rate"] as? NSNumber)?.intValue ?? 24000
+            let ch = (root["channels"] as? NSNumber)?.intValue ?? 1
+            let textCursor = (root["text_cursor"] as? NSNumber)?.intValue
+            if respID != activeAudioResponseID {
+                activeAudioResponseID = respID
+                audioPlayer.beginStream()
+            }
+            status = "Speaking…"
+            let chunk = AudioStreamChunk(pcm16: pcm, sampleRate: rate, channels: ch)
+            audioPlayer.enqueue(chunk) { [weak self] in
+                guard let self, let cursor = textCursor, !respID.isEmpty,
+                      self.activeAudioResponseID == respID else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let ack = try? SkyRealtimeWire.encodeJSON([
+                        "type": "response.playback_ack",
+                        "response_id": respID,
+                        "text_cursor": cursor,
+                    ]) {
+                        try? await self.sendText(ack)
+                    }
+                }
+            }
+
+        case "audio.done":
+            let respID = (root["response_id"] as? String) ?? ""
+            let finalCursor = (root["text_cursor"] as? NSNumber)?.intValue
+            audioPlayer.finishStream()
+            if let cursor = finalCursor, !respID.isEmpty {
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let ack = try? SkyRealtimeWire.encodeJSON([
+                        "type": "response.playback_ack",
+                        "response_id": respID,
+                        "text_cursor": cursor,
+                        "final": true,
+                    ]) {
+                        try? await self.sendText(ack)
+                    }
+                }
+            }
+
+        case "response.cancelled":
+            audioPlayer.stop()
+            activeAudioResponseID = ""
+            activeAssistantLogID = nil
+            status = "Interrupted · Listening"
+
         case "computer.interrupted":
+            audioPlayer.stop()
+            activeAudioResponseID = ""
+            executor.abortCurrentBatch()
             isExecutingActions = false
             humanGuard.setAgentExecuting(false)
             pendingGuardian = nil
@@ -486,6 +599,9 @@ final class SkyLiveController: ObservableObject {
                 payload["front_app"] = f.frontApp
                 payload["window_title"] = f.windowTitle
                 payload["focused_role"] = f.focusedRole
+                if !f.axElements.isEmpty {
+                    payload["ax_elements"] = f.axElements
+                }
                 payload["secure_input"] = f.secureInput
                 payload["frame_seq"] = f.frameSeq
             }
@@ -600,6 +716,16 @@ struct SkyLivePanelView: View {
                     .background(Color.primary.opacity(0.06))
                     .clipShape(Capsule())
                 Button {
+                    sky.setVoiceReplyEnabled(!sky.isVoiceReplyEnabled)
+                } label: {
+                    Label(sky.isVoiceReplyEnabled ? "Voice On" : "Text Only",
+                          systemImage: sky.isVoiceReplyEnabled ? "speaker.wave.2.fill" : "text.bubble")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(sky.isVoiceReplyEnabled ? .mint : .secondary)
+                .controlSize(.small)
+                Button {
                     sky.setMicEnabled(!sky.isMicEnabled)
                 } label: {
                     Label(sky.isMicEnabled ? "Mic On" : "Mic Off",
@@ -664,31 +790,44 @@ struct SkyLivePanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 5) {
-                        ForEach(sky.logs) { item in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text(item.role.rawValue.uppercased())
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(color(for: item.role))
-                                    .frame(width: 68, alignment: .leading)
-                                Text(item.text)
-                                    .font(.system(size: 12, design: item.role == .action ? .monospaced : .default))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .id(item.id)
-                        }
-                    }
-                    .padding(6)
+            HStack(alignment: .top, spacing: 8) {
+                if let preview = sky.latestPreviewImage {
+                    Image(nsImage: preview)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 150, height: 94)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
+                        )
                 }
-                .frame(maxHeight: 165)
-                .background(Color.primary.opacity(0.03))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .onChange(of: sky.logs.count) { _, _ in
-                    if let last = sky.logs.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 5) {
+                            ForEach(sky.logs) { item in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(item.role.rawValue.uppercased())
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(color(for: item.role))
+                                        .frame(width: 68, alignment: .leading)
+                                    Text(item.text)
+                                        .font(.system(size: 12, design: item.role == .action ? .monospaced : .default))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .id(item.id)
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(maxHeight: 165)
+                    .background(Color.primary.opacity(0.03))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onChange(of: sky.logs.count) { _, _ in
+                        if let last = sky.logs.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
                     }
                 }
             }

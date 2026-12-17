@@ -447,6 +447,59 @@ class UnifiedEngine {
     std::string tts_voice;
     // Sentence pipeline and per-chunk audio delivery (audio_options.stream).
     bool tts_stream = false;
+    bool strip_sky_cmd_for_tts = false;
+    bool tts_sky_fed = false;
+    struct SkyCmdTtsStripper {
+      bool in_tag = false;
+      std::string carry;
+      std::string feed(std::string_view chunk) {
+        constexpr std::string_view kOpen = "<sky_cmd>";
+        constexpr std::string_view kClose = "</sky_cmd>";
+        carry.append(chunk);
+        std::string out;
+        while (!carry.empty()) {
+          if (!in_tag) {
+            const size_t pos = carry.find(kOpen);
+            if (pos != std::string::npos) {
+              out.append(carry, 0, pos);
+              carry.erase(0, pos + kOpen.size());
+              in_tag = true;
+              continue;
+            }
+            size_t keep = 0;
+            const size_t max_k = std::min(carry.size(), kOpen.size() - 1);
+            for (size_t k = max_k; k > 0; --k) {
+              if (kOpen.compare(0, k, carry, carry.size() - k, k) == 0) {
+                keep = k;
+                break;
+              }
+            }
+            out.append(carry, 0, carry.size() - keep);
+            carry.erase(0, carry.size() - keep);
+            break;
+          } else {
+            const size_t pos = carry.find(kClose);
+            if (pos != std::string::npos) {
+              carry.erase(0, pos + kClose.size());
+              in_tag = false;
+              continue;
+            }
+            if (carry.size() > kClose.size() - 1) {
+              carry.erase(0, carry.size() - (kClose.size() - 1));
+            }
+            break;
+          }
+        }
+        return out;
+      }
+      std::string flush() {
+        std::string out;
+        if (!in_tag) out = std::move(carry);
+        carry.clear();
+        in_tag = false;
+        return out;
+      }
+    } sky_tts_stripper;
     std::string sentence_buf;
     // Raw vlm_text byte offset consumed by the ordered TTS sentence fan-out.
     size_t tts_text_cursor = 0;

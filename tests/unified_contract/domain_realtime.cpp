@@ -2374,9 +2374,81 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
       const auto intr = client.wait_for("computer.interrupted");
       check(intr.has_value() && (*intr)["reason"] == "double_escape",
             "W133 computer.interrupt did not emit computer.interrupted");
+
+      // 5. Wave 136: Full-Duplex Skydive (computer_use + audio_output + ax_elements)
+      //    verifies TTS receives ONLY clean spoken prose (zero <sky_cmd> spoken!).
+      client.send(json{
+          {"type", "session.update"},
+          {"session",
+           {{"audio_output", {{"voice", "vivian"}, {"playback_ack", true}}},
+            {"computer_use",
+             {{"enabled", true},
+              {"visual_budget_tokens", 2048},
+              {"max_steps", 4},
+              {"screen_width", 1440},
+              {"screen_height", 900}}}}}});
+      const auto fd_upd = client.wait_for("transcription_session.updated");
+      check(fd_upd.has_value() &&
+                (*fd_upd)["session"].contains("audio_output") &&
+                (*fd_upd)["session"].contains("computer_use"),
+            "W136 full-duplex Skydive session.update missing audio_output+computer_use");
+
+      client.send(json{{"type", "input_screen_frame"},
+                       {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                       {"front_app", "Safari"},
+                       {"ax_elements", "Button \"Settings\" (120,45)"},
+                       {"secure_input", false},
+                       {"frame_seq", 3}});
+      if (auto ing3 = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload sp = StagePayload::from_value(ing3->data);
+        const auto& msgs = sp.request.inputs.as_map().at("messages").as_array();
+        const auto& parts = msgs[0].as_map().at("content").as_array();
+        const std::string meta = parts[1].as_map().at("text").as_str();
+        check(meta.find("AX=[Button \"Settings\" (120,45)]") != std::string::npos,
+              "W136 ax_elements missing from visual_shared frame metadata");
+        h4.complete(ing3->request_id, "vlm", true,
+                    text_result("{\"frames_ingested\":3,\"cur_tokens\":900,"
+                                "\"budget_tokens\":2048,\"compactions\":0,"
+                                "\"over_base_max\":0}"));
+      }
+      (void)client.wait_for("screen.memory.updated");
+
+      client.send(json{{"type", "input_text"}, {"text", "打开设置"}});
+      if (auto q3 = h4.next_submit(h4.vlm_recv)) {
+        h4.stream(q3->request_id, "vlm", text_chunk("好的，我帮你点设置。", false));
+        h4.stream(q3->request_id, "vlm",
+                  text_chunk("<sky_cmd>\nclick 120,45\ndone 已打开\n</sky_cmd>", false));
+        h4.complete(q3->request_id, "vlm", true,
+                    text_result("好的，我帮你点设置。<sky_cmd>\nclick 120,45\ndone 已打开\n</sky_cmd>"));
+      }
+      const auto tts_req = h4.next_submit(h4.tts_recv);
+      check(tts_req.has_value(),
+            "W136 full-duplex Skydive did not invoke TTS for spoken narration");
+      if (tts_req) {
+        const StagePayload tsp = StagePayload::from_value(tts_req->data);
+        const std::string spoken =
+            tsp.request.inputs.as_map().at("text").as_str();
+        check(spoken.find("<sky_cmd>") == std::string::npos &&
+                  spoken.find("click 120,45") == std::string::npos &&
+                  spoken.find("好的，我帮你点设置") != std::string::npos,
+              "W136 TTS received leaked <sky_cmd> tags");
+        const std::string wav =
+            audio::wav_from_pcm16(std::string(480, '\x01'), 24000);
+        Value::Map extra;
+        extra["format"] = Value("wav");
+        extra["sample_rate"] = Value(int64_t{24000});
+        extra["channels"] = Value(int64_t{1});
+        h4.complete(tts_req->request_id, "tts", true,
+                    artifact_result("audio", "audio/wav", wav, std::move(extra)));
+      }
+      const auto fd_cmds = client.wait_for("computer.commands");
+      check(fd_cmds.has_value() && (*fd_cmds)["commands"][0]["kind"] == "click",
+            "W136 full-duplex Skydive did not emit computer.commands alongside TTS");
+      const auto fd_adone = client.wait_for("audio.done");
+      check(fd_adone.has_value(), "W136 full-duplex Skydive missing audio.done");
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
-                 "text_only=PASS guardian_gate=PASS interrupt=PASS\n";
+                 "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS ax_tree=PASS\n";
   }
 }
 
