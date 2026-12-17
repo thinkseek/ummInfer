@@ -91,6 +91,33 @@ inline GuardianVerdict evaluate_sky_batch_safety(
       }
     }
 
+    // 2b. Local shell tool guard: allow safe read-only inspection, require
+    // Guardian approval for mutating / destructive / privileged shell commands.
+    if (cmd.kind == SkyCommandKind::kShell) {
+      const std::string s_l = lower_ascii(cmd.text);
+      if (contains_any_ci(
+              s_l, {"rm ", "rm\t", "sudo", "mkfs", "dd ", "diskutil", "shutdown",
+                    "reboot", "chmod ", "chown ", "kill ", "killall", "pkill",
+                    "mv ", " >", ">>", "| sh", "| bash", "| zsh", "git push",
+                    "git reset", "git clean", "osascript", "curl -x post",
+                    "curl -d", "launchctl", "defaults write"})) {
+        return {GuardianDecision::kRequiresApproval,
+                "Mutating or privileged shell tool call: " + cmd.text,
+                static_cast<int>(i)};
+      }
+    }
+
+    // 2c. Non-HTTP(S) URL guard for open_url / fetch_url.
+    if (cmd.kind == SkyCommandKind::kOpenUrl ||
+        cmd.kind == SkyCommandKind::kFetchUrl) {
+      const std::string u_l = lower_ascii(cmd.text);
+      if (u_l.rfind("http://", 0) != 0 && u_l.rfind("https://", 0) != 0) {
+        return {GuardianDecision::kRequiresApproval,
+                "Non-HTTP(S) URL scheme requires approval: " + cmd.text,
+                static_cast<int>(i)};
+      }
+    }
+
     // 3. System-destructive hotkeys (Finder permanent delete, Force Quit).
     if (cmd.kind == SkyCommandKind::kHotkey) {
       const std::string k_l = lower_ascii(cmd.text);

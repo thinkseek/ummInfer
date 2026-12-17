@@ -171,6 +171,13 @@ struct RootView: View {
             if automation == nil {
                 automation = Automation.requested(model: model, appearance: appearanceBinding)
             }
+            if ProcessInfo.processInfo.arguments.contains("--auto-sky") && !sky.isActive {
+                let args = ProcessInfo.processInfo.arguments
+                if let idx = args.firstIndex(of: "--endpoint"), idx + 1 < args.count {
+                    model.endpoint = args[idx + 1]
+                }
+                sky.start(endpoint: model.endpoint, model: model.model, enableMic: true)
+            }
         }
     }
 

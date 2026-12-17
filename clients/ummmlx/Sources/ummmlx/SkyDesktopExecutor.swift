@@ -32,6 +32,10 @@ struct SkyParsedCommand: Equatable, Sendable {
     let shape: String?
     let label: String?
     let summary: String?
+    let query: String?
+    let url: String?
+    let app: String?
+    let command: String?
 
     static func parse(from dict: [String: Any]) -> SkyParsedCommand? {
         guard let kind = dict["kind"] as? String else { return nil }
@@ -54,14 +58,20 @@ struct SkyParsedCommand: Equatable, Sendable {
             key: dict["key"] as? String,
             shape: dict["shape"] as? String,
             label: dict["label"] as? String,
-            summary: dict["summary"] as? String
+            summary: dict["summary"] as? String,
+            query: dict["query"] as? String,
+            url: dict["url"] as? String,
+            app: dict["app"] as? String,
+            command: dict["command"] as? String
         )
     }
 }
 
 struct SkyCommandExecOutcome: Sendable {
     let index: Int
+    let kind: String
     let ok: Bool
+    let output: String?
     let error: String?
 }
 
@@ -95,23 +105,62 @@ final class SkyDesktopExecutor {
             }
             if cmd.kind == "done" {
                 hasDone = true
-                outcomes.append(SkyCommandExecOutcome(index: idx, ok: true, error: nil))
+                outcomes.append(SkyCommandExecOutcome(index: idx, kind: cmd.kind, ok: true, output: cmd.summary, error: nil))
                 break
             }
             do {
-                try await executeOne(cmd, overlay: overlay)
-                outcomes.append(SkyCommandExecOutcome(index: idx, ok: true, error: nil))
+                let output = try await executeOne(cmd, overlay: overlay)
+                outcomes.append(SkyCommandExecOutcome(index: idx, kind: cmd.kind, ok: true, output: output, error: nil))
             } catch {
-                outcomes.append(SkyCommandExecOutcome(index: idx, ok: false, error: error.localizedDescription))
+                outcomes.append(SkyCommandExecOutcome(index: idx, kind: cmd.kind, ok: false, output: nil, error: error.localizedDescription))
             }
         }
         return (outcomes, isAborted, hasDone)
     }
 
-    private func executeOne(_ cmd: SkyParsedCommand, overlay: SkyOverlayController?) async throws {
+    private func executeOne(_ cmd: SkyParsedCommand, overlay: SkyOverlayController?) async throws -> String? {
         switch cmd.kind {
+        case "web_search":
+            let q = (cmd.query ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return nil }
+            return try await runWebSearch(query: q)
+
+        case "fetch_url":
+            let rawURL = (cmd.url ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty else { return nil }
+            return try await runFetchURL(rawURL)
+
+        case "open_url":
+            let rawURL = (cmd.url ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: rawURL),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                throw NSError(domain: "SkyTool", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP(S) URL: \(rawURL)"])
+            }
+            let opened = NSWorkspace.shared.open(url)
+            return opened ? "Opened \(rawURL) in default browser." : "Failed to open \(rawURL)."
+
+        case "open_app":
+            let app = (cmd.app ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !app.isEmpty else { return nil }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-a", app]
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                throw NSError(domain: "SkyTool", code: Int(proc.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: "Could not open app '\(app)'"])
+            }
+            return "Opened app: \(app)"
+
+        case "shell":
+            let command = (cmd.command ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !command.isEmpty else { return nil }
+            return try await runShellCommand(command)
+
         case "move":
-            guard let x = cmd.x, let y = cmd.y else { return }
+            guard let x = cmd.x, let y = cmd.y else { return nil }
             await smoothMove(to: CGPoint(x: x, y: y), speed: cmd.speed, overlay: overlay)
 
         case "click", "double_click", "right_click":
@@ -122,7 +171,7 @@ final class SkyDesktopExecutor {
             } else {
                 target = CGEvent(source: nil)?.location ?? .zero
             }
-            guard !isAborted else { return }
+            guard !isAborted else { return nil }
             overlay?.pulseCursor(at: target)
             if cmd.kind == "right_click" {
                 postMouse(.rightMouseDown, at: target, button: .right, clickState: 1)
@@ -142,11 +191,11 @@ final class SkyDesktopExecutor {
             }
 
         case "drag":
-            guard let x1 = cmd.x, let y1 = cmd.y, let x2 = cmd.x2, let y2 = cmd.y2 else { return }
+            guard let x1 = cmd.x, let y1 = cmd.y, let x2 = cmd.x2, let y2 = cmd.y2 else { return nil }
             let start = CGPoint(x: x1, y: y1)
             let end = CGPoint(x: x2, y: y2)
             await smoothMove(to: start, speed: cmd.speed, overlay: overlay)
-            guard !isAborted else { return }
+            guard !isAborted else { return nil }
             postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
             try? await Task.sleep(nanoseconds: 40_000_000)
             let steps = 16
@@ -179,15 +228,15 @@ final class SkyDesktopExecutor {
             }
 
         case "type":
-            guard let text = cmd.text, !text.isEmpty else { return }
+            guard let text = cmd.text, !text.isEmpty else { return nil }
             try await typeUnicode(text)
 
         case "hotkey":
-            guard let keys = cmd.keys, !keys.isEmpty else { return }
+            guard let keys = cmd.keys, !keys.isEmpty else { return nil }
             postHotkey(keys)
 
         case "press":
-            guard let key = cmd.key, !key.isEmpty else { return }
+            guard let key = cmd.key, !key.isEmpty else { return nil }
             postKeyPress(key, flags: [])
 
         case "wait":
@@ -195,7 +244,7 @@ final class SkyDesktopExecutor {
             try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
 
         case "annotate":
-            guard let overlay else { return }
+            guard let overlay else { return nil }
             let shape = cmd.shape ?? "clear"
             if shape == "clear" {
                 overlay.clearAnnotations()
@@ -218,6 +267,162 @@ final class SkyDesktopExecutor {
         default:
             break
         }
+        return nil
+    }
+
+    private func runWebSearch(query: String) async throws -> String {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return "Invalid search query."
+        }
+        let feeds = [
+            "https://www.bing.com/news/search?q=\(encoded)&format=rss",
+            "https://news.google.com/rss/search?q=\(encoded)&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        ]
+        var results: [(title: String, snippet: String)] = []
+        var seen = Set<String>()
+        for feedURL in feeds where results.count < 5 {
+            guard let url = URL(string: feedURL) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 6.0)
+            req.setValue("ummInfer-Sky/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let xml = String(data: data, encoding: .utf8) {
+                for item in Self.extractRSSItems(fromXML: xml, limit: 5) {
+                    let key = String(item.title.prefix(24))
+                    if seen.insert(key).inserted {
+                        results.append(item)
+                        if results.count >= 5 { break }
+                    }
+                }
+            }
+        }
+        if !results.isEmpty {
+            return results.enumerated().map { idx, item in
+                "\(idx + 1). \(item.title)\(item.snippet.isEmpty ? "" : " — \(item.snippet)")"
+            }.joined(separator: "\n")
+        }
+        return "No results found for: \(query)"
+    }
+
+    private func runFetchURL(_ rawURL: String) async throws -> String {
+        guard let url = URL(string: rawURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            throw NSError(domain: "SkyTool", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP(S) URL"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let raw = String(data: data, encoding: .utf8) ?? ""
+        let cleaned = Self.stripHTML(raw)
+        return String(cleaned.prefix(1400))
+    }
+
+    private func runShellCommand(_ command: String) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            proc.arguments = ["-lc", command]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            let deadline = Date().addingTimeInterval(10.0)
+            while proc.isRunning && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if proc.isRunning {
+                proc.terminate()
+            }
+            let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+            let outStr = String(data: outData, encoding: .utf8) ?? ""
+            let trimmed = outStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "(exit \(proc.terminationStatus))"
+            }
+            return String(trimmed.prefix(1400))
+        }.value
+    }
+
+    nonisolated static func extractRSSItems(
+        fromXML xml: String,
+        limit: Int = 5
+    ) -> [(title: String, snippet: String)] {
+        guard let itemRx = try? NSRegularExpression(pattern: "<item>(.*?)</item>", options: [.dotMatchesLineSeparators]),
+              let titleRx = try? NSRegularExpression(pattern: "<title>(.*?)</title>", options: [.dotMatchesLineSeparators]),
+              let descRx = try? NSRegularExpression(pattern: "<description>(.*?)</description>", options: [.dotMatchesLineSeparators]) else {
+            return []
+        }
+        let ns = xml as NSString
+        let items = itemRx.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+        var out: [(String, String)] = []
+        for m in items {
+            let body = ns.substring(with: m.range(at: 1))
+            let bns = body as NSString
+            let brange = NSRange(location: 0, length: bns.length)
+            guard let tm = titleRx.firstMatch(in: body, range: brange) else { continue }
+            let rawT = bns.substring(with: tm.range(at: 1))
+                .replacingOccurrences(of: "<![CDATA[", with: "")
+                .replacingOccurrences(of: "]]>", with: "")
+            let title = stripHTML(rawT)
+            guard !title.isEmpty else { continue }
+            var snippet = ""
+            if let dm = descRx.firstMatch(in: body, range: brange) {
+                let rawD = bns.substring(with: dm.range(at: 1))
+                    .replacingOccurrences(of: "<![CDATA[", with: "")
+                    .replacingOccurrences(of: "]]>", with: "")
+                snippet = String(stripHTML(rawD).prefix(140))
+                if snippet == title { snippet = "" }
+            }
+            out.append((title, snippet))
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    nonisolated static func extractSearchResults(
+        fromHTML html: String,
+        limit: Int = 5
+    ) -> [(title: String, snippet: String)] {
+        guard let h3Regex = try? NSRegularExpression(pattern: "<h3[^>]*>(.*?)</h3>", options: [.dotMatchesLineSeparators]) else {
+            return []
+        }
+        let ns = html as NSString
+        let matches = h3Regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        var out: [(String, String)] = []
+        for m in matches {
+            guard m.numberOfRanges >= 2 else { continue }
+            let rawTitle = ns.substring(with: m.range(at: 1))
+            let title = stripHTML(rawTitle)
+            if title.isEmpty || title.contains("扫码下载") || title.count < 4 { continue }
+            let afterStart = m.range.location + m.range.length
+            let afterLen = min(1600, max(0, ns.length - afterStart))
+            let afterHTML = afterLen > 0 ? ns.substring(with: NSRange(location: afterStart, length: afterLen)) : ""
+            let snippetRaw = stripHTML(afterHTML)
+            let snippet = String(snippetRaw.prefix(160))
+            out.append((title, snippet))
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    nonisolated static func stripHTML(_ s: String) -> String {
+        var cleaned = s
+        for pattern in ["<script[^>]*>.*?</script>", "<style[^>]*>.*?</style>", "<[^>]+>", "<[^>]*$"] {
+            if let rx = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) {
+                cleaned = rx.stringByReplacingMatches(
+                    in: cleaned,
+                    range: NSRange(location: 0, length: (cleaned as NSString).length),
+                    withTemplate: " "
+                )
+            }
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+        return cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     private func smoothMove(
