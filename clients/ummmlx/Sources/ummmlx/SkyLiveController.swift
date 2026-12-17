@@ -154,7 +154,7 @@ enum SkyRealtimeWire {
         screenWidth: Int,
         screenHeight: Int,
         visualBudgetTokens: Int = 8_192,
-        maxSteps: Int = 12,
+        maxSteps: Int = 24,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil
     ) throws -> String {
@@ -188,8 +188,39 @@ enum SkyRealtimeWire {
         ])
     }
 
+    static func extractServerErrorMessage(from root: [String: Any]) -> String {
+        if let errStr = root["error"] as? String, !errStr.isEmpty {
+            return errStr
+        }
+        if let errObj = root["error"] as? [String: Any],
+           let nested = errObj["message"] as? String, !nested.isEmpty {
+            return nested
+        }
+        if let msg = root["message"] as? String, !msg.isEmpty {
+            return msg
+        }
+        return "Unknown server error"
+    }
+
+    static func shrinkJPEGIfNeeded(_ data: Data, maxBytes: Int = 600_000) -> Data {
+        guard data.count > maxBytes,
+              let img = NSImage(data: data),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else {
+            return data
+        }
+        for q in [0.55, 0.38, 0.25] as [CGFloat] {
+            if let smaller = rep.representation(using: .jpeg, properties: [.compressionFactor: q]),
+               smaller.count <= maxBytes {
+                return smaller
+            }
+        }
+        return data
+    }
+
     static func encodeScreenFrame(_ frame: SkyScreenFrame, passive: Bool = false) throws -> String {
-        let dataURL = "data:image/jpeg;base64," + frame.jpegData.base64EncodedString()
+        let safeJPEG = shrinkJPEGIfNeeded(frame.jpegData)
+        let dataURL = "data:image/jpeg;base64," + safeJPEG.base64EncodedString()
         var obj: [String: Any] = [
             "type": "input_screen_frame",
             "image": dataURL,
@@ -436,7 +467,7 @@ final class SkyLiveController: ObservableObject {
                 let msg = try SkyRealtimeWire.encodeSessionUpdate(
                     screenWidth: screenW,
                     screenHeight: screenH,
-                    maxSteps: 12,
+                    maxSteps: 24,
                     audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
                 )
                 try await self.sendText(msg)
@@ -525,7 +556,9 @@ final class SkyLiveController: ObservableObject {
                 try await self.sendText(payload)
                 self.status = "Thinking…"
             } catch {
-                self.lastError = error.localizedDescription
+                self.lastError = "发送指令失败：\(error.localizedDescription)"
+                self.status = "发送失败"
+                self.appendLog(.guardian, "❌ 发送指令失败：\(error.localizedDescription)")
             }
         }
     }
@@ -544,7 +577,9 @@ final class SkyLiveController: ObservableObject {
                 ])
                 try await self.sendText(payload)
             } catch {
-                self.lastError = error.localizedDescription
+                self.lastError = "发送指令失败：\(error.localizedDescription)"
+                self.status = "发送失败"
+                self.appendLog(.guardian, "❌ 发送指令失败：\(error.localizedDescription)")
             }
         }
     }
@@ -623,9 +658,12 @@ final class SkyLiveController: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled && isActive {
-                    lastError = "Sky connection closed: \(error.localizedDescription)"
+                    let msg = "Sky 连接断开：\(error.localizedDescription)"
+                    lastError = msg
                     status = "Disconnected"
                     isActive = false
+                    isExecutingActions = false
+                    appendLog(.guardian, "❌ \(msg)")
                 }
                 break
             }
@@ -783,14 +821,19 @@ final class SkyLiveController: ObservableObject {
         case "input_audio_buffer.speech_started":
             audioPlayer.stop()
             activeAudioResponseID = ""
+            let wasThinkingOrActing =
+                self.isExecutingActions ||
+                self.status == "Thinking…" ||
+                self.status.hasPrefix("Executing")
             status = "Listening…"
-            // Immediately sync any recent screen change when the user starts
-            // speaking so the upcoming voice command sees the exact current screen!
-            if hasScreenPermission {
+            // Sync any recent screen change PASSIVELY when the user starts
+            // speaking so the upcoming voice command sees the exact screen
+            // WITHOUT hijacking an in-flight thinking/tool generation!
+            if hasScreenPermission && !wasThinkingOrActing {
                 Task { [weak self] in
                     guard let self, self.isActive else { return }
                     if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: true) {
-                        await self.sendScreenFrameNow(fresh)
+                        await self.sendScreenFrameNow(fresh, passive: true)
                     }
                 }
             }
@@ -877,10 +920,32 @@ final class SkyLiveController: ObservableObject {
                 appendLog(.system, "已达本轮最大操作步数（\(steps) 步），说「继续」可接着执行。")
             }
 
+        case "computer.status":
+            let phase = (root["phase"] as? String) ?? ""
+            let detail = (root["detail"] as? String) ?? ""
+            if phase == "retrying_error" || phase == "nudging_parse_error" || phase == "nudging_stall" {
+                status = "自动重试中…"
+                if !detail.isEmpty { appendLog(.system, "🔄 \(detail)") }
+            } else if phase == "no_pixel_change" {
+                status = "视觉无变化 · 重新校准中…"
+                if !detail.isEmpty { appendLog(.system, "⚠️ \(detail)") }
+            } else if phase == "stopped_after_retries" || phase == "visual_error" || phase == "safety_blocked" {
+                isExecutingActions = false
+                status = "Live · Watching screen"
+                if !detail.isEmpty { appendLog(.guardian, "⚠️ \(detail)") }
+            } else if !detail.isEmpty {
+                appendLog(.system, detail)
+            }
+            syncOverlay()
+
         case "error", "response.failed":
-            let msg = (root["error"] as? String) ?? (root["message"] as? String) ?? "Unknown server error"
+            let msg = SkyRealtimeWire.extractServerErrorMessage(from: root)
             lastError = msg
-            status = "Error"
+            isExecutingActions = false
+            humanGuard.setAgentExecuting(false)
+            status = "Error · Ready"
+            appendLog(.guardian, "❌ 执行/推理报错：\(msg)")
+            syncOverlay()
 
         default:
             break
@@ -894,6 +959,20 @@ final class SkyLiveController: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
+            let touchesDesktop = commands.contains {
+                $0.kind != "web_search" && $0.kind != "fetch_url" &&
+                $0.kind != "shell" && $0.kind != "done"
+            }
+            let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
+            // Snapshot exact pre-action screen pixels BEFORE moving mouse/keys
+            // so we can prove with ground-truth pixel diff whether the action landed!
+            let preBaseline: SkyActionBaseline?
+            if touchesDesktop && self.hasScreenPermission {
+                preBaseline = await self.screenCapture.captureActionBaseline()
+            } else {
+                preBaseline = nil
+            }
+
             let outcome = await self.executor.executeBatch(commands, overlay: self.overlay)
             self.humanGuard.setAgentExecuting(false)
             self.isExecutingActions = false
@@ -917,21 +996,25 @@ final class SkyLiveController: ObservableObject {
             // Full-duplex fast pipelined post-action observation:
             // - Read-only info tools (`web_search`, `fetch_url`, `shell`) don't
             //   change desktop pixels -> return immediately (< 5 ms)!
-            // - Desktop actions use adaptive early-settle sensing (~95 ms for
-            //   click/drag/type; ~220-380 ms early return for open_app/open_url
-            //   instead of a fixed 1100 ms sleep!).
-            let touchesDesktop = commands.contains {
-                $0.kind != "web_search" && $0.kind != "fetch_url" &&
-                $0.kind != "shell" && $0.kind != "done"
-            }
-            let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
+            // - Desktop actions use adaptive early-settle sensing (~100 ms for
+            //   click/drag/type; ~220-380 ms early return for open_app/open_url)
+            //   + ground-truth before-vs-after pixel diff verification!
             let postFrame: SkyScreenFrame?
+            let visualDiff: SkyActionVisualDiff?
             if touchesDesktop && self.hasScreenPermission {
-                postFrame = await self.screenCapture.captureSettledFrameAfterAction(
-                    launchedAppOrURL: launchedAppOrURL
+                let res = await self.screenCapture.captureSettledFrameAfterAction(
+                    launchedAppOrURL: launchedAppOrURL,
+                    baseline: preBaseline
                 )
+                postFrame = res.frame
+                visualDiff = res.diff
             } else {
                 postFrame = nil
+                visualDiff = nil
+            }
+
+            if let vd = visualDiff, !vd.screenChanged && !outcome.hasDone {
+                self.appendLog(.system, "⚠️ 屏幕像素无变化 (changed_cells=\(vd.changedCells)) — 已通知 Sky 重新校准焦点/工具")
             }
 
             var payload: [String: Any] = [
@@ -946,11 +1029,20 @@ final class SkyLiveController: ObservableObject {
                     return d
                 },
             ]
+            if let vd = visualDiff {
+                payload["screen_changed"] = vd.screenChanged
+                payload["changed_cells"] = vd.changedCells
+                payload["changed_tiles"] = vd.changedTiles
+                payload["pixel_diff_mad"] = (vd.globalMAD * 100.0).rounded() / 100.0
+                payload["front_app_changed"] = vd.frontAppChanged
+                payload["window_title_changed"] = vd.windowTitleChanged
+            }
             if let f = postFrame {
                 if let img = NSImage(data: f.jpegData) {
                     self.latestPreviewImage = img
                 }
-                payload["image"] = "data:image/jpeg;base64," + f.jpegData.base64EncodedString()
+                let safeJPEG = SkyRealtimeWire.shrinkJPEGIfNeeded(f.jpegData)
+                payload["image"] = "data:image/jpeg;base64," + safeJPEG.base64EncodedString()
                 payload["width"] = f.logicalWidth
                 payload["height"] = f.logicalHeight
                 payload["cursor_x"] = f.cursorX
@@ -964,10 +1056,23 @@ final class SkyLiveController: ObservableObject {
                 payload["secure_input"] = f.secureInput
                 payload["frame_seq"] = f.frameSeq
             }
-            if let json = try? SkyRealtimeWire.encodeJSON(payload) {
-                try? await self.sendText(json)
+            do {
+                let json = try SkyRealtimeWire.encodeJSON(payload)
+                do {
+                    try await self.sendText(json)
+                } catch {
+                    // Transient WebSocket write failure: retry once after 150 ms
+                    // before surfacing explicit error to the user (never silent hang!).
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    try await self.sendText(json)
+                }
+                self.status = outcome.hasDone ? "Live · Done" : "Live · Observing result…"
+            } catch {
+                let errMsg = "指令结果回传失败：\(error.localizedDescription)"
+                self.lastError = errMsg
+                self.status = "回传失败"
+                self.appendLog(.guardian, "❌ \(errMsg)")
             }
-            self.status = outcome.hasDone ? "Live · Done" : "Live · Observing result…"
         }
     }
 

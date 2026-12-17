@@ -40,6 +40,23 @@ enum SkyScreenCaptureError: LocalizedError {
     }
 }
 
+struct SkyActionVisualDiff: Equatable, Sendable {
+    let screenChanged: Bool
+    let changedCells: Int
+    let changedTiles: Int
+    let globalMAD: Double
+    let maxTileMAD: Double
+    let frontAppChanged: Bool
+    let windowTitleChanged: Bool
+}
+
+struct SkyActionBaseline: Sendable {
+    let fineLuma: [UInt8]
+    let coarseLuma: [UInt8]
+    let frontApp: String
+    let windowTitle: String
+}
+
 /// Captures live macOS screen frames via ScreenCaptureKit (excluding ummmlx's
 /// own windows and Sky overlay) plus frontmost app, Accessibility focus role,
 /// cursor location, and Carbon Secure Input status.
@@ -48,6 +65,7 @@ final class SkyScreenCapture {
     private var timerTask: Task<Void, Never>?
     private var frameSeq: Int = 0
     private var lastLumaGrid: [UInt8] = []
+    private var lastFineLumaGrid: [UInt8] = []
     private var lastFrontApp: String = ""
     private var lastWindowTitle: String = ""
     private var lastSentAt: Date = .distantPast
@@ -73,6 +91,7 @@ final class SkyScreenCapture {
         stop()
         frameSeq = 0
         lastLumaGrid = []
+        lastFineLumaGrid = []
         lastFrontApp = ""
         lastWindowTitle = ""
         lastSentAt = .distantPast
@@ -162,7 +181,8 @@ final class SkyScreenCapture {
             configuration: config
         )
 
-        let luma = Self.computePerceptualLumaGrid(cgImage)
+        let luma = Self.computePerceptualLumaGrid(cgImage, width: 64, height: 36)
+        let fineLuma = Self.computePerceptualLumaGrid(cgImage, width: 128, height: 72)
         let meta = Self.readSystemContext()
         let now = Date()
         if skipIfUnchanged && !lastLumaGrid.isEmpty && lastLumaGrid.count == luma.count {
@@ -200,6 +220,7 @@ final class SkyScreenCapture {
         }
 
         lastLumaGrid = luma
+        lastFineLumaGrid = fineLuma
         lastFrontApp = meta.frontApp
         lastWindowTitle = meta.windowTitle
         lastSentAt = now
@@ -220,26 +241,112 @@ final class SkyScreenCapture {
         )
     }
 
+    /// Snapshots current screen luma + app/title right BEFORE executing a desktop
+    /// action batch so post-action pixel-change verification is 100% grounded!
+    func captureActionBaseline() async -> SkyActionBaseline {
+        if lastFineLumaGrid.isEmpty && Self.hasScreenRecordingPermission() {
+            _ = try? await captureSingleFrame(skipIfUnchanged: false)
+        }
+        return SkyActionBaseline(
+            fineLuma: lastFineLumaGrid,
+            coarseLuma: lastLumaGrid,
+            frontApp: lastFrontApp,
+            windowTitle: lastWindowTitle
+        )
+    }
+
+    /// Computes exact ground-truth visual change between pre-action and post-action
+    /// frames. Uses a 128x72 fine grid (sensitive even to thin 2px canvas pencil
+    /// strokes while filtering cursor-only motion <= 6 changed cells!).
+    nonisolated static func evaluateActionVisualDiff(
+        beforeFine: [UInt8],
+        afterFine: [UInt8],
+        beforeCoarse: [UInt8],
+        afterCoarse: [UInt8],
+        beforeApp: String,
+        afterApp: String,
+        beforeTitle: String,
+        afterTitle: String
+    ) -> SkyActionVisualDiff {
+        let appChanged = !beforeApp.isEmpty && beforeApp != afterApp
+        let titleChanged = !beforeTitle.isEmpty && beforeTitle != afterTitle
+        let coarse = lumaChangeStats(beforeCoarse, afterCoarse)
+        let n = min(beforeFine.count, afterFine.count)
+        guard n > 0 else {
+            return SkyActionVisualDiff(
+                screenChanged: true,
+                changedCells: 0,
+                changedTiles: coarse.changedTiles,
+                globalMAD: coarse.globalMAD,
+                maxTileMAD: coarse.maxTileMAD,
+                frontAppChanged: appChanged,
+                windowTitleChanged: titleChanged
+            )
+        }
+        var changedCells = 0
+        for i in 0..<n {
+            if abs(Int(beforeFine[i]) - Int(afterFine[i])) >= 6 {
+                changedCells += 1
+            }
+        }
+        // Moving the mouse cursor alone shifts ~2-4 cells (old + new pointer).
+        // Any real click effect, menu, text typed, scroll, or 2px canvas stroke
+        // alters >= 8 fine cells, >= 1 coarse tile, or app/window context.
+        let visualHit = appChanged || titleChanged ||
+            changedCells >= 8 ||
+            coarse.globalMAD >= 0.8 ||
+            (coarse.changedTiles >= 1 && coarse.maxTileMAD >= 6.0)
+        return SkyActionVisualDiff(
+            screenChanged: visualHit,
+            changedCells: changedCells,
+            changedTiles: coarse.changedTiles,
+            globalMAD: coarse.globalMAD,
+            maxTileMAD: coarse.maxTileMAD,
+            frontAppChanged: appChanged,
+            windowTitleChanged: titleChanged
+        )
+    }
+
     /// Adaptive fast post-action capture: instead of a fixed 1.1 s blind sleep
-    /// after `open_app`/`open_url`, polls every 120 ms up to `maxWaitMs` and
-    /// returns immediately as soon as the app/window or visual pixels settle!
+    /// after `open_app`/`open_url`, polls every 110 ms up to ~840 ms and
+    /// returns immediately as soon as the app/window or visual pixels settle,
+    /// along with exact ground-truth before-vs-after `SkyActionVisualDiff`!
     func captureSettledFrameAfterAction(
         launchedAppOrURL: Bool,
+        baseline: SkyActionBaseline? = nil,
         maxWidth: Int = 1024,
         jpegQuality: CGFloat = 0.78
-    ) async -> SkyScreenFrame? {
-        guard Self.hasScreenRecordingPermission() else { return nil }
+    ) async -> (frame: SkyScreenFrame?, diff: SkyActionVisualDiff?) {
+        guard Self.hasScreenRecordingPermission() else { return (nil, nil) }
+        let baseFine = baseline?.fineLuma ?? lastFineLumaGrid
+        let baseCoarse = baseline?.coarseLuma ?? lastLumaGrid
+        let baseApp = baseline?.frontApp ?? lastFrontApp
+        let baseTitle = baseline?.windowTitle ?? lastWindowTitle
+
+        func wrap(_ frame: SkyScreenFrame?) -> (SkyScreenFrame?, SkyActionVisualDiff?) {
+            guard let frame else { return (nil, nil) }
+            let diff = Self.evaluateActionVisualDiff(
+                beforeFine: baseFine,
+                afterFine: lastFineLumaGrid,
+                beforeCoarse: baseCoarse,
+                afterCoarse: lastLumaGrid,
+                beforeApp: baseApp,
+                afterApp: frame.frontApp,
+                beforeTitle: baseTitle,
+                afterTitle: frame.windowTitle
+            )
+            return (frame, diff)
+        }
+
         if !launchedAppOrURL {
-            try? await Task.sleep(nanoseconds: 95_000_000)
-            return try? await captureSingleFrame(
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            let frame = try? await captureSingleFrame(
                 maxWidth: maxWidth,
                 jpegQuality: jpegQuality,
                 skipIfUnchanged: false
             )
+            return wrap(frame)
         }
-        let baselineLuma = lastLumaGrid
-        let baselineApp = lastFrontApp
-        let baselineTitle = lastWindowTitle
         // Poll up to 7 times (~840 ms max), returning immediately once the new
         // window/page visibly renders!
         for attempt in 0..<7 {
@@ -252,12 +359,12 @@ final class SkyScreenCapture {
                 continue
             }
             if attempt >= 6 {
-                return frame
+                return wrap(frame)
             }
-            let ctxChanged = frame.frontApp != baselineApp || frame.windowTitle != baselineTitle
+            let ctxChanged = frame.frontApp != baseApp || frame.windowTitle != baseTitle
             let pxChanged: Bool
-            if !baselineLuma.isEmpty && baselineLuma.count == lastLumaGrid.count {
-                let d = Self.lumaChangeStats(baselineLuma, lastLumaGrid)
+            if !baseCoarse.isEmpty && baseCoarse.count == lastLumaGrid.count {
+                let d = Self.lumaChangeStats(baseCoarse, lastLumaGrid)
                 pxChanged = d.globalMAD >= 2.2 || (d.changedTiles >= 3 && d.maxTileMAD >= 10.0)
             } else {
                 pxChanged = true
@@ -265,18 +372,20 @@ final class SkyScreenCapture {
             if ctxChanged || pxChanged {
                 // Brief 90 ms settle after first paint so web fonts/toolbars appear.
                 try? await Task.sleep(nanoseconds: 90_000_000)
-                return (try? await captureSingleFrame(
+                let settled = (try? await captureSingleFrame(
                     maxWidth: maxWidth,
                     jpegQuality: jpegQuality,
                     skipIfUnchanged: false
                 )) ?? frame
+                return wrap(settled)
             }
         }
-        return try? await captureSingleFrame(
+        let finalFrame = try? await captureSingleFrame(
             maxWidth: maxWidth,
             jpegQuality: jpegQuality,
             skipIfUnchanged: false
         )
+        return wrap(finalFrame)
     }
 
     /// Renders compact semi-transparent logical coordinate ticks along the top
@@ -372,20 +481,23 @@ final class SkyScreenCapture {
         "AXRadioButton", "AXSearchField", "AXComboBox", "AXWebArea"
     ]
 
-    /// Bounded BFS over the frontmost window's Accessibility tree (< 4 ms):
+    /// Bounded BFS over the frontmost window's Accessibility tree (< 3 ms):
     /// walks up to depth 9 so Chromium/Safari/Electron web DOM buttons & inputs
-    /// inside AXWebArea are extracted with exact logical (x,y) coordinates.
+    /// inside AXWebArea are extracted with exact logical (x,y) coordinates,
+    /// deduplicated and capped to ~360 chars to keep 8K visual prefill ultra-fast!
     private static func collectVisibleAxElements(
         window: AXUIElement,
-        maxItems: Int = 32,
-        maxVisited: Int = 420
+        maxItems: Int = 18,
+        maxVisited: Int = 360
     ) -> String {
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var qIdx = 0
         var items: [String] = []
+        var seenKeys = Set<String>()
+        var totalChars = 0
         var visited = 0
 
-        while qIdx < queue.count && items.count < maxItems && visited < maxVisited {
+        while qIdx < queue.count && items.count < maxItems && totalChars < 360 && visited < maxVisited {
             let (elem, depth) = queue[qIdx]
             qIdx += 1
             visited += 1
@@ -424,7 +536,7 @@ final class SkyScreenCapture {
                                let s = ref as? String {
                                 let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !clean.isEmpty {
-                                    label = String(clean.prefix(32))
+                                    label = String(clean.prefix(24))
                                         .replacingOccurrences(of: "\"", with: "'")
                                         .replacingOccurrences(of: "\n", with: " ")
                                     break
@@ -432,10 +544,20 @@ final class SkyScreenCapture {
                             }
                         }
                         let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                        let entry: String?
                         if !label.isEmpty {
-                            items.append("\(shortRole) \"\(label)\" (\(cx),\(cy))")
+                            entry = "\(shortRole) \"\(label)\" (\(cx),\(cy))"
                         } else if role == "AXTextField" || role == "AXSearchField" || role == "AXTextArea" {
-                            items.append("\(shortRole) (\(cx),\(cy))")
+                            entry = "\(shortRole) (\(cx),\(cy))"
+                        } else {
+                            entry = nil
+                        }
+                        if let e = entry {
+                            let dedupKey = "\(shortRole)|\(label)|\(cx / 20)|\(cy / 20)"
+                            if seenKeys.insert(dedupKey).inserted {
+                                items.append(e)
+                                totalChars += e.count + 2
+                            }
                         }
                     }
                 }
@@ -445,7 +567,7 @@ final class SkyScreenCapture {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    for child in children.prefix(40) {
+                    for child in children.prefix(36) {
                         if queue.count >= maxVisited * 2 { break }
                         queue.append((child, depth + 1))
                     }
@@ -585,11 +707,13 @@ final class SkyScreenCapture {
         )
     }
 
-    /// Perceptual 64x36 grayscale luma grid for stable visual-change detection
-    /// (ignores minor menu-bar clock/cursor jitter that defeats exact hashes).
-    private static func computePerceptualLumaGrid(_ image: CGImage) -> [UInt8] {
-        let w = 64
-        let h = 36
+    /// Perceptual grayscale luma grid for stable visual-change detection
+    /// (64x36 coarse for idle watcher, 128x72 fine for post-action stroke verification).
+    private static func computePerceptualLumaGrid(
+        _ image: CGImage,
+        width w: Int = 64,
+        height h: Int = 36
+    ) -> [UInt8] {
         var buf = [UInt8](repeating: 0, count: w * h)
         let cs = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(

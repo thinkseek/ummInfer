@@ -480,10 +480,27 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
       out_err = "draw_strokes requires array `strokes` of point lists [[x,y],...]";
       return false;
     }
+    const std::string reselect_key = lower_ascii(get_str({"reselect_key", "tool_key"}));
+    const bool clear_first =
+        args.contains("clear_first") && args["clear_first"].is_boolean() &&
+        args["clear_first"].get<bool>();
+    bool has_focus_pt = false;
+    double focus_x = 0.0, focus_y = 0.0;
+    if (args.contains("focus_point") && args["focus_point"].is_array() &&
+        args["focus_point"].size() >= 2 &&
+        json_to_double(args["focus_point"][0], focus_x) &&
+        json_to_double(args["focus_point"][1], focus_y)) {
+      has_focus_pt = true;
+    }
+    std::vector<std::vector<SkyCommand>> parsed_strokes;
+    double sum_x = 0.0, sum_y = 0.0;
+    int pt_cnt = 0;
     int emitted = 0;
     for (const auto& stroke : args["strokes"]) {
       if (!stroke.is_array() || stroke.size() < 2) continue;
-      for (size_t i = 0; i + 1 < stroke.size() && emitted < 16; ++i) {
+      if (emitted >= 64) break;
+      std::vector<SkyCommand> stroke_cmds;
+      for (size_t i = 0; i + 1 < stroke.size() && emitted < 64; ++i) {
         const auto& p0 = stroke[i];
         const auto& p1 = stroke[i + 1];
         double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
@@ -497,14 +514,49 @@ inline bool parse_sky_tool_call_json(std::string_view name_hint,
           c.x2 = x2;
           c.y2 = y2;
           c.has_coords = true;
-          push_cmd(std::move(c));
+          sum_x += x1 + x2;
+          sum_y += y1 + y2;
+          pt_cnt += 2;
+          stroke_cmds.push_back(std::move(c));
           ++emitted;
         }
+      }
+      if (!stroke_cmds.empty()) {
+        parsed_strokes.push_back(std::move(stroke_cmds));
       }
     }
     if (emitted == 0) {
       out_err = "draw_strokes contained no valid [x,y] point segments";
       return false;
+    }
+    if (has_focus_pt || clear_first) {
+      SkyCommand ck;
+      ck.kind = SkyCommandKind::kClick;
+      ck.x = has_focus_pt ? focus_x : (sum_x / std::max(1, pt_cnt));
+      ck.y = has_focus_pt ? focus_y : (sum_y / std::max(1, pt_cnt));
+      ck.has_coords = true;
+      push_cmd(std::move(ck));
+    }
+    if (clear_first) {
+      SkyCommand sel;
+      sel.kind = SkyCommandKind::kHotkey;
+      sel.text = "cmd+a";
+      push_cmd(std::move(sel));
+      SkyCommand del;
+      del.kind = SkyCommandKind::kPress;
+      del.text = "delete";
+      push_cmd(std::move(del));
+    }
+    for (auto& stroke_cmds : parsed_strokes) {
+      if (!reselect_key.empty()) {
+        SkyCommand pk;
+        pk.kind = SkyCommandKind::kPress;
+        pk.text = reselect_key;
+        push_cmd(std::move(pk));
+      }
+      for (auto& sc : stroke_cmds) {
+        push_cmd(std::move(sc));
+      }
     }
     return true;
   }
@@ -699,24 +751,30 @@ inline std::string sky_native_tool_specs_json() {
         fn("open_app", "Open or focus a macOS application by name.",
            {{"app", {{"description", "App name e.g. Google Chrome, Safari, Notes, TextEdit, Terminal, Finder"}, {"type", "string"}}}},
            {"app"}),
-        fn("open_url", "Open an HTTP(S) URL directly in the browser.",
-           {{"url", {{"description", "Full https:// URL to open"}, {"type", "string"}}}},
+        fn("open_url", "Open an HTTP(S) URL in the browser. Always pass raw UTF-8 text (e.g. https://zh.wikipedia.org/wiki/桃) — NEVER hand-write %XX hex escapes. Never re-open a URL that is already open in window_title.",
+           {{"url", {{"description", "Full http(s):// URL with raw UTF-8 text (no manual %XX encoding)"}, {"type", "string"}}}},
+           {"url"}),
+        fn("fetch_url", "Fetch and read the text content of an HTTP(S) URL directly (supports raw UTF-8 URLs) without switching browser tabs.",
+           {{"url", {{"description", "Full http(s):// URL to fetch"}, {"type", "string"}}}},
            {"url"}),
         fn("click", "Click a logical screen coordinate (x,y) on the current display.",
            {{"button", {{"enum", {"left", "double", "right"}}, {"type", "string"}}},
             {"x", {{"description", "Logical X coordinate (0..screen_width)"}, {"type", "number"}}},
             {"y", {{"description", "Logical Y coordinate (0..screen_height)"}, {"type", "number"}}}},
            {"x", "y"}),
-        fn("drag", "Click and drag smoothly from (x1,y1) to (x2,y2) (for drawing strokes or dragging UI).",
+        fn("drag", "Click and drag smoothly from (x1,y1) to (x2,y2) (for single shapes, sliders, or dragging UI).",
            {{"x1", {{"type", "number"}}},
             {"x2", {{"type", "number"}}},
             {"y1", {{"type", "number"}}},
             {"y2", {{"type", "number"}}}},
            {"x1", "y1", "x2", "y2"}),
-        fn("draw_strokes", "Draw freehand polyline strokes on a canvas in one call (select freehand pencil e.g. press_key '7' first; for an Ellipse/Rect shape tool use a single drag). Each stroke is a list of [x,y] logical points.",
-           {{"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
+        fn("draw_strokes", "Draw one or more smooth polyline strokes (freehand curves, boxes, arrows, diagrams) in ONE atomic call (up to 64 segments). Set reselect_key='7' on Excalidraw so pencil stays active for every stroke, and clear_first=true to focus+clear canvas in the SAME call!",
+           {{"clear_first", {{"description", "If true, clicks canvas center + cmd+a + delete before drawing"}, {"type", "boolean"}}},
+            {"focus_point", {{"description", "Optional [x,y] to click first to focus canvas"}, {"items", {{"type", "number"}}}, {"type", "array"}}},
+            {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
+            {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
-        fn("fill_fields", "Click and fill multiple visible form input fields in ONE single batch using their exact AX/screen (x,y) coordinates.",
+        fn("fill_fields", "Click and type into one or more visible input/search/form fields in ONE single call using exact AX or ruler (x,y) coordinates.",
            {{"fields", {{"items", {{"properties", {{"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"x", "y", "text"}}, {"type", "object"}}}, {"type", "array"}}}},
            {"fields"}),
         fn("type_text", "Type Unicode/Chinese/English text into the currently focused input field.",
@@ -726,16 +784,16 @@ inline std::string sky_native_tool_specs_json() {
         fn("hotkey", "Press a macOS keyboard shortcut such as cmd+l, cmd+t, cmd+a, cmd+z, cmd+space.",
            {{"keys", {{"type", "string"}}}},
            {"keys"}),
-        fn("press_key", "Press a single key such as return, escape, tab, delete, up, down, left, right, or a tool shortcut digit 1..9.",
+        fn("press_key", "Press a single key such as return, escape, tab, delete, up, down, left, right, or a tool digit 1..9.",
            {{"key", {{"type", "string"}}}},
            {"key"}),
         fn("scroll", "Scroll at the current pointer location (negative dy scrolls down, positive scrolls up).",
            {{"dx", {{"type", "number"}}}, {"dy", {{"type", "number"}}}},
            {"dy"}),
-        fn("wait", "Wait briefly for a page or animation to settle (100-5000 ms).",
+        fn("wait", "Wait briefly ONLY when a page is visibly loading (100-2000 ms). Avoid unnecessary waits.",
            {{"ms", {{"type", "integer"}}}},
            {"ms"}),
-        fn("web_search", "Search the web and return top results immediately without clicking a browser.",
+        fn("web_search", "Search the web (supports Chinese & English queries) and return top results immediately.",
            {{"query", {{"type", "string"}}}},
            {"query"}),
         fn("annotate", "Draw a temporary highlight circle/rect/label on screen to point something out.",
@@ -1273,45 +1331,74 @@ class SkyTagStreamFilter {
 
 inline std::string default_sky_system_prompt(int screen_w, int screen_h,
                                              bool voice_output = false) {
+  const int cx = screen_w / 2;
+  const int cy = screen_h / 2;
+  const int x25 = screen_w / 4;
+  const int x75 = (screen_w * 3) / 4;
+  const int y25 = screen_h / 4;
+  const int y75 = (screen_h * 3) / 4;
   std::ostringstream oss;
-  oss << "You are ummInfer Sky, a real-time macOS computer-use agent watching the "
-         "user's live screen ("
-      << screen_w << "x" << screen_h
-      << " logical points, center=" << (screen_w / 2) << "," << (screen_h / 2)
-      << ") in an 8K rolling visual window. ";
+  oss << "You are ummInfer Sky, a high-speed autonomous macOS computer-use agent "
+         "watching the user's live desktop in an 8K rolling visual stream.\n"
+      << "Display Scale & Coordinate System:\n"
+      << "- Logical bounds: 0.." << screen_w << " (X left->right) x 0.." << screen_h
+      << " (Y top->bottom).\n"
+      << "- Scale landmarks: X 25%=" << x25 << ", 50%=" << cx << ", 75%=" << x75
+      << " | Y 25%=" << y25 << ", 50%=" << cy << ", 75%=" << y75 << ".\n"
+      << "- Every screenshot has cyan logical coordinate ruler ticks along its top "
+         "and left edges, plus optional `AX=[...]` accessibility hitboxes.\n"
+      << "- Grounding priority: (1) use exact `AX=[...]` (x,y) for listed buttons/inputs; "
+         "(2) read exact logical (x,y) from the top/left ruler for canvas/web graphics; "
+         "(3) never click macOS traffic-light close/minimize buttons (x<95, y<95) unless asked.\n\n"
+      << "Core Operating Laws:\n"
+      << "1. ACT IMMEDIATELY WITH TOOLS: Whenever the user asks to perform ANY task "
+         "(open app/URL, search, compare prices, fill form, click, scroll, draw), call the "
+         "exact declared tool(s) immediately — NEVER reply with empty promises like 'I will open it' "
+         "without invoking a tool.\n"
+      << "2. VISUAL GROUNDING & ANTI-HALLUCINATION: After every desktop batch you receive "
+         "the updated screenshot AND ground-truth `screen_changed` pixel-diff telemetry. "
+         "If `screen_changed=false` (or the screenshot does NOT visibly show your drawing/edit), "
+         "NEVER claim the action succeeded! Diagnose why (unfocused window, wrong canvas tool, "
+         "missed coordinates) and fix it immediately using a different approach.\n"
+      << "3. RAW UTF-8 URLS & TEXT HYGIENE: NEVER manually write `%XX` percent-encoded hex bytes "
+         "in URLs — ALWAYS pass clean raw UTF-8 text (e.g. `https://zh.wikipedia.org/wiki/桃` or "
+         "`https://www.google.com/search?q=桃子`). The executor encodes UTF-8 automatically. "
+         "NEVER re-call `open_url` for a site that is already open in `title=\"...\"`.\n"
+      << "4. ONE-SHOT COMPOSITE TOOLS FOR SPEED: Prefer composite atomic tools over slow "
+         "1-key-per-turn round-trips! Use `fill_fields(fields=[{x,y,text,press_enter}])` to click "
+         "and type into 1 or more search/form fields in ONE turn; use `draw_strokes(reselect_key='7', "
+         "clear_first=true/false, focus_point=[cx,cy], strokes=[...])` to focus, optionally clear, "
+         "and draw an ENTIRE multi-stroke illustration or multi-box flowchart in ONE turn! Avoid "
+         "useless `wait` calls; only `wait` (<=1000 ms) if a loading spinner visibly blocks the page.\n"
+      << "5. SPEECH & CONTEXT TOLERANCE: Voice transcripts may occasionally have minor Mandarin "
+         "homophone slips (e.g. '头'->'桃', '换'->'画', '塞什么'->'session'). Use the live screen "
+         "and prior context to infer the user's real intent smoothly.\n\n"
+      << "Task Skills Playbook:\n"
+      << "- [Drawing / Excalidraw Skill]: Open `https://excalidraw.com` ONCE (never re-open if "
+         "title already contains 'Excalidraw'). Draw everything in ONE call using "
+         "`draw_strokes(focus_point=[" << cx << "," << cy
+      << "], reselect_key='7', strokes=[...])` (add `clear_first=true` when redrawing). "
+         "Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets after each stroke! "
+         "Even for multi-box diagrams/flowcharts, draw boxes as 5-point closed polylines + connecting "
+         "lines/arrows inside ONE `draw_strokes(reselect_key='7', ...)` call instead of slow 1-shape "
+         "turns! Use smooth polylines spanning ~25-50% of screen width centered around (" << cx << "," << cy
+      << ") with recognizable proportions (e.g. peach: tapered heart body + inner cleft + stem + leaf). "
+         "After drawing, inspect the real screenshot AND `screen_changed` before calling `finish_task`.\n"
+      << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "
+         "call `web_search` (and `fetch_url` if needed) in parallel rather than clicking slowly "
+         "through browser tabs, unless the user explicitly asks to browse a site on screen. Extract "
+         "verified numbers only, check arithmetic carefully, and never fabricate prices.\n"
+      << "- [Form & App Skill]: Use `fill_fields` for multi-field forms; do NOT click Submit, Pay, "
+         "Send, or Delete unless explicitly instructed (Guardian protects destructive/sensitive actions).\n"
+      << "- [Pure Visual Q&A vs Completion]: ";
   if (voice_output) {
-    oss << "Speak naturally and concisely in the user's language (1 short sentence, no Markdown). ";
+    oss << "Speak concisely in the user's language (1 short sentence, no Markdown). ";
   } else {
-    oss << "Reply concisely in the user's language (1 short sentence, no Markdown). ";
+    oss << "Reply concisely in the user's language (1-2 short sentences, clean plain text). ";
   }
-  oss << "You operate the Mac autonomously using your declared tools (`open_app`, "
-         "`open_url`, `click`, `drag`, `draw_strokes`, `type_text`, `hotkey`, "
-         "`press_key`, `scroll`, `wait`, `web_search`, `annotate`, `finish_task`).\n"
-         "Operating Rules:\n"
-         "1. ACT DIRECTLY WITH TOOLS: When the user asks you to perform ANY task "
-         "(open app/site, search, fill form, click, draw on a canvas), invoke the "
-         "appropriate tool(s) immediately — NEVER just describe what you plan to do "
-         "without calling a tool.\n"
-         "2. ACCURATE COORDINATES: Every screenshot is in logical points 0.."
-      << screen_w << " (X left->right) x 0.." << screen_h
-      << " (Y top->bottom) with coordinate ruler ticks along the top and left edges. "
-         "Use exact `AX=[...]` coordinates when the target UI element is listed, or "
-         "read exact visual coordinates from the top/left ruler for canvas/web targets. "
-         "Never click window close/minimize traffic-light buttons near the top-left corner "
-         "unless asked to close a window.\n"
-         "3. FAST MULTI-TOOL BATCHING: Use `fill_fields(fields=[{x,y,text},...])` to "
-         "fill ALL visible form fields in ONE single call, or invoke multiple tools in "
-         "one turn (e.g. `click` + `type_text(press_enter=true)`, or `draw_strokes` for "
-         "canvas sketching). For web drawing apps like Excalidraw, prefer `open_url "
-         "https://excalidraw.com`, select a tool (`press_key 7` for pencil or `press_key 4` "
-         "for ellipse), then draw.\n"
-         "4. OBSERVE & ADAPT: After every tool execution you receive the tool result and "
-         "a fresh screenshot. Inspect the latest frame, never repeat the exact same failed "
-         "action, and continue step-by-step until the goal is visibly complete.\n"
-         "5. FINISH OR ANSWER: Call `finish_task(summary)` (with summary in the user's "
-         "language) as soon as the task is complete. If the user ONLY asks a question "
-         "about what is on screen (or says not to call tools), answer directly in text "
-         "without calling any tool.";
+  oss << "If the user ONLY asks a question about what is on screen (or says not to call tools), "
+         "answer directly in text with ZERO tool calls. For action tasks, call `finish_task(summary)` "
+         "(in the user's language) as soon as the goal is visually confirmed complete.";
   return oss.str();
 }
 

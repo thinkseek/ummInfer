@@ -2289,8 +2289,41 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
           ef.finish();
       check(evis == "尝试调用。" && ef.parse_errors().size() == 1,
             "W141 SkyTagStreamFilter failed to capture <sky_cmd_error>");
-      check(!serve_detail::sky_native_tool_specs_json().empty(),
-            "W141 sky_native_tool_specs_json empty");
+      const std::string specs = serve_detail::sky_native_tool_specs_json();
+      check(!specs.empty() && specs.find("fetch_url") != std::string::npos &&
+                specs.find("reselect_key") != std::string::npos,
+            "W142 sky_native_tool_specs_json missing fetch_url or reselect_key");
+      jcmds.clear();
+      // Multi-stroke draw_strokes with clear_first=true + reselect_key='7' and 20 segments (> legacy 16 cap)
+      std::string big_stroke = R"({"name":"draw_strokes","args":{"clear_first":true,"focus_point":[640,360],"reselect_key":"7","strokes":[[)";
+      for (int k = 0; k <= 12; ++k) {
+        if (k > 0) big_stroke += ",";
+        big_stroke += "[" + std::to_string(400 + k * 20) + ",300]";
+      }
+      big_stroke += "],[";
+      for (int k = 0; k <= 8; ++k) {
+        if (k > 0) big_stroke += ",";
+        big_stroke += "[520," + std::to_string(300 + k * 25) + "]";
+      }
+      big_stroke += "]]}}";
+      check(serve_detail::parse_sky_tool_call_json("draw_strokes", big_stroke,
+                                                   jcmds, jerr) &&
+                jcmds.size() == 25 &&  // click + cmd+a + delete + 2 press('7') + 12 + 8 drags
+                jcmds[0].kind == serve_detail::SkyCommandKind::kClick &&
+                jcmds[1].kind == serve_detail::SkyCommandKind::kHotkey &&
+                jcmds[2].kind == serve_detail::SkyCommandKind::kPress &&
+                jcmds[3].kind == serve_detail::SkyCommandKind::kPress &&
+                jcmds[3].text == "7" &&
+                jcmds[16].kind == serve_detail::SkyCommandKind::kPress &&
+                jcmds[16].text == "7",
+            "W142 draw_strokes clear_first + reselect_key + 64-segment cap failed");
+      const std::string sys_p =
+          serve_detail::default_sky_system_prompt(2560, 1440, false);
+      check(sys_p.find("25%=640") != std::string::npos &&
+                sys_p.find("screen_changed=false") != std::string::npos &&
+                sys_p.find("reselect_key='7'") != std::string::npos &&
+                sys_p.find("raw UTF-8") != std::string::npos,
+            "W142 enhanced English Sky skill/scale system prompt missing key directives");
     }
 
     serve_detail::ScreenContext sec_ctx;
