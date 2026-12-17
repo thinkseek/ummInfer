@@ -853,6 +853,26 @@ class InklingControlServer {
               {"last_prefill_ms", st.last_prefill_ms},
               {"last_compact_ms", st.last_compact_ms},
               {"last_entropy_mass", st.last_entropy_mass},
+              {"committed_turns", st.committed_turns},
+              {"resident_tier", st.resident_tier},
+              {"offload_bytes", st.offload_bytes},
+              {"last_offload_ms", st.last_offload_ms},
+              {"last_reload_ms", st.last_reload_ms},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "visual_session_offload") {
+          const std::string sid = req.value("session_id", "");
+          const bool spill_l3 = req.value("spill_to_l3", false);
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto st = engine_->stream_visual_offload(sid, spill_l3);
+          reply = {
+              {"status", "ok"},
+              {"session_id", st.session_id},
+              {"cur_tokens", st.cur_tokens},
+              {"committed_turns", st.committed_turns},
+              {"resident_tier", st.resident_tier},
+              {"offload_bytes", st.offload_bytes},
+              {"last_offload_ms", st.last_offload_ms},
               {"stage", "inkling2"},
           };
         } else {
@@ -1008,11 +1028,20 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       const std::string sid = param_str("visual_session_id", req_id);
       auto make_vs_cfg = [&]() {
         inkling2::Engine::StreamVisualMemoryConfig cfg;
-        cfg.budget_tokens = param_int("visual_budget_tokens",
-                                      std::min(4096, std::max(1024, max_seq - 1024)));
+        const int full_default = std::max(1024, max_seq - 4096);
+        int req_budget = param_int("visual_budget_tokens", full_default);
+        const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
+        if (full_ctx_env && std::string_view(full_ctx_env) == "1" &&
+            max_seq >= 65536 && req_budget == 4096) {
+          // Promote legacy 4K client default to full engine context (up to 1M)
+          // without requiring any macOS client rebuild.
+          req_budget = full_default;
+        }
+        cfg.budget_tokens = std::min(req_budget, full_default);
         cfg.recent_window = param_int("visual_recent_window", 512);
         cfg.sink_tokens = param_int("visual_sink_tokens", 8);
-        cfg.nonvis_scale = param_float("visual_nonvis_scale", 0.0f);
+        cfg.nonvis_scale = param_float("visual_nonvis_scale",
+                                       cfg.budget_tokens >= 32768 ? 1.0f : 0.0f);
         cfg.vnorm_pow = param_float("visual_vnorm_pow", 1.0f);
         cfg.gate_pow = param_float("visual_gate_pow", 1.0f);
         cfg.snorm_pow = param_float("visual_snorm_pow", 0.5f);
@@ -1033,6 +1062,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             {"last_prefill_ms", st.last_prefill_ms},
             {"last_compact_ms", st.last_compact_ms},
             {"last_entropy_mass", st.last_entropy_mass},
+            {"committed_turns", st.committed_turns},
+            {"resident_tier", st.resident_tier},
+            {"offload_bytes", st.offload_bytes},
+            {"last_offload_ms", st.last_offload_ms},
+            {"last_reload_ms", st.last_reload_ms},
         }.dump();
       };
       auto build_sys_ids = [&]() {
@@ -1065,6 +1099,43 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         std::lock_guard<std::mutex> lock(*engine_mu);
         engine->stream_visual_drop(sid);
         return omni_result("{\"dropped\":true}", 0, 0.0, 0.0, "stop");
+      }
+
+      if (vs_op == "offload") {
+        const bool spill_l3 = param_int("spill_to_l3", 0) != 0;
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        const auto st = engine->stream_visual_offload(sid, spill_l3);
+        std::cerr << "inkling2 stream_kv offload sid=" << sid
+                  << " cur_tokens=" << st.cur_tokens
+                  << " tier=" << st.resident_tier
+                  << " bytes=" << st.offload_bytes
+                  << " offload_ms=" << std::fixed << std::setprecision(2)
+                  << st.last_offload_ms << "\n";
+        return omni_result(stats_to_json(st), 0, st.last_offload_ms, 0.0, "stop");
+      }
+
+      if (vs_op == "append_text") {
+        std::string txt = input.text;
+        if (txt.empty() && !input.messages.empty()) {
+          txt = input.messages.back().text;
+        }
+        if (txt.empty()) {
+          throw ProtocolError("visual_session_op=append_text requires non-empty text");
+        }
+        const std::vector<int> t_ids = tokenizer->encode(
+            "<|message_user|><|content_text|>" + txt + "<|end_message|>");
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        if (engine->stream_visual_stats(sid).session_id.empty()) {
+          engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+        }
+        const auto st = engine->stream_visual_append_text(sid, t_ids);
+        std::cerr << "inkling2 stream_kv append_text sid=" << sid
+                  << " added=" << t_ids.size()
+                  << " cur_tokens=" << st.cur_tokens << "/" << st.budget_tokens
+                  << " tier=" << st.resident_tier
+                  << " prefill_ms=" << std::fixed << std::setprecision(2)
+                  << st.last_prefill_ms << "\n";
+        return omni_result(stats_to_json(st), 0, st.last_prefill_ms, 0.0, "stop");
       }
 
       if (vs_op == "reset") {
@@ -1130,15 +1201,26 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         } else if (!input.text.empty() && turns.back().first != "user") {
           turns.emplace_back("user", input.text);
         }
-        // Keep the most recent turns (<= 12 messages, <= 3200 chars) so multi-turn
-        // context and tool results are preserved without blowing up visual KV headroom.
-        size_t start_idx = turns.size() > 12 ? (turns.size() - 12) : 0;
-        size_t total_chars = 0;
-        for (size_t i = turns.size(); i > start_idx; --i) {
-          total_chars += turns[i - 1].second.size();
-          if (total_chars > 3200 && i < turns.size()) {
-            start_idx = i;
-            break;
+        const bool stream_commit = param_int("visual_stream_commit", 1) != 0;
+        int prev_committed_turns = 0;
+        {
+          std::lock_guard<std::mutex> lock(*engine_mu);
+          prev_committed_turns = engine->stream_visual_stats(sid).committed_turns;
+        }
+        // When committing turns into the unified 1M live KV stream, prior turns
+        // are already resident in KV — only prefill the single latest turn!
+        size_t start_idx = 0;
+        if (stream_commit && prev_committed_turns > 0) {
+          start_idx = turns.size() - 1;
+        } else {
+          start_idx = turns.size() > 12 ? (turns.size() - 12) : 0;
+          size_t total_chars = 0;
+          for (size_t i = turns.size(); i > start_idx; --i) {
+            total_chars += turns[i - 1].second.size();
+            if (total_chars > 3200 && i < turns.size()) {
+              start_idx = i;
+              break;
+            }
           }
         }
         const std::string vs_sys = param_str("visual_system_prompt");
@@ -1172,11 +1254,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int tok_text = tokenizer->id_of("<|content_text|>");
         const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
         const int tok_end_msg = tokenizer->id_of("<|end_message|>");
-        // Real-time Sky mode uses direct-answer prefill (<|message_model|><|content_text|>)
-        // so long-context queries never stall inside 600-token silent thinking loops!
+        // Real-time streaming sessions use direct-answer prefill
+        // (<|message_model|><|content_text|>) unless UMM_SKY_DIRECT_ANSWER=0
+        // so neither Sky nor voice/text streaming ever stalls in thinking loops.
         const char* direct_env = std::getenv("UMM_SKY_DIRECT_ANSWER");
         const bool direct_sky =
-            is_sky_mode && (direct_env == nullptr || std::string_view(direct_env) != "0");
+            (direct_env == nullptr || std::string_view(direct_env) != "0");
         std::vector<int> q_ids = tokenizer->encode(qrendered);
         if ((effort == 0.0f || direct_sky) && tok_model >= 0 && tok_text >= 0) {
           q_ids.push_back(tok_model);
@@ -1192,8 +1275,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const StreamFn stream = bound_stream_fn();
         auto emit_token = [&tokenizer, &pending_utf8, &sky_tail, &visible_ids,
                            &thinking_tokens, &in_thinking, &visible_cap_reached,
-                           &tracker, stream, req_id, tok_thinking, tok_text,
-                           tok_end_msg, max_new_tokens, effort,
+                           &tracker, stream, req_id, tok_model, tok_thinking,
+                           tok_text, tok_end_msg, max_new_tokens, effort,
                            is_sky_mode](int id) -> bool {
           if (tracker()) return false;
           if (id == tok_end_msg && !visible_ids.empty()) {
@@ -1205,8 +1288,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           } else if (id == tok_text || id == tok_end_msg) {
             in_thinking = false;
           }
-          if (id == tok_thinking || id == tok_text || id == tok_end_msg ||
-              in_thinking) {
+          if (id == tok_model || id == tok_thinking || id == tok_text ||
+              id == tok_end_msg || in_thinking) {
             if (in_thinking && id != tok_thinking) {
               ++thinking_tokens;
               if (thinking_tokens >= 256) {
@@ -1298,6 +1381,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             (effort > 0.0f && !direct_sky) ? (max_new_tokens + 256)
                                            : max_new_tokens;
         inkling2::GenResult gen;
+        inkling2::Engine::StreamVisualMemoryStats after_st;
         try {
           std::lock_guard<std::mutex> lock(*engine_mu);
           if (engine->stream_visual_stats(sid).session_id.empty()) {
@@ -1310,7 +1394,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           auto abort_cb = [&tracker]() { return tracker(); };
           gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
                                             /*use_mtp=*/use_mtp, emit_token,
-                                            abort_cb);
+                                            abort_cb, stream_commit);
+          after_st = engine->stream_visual_stats(sid);
         } catch (const inkling2::GenerationAborted& err) {
           if (!visible_cap_reached || tracker()) {
             throw RequestAborted(err.what());
@@ -1326,8 +1411,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         std::cerr << "inkling2 visual_shared query sid=" << sid
                   << " cached_visual_kv=" << gen.prefix_cache_hit_tokens
                   << " query_tokens=" << gen.prefill_tokens
-                  << " prefill_ms=" << std::fixed << std::setprecision(2)
-                  << gen.prefill_ms
+                  << " cur_tokens=" << after_st.cur_tokens << "/" << after_st.budget_tokens
+                  << " turns=" << after_st.committed_turns
+                  << " tier=" << after_st.resident_tier
+                  << " reload_ms=" << std::fixed << std::setprecision(2)
+                  << after_st.last_reload_ms
+                  << " prefill_ms=" << gen.prefill_ms
                   << " decode_ms=" << gen.decode_ms
                   << " visible_tokens=" << visible_ids.size()
                   << " thinking_tokens=" << thinking_tokens

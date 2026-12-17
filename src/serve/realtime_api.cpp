@@ -1251,7 +1251,7 @@ class RealtimeApi::Impl {
           }
           visual_budget_tokens = std::clamp(
               static_cast<int>(cu["visual_budget_tokens"].get<int64_t>()), 512,
-              16384);
+              1048576);
         }
         if (cu.contains("max_steps")) {
           if (!cu["max_steps"].is_number_integer()) {
@@ -2003,7 +2003,11 @@ class RealtimeApi::Impl {
   // zero TTS latency and queries the live PR #1 `visual_shared` KV memory!
   void start_response(lws* wsi, RealtimeSession* session,
                       const std::string& text) {
-    if (unified_ == nullptr || (!session->audio_output && !session->computer_use) ||
+    const bool stream_all =
+        std::getenv("UMM_STREAM_ALL_MODALITIES") != nullptr &&
+        std::string_view(std::getenv("UMM_STREAM_ALL_MODALITIES")) == "1";
+    if (unified_ == nullptr ||
+        (!session->audio_output && !session->computer_use && !stream_all) ||
         text.empty()) {
       return;
     }
@@ -2081,6 +2085,7 @@ class RealtimeApi::Impl {
       payload.request.params["visual_session_op"] = Value("query");
       payload.request.params["visual_session_id"] =
           Value(session->unified_session);
+      payload.request.params["visual_stream_commit"] = Value(int64_t{1});
       payload.request.params["visual_budget_tokens"] =
           Value(static_cast<int64_t>(session->visual_budget_tokens));
       payload.request.params["visual_frame_meta"] =
@@ -2091,6 +2096,21 @@ class RealtimeApi::Impl {
                                                   session->audio_output));
       if (session->audio_output) {
         payload.request.params["strip_sky_cmd_for_tts"] = Value(true);
+      }
+      session->visual_memory_active = true;
+    } else if (!session->unified_session.empty() &&
+               std::getenv("UMM_STREAM_ALL_MODALITIES") != nullptr &&
+               std::string_view(std::getenv("UMM_STREAM_ALL_MODALITIES")) == "1") {
+      // Unified all-modality 1M streaming KV for pure voice & text sessions too
+      // (zero conversation history re-prefill, automatic L1/L2/L3 KV offload).
+      payload.request.params["visual_session_op"] = Value("query");
+      payload.request.params["visual_session_id"] =
+          Value(session->unified_session);
+      payload.request.params["visual_stream_commit"] = Value(int64_t{1});
+      payload.request.params["visual_budget_tokens"] = Value(int64_t{1044480});
+      if (!config_.realtime_system_prompt.empty()) {
+        payload.request.params["visual_system_prompt"] =
+            Value(config_.realtime_system_prompt);
       }
       session->visual_memory_active = true;
     }

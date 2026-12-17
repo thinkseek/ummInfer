@@ -23,6 +23,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -163,6 +165,9 @@ struct PrefixEntry {
   int len = 0;
   bool fp8_kv = false;
   bool has_mtp = false;
+  bool host_pinned = false;
+  size_t total_bytes = 0;
+  std::string l3_file;
   bool has_first_tok = false;
   int first_gen_tok = 0;
   std::array<int, kTotalCacheSlots> slot_saved_blocks{};
@@ -202,6 +207,9 @@ struct PrefixEntry {
       len = o.len;
       fp8_kv = o.fp8_kv;
       has_mtp = o.has_mtp;
+      host_pinned = o.host_pinned;
+      total_bytes = o.total_bytes;
+      l3_file = std::move(o.l3_file);
       has_first_tok = o.has_first_tok;
       first_gen_tok = o.first_gen_tok;
       slot_saved_blocks = o.slot_saved_blocks;
@@ -226,9 +234,14 @@ struct PrefixEntry {
   }
 
   void release() noexcept {
-    auto cf = [](auto*& p) {
+    const bool pinned = host_pinned;
+    auto cf = [pinned](auto*& p) {
       if (p) {
-        cudaFree(p);
+        if (pinned) {
+          cudaFreeHost(p);
+        } else {
+          cudaFree(p);
+        }
         p = nullptr;
       }
     };
@@ -245,6 +258,8 @@ struct PrefixEntry {
     cf(mtp_ctx_k);
     cf(mtp_ctx_v);
     cf(mtp_f_rnn);
+    host_pinned = false;
+    total_bytes = 0;
   }
 };
 
@@ -484,6 +499,8 @@ struct Engine::Impl {
     Engine::StreamVisualMemoryStats stats;
     std::unique_ptr<kv_cache::VisualSharedKvController> ctrl;
     PrefixEntry snapshot;
+    int live_len = 0;
+    bool track_mtp = false;
   };
   std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
   std::string live_visual_session_id_;
@@ -3301,6 +3318,8 @@ struct Engine::Impl {
   }
 
   void restore_prefix_entry(const PrefixEntry& e, bool restore_mtp) {
+    const cudaMemcpyKind copy_kind =
+        e.host_pinned ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
     const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
     for (int s = 0; s < kTotalCacheSlots; ++s) {
@@ -3319,12 +3338,10 @@ struct Engine::Impl {
               static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
           INK_CUDA_CHECK(cudaMemcpyAsync(
               k_pool_ + static_cast<size_t>(p0) * page_elems,
-              e.k_pages + src_p * page_elems, bytes, cudaMemcpyDeviceToDevice,
-              stream_));
+              e.k_pages + src_p * page_elems, bytes, copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               v_pool_ + static_cast<size_t>(p0) * page_elems,
-              e.v_pages + src_p * page_elems, bytes, cudaMemcpyDeviceToDevice,
-              stream_));
+              e.v_pages + src_p * page_elems, bytes, copy_kind, stream_));
         } else {
           const size_t bytes =
               static_cast<size_t>(run) * page_elems * sizeof(uint8_t);
@@ -3332,20 +3349,18 @@ struct Engine::Impl {
               static_cast<size_t>(run) * page_sc_elems * sizeof(float);
           INK_CUDA_CHECK(cudaMemcpyAsync(
               k_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
-              e.k_pages_fp8 + src_p * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              e.k_pages_fp8 + src_p * page_elems, bytes, copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               v_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
-              e.v_pages_fp8 + src_p * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              e.v_pages_fp8 + src_p * page_elems, bytes, copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
-              e.k_scales + src_p * page_sc_elems, sc_bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              e.k_scales + src_p * page_sc_elems, sc_bytes, copy_kind,
+              stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
-              e.v_scales + src_p * page_sc_elems, sc_bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              e.v_scales + src_p * page_sc_elems, sc_bytes, copy_kind,
+              stream_));
         }
         b += run;
       }
@@ -3355,14 +3370,14 @@ struct Engine::Impl {
         static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
     const size_t ca_bytes =
         static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
-    INK_CUDA_CHECK(cudaMemcpyAsync(conv_k_, e.conv_k, ck_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(conv_v_, e.conv_v, ck_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(conv_attn_, e.conv_attn, ca_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(conv_mlp_, e.conv_mlp, ca_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(conv_k_, e.conv_k, ck_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(conv_v_, e.conv_v, ck_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(conv_attn_, e.conv_attn, ca_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(conv_mlp_, e.conv_mlp, ca_bytes, copy_kind, stream_));
 
     cur_pos_ = e.len;
     if (restore_mtp && e.has_mtp) {
@@ -3372,17 +3387,15 @@ struct Engine::Impl {
             static_cast<size_t>(e.mtp_saved_pos[i]) * kKVWidth * sizeof(dev_bf16);
         INK_CUDA_CHECK(cudaMemcpyAsync(
             mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth,
-            e.mtp_ctx_k + src_off * kKVWidth, bytes, cudaMemcpyDeviceToDevice,
-            stream_));
+            e.mtp_ctx_k + src_off * kKVWidth, bytes, copy_kind, stream_));
         INK_CUDA_CHECK(cudaMemcpyAsync(
             mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth,
-            e.mtp_ctx_v + src_off * kKVWidth, bytes, cudaMemcpyDeviceToDevice,
-            stream_));
+            e.mtp_ctx_v + src_off * kKVWidth, bytes, copy_kind, stream_));
         src_off += static_cast<size_t>(e.mtp_saved_pos[i]);
       }
       INK_CUDA_CHECK(cudaMemcpyAsync(mtp_f_rnn_, e.mtp_f_rnn,
-                                     kHidden * sizeof(dev_bf16),
-                                     cudaMemcpyDeviceToDevice, stream_));
+                                     kHidden * sizeof(dev_bf16), copy_kind,
+                                     stream_));
       mtp_ctx_len_ = e.len;
     } else {
       mtp_ctx_len_ = 0;
@@ -3921,6 +3934,13 @@ struct Engine::Impl {
     }
 
     const auto t_dec = std::chrono::steady_clock::now();
+    struct DecodeTimerGuard {
+      GenResult& res;
+      std::chrono::steady_clock::time_point t0;
+      ~DecodeTimerGuard() {
+        if (res.decode_ms <= 0.0) res.decode_ms = ms_since(t0);
+      }
+    } dec_timer{res, t_dec};
     if (!use_mtp) {
       while (static_cast<int>(res.ids.size()) < max_new_tokens) {
         const bool want_abort = (abort_cb && abort_cb());
@@ -4170,6 +4190,10 @@ struct Engine::Impl {
     res.prefill_tokens = m;
     res.load_ms = load_ms_;
 
+    // Safely offload any live streaming session to L2 Pinned Host RAM before
+    // a non-streaming request touches the shared L1 paged KV pool.
+    offload_live_visual_session(/*spill_to_l3=*/false);
+
     // Prefill (with optional Cross-Request PrefixCache hit).
     const auto t_pre = std::chrono::steady_clock::now();
     int cur_tok = 0;
@@ -4238,6 +4262,7 @@ struct Engine::Impl {
     if (abort_cb && abort_cb()) {
       throw GenerationAborted("aborted before vision encode");
     }
+    offload_live_visual_session(/*spill_to_l3=*/false);
     const PreparedVision pv = prepare_vision_inputs(prompt_ids, images);
     const int m = static_cast<int>(pv.expanded_ids.size());
     if (m <= 0) throw std::invalid_argument("empty prompt_ids");
@@ -4334,14 +4359,29 @@ struct Engine::Impl {
     d_kv_compact_cap_ = rows;
   }
 
-  void snapshot_live_kv_into(PrefixEntry& e, int len, bool save_mtp = false) {
+  void snapshot_live_kv_into(PrefixEntry& e, int len, bool save_mtp = false,
+                             bool to_host = false) {
     e.release();
     e.token_ids.clear();
+    e.l3_file.clear();
     e.len = len;
     e.fp8_kv = fp8_kv_;
     e.has_mtp = save_mtp && enable_mtp_ && mw_.loaded;
+    e.host_pinned = to_host;
     e.has_first_tok = false;
     e.first_gen_tok = 0;
+    e.total_bytes = 0;
+
+    const cudaMemcpyKind copy_kind =
+        to_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+    auto alloc_buf = [to_host, &e](auto** ptr, size_t bytes) {
+      if (to_host) {
+        INK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(ptr), bytes));
+      } else {
+        INK_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(ptr), bytes));
+      }
+      e.total_bytes += bytes;
+    };
 
     const int n_blocks_seq = (len + kKvBlockSize - 1) / kKvBlockSize;
     size_t page_off = 0;
@@ -4356,21 +4396,17 @@ struct Engine::Impl {
     const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
     const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
     if (!fp8_kv_) {
-      INK_CUDA_CHECK(cudaMalloc(&e.k_pages, e.total_saved_pages * page_elems *
-                                                sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&e.v_pages, e.total_saved_pages * page_elems *
-                                                sizeof(dev_bf16)));
+      alloc_buf(&e.k_pages, e.total_saved_pages * page_elems * sizeof(dev_bf16));
+      alloc_buf(&e.v_pages, e.total_saved_pages * page_elems * sizeof(dev_bf16));
     } else {
-      INK_CUDA_CHECK(cudaMalloc(&e.k_pages_fp8, e.total_saved_pages *
-                                                    page_elems *
-                                                    sizeof(uint8_t)));
-      INK_CUDA_CHECK(cudaMalloc(&e.v_pages_fp8, e.total_saved_pages *
-                                                    page_elems *
-                                                    sizeof(uint8_t)));
-      INK_CUDA_CHECK(cudaMalloc(&e.k_scales, e.total_saved_pages *
-                                                 page_sc_elems * sizeof(float)));
-      INK_CUDA_CHECK(cudaMalloc(&e.v_scales, e.total_saved_pages *
-                                                 page_sc_elems * sizeof(float)));
+      alloc_buf(&e.k_pages_fp8,
+                e.total_saved_pages * page_elems * sizeof(uint8_t));
+      alloc_buf(&e.v_pages_fp8,
+                e.total_saved_pages * page_elems * sizeof(uint8_t));
+      alloc_buf(&e.k_scales,
+                e.total_saved_pages * page_sc_elems * sizeof(float));
+      alloc_buf(&e.v_scales,
+                e.total_saved_pages * page_sc_elems * sizeof(float));
     }
 
     for (int s = 0; s < kTotalCacheSlots; ++s) {
@@ -4389,12 +4425,12 @@ struct Engine::Impl {
               static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
           INK_CUDA_CHECK(cudaMemcpyAsync(
               e.k_pages + dst_p * page_elems,
-              k_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              k_pool_ + static_cast<size_t>(p0) * page_elems, bytes, copy_kind,
+              stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               e.v_pages + dst_p * page_elems,
-              v_pool_ + static_cast<size_t>(p0) * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              v_pool_ + static_cast<size_t>(p0) * page_elems, bytes, copy_kind,
+              stream_));
         } else {
           const size_t bytes =
               static_cast<size_t>(run) * page_elems * sizeof(uint8_t);
@@ -4403,19 +4439,19 @@ struct Engine::Impl {
           INK_CUDA_CHECK(cudaMemcpyAsync(
               e.k_pages_fp8 + dst_p * page_elems,
               k_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
-              e.v_pages_fp8 + dst_p * page_elems,
+              v_pool_fp8_ ? (e.v_pages_fp8 + dst_p * page_elems) : nullptr,
               v_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               e.k_scales + dst_p * page_sc_elems,
               k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              copy_kind, stream_));
           INK_CUDA_CHECK(cudaMemcpyAsync(
               e.v_scales + dst_p * page_sc_elems,
               v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sc_bytes,
-              cudaMemcpyDeviceToDevice, stream_));
+              copy_kind, stream_));
         }
         b += run;
       }
@@ -4425,48 +4461,222 @@ struct Engine::Impl {
         static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
     const size_t ca_bytes =
         static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
-    INK_CUDA_CHECK(cudaMalloc(&e.conv_k, ck_bytes));
-    INK_CUDA_CHECK(cudaMalloc(&e.conv_v, ck_bytes));
-    INK_CUDA_CHECK(cudaMalloc(&e.conv_attn, ca_bytes));
-    INK_CUDA_CHECK(cudaMalloc(&e.conv_mlp, ca_bytes));
-    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_k, conv_k_, ck_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_v, conv_v_, ck_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_attn, conv_attn_, ca_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
-    INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes,
-                                   cudaMemcpyDeviceToDevice, stream_));
+    alloc_buf(&e.conv_k, ck_bytes);
+    alloc_buf(&e.conv_v, ck_bytes);
+    alloc_buf(&e.conv_attn, ca_bytes);
+    alloc_buf(&e.conv_mlp, ca_bytes);
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(e.conv_k, conv_k_, ck_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(e.conv_v, conv_v_, ck_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(e.conv_attn, conv_attn_, ca_bytes, copy_kind, stream_));
+    INK_CUDA_CHECK(
+        cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes, copy_kind, stream_));
     if (e.has_mtp) {
       size_t m_tot = 0;
       for (int i = 0; i < kMtpLayers; ++i) {
         e.mtp_saved_pos[i] = std::min(len, mtp_kv_cap_[i]);
         m_tot += static_cast<size_t>(e.mtp_saved_pos[i]);
       }
-      INK_CUDA_CHECK(
-          cudaMalloc(&e.mtp_ctx_k, m_tot * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&e.mtp_ctx_v, m_tot * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&e.mtp_f_rnn, kHidden * sizeof(dev_bf16)));
+      alloc_buf(&e.mtp_ctx_k, m_tot * kKVWidth * sizeof(dev_bf16));
+      alloc_buf(&e.mtp_ctx_v, m_tot * kKVWidth * sizeof(dev_bf16));
+      alloc_buf(&e.mtp_f_rnn, kHidden * sizeof(dev_bf16));
       size_t dst_off = 0;
       for (int i = 0; i < kMtpLayers; ++i) {
         const size_t bytes =
             static_cast<size_t>(e.mtp_saved_pos[i]) * kKVWidth * sizeof(dev_bf16);
         INK_CUDA_CHECK(cudaMemcpyAsync(
             e.mtp_ctx_k + dst_off * kKVWidth,
-            mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
-            cudaMemcpyDeviceToDevice, stream_));
+            mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth, bytes, copy_kind,
+            stream_));
         INK_CUDA_CHECK(cudaMemcpyAsync(
             e.mtp_ctx_v + dst_off * kKVWidth,
-            mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
-            cudaMemcpyDeviceToDevice, stream_));
+            mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth, bytes, copy_kind,
+            stream_));
         dst_off += static_cast<size_t>(e.mtp_saved_pos[i]);
       }
       INK_CUDA_CHECK(cudaMemcpyAsync(e.mtp_f_rnn, mtp_f_rnn_,
-                                     kHidden * sizeof(dev_bf16),
-                                     cudaMemcpyDeviceToDevice, stream_));
+                                     kHidden * sizeof(dev_bf16), copy_kind,
+                                     stream_));
     }
     INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+  }
+
+  static std::string sanitize_l3_name(const std::string& sid, int rank) {
+    std::string safe;
+    safe.reserve(sid.size() + 16);
+    for (char c : sid) {
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '_') {
+        safe.push_back(c);
+      } else {
+        safe.push_back('_');
+      }
+    }
+    if (safe.empty()) safe = "session";
+    return safe + "_r" + std::to_string(rank) + ".kvbin";
+  }
+
+  bool spill_prefix_to_l3(PrefixEntry& e, const std::string& session_id) {
+    const char* dir_env = std::getenv("UMM_KV_OFFLOAD_DIR");
+    const std::string dir =
+        (dir_env && *dir_env) ? std::string(dir_env) : "/tmp/umminfer_kv_l3";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec || !e.host_pinned || e.len <= 0) return false;
+    const std::string path =
+        dir + "/" + sanitize_l3_name(session_id, ftp_rank_);
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    auto wr = [&](const void* p, size_t n) {
+      ofs.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n));
+    };
+    if (!e.fp8_kv) {
+      const size_t pb = e.total_saved_pages * page_elems * sizeof(dev_bf16);
+      wr(e.k_pages, pb);
+      wr(e.v_pages, pb);
+    } else {
+      const size_t pb = e.total_saved_pages * page_elems * sizeof(uint8_t);
+      const size_t sb = e.total_saved_pages * page_sc_elems * sizeof(float);
+      wr(e.k_pages_fp8, pb);
+      wr(e.v_pages_fp8, pb);
+      wr(e.k_scales, sb);
+      wr(e.v_scales, sb);
+    }
+    wr(e.conv_k, ck_bytes);
+    wr(e.conv_v, ck_bytes);
+    wr(e.conv_attn, ca_bytes);
+    wr(e.conv_mlp, ca_bytes);
+    if (e.has_mtp) {
+      size_t m_tot = 0;
+      for (int i = 0; i < kMtpLayers; ++i) m_tot += e.mtp_saved_pos[i];
+      const size_t mb = m_tot * kKVWidth * sizeof(dev_bf16);
+      wr(e.mtp_ctx_k, mb);
+      wr(e.mtp_ctx_v, mb);
+      wr(e.mtp_f_rnn, kHidden * sizeof(dev_bf16));
+    }
+    ofs.flush();
+    if (!ofs.good()) return false;
+    const size_t saved_bytes = e.total_bytes;
+    e.release();
+    e.total_bytes = saved_bytes;
+    e.l3_file = path;
+    return true;
+  }
+
+  bool reload_prefix_from_l3(PrefixEntry& e) {
+    if (e.l3_file.empty()) return false;
+    std::ifstream ifs(e.l3_file, std::ios::binary);
+    if (!ifs) return false;
+    e.host_pinned = true;
+    auto alloc_host = [](auto** ptr, size_t bytes) {
+      INK_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(ptr), bytes));
+    };
+    auto rd = [&](void* p, size_t n) {
+      ifs.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
+    };
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    if (!e.fp8_kv) {
+      const size_t pb = e.total_saved_pages * page_elems * sizeof(dev_bf16);
+      alloc_host(&e.k_pages, pb);
+      alloc_host(&e.v_pages, pb);
+      rd(e.k_pages, pb);
+      rd(e.v_pages, pb);
+    } else {
+      const size_t pb = e.total_saved_pages * page_elems * sizeof(uint8_t);
+      const size_t sb = e.total_saved_pages * page_sc_elems * sizeof(float);
+      alloc_host(&e.k_pages_fp8, pb);
+      alloc_host(&e.v_pages_fp8, pb);
+      alloc_host(&e.k_scales, sb);
+      alloc_host(&e.v_scales, sb);
+      rd(e.k_pages_fp8, pb);
+      rd(e.v_pages_fp8, pb);
+      rd(e.k_scales, sb);
+      rd(e.v_scales, sb);
+    }
+    alloc_host(&e.conv_k, ck_bytes);
+    alloc_host(&e.conv_v, ck_bytes);
+    alloc_host(&e.conv_attn, ca_bytes);
+    alloc_host(&e.conv_mlp, ca_bytes);
+    rd(e.conv_k, ck_bytes);
+    rd(e.conv_v, ck_bytes);
+    rd(e.conv_attn, ca_bytes);
+    rd(e.conv_mlp, ca_bytes);
+    if (e.has_mtp) {
+      size_t m_tot = 0;
+      for (int i = 0; i < kMtpLayers; ++i) m_tot += e.mtp_saved_pos[i];
+      const size_t mb = m_tot * kKVWidth * sizeof(dev_bf16);
+      alloc_host(&e.mtp_ctx_k, mb);
+      alloc_host(&e.mtp_ctx_v, mb);
+      alloc_host(&e.mtp_f_rnn, kHidden * sizeof(dev_bf16));
+      rd(e.mtp_ctx_k, mb);
+      rd(e.mtp_ctx_v, mb);
+      rd(e.mtp_f_rnn, kHidden * sizeof(dev_bf16));
+    }
+    return ifs.good();
+  }
+
+  // Offload the currently live L1 HBM3 streaming session into L2 Pinned Host
+  // RAM (and optionally L3 NVMe) so another session or HTTP request can use L1.
+  void offload_live_visual_session(bool spill_to_l3 = false) {
+    if (live_visual_session_id_.empty()) return;
+    auto it = visual_sessions_.find(live_visual_session_id_);
+    if (it != visual_sessions_.end() && cur_pos_ > 0) {
+      auto& sess = it->second;
+      const auto t0 = std::chrono::steady_clock::now();
+      snapshot_live_kv_into(sess.snapshot, cur_pos_, sess.track_mtp,
+                            /*to_host=*/true);
+      sess.live_len = cur_pos_;
+      sess.stats.offload_bytes = sess.snapshot.total_bytes;
+      if (spill_to_l3 && spill_prefix_to_l3(sess.snapshot, live_visual_session_id_)) {
+        sess.stats.resident_tier = "L3_NVME";
+      } else {
+        sess.stats.resident_tier = "L2_HOST_RAM";
+      }
+      sess.stats.last_offload_ms = ms_since(t0);
+    }
+    live_visual_session_id_.clear();
+  }
+
+  // Ensure `session_id` is resident in L1 HBM3 (0 ms zero-copy hit if already
+  // live; otherwise DMA-offloads any other live session to L2 Host RAM and
+  // DMA-reloads this session from L2/L3 back to L1 HBM3).
+  void ensure_visual_session_resident(const std::string& session_id,
+                                      bool need_mtp) {
+    auto& sess = visual_sessions_.at(session_id);
+    if (live_visual_session_id_ == session_id && cur_pos_ == sess.live_len) {
+      sess.stats.resident_tier = "L1_HBM3";
+      sess.stats.last_reload_ms = 0.0;
+      return;
+    }
+    offload_live_visual_session(/*spill_to_l3=*/false);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!sess.snapshot.l3_file.empty() &&
+        sess.snapshot.k_pages == nullptr &&
+        sess.snapshot.k_pages_fp8 == nullptr) {
+      if (!reload_prefix_from_l3(sess.snapshot)) {
+        throw std::runtime_error("failed to reload L3 NVMe KV for session " +
+                                 session_id);
+      }
+    }
+    restore_prefix_entry(sess.snapshot, need_mtp && sess.snapshot.has_mtp);
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    live_visual_session_id_ = session_id;
+    sess.live_len = cur_pos_;
+    sess.stats.resident_tier = "L1_HBM3";
+    sess.stats.last_reload_ms = ms_since(t0);
   }
 
   void compact_live_kv_with_keep_cols(const std::vector<int32_t>& keep_cols,
@@ -4590,13 +4800,18 @@ struct Engine::Impl {
 
     const bool track_mtp = enable_mtp_ && mw_.loaded;
     moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+    if (!live_visual_session_id_.empty() &&
+        live_visual_session_id_ != session_id) {
+      offload_live_visual_session(/*spill_to_l3=*/false);
+    }
     reset_cache();
     ensure_workspace(std::max(p_len, kMtpBlockSize));
     const auto t0 = std::chrono::steady_clock::now();
     (void)prefill_slice(system_prefix_ids.data(), 0, p_len, track_mtp);
     const double pre_ms = ms_since(t0);
-    snapshot_live_kv_into(sess.snapshot, p_len, track_mtp);
     live_visual_session_id_ = session_id;
+    sess.live_len = p_len;
+    sess.track_mtp = track_mtp;
 
     sess.stats.session_id = session_id;
     sess.stats.frames_ingested = 0;
@@ -4604,11 +4819,26 @@ struct Engine::Impl {
     sess.stats.prefix_tokens = p_len;
     sess.stats.budget_tokens = budget;
     sess.stats.last_prefill_ms = pre_ms;
+    sess.stats.committed_turns = 0;
+    sess.stats.resident_tier = "L1_HBM3";
+    sess.stats.offload_bytes = 0;
+    sess.stats.last_offload_ms = 0.0;
+    sess.stats.last_reload_ms = 0.0;
 
     auto ret = sess.stats;
     if (visual_sessions_.find(session_id) == visual_sessions_.end() &&
-        visual_sessions_.size() >= 4) {
-      visual_sessions_.erase(visual_sessions_.begin());
+        visual_sessions_.size() >= 32) {
+      for (auto ev_it = visual_sessions_.begin();
+           ev_it != visual_sessions_.end(); ++ev_it) {
+        if (ev_it->first != live_visual_session_id_) {
+          if (!ev_it->second.snapshot.l3_file.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(ev_it->second.snapshot.l3_file, ec);
+          }
+          visual_sessions_.erase(ev_it);
+          break;
+        }
+      }
     }
     visual_sessions_[session_id] = std::move(sess);
     return ret;
@@ -4632,13 +4862,10 @@ struct Engine::Impl {
       throw std::invalid_argument("empty frame_token_ids");
     }
 
-    // Restore session snapshot into live KV pool if another request ran since.
-    const bool track_mtp = enable_mtp_ && mw_.loaded && sess.snapshot.has_mtp;
-    if (live_visual_session_id_ != session_id ||
-        cur_pos_ != sess.snapshot.len) {
-      restore_prefix_entry(sess.snapshot, track_mtp);
-      live_visual_session_id_ = session_id;
-    }
+    // Ensure session is resident in L1 HBM3 (0 ms zero-copy hit if already live;
+    // otherwise offloads any other live session to L2 Host RAM and DMA-reloads).
+    const bool track_mtp = enable_mtp_ && mw_.loaded && sess.track_mtp;
+    ensure_visual_session_resident(session_id, track_mtp);
 
     // Guard hard max_seq_ ceiling: if cur_pos_ + m exceeds max_seq_ - 64,
     // keep the newest prefix+tail within bounds before appending.
@@ -4656,7 +4883,11 @@ struct Engine::Impl {
                                : 0;
 
     VisualScoreTap tap;
-    tap.active = (nprev > 0);
+    const bool need_scores =
+        (nprev > 0) &&
+        (sess.cfg.budget_tokens <= 8192 ||
+         cur_pos_ + m + 4096 >= sess.cfg.budget_tokens);
+    tap.active = need_scores;
     tap.prev_start = prev_start;
     tap.nprev = nprev;
     tap.sample_queries = std::max(1, sess.cfg.sample_queries);
@@ -4754,7 +4985,7 @@ struct Engine::Impl {
     }
     const double compact_ms = ms_since(t_cmp0);
 
-    snapshot_live_kv_into(sess.snapshot, cur_pos_, track_mtp);
+    sess.live_len = cur_pos_;
     live_visual_session_id_ = session_id;
 
     sess.stats.frames_ingested += 1;
@@ -4764,6 +4995,72 @@ struct Engine::Impl {
     sess.stats.last_prefill_ms = prefill_ms;
     sess.stats.last_compact_ms = compact_ms;
     sess.stats.last_entropy_mass = ent_cnt > 0 ? (ent_sum / ent_cnt) : 0.0;
+    sess.stats.resident_tier = "L1_HBM3";
+    return sess.stats;
+  }
+
+  // Append arbitrary non-visual tokens (text, voice transcripts, tool results,
+  // documents) directly into the unified live 1M KV stream (0 image overhead).
+  Engine::StreamVisualMemoryStats stream_visual_append_text(
+      const std::string& session_id, const std::vector<int>& text_token_ids) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_append_text: unknown session " +
+                               session_id);
+    }
+    if (text_token_ids.empty()) return it->second.stats;
+    StreamVisualSession& sess = it->second;
+    const bool track_mtp = enable_mtp_ && mw_.loaded && sess.track_mtp;
+    ensure_visual_session_resident(session_id, track_mtp);
+
+    const int m = static_cast<int>(text_token_ids.size());
+    if (cur_pos_ + m + 64 > max_seq_) {
+      throw std::runtime_error(
+          "stream_visual_append_text: tokens exceed max_seq headroom");
+    }
+    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+    ensure_workspace(std::max(m, kMtpBlockSize));
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)prefill_slice(text_token_ids.data(), cur_pos_, m, track_mtp);
+    const double prefill_ms = ms_since(t0);
+
+    (void)sess.ctrl->begin_chunk(text_token_ids);
+    const auto plans = sess.ctrl->step_evict(nullptr);
+    if (!plans.empty() && plans[0].changed) {
+      const auto& keep_cols = plans[0].keep_cols[0];
+      const int old_len = cur_pos_;
+      compact_live_kv_with_keep_cols(keep_cols, old_len, track_mtp);
+      sess.stats.compactions += 1;
+      sess.stats.evicted_tokens +=
+          std::max(0, old_len - static_cast<int>(keep_cols.size()));
+    }
+    sess.live_len = cur_pos_;
+    live_visual_session_id_ = session_id;
+    sess.stats.cur_tokens = cur_pos_;
+    sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
+    sess.stats.last_prefill_ms = prefill_ms;
+    sess.stats.resident_tier = "L1_HBM3";
+    return sess.stats;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_offload(
+      const std::string& session_id, bool spill_to_l3 = false) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_offload: unknown session " +
+                               session_id);
+    }
+    auto& sess = it->second;
+    if (live_visual_session_id_ == session_id) {
+      offload_live_visual_session(spill_to_l3);
+    } else if (spill_to_l3 && sess.snapshot.host_pinned &&
+               sess.snapshot.l3_file.empty()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (spill_prefix_to_l3(sess.snapshot, session_id)) {
+        sess.stats.resident_tier = "L3_NVME";
+        sess.stats.last_offload_ms = ms_since(t0);
+      }
+    }
     return sess.stats;
   }
 
@@ -4771,7 +5068,8 @@ struct Engine::Impl {
                                 const std::vector<int>& query_token_ids,
                                 int& max_new_tokens, bool use_mtp,
                                 GenResult& res, int& first_tok_out,
-                                const AbortCallback& abort_cb) {
+                                const AbortCallback& abort_cb,
+                                bool commit_to_stream = false) {
     auto it = visual_sessions_.find(session_id);
     if (it == visual_sessions_.end()) {
       throw std::runtime_error("stream_visual_query: unknown session " +
@@ -4786,15 +5084,19 @@ struct Engine::Impl {
     StreamVisualSession& sess = it->second;
     moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
     const bool run_mtp =
-        use_mtp && enable_mtp_ && mw_.loaded && sess.snapshot.has_mtp;
+        use_mtp && enable_mtp_ && mw_.loaded && sess.track_mtp;
 
-    // Restore session's compacted visual memory into live KV pool unless it is
-    // already resident from the immediately preceding append_frame/reset.
-    if (live_visual_session_id_ != session_id || cur_pos_ != sess.snapshot.len ||
-        (run_mtp && mtp_ctx_len_ != sess.snapshot.len)) {
-      restore_prefix_entry(sess.snapshot, run_mtp);
+    ensure_visual_session_resident(session_id, run_mtp);
+    if (!commit_to_stream) {
+      // Ephemeral query: preserve clean pre-query KV in L2 Host RAM so the
+      // next request can restore cleanly without keeping temporary query KV.
+      if (sess.snapshot.len != sess.live_len) {
+        snapshot_live_kv_into(sess.snapshot, cur_pos_, sess.track_mtp,
+                              /*to_host=*/true);
+        sess.stats.offload_bytes = sess.snapshot.total_bytes;
+      }
+      live_visual_session_id_.clear();
     }
-    live_visual_session_id_.clear();  // Query will append temporary tokens
 
     const int base_len = cur_pos_;
     const int q_len = static_cast<int>(query_token_ids.size());
@@ -4817,17 +5119,106 @@ struct Engine::Impl {
     return run_mtp;
   }
 
+  // Finalize an in-place committed turn into the unified live KV stream so the
+  // next turn reuses ALL prior visual + text + assistant KV with 0 re-prefill.
+  void commit_visual_turn_end(const std::string& session_id,
+                              const std::vector<int>& query_token_ids,
+                              const std::vector<int>& gen_ids,
+                              bool run_mtp, bool update_ctrl) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) return;
+    StreamVisualSession& sess = it->second;
+    const int base_len = sess.live_len;
+    const int q_len = static_cast<int>(query_token_ids.size());
+    // Sync host mtp_ctx_len_ with cur_pos_ after graph decode.
+    if (run_mtp) {
+      mtp_ctx_len_ = cur_pos_;
+      if (d_mtp_ctx_len_ != nullptr) {
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                       sizeof(int), cudaMemcpyHostToDevice,
+                                       stream_));
+      }
+    }
+    // Append closing <|end_message|> (and final un-forwarded token if needed)
+    // so the next turn starts cleanly on a message boundary.
+    std::vector<int> closing;
+    const int already_in_kv = std::max(0, cur_pos_ - (base_len + q_len));
+    if (already_in_kv < static_cast<int>(gen_ids.size())) {
+      const int tail_tok = gen_ids[static_cast<size_t>(already_in_kv)];
+      if (tail_tok != kEosId && tail_tok != kKvEndMessageId) {
+        closing.push_back(tail_tok);
+      }
+    }
+    if (gen_ids.empty() || gen_ids.back() != kKvEndMessageId) {
+      closing.push_back(kKvEndMessageId);
+    }
+    if (!closing.empty() && cur_pos_ + static_cast<int>(closing.size()) + 16 < max_seq_) {
+      ensure_workspace(std::max(static_cast<int>(closing.size()), kMtpBlockSize));
+      (void)prefill_slice(closing.data(), cur_pos_,
+                          static_cast<int>(closing.size()), run_mtp);
+    }
+    if (update_ctrl && sess.ctrl) {
+      const int added = cur_pos_ - base_len;
+      if (added > 0) {
+        std::vector<int> committed_ids;
+        committed_ids.reserve(static_cast<size_t>(added));
+        for (int i = 0; i < q_len && static_cast<int>(committed_ids.size()) < added; ++i) {
+          committed_ids.push_back(query_token_ids[static_cast<size_t>(i)]);
+        }
+        for (size_t i = 0; i < gen_ids.size() && static_cast<int>(committed_ids.size()) < added; ++i) {
+          committed_ids.push_back(gen_ids[i]);
+        }
+        while (static_cast<int>(committed_ids.size()) < added) {
+          committed_ids.push_back(kKvEndMessageId);
+        }
+        (void)sess.ctrl->begin_chunk(committed_ids);
+        const auto plans = sess.ctrl->step_evict(nullptr);
+        if (!plans.empty() && plans[0].changed) {
+          const auto& keep_cols = plans[0].keep_cols[0];
+          const int old_len = cur_pos_;
+          compact_live_kv_with_keep_cols(keep_cols, old_len, run_mtp);
+          sess.stats.compactions += 1;
+          sess.stats.evicted_tokens +=
+              std::max(0, old_len - static_cast<int>(keep_cols.size()));
+        }
+      }
+    }
+    sess.live_len = cur_pos_;
+    live_visual_session_id_ = session_id;
+    sess.stats.cur_tokens = cur_pos_;
+    sess.stats.committed_turns += 1;
+    sess.stats.resident_tier = "L1_HBM3";
+    if (sess.ctrl) {
+      sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
+    }
+  }
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp,
                                 const TokenCallback& on_token,
-                                const AbortCallback& abort_cb) {
+                                const AbortCallback& abort_cb,
+                                bool commit_to_stream = false) {
     GenResult res;
     int first_tok = 0;
     const bool run_mtp = prefill_for_visual_query(
         session_id, query_token_ids, max_new_tokens, use_mtp, res, first_tok,
-        abort_cb);
-    run_decode_loop(first_tok, max_new_tokens, run_mtp, res, on_token, abort_cb);
+        abort_cb, commit_to_stream);
+    bool callback_stopped = false;
+    try {
+      run_decode_loop(first_tok, max_new_tokens, run_mtp, res, on_token,
+                      abort_cb);
+    } catch (const GenerationAborted&) {
+      if (abort_cb && abort_cb()) throw;
+      callback_stopped = true;
+    }
+    if (commit_to_stream) {
+      commit_visual_turn_end(session_id, query_token_ids, res.ids, run_mtp,
+                             /*update_ctrl=*/true);
+      if (callback_stopped) return res;
+    } else if (callback_stopped) {
+      throw GenerationAborted("aborted by stream callback");
+    }
     return res;
   }
 
@@ -4841,7 +5232,14 @@ struct Engine::Impl {
   }
 
   void stream_visual_drop(const std::string& session_id) {
-    visual_sessions_.erase(session_id);
+    auto it = visual_sessions_.find(session_id);
+    if (it != visual_sessions_.end()) {
+      if (!it->second.snapshot.l3_file.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(it->second.snapshot.l3_file, ec);
+      }
+      visual_sessions_.erase(it);
+    }
     if (live_visual_session_id_ == session_id) {
       live_visual_session_id_.clear();
     }
@@ -5159,6 +5557,13 @@ struct Engine::FullTpCluster {
     };
 
     const auto t_dec = std::chrono::steady_clock::now();
+    struct DecodeTimerGuard {
+      GenResult& res;
+      std::chrono::steady_clock::time_point t0;
+      ~DecodeTimerGuard() {
+        if (res.decode_ms <= 0.0) res.decode_ms = ms_since(t0);
+      }
+    } dec_timer{res, t_dec};
     std::vector<int> hist;
     if (use_suffix) {
       hist.reserve((seed_hist ? seed_hist->size() : 0) + max_new_tokens + 4);
@@ -5349,6 +5754,9 @@ struct Engine::FullTpCluster {
     if (abort_cb && abort_cb()) {
       throw GenerationAborted("aborted before vision encode");
     }
+    run_parallel([&](int r) {
+      ranks[r]->offload_live_visual_session(/*spill_to_l3=*/false);
+    });
     INK_CUDA_CHECK(cudaSetDevice(gpus[0]));
     const auto pv = ranks[0]->prepare_vision_inputs(prompt_ids, images);
     const int m = static_cast<int>(pv.expanded_ids.size());
@@ -5507,24 +5915,23 @@ struct Engine::FullTpCluster {
     broadcast_vision_from_rank0(pv.num_vision_tokens);
 
     const bool track_mtp =
-        ranks[0]->enable_mtp_ && ranks[0]->mw_.loaded && sess0.snapshot.has_mtp;
+        ranks[0]->enable_mtp_ && ranks[0]->mw_.loaded && sess0.track_mtp;
     const int store_len_before = sess0.ctrl->store_len(0);
     const int nprev = sess0.ctrl->begin_chunk(pv.expanded_ids);
     const int prev_start = sess0.cfg.budget_tokens > 0
                                ? (sess0.stats.prefix_tokens + store_len_before)
                                : 0;
+    const bool need_scores =
+        (nprev > 0) &&
+        (sess0.cfg.budget_tokens <= 8192 ||
+         sess0.live_len + m + 4096 >= sess0.cfg.budget_tokens);
 
     std::vector<Engine::Impl::VisualScoreTap> taps(world);
     const auto t_pre0 = std::chrono::steady_clock::now();
     run_parallel([&](int r) {
       auto* impl = ranks[r];
-      auto& sess = impl->visual_sessions_.at(session_id);
       impl->moe_grouped_prefill_ = true;
-      if (impl->live_visual_session_id_ != session_id ||
-          impl->cur_pos_ != sess.snapshot.len) {
-        impl->restore_prefix_entry(sess.snapshot, track_mtp);
-        impl->live_visual_session_id_ = session_id;
-      }
+      impl->ensure_visual_session_resident(session_id, track_mtp);
       if (impl->cur_pos_ + m + 32 > impl->max_seq_) {
         throw std::runtime_error(
             "stream_visual_append_frame: frame exceeds max_seq headroom");
@@ -5532,7 +5939,7 @@ struct Engine::FullTpCluster {
       impl->ensure_workspace(std::max(m, kMtpBlockSize));
       const int start_pos = impl->cur_pos_;
       auto& tap = taps[r];
-      tap.active = (nprev > 0);
+      tap.active = need_scores;
       tap.prev_start = prev_start;
       tap.nprev = nprev;
       tap.sample_queries = std::max(1, sess0.cfg.sample_queries);
@@ -5655,7 +6062,7 @@ struct Engine::FullTpCluster {
     run_parallel([&](int r) {
       auto* impl = ranks[r];
       auto& sess = impl->visual_sessions_.at(session_id);
-      impl->snapshot_live_kv_into(sess.snapshot, impl->cur_pos_, track_mtp);
+      sess.live_len = impl->cur_pos_;
       impl->live_visual_session_id_ = session_id;
     });
 
@@ -5666,14 +6073,87 @@ struct Engine::FullTpCluster {
     sess0.stats.last_prefill_ms = prefill_ms;
     sess0.stats.last_compact_ms = compact_ms;
     sess0.stats.last_entropy_mass = ent_cnt > 0 ? (ent_sum / ent_cnt) : 0.0;
+    sess0.stats.resident_tier = "L1_HBM3";
     return sess0.stats;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_append_text(
+      const std::string& session_id, const std::vector<int>& text_token_ids) {
+    auto it0 = ranks[0]->visual_sessions_.find(session_id);
+    if (it0 == ranks[0]->visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_append_text: unknown session " +
+                               session_id);
+    }
+    if (text_token_ids.empty()) return it0->second.stats;
+    auto& sess0 = it0->second;
+    const bool track_mtp =
+        ranks[0]->enable_mtp_ && ranks[0]->mw_.loaded && sess0.track_mtp;
+    const int m = static_cast<int>(text_token_ids.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    run_parallel([&](int r) {
+      auto* impl = ranks[r];
+      impl->moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+      impl->ensure_visual_session_resident(session_id, track_mtp);
+      if (impl->cur_pos_ + m + 64 > impl->max_seq_) {
+        throw std::runtime_error(
+            "stream_visual_append_text: tokens exceed max_seq headroom");
+      }
+      impl->ensure_workspace(std::max(m, kMtpBlockSize));
+      (void)impl->prefill_slice(text_token_ids.data(), impl->cur_pos_, m,
+                                track_mtp);
+    });
+    const double prefill_ms = ms_since(t0);
+
+    (void)sess0.ctrl->begin_chunk(text_token_ids);
+    const auto plans = sess0.ctrl->step_evict(nullptr);
+    if (!plans.empty() && plans[0].changed) {
+      const auto& keep_cols = plans[0].keep_cols[0];
+      const int old_len = ranks[0]->cur_pos_;
+      run_parallel([&](int r) {
+        ranks[r]->compact_live_kv_with_keep_cols(keep_cols, old_len, track_mtp);
+      });
+      sess0.stats.compactions += 1;
+      sess0.stats.evicted_tokens +=
+          std::max(0, old_len - static_cast<int>(keep_cols.size()));
+    }
+    run_parallel([&](int r) {
+      auto* impl = ranks[r];
+      auto& sess = impl->visual_sessions_.at(session_id);
+      sess.live_len = impl->cur_pos_;
+      impl->live_visual_session_id_ = session_id;
+    });
+    sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+    sess0.stats.over_base_max = sess0.ctrl->stats().over_base_max;
+    sess0.stats.last_prefill_ms = prefill_ms;
+    sess0.stats.resident_tier = "L1_HBM3";
+    return sess0.stats;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_offload(
+      const std::string& session_id, bool spill_to_l3 = false) {
+    size_t total_bytes = 0;
+    std::vector<size_t> rank_bytes(world, 0);
+    Engine::StreamVisualMemoryStats s0;
+    run_parallel([&](int r) {
+      auto st = ranks[r]->stream_visual_offload(session_id, spill_to_l3);
+      rank_bytes[r] = st.offload_bytes;
+      if (r == 0) s0 = std::move(st);
+    });
+    for (size_t b : rank_bytes) total_bytes += b;
+    s0.offload_bytes = total_bytes;
+    auto it0 = ranks[0]->visual_sessions_.find(session_id);
+    if (it0 != ranks[0]->visual_sessions_.end()) {
+      it0->second.stats.offload_bytes = total_bytes;
+    }
+    return s0;
   }
 
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp,
                                 const TokenCallback& on_token,
-                                const AbortCallback& abort_cb) {
+                                const AbortCallback& abort_cb,
+                                bool commit_to_stream = false) {
     if (!ranks[0]->use_cuda_graph_) {
       const bool need_sync = (on_token != nullptr || abort_cb != nullptr);
       bind_abort_sync(need_sync);
@@ -5683,7 +6163,7 @@ struct Engine::FullTpCluster {
           GenResult rr = ranks[r]->stream_visual_query(
               session_id, query_token_ids, max_new_tokens, use_mtp,
               (r == 0) ? on_token : TokenCallback{},
-              (r == 0) ? abort_cb : AbortCallback{});
+              (r == 0) ? abort_cb : AbortCallback{}, commit_to_stream);
           if (r == 0) r0 = std::move(rr);
         });
       } catch (...) {
@@ -5705,7 +6185,8 @@ struct Engine::FullTpCluster {
       int tok = 0;
       int lim = max_new_tokens;
       const bool rm = ranks[r]->prefill_for_visual_query(
-          session_id, query_token_ids, lim, use_mtp, rr, tok, AbortCallback{});
+          session_id, query_token_ids, lim, use_mtp, rr, tok, AbortCallback{},
+          commit_to_stream);
       if (r == 0) {
         r0 = std::move(rr);
         first_tok = tok;
@@ -5713,8 +6194,64 @@ struct Engine::FullTpCluster {
         clamped_max_new = lim;
       }
     });
-    run_decode_loop_fast(first_tok, clamped_max_new, run_mtp, r0, on_token,
-                         abort_cb);
+    bool callback_stopped = false;
+    try {
+      run_decode_loop_fast(first_tok, clamped_max_new, run_mtp, r0, on_token,
+                           abort_cb);
+    } catch (const GenerationAborted&) {
+      if (abort_cb && abort_cb()) throw;
+      callback_stopped = true;
+    }
+    if (commit_to_stream) {
+      // Commit closing token across all ranks in parallel, update rank 0's
+      // controller, and compact across all ranks only if budget is exceeded.
+      const int prev_cur = ranks[0]->visual_sessions_.at(session_id).stats.cur_tokens;
+      run_parallel([&](int r) {
+        ranks[r]->commit_visual_turn_end(session_id, query_token_ids, r0.ids,
+                                         run_mtp, /*update_ctrl=*/false);
+      });
+      auto& sess0 = ranks[0]->visual_sessions_.at(session_id);
+      const int old_len = ranks[0]->cur_pos_;
+      const int added = old_len - prev_cur;
+      if (added > 0 && sess0.ctrl) {
+        std::vector<int> committed_ids;
+        committed_ids.reserve(static_cast<size_t>(added));
+        for (size_t i = 0; i < query_token_ids.size() &&
+                           static_cast<int>(committed_ids.size()) < added;
+             ++i) {
+          committed_ids.push_back(query_token_ids[i]);
+        }
+        for (size_t i = 0;
+             i < r0.ids.size() && static_cast<int>(committed_ids.size()) < added;
+             ++i) {
+          committed_ids.push_back(r0.ids[i]);
+        }
+        while (static_cast<int>(committed_ids.size()) < added) {
+          committed_ids.push_back(kKvEndMessageId);
+        }
+        (void)sess0.ctrl->begin_chunk(committed_ids);
+        const auto plans = sess0.ctrl->step_evict(nullptr);
+        if (!plans.empty() && plans[0].changed) {
+          const auto& keep_cols = plans[0].keep_cols[0];
+          run_parallel([&](int r) {
+            ranks[r]->compact_live_kv_with_keep_cols(keep_cols, old_len,
+                                                     run_mtp);
+            auto& sr = ranks[r]->visual_sessions_.at(session_id);
+            sr.live_len = ranks[r]->cur_pos_;
+            ranks[r]->live_visual_session_id_ = session_id;
+          });
+          sess0.stats.compactions += 1;
+          sess0.stats.evicted_tokens +=
+              std::max(0, old_len - static_cast<int>(keep_cols.size()));
+        }
+      }
+      sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+      sess0.stats.over_base_max =
+          sess0.ctrl ? sess0.ctrl->stats().over_base_max : 0;
+      if (callback_stopped) return r0;
+    } else if (callback_stopped) {
+      throw GenerationAborted("aborted by stream callback");
+    }
     return r0;
   }
 };
@@ -5854,18 +6391,36 @@ Engine::StreamVisualMemoryStats Engine::stream_visual_append_frame(
                                            frame_image);
 }
 
+Engine::StreamVisualMemoryStats Engine::stream_visual_append_text(
+    const std::string& session_id, const std::vector<int>& text_token_ids) {
+  if (full_tp_) {
+    return full_tp_->stream_visual_append_text(session_id, text_token_ids);
+  }
+  return impl_->stream_visual_append_text(session_id, text_token_ids);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_offload(
+    const std::string& session_id, bool spill_to_l3) {
+  if (full_tp_) {
+    return full_tp_->stream_visual_offload(session_id, spill_to_l3);
+  }
+  return impl_->stream_visual_offload(session_id, spill_to_l3);
+}
+
 GenResult Engine::stream_visual_query(const std::string& session_id,
                                       const std::vector<int>& query_token_ids,
                                       int max_new_tokens, bool use_mtp,
                                       TokenCallback on_token,
-                                      AbortCallback abort_cb) {
+                                      AbortCallback abort_cb,
+                                      bool commit_to_stream) {
   if (full_tp_) {
     return full_tp_->stream_visual_query(session_id, query_token_ids,
                                          max_new_tokens, use_mtp, on_token,
-                                         abort_cb);
+                                         abort_cb, commit_to_stream);
   }
   return impl_->stream_visual_query(session_id, query_token_ids, max_new_tokens,
-                                    use_mtp, on_token, abort_cb);
+                                    use_mtp, on_token, abort_cb,
+                                    commit_to_stream);
 }
 
 Engine::StreamVisualMemoryStats Engine::stream_visual_stats(

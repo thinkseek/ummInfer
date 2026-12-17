@@ -233,6 +233,12 @@ class Engine {
     double last_prefill_ms = 0.0;
     double last_compact_ms = 0.0;
     double last_entropy_mass = 0.0;
+    // Wave 138: Unified all-modality 1M streaming KV + L1/L2/L3 offload stats.
+    int committed_turns = 0;
+    std::string resident_tier = "L1_HBM3";
+    size_t offload_bytes = 0;
+    double last_offload_ms = 0.0;
+    double last_reload_ms = 0.0;
   };
 
   StreamVisualMemoryStats stream_visual_reset(
@@ -243,11 +249,22 @@ class Engine {
       const std::string& session_id, const std::vector<int>& frame_token_ids,
       const ImageInput& frame_image);
 
+  // Append non-visual tokens (text, voice transcripts, tool results, docs)
+  // directly into the unified streaming KV session (zero image required).
+  StreamVisualMemoryStats stream_visual_append_text(
+      const std::string& session_id, const std::vector<int>& text_token_ids);
+
+  // Explicitly offload a live streaming session's KV + conv + MTP state from
+  // L1 HBM3 to L2 Pinned Host RAM (and optionally L3 NVMe when spill_to_l3).
+  StreamVisualMemoryStats stream_visual_offload(
+      const std::string& session_id, bool spill_to_l3 = false);
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp = false,
                                 TokenCallback on_token = nullptr,
-                                AbortCallback abort_cb = nullptr);
+                                AbortCallback abort_cb = nullptr,
+                                bool commit_to_stream = false);
 
   StreamVisualMemoryStats stream_visual_stats(
       const std::string& session_id) const;
