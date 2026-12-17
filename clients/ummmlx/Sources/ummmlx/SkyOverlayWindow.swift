@@ -25,6 +25,8 @@ final class SkyOverlayState: ObservableObject {
     @Published var cursorPulse: Bool = false
     @Published var annotations: [SkyAnnotation] = []
     @Published var statusBadge: String = ""
+    @Published var isExecuting: Bool = false
+    @Published var bubbles: [SkyLogEntry] = []
 }
 
 private struct SkyOverlayCanvasView: View {
@@ -102,9 +104,136 @@ private struct SkyOverlayCanvasView: View {
                 }
                 .position(x: pt.x, y: pt.y)
             }
+
+            // Floating on-screen dialogue & tool-call bubbles (click-through,
+            // invisible to ScreenCaptureKit via sharingType = .none).
+            if !state.bubbles.isEmpty || !state.statusBadge.isEmpty {
+                VStack(alignment: .trailing, spacing: 8) {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if !state.statusBadge.isEmpty {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(state.isExecuting ? Color.orange : Color.cyan)
+                                        .frame(width: 7, height: 7)
+                                    Text("Sky · \(state.statusBadge)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.72))
+                                        .overlay(
+                                            Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 1)
+                                        )
+                                )
+                            }
+
+                            ForEach(state.bubbles.suffix(5)) { item in
+                                SkyFloatingBubbleRow(entry: item)
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+                        }
+                        .frame(maxWidth: 420, alignment: .trailing)
+                        .animation(.easeOut(duration: 0.18), value: state.bubbles.count)
+                    }
+                }
+                .padding(.trailing, 22)
+                .padding(.bottom, 54)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
+    }
+}
+
+private struct SkyFloatingBubbleRow: View {
+    let entry: SkyLogEntry
+
+    var body: some View {
+        let isUser = entry.role == .user
+        let isAction = entry.role == .action
+        let isGuardian = entry.role == .guardian
+
+        HStack(alignment: .top, spacing: 6) {
+            if isAction {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(red: 0.78, green: 0.62, blue: 1.0))
+                    .padding(.top, 2)
+            } else if isGuardian {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 2)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(labelText)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(labelColor)
+                Text(entry.text)
+                    .font(.system(size: isAction ? 11.5 : 13, weight: .regular, design: isAction ? .monospaced : .default))
+                    .foregroundStyle(.white.opacity(0.96))
+                    .lineLimit(5)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(backgroundColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(borderColor, lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.38), radius: 10, x: 0, y: 4)
+        .frame(maxWidth: isUser ? 320 : 410, alignment: isUser ? .trailing : .leading)
+    }
+
+    private var labelText: String {
+        switch entry.role {
+        case .user: return "YOU"
+        case .assistant: return "SKY"
+        case .action: return "TOOL CALL"
+        case .guardian: return "GUARDIAN"
+        case .system: return "SYSTEM"
+        }
+    }
+
+    private var labelColor: Color {
+        switch entry.role {
+        case .user: return Color(red: 0.68, green: 0.88, blue: 1.0)
+        case .assistant: return .cyan
+        case .action: return Color(red: 0.82, green: 0.66, blue: 1.0)
+        case .guardian: return .orange
+        case .system: return .white.opacity(0.65)
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch entry.role {
+        case .user: return Color(red: 0.10, green: 0.28, blue: 0.56).opacity(0.84)
+        case .assistant: return Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.84)
+        case .action: return Color(red: 0.16, green: 0.08, blue: 0.28).opacity(0.86)
+        case .guardian: return Color(red: 0.32, green: 0.16, blue: 0.04).opacity(0.88)
+        case .system: return Color.black.opacity(0.68)
+        }
+    }
+
+    private var borderColor: Color {
+        switch entry.role {
+        case .user: return Color.blue.opacity(0.55)
+        case .assistant: return Color.cyan.opacity(0.42)
+        case .action: return Color.purple.opacity(0.62)
+        case .guardian: return Color.orange.opacity(0.75)
+        case .system: return Color.white.opacity(0.18)
+        }
     }
 }
 
@@ -149,8 +278,18 @@ final class SkyOverlayController {
         clearCursorTask = nil
         state.cursorPosition = nil
         state.annotations.removeAll()
+        state.bubbles.removeAll()
+        state.statusBadge = ""
+        state.isExecuting = false
         window?.orderOut(nil)
         window = nil
+    }
+
+    func updateBubbles(_ logs: [SkyLogEntry], status: String, isExecuting: Bool) {
+        if window == nil { show() }
+        state.bubbles = Array(logs.filter { $0.role != .system }.suffix(5))
+        state.statusBadge = status
+        state.isExecuting = isExecuting
     }
 
     func moveCursor(to point: CGPoint) {

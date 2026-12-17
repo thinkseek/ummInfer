@@ -534,6 +534,7 @@ final class SkyLiveController: ObservableObject {
                     activeAssistantLogID = nil
                     status = "Thinking…"
                 }
+                syncOverlay()
             }
 
         case "response.text.delta":
@@ -547,12 +548,14 @@ final class SkyLiveController: ObservableObject {
                 activeAssistantLogID = entry.id
                 logs.append(entry)
             }
+            syncOverlay()
 
         case "response.completed":
             activeAssistantLogID = nil
             if !isExecutingActions && pendingGuardian == nil {
                 status = "Live · Watching screen"
             }
+            syncOverlay()
 
         case "computer.safety.started":
             let checkID = (root["check_id"] as? String) ?? UUID().uuidString
@@ -731,11 +734,17 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
+    private func syncOverlay() {
+        guard isActive else { return }
+        overlay.updateBubbles(logs, status: status, isExecuting: isExecutingActions)
+    }
+
     private func appendLog(_ role: SkyLogEntry.Role, _ text: String) {
         logs.append(SkyLogEntry(role: role, text: text))
         if logs.count > 120 {
             logs.removeFirst(logs.count - 120)
         }
+        syncOverlay()
     }
 
     // Continuous 16 kHz mono PCM16 mic tap -> `input_audio_buffer.append` for
@@ -992,20 +1001,14 @@ struct SkyLivePanelView: View {
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 5) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(sky.logs) { item in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text(item.role.rawValue.uppercased())
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(color(for: item.role))
-                                        .frame(width: 68, alignment: .leading)
-                                    Text(item.text)
-                                        .font(.system(size: 12, design: item.role == .action ? .monospaced : .default))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .id(item.id)
+                                SkyLogRowView(item: item, roleColor: color(for: item.role))
+                                    .id(item.id)
                             }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("sky-log-bottom")
                         }
                         .padding(6)
                     }
@@ -1013,9 +1016,12 @@ struct SkyLivePanelView: View {
                     .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onChange(of: sky.logs.count) { _, _ in
-                        if let last = sky.logs.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo("sky-log-bottom", anchor: .bottom)
                         }
+                    }
+                    .onChange(of: sky.logs.last?.text ?? "") { _, _ in
+                        proxy.scrollTo("sky-log-bottom", anchor: .bottom)
                     }
                 }
             }
@@ -1051,5 +1057,35 @@ struct SkyLivePanelView: View {
         case .guardian: return .orange
         case .system: return .secondary
         }
+    }
+}
+
+private struct SkyLogRowView: View {
+    let item: SkyLogEntry
+    let roleColor: Color
+
+    var body: some View {
+        let isAction = item.role == .action
+        let label = isAction ? "TOOL" : item.role.rawValue.uppercased()
+        let textFont: Font = isAction
+            ? .system(size: 12, design: .monospaced)
+            : .system(size: 12)
+        HStack(alignment: .top, spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(roleColor)
+                .frame(width: 68, alignment: .leading)
+            Text(item.text)
+                .font(textFont)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(isAction ? 6 : 2)
+        .background(isAction ? Color.purple.opacity(0.10) : Color.clear)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isAction ? Color.purple.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }

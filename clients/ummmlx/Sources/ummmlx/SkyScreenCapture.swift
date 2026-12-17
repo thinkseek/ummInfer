@@ -47,7 +47,7 @@ enum SkyScreenCaptureError: LocalizedError {
 final class SkyScreenCapture {
     private var timerTask: Task<Void, Never>?
     private var frameSeq: Int = 0
-    private var lastFrameDigest: UInt64 = 0
+    private var lastLumaGrid: [UInt8] = []
     private var lastSentAt: Date = .distantPast
 
     var isRunning: Bool { timerTask != nil }
@@ -62,14 +62,14 @@ final class SkyScreenCapture {
 
     func start(
         intervalSeconds: Double = 1.0,
-        maxWidth: Int = 1280,
+        maxWidth: Int = 800,
         jpegQuality: CGFloat = 0.72,
         onFrame: @escaping @MainActor (SkyScreenFrame) -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) {
         stop()
         frameSeq = 0
-        lastFrameDigest = 0
+        lastLumaGrid = []
         lastSentAt = .distantPast
 
         timerTask = Task { [weak self] in
@@ -111,7 +111,7 @@ final class SkyScreenCapture {
     /// Captures one fresh screen frame immediately (used both by the continuous
     /// watcher loop and after executing a `computer.commands` batch).
     func captureSingleFrame(
-        maxWidth: Int = 1280,
+        maxWidth: Int = 800,
         jpegQuality: CGFloat = 0.72,
         skipIfUnchanged: Bool = false
     ) async throws -> SkyScreenFrame? {
@@ -157,11 +157,13 @@ final class SkyScreenCapture {
             configuration: config
         )
 
-        let digest = Self.fastVisualDigest(cgImage)
+        let luma = Self.computePerceptualLumaGrid(cgImage)
         let now = Date()
-        if skipIfUnchanged && digest == lastFrameDigest &&
-            now.timeIntervalSince(lastSentAt) < 4.0 {
-            return nil
+        if skipIfUnchanged && !lastLumaGrid.isEmpty && lastLumaGrid.count == luma.count {
+            let mad = Self.lumaMAD(lastLumaGrid, luma)
+            if mad < 4.5 && now.timeIntervalSince(lastSentAt) < 15.0 {
+                return nil
+            }
         }
 
         let bitmap = NSBitmapImageRep(cgImage: cgImage)
@@ -172,7 +174,7 @@ final class SkyScreenCapture {
             throw SkyScreenCaptureError.encodeFailed
         }
 
-        lastFrameDigest = digest
+        lastLumaGrid = luma
         lastSentAt = now
         frameSeq += 1
 
@@ -350,22 +352,36 @@ final class SkyScreenCapture {
         )
     }
 
-    /// Fast 64-bit FNV-1a visual stride hash to skip static unchanged frames.
-    private static func fastVisualDigest(_ image: CGImage) -> UInt64 {
-        guard let provider = image.dataProvider,
-              let data = provider.data,
-              let ptr = CFDataGetBytePtr(data) else {
-            return 0
+    /// Perceptual 64x36 grayscale luma grid for stable visual-change detection
+    /// (ignores minor menu-bar clock/cursor jitter that defeats exact hashes).
+    private static func computePerceptualLumaGrid(_ image: CGImage) -> [UInt8] {
+        let w = 64
+        let h = 36
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return []
         }
-        let len = CFDataGetLength(data)
-        let stride = max(64, len / 1024)
-        var h: UInt64 = 14695981039346656037
-        var i = 0
-        while i < len {
-            h ^= UInt64(ptr[i])
-            h &*= 1099511628211
-            i += stride
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return buf
+    }
+
+    private static func lumaMAD(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 255.0 }
+        var sum = 0
+        for i in 0..<n {
+            sum += abs(Int(a[i]) - Int(b[i]))
         }
-        return h
+        return Double(sum) / Double(n)
     }
 }
