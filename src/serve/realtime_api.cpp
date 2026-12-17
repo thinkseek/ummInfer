@@ -414,16 +414,18 @@ class RealtimeApi::Impl {
         break;
       }
     }
-    lws_sul_cancel(&poll_sul_);
+    lws_sul_cancel(&poll_sul_.sul);
     return ok;
   }
 
   void schedule_poll() {
-    lws_sul_schedule(context_, 0, &poll_sul_, poll_timer, 10 * LWS_US_PER_MS);
+    poll_sul_.self = this;
+    lws_sul_schedule(context_, 0, &poll_sul_.sul, poll_timer, 2 * LWS_US_PER_MS);
   }
 
   static void poll_timer(lws_sorted_usec_list_t* sul) {
-    auto* self = lws_container_of(sul, RealtimeApi::Impl, poll_sul_);
+    auto* holder = lws_container_of(sul, PollSul, sul);
+    auto* self = holder->self;
     self->poll_sessions();
     if (self->running_) self->schedule_poll();
   }
@@ -686,6 +688,57 @@ class RealtimeApi::Impl {
         }
       }
       if (asr_pcm.empty()) asr_pcm = session->audio.substr(slice_offset);
+      // When a long open turn (> 2.5 s) accumulates leading room noise/silence
+      // before the user actually speaks, trim leading silence (preserving 400 ms
+      // pre-roll) and gently normalize quiet laptop-mic speech so Qwen3-ASR-1.7B
+      // receives crisp speech instead of 14s of room hiss.
+      if (asr_pcm.size() > 80000 && (asr_pcm.size() % 2) == 0) {
+        const size_t n_samples = asr_pcm.size() / 2;
+        const auto* samples = reinterpret_cast<const int16_t*>(asr_pcm.data());
+        constexpr size_t kFrame = 320;  // 20 ms at 16 kHz
+        const size_t n_frames = n_samples / kFrame;
+        double peak_rms = 0.0;
+        int16_t abs_peak = 0;
+        std::vector<double> frame_rms(n_frames, 0.0);
+        for (size_t f = 0; f < n_frames; ++f) {
+          double sum_sq = 0.0;
+          const size_t base = f * kFrame;
+          for (size_t i = 0; i < kFrame; ++i) {
+            const int v = static_cast<int>(samples[base + i]);
+            const int av = v < 0 ? -v : v;
+            if (av > abs_peak) abs_peak = static_cast<int16_t>(av);
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
+          }
+          frame_rms[f] = std::sqrt(sum_sq / static_cast<double>(kFrame));
+          if (frame_rms[f] > peak_rms) peak_rms = frame_rms[f];
+        }
+        if (peak_rms > 160.0) {
+          const double thresh = std::max(140.0, peak_rms * 0.12);
+          size_t first_active = 0;
+          for (size_t f = 0; f < n_frames; ++f) {
+            if (frame_rms[f] >= thresh) {
+              first_active = f;
+              break;
+            }
+          }
+          // Keep 400 ms (20 frames) of pre-roll before speech onset.
+          const size_t keep_frame = first_active > 20 ? (first_active - 20) : 0;
+          if (keep_frame > 0) {
+            asr_pcm.erase(0, keep_frame * kFrame * 2);
+          }
+          // Gentle adaptive gain for quiet laptop mics (target ~16000 peak, max 6x).
+          if (abs_peak >= 200 && abs_peak < 6000) {
+            const double gain = std::min(6.0, 16000.0 / static_cast<double>(abs_peak));
+            auto* out_s = reinterpret_cast<int16_t*>(asr_pcm.data());
+            const size_t out_n = asr_pcm.size() / 2;
+            for (size_t i = 0; i < out_n; ++i) {
+              const double scaled = static_cast<double>(out_s[i]) * gain;
+              out_s[i] = static_cast<int16_t>(
+                  std::clamp(scaled, -32767.0, 32767.0));
+            }
+          }
+        }
+      }
       StagePayload payload = serve_detail::make_asr_payload(
           std::move(asr_pcm), session->max_tokens, "", "");
       // Ask the stage to stream. A stage that ignores stream sends no chunk;
@@ -1521,10 +1574,23 @@ class RealtimeApi::Impl {
           if (session->speech_open) {
             on_speech_stopped(wsi, session);
           }
+        } else if (tok == "<|user_turn_end_eager|>" &&
+                   session->computer_use && !session->audio_output &&
+                   session->speech_open) {
+          // Text-first Skydive commits on Fish ATD's semantic eager turn-end
+          // once at least 0.5 s of speech and a non-empty preview exist,
+          // shaving ~320-400 ms off voice-to-action latency.
+          const size_t spoken_bytes =
+              session->audio.size() > session->turn_audio_start
+                  ? (session->audio.size() - session->turn_audio_start)
+                  : 0;
+          if (spoken_bytes >= 16000 && !session->partial_text.empty()) {
+            on_speech_stopped(wsi, session);
+          }
         }
-        // <|user_backchannel|>, <|background_third_party|>,
-        // <|user_turn_end_eager|>, and <|background_user_silent|> intentionally
-        // neither interrupt playback nor prematurely chop an active utterance.
+        // <|user_backchannel|>, <|background_third_party|>, and
+        // <|background_user_silent|> intentionally neither interrupt playback
+        // nor prematurely chop an active utterance.
         if (session->speech_open) {
           maybe_submit_preview(wsi, session);
         }
@@ -1707,7 +1773,7 @@ class RealtimeApi::Impl {
     }
     if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
       std::string ax = event["ax_elements"].get<std::string>();
-      if (ax.size() > 2048) ax.resize(2048);
+      if (ax.size() > 768) ax.resize(768);
       ctx.ax_elements = std::move(ax);
     }
     if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
@@ -1724,6 +1790,7 @@ class RealtimeApi::Impl {
     if (unified_ == nullptr || !session->computer_use) return;
     if (!session->visual_ingest_request_id.empty()) return;
     if (!session->response_request_id.empty()) return;
+    if (session->speech_open) return;
     if (!session->latest_screen_dirty || session->latest_screen_image_url.empty()) {
       return;
     }
@@ -2406,7 +2473,18 @@ class RealtimeApi::Impl {
               if (session->computer_use) {
                 auto append_hist = [&](const std::string& role, std::string body) {
                   if (body.empty()) return;
-                  if (body.size() > 450) body.resize(450);
+                  if (const size_t axp = body.find("AX=["); axp != std::string::npos) {
+                    body.resize(axp);
+                  }
+                  if (const size_t scp = body.find("[Screen "); scp != std::string::npos) {
+                    body.resize(scp);
+                  }
+                  while (!body.empty() &&
+                         (body.back() == ' ' || body.back() == '\n' || body.back() == '\r')) {
+                    body.pop_back();
+                  }
+                  if (body.empty()) return;
+                  if (body.size() > 220) body.resize(220);
                   session->sky_history.emplace_back(role, std::move(body));
                   while (session->sky_history.size() > 6) {
                     session->sky_history.erase(session->sky_history.begin());
@@ -2554,7 +2632,11 @@ class RealtimeApi::Impl {
   ApiConfig config_;
   lws_context* context_ = nullptr;
   lws_retry_bo_t validity_policy_{};
-  lws_sorted_usec_list_t poll_sul_{};
+  struct PollSul {
+    lws_sorted_usec_list_t sul{};
+    Impl* self = nullptr;
+  };
+  PollSul poll_sul_{};
   std::atomic<bool> running_{false};
   std::atomic<size_t> active_session_count_{0};
   std::set<lws*> sessions_;

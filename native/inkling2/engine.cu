@@ -4788,8 +4788,12 @@ struct Engine::Impl {
     const bool run_mtp =
         use_mtp && enable_mtp_ && mw_.loaded && sess.snapshot.has_mtp;
 
-    // Restore session's compacted visual memory into live KV pool.
-    restore_prefix_entry(sess.snapshot, run_mtp);
+    // Restore session's compacted visual memory into live KV pool unless it is
+    // already resident from the immediately preceding append_frame/reset.
+    if (live_visual_session_id_ != session_id || cur_pos_ != sess.snapshot.len ||
+        (run_mtp && mtp_ctx_len_ != sess.snapshot.len)) {
+      restore_prefix_entry(sess.snapshot, run_mtp);
+    }
     live_visual_session_id_.clear();  // Query will append temporary tokens
 
     const int base_len = cur_pos_;
