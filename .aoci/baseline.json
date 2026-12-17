@@ -1415,8 +1415,8 @@
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "normalized_sha256": "f9c45ce5e728b8bf0699392088143ef2514d09d5794b4ef66afecb5fd570fcae",
       "role": "index",
-      "sha256": "99d764fb7ac366dd19f3502a2ca414637fb2e51a583eae2258e128689bc0b1ef",
-      "size": 71278
+      "sha256": "6a5f1e2e4e42c35644b29f3229151986e266b1e9cf7f1798d0a9d8ee51bd03c7",
+      "size": 72460
     },
     "clients/ummmlx/Sources/ummmlx/SkyOverlayWindow.swift": {
       "normalized_sha256": "1e59c2c110e023ed3606822a67906a301f64a35e8f791fcc5210ade0be9df503",
