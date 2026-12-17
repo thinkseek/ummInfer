@@ -650,7 +650,10 @@ class RealtimeApi::Impl {
     // Wave 140: Connect to InklingControlServer (`visual_live_append`) for
     // full-duplex non-blocking mid-decode streaming video injection!
     std::string vis_ctrl_ep;
-    if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
+    if (const char* env_ep = std::getenv("UMM_VLM_CONTROL_ENDPOINT");
+        env_ep != nullptr && *env_ep != '\0') {
+      vis_ctrl_ep = env_ep;
+    } else if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
         env_ep != nullptr && *env_ep != '\0') {
       vis_ctrl_ep = env_ep;
     } else if (config_.atd_endpoint.rfind("ipc://", 0) == 0) {

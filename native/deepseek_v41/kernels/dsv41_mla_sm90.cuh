@@ -60,6 +60,13 @@ int launch_dsv41_compressor_pool_norm(
     float* sc_state, const bf16* norm_w, float eps, bf16* latent_out,
     int start_pos, int m, int ratio, cudaStream_t stream);
 
+// Graph-capturable device-position variant of compressor_pool_norm:
+// reads start_pos = *d_start_pos on GPU and computes n_emitted internally.
+void launch_dsv41_compressor_pool_norm_devpos(
+    const float* kv_raw, const float* score_raw, float* kv_state,
+    float* sc_state, const bf16* norm_w, float eps, bf16* latent_out,
+    const int* d_start_pos, int m, int ratio, cudaStream_t stream);
+
 // RoPE compressed latents at pos = (start_comp_idx + j) * ratio, quantize
 // per-16 E4M3 FP4 (exact model.py:761), and insert into CompKvRecord cache.
 void launch_dsv41_comp_kv_rope_insert(const bf16* latent_pre_rope,
@@ -67,6 +74,13 @@ void launch_dsv41_comp_kv_rope_insert(const bf16* latent_pre_rope,
                                       int start_comp_idx, int n_emitted,
                                       int ratio, const float* cos_sin,
                                       cudaStream_t stream);
+
+// Graph-capturable device-position variant of comp_kv_rope_insert:
+// fixed grid ceil(m / ratio), reads start_pos = *d_start_pos on GPU.
+void launch_dsv41_comp_kv_rope_insert_devpos(
+    const bf16* latent_pre_rope, CompKvRecord* comp_cache,
+    const int* d_start_pos, int m, int ratio, const float* cos_sin,
+    cudaStream_t stream);
 
 // Split-KV TensorCore Sparse MLA + Fused Combine + Attention Sink + Inverse
 // GPT-J RoPE -> out_rot [M, n_local_groups, (n_heads/groups)*512].

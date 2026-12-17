@@ -189,11 +189,13 @@ __device__ __forceinline__ int tp_exchange_winner(
 
 // ---- DSpark Markov Single-Step Vocab-Sharded GEMV + Argmax/Gumbel -----------
 //
-// Grid: num_blocks (e.g. 128 CTAs), Block: 256 threads (8 warps).
-// Each warp computes 1 vocab row per loop iteration:
-//   rank = 256 -> 32 lanes x 8 BF16 (1 uint4!) = ENTIRE dot product in ONE load!
+// Grid: 256 CTAs (matches DsparkScratch::part_keys[256] contract, saturates all
+// 78 H20 SMs at 3.3 CTAs/SM), Block: 256 threads (8 warps).
+// Each warp processes 4 CONTIGUOUS vocab rows per loop iteration so
+// base_row[v0..v0+3] is a single coalesced float4 load and HBM3 lines stay
+// contiguous (256 dims = 32 lanes x 8 BF16 = 1 uint4/lane!).
 
-constexpr int kMarkovBlocks = 128;
+constexpr int kMarkovBlocks = 256;
 
 __global__ void __launch_bounds__(256, 4) dspark_markov_step_kernel(
     const float* __restrict__ base_logits_shard,
@@ -235,49 +237,83 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_step_kernel(
           ? (draft_logits_out + static_cast<size_t>(step_i) * shard_vocab)
           : nullptr;
 
-  // 4-row unrolled streaming MLP over markov_head_shard [shard_vocab, 256]
+  auto dot_row = [&](const uint4& wv) -> float {
+    const __nv_bfloat162* wh = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(wh[j]);
+      dot = fmaf(f.x, e8[2 * j], fmaf(f.y, e8[2 * j + 1], dot));
+    }
+    return warp_sum_f32(dot);
+  };
+
   uint64_t best_key = 0ull;
   const int total_warps = gridDim.x * 8;
   const int gwarp = blockIdx.x * 8 + warp;
   const bool greedy = (temperature <= 0.0f);
   const float inv_temp = greedy ? 1.0f : (1.0f / fmaxf(temperature, 1e-5f));
 
+  auto consider = [&](int v, float base_v, float dot) {
+    const float logit = base_v + dot;
+    if (dlog_row != nullptr) dlog_row[v] = logit;
+    const int gid = vocab_start + v;
+    const float score =
+        greedy ? logit
+               : (logit * inv_temp + gumbel_noise(seed, step_pos + step_i, gid));
+    const uint64_t key = encode_cand_key(score, gid);
+    if (key > best_key) best_key = key;
+  };
+
   const int stride4 = total_warps * 4;
-  for (int v0 = gwarp; v0 < shard_vocab; v0 += stride4) {
-    uint4 wv[4];
-    float bv[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int v = v0 + u * total_warps;
-      if (v < shard_vocab) {
-        wv[u] = ldg_stream_u4(
-            reinterpret_cast<const uint4*>(
-                markov_head_shard + static_cast<size_t>(v) * kDsparkMarkovRank) +
-            lane);
-        if (lane == 0) bv[u] = base_row[v];
-      }
-    }
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int v = v0 + u * total_warps;
-      if (v < shard_vocab) {
-        const __nv_bfloat162* wh = reinterpret_cast<const __nv_bfloat162*>(&wv[u]);
-        float dot = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float2 f = __bfloat1622float2(wh[j]);
-          dot = fmaf(f.x, e8[2 * j], fmaf(f.y, e8[2 * j + 1], dot));
+  for (int v0 = gwarp * 4; v0 < shard_vocab; v0 += stride4) {
+    if (v0 + 3 < shard_vocab) {
+      const uint4 w0 = ldg_stream_u4(
+          reinterpret_cast<const uint4*>(
+              markov_head_shard + static_cast<size_t>(v0 + 0) * kDsparkMarkovRank) +
+          lane);
+      const uint4 w1 = ldg_stream_u4(
+          reinterpret_cast<const uint4*>(
+              markov_head_shard + static_cast<size_t>(v0 + 1) * kDsparkMarkovRank) +
+          lane);
+      const uint4 w2 = ldg_stream_u4(
+          reinterpret_cast<const uint4*>(
+              markov_head_shard + static_cast<size_t>(v0 + 2) * kDsparkMarkovRank) +
+          lane);
+      const uint4 w3 = ldg_stream_u4(
+          reinterpret_cast<const uint4*>(
+              markov_head_shard + static_cast<size_t>(v0 + 3) * kDsparkMarkovRank) +
+          lane);
+      float4 bv{};
+      if (lane == 0) {
+        if ((reinterpret_cast<uintptr_t>(base_row + v0) & 15u) == 0u) {
+          bv = *reinterpret_cast<const float4*>(base_row + v0);
+        } else {
+          bv = make_float4(base_row[v0], base_row[v0 + 1], base_row[v0 + 2],
+                           base_row[v0 + 3]);
         }
-        dot = warp_sum_f32(dot);
-        if (lane == 0) {
-          const float logit = bv[u] + dot;
-          if (dlog_row != nullptr) dlog_row[v] = logit;
-          const int gid = vocab_start + v;
-          const float score =
-              greedy ? logit
-                     : (logit * inv_temp + gumbel_noise(seed, step_pos + step_i, gid));
-          const uint64_t key = encode_cand_key(score, gid);
-          if (key > best_key) best_key = key;
+      }
+      const float d0 = dot_row(w0);
+      const float d1 = dot_row(w1);
+      const float d2 = dot_row(w2);
+      const float d3 = dot_row(w3);
+      if (lane == 0) {
+        consider(v0 + 0, bv.x, d0);
+        consider(v0 + 1, bv.y, d1);
+        consider(v0 + 2, bv.z, d2);
+        consider(v0 + 3, bv.w, d3);
+      }
+    } else {
+      for (int u = 0; u < 4; ++u) {
+        const int v = v0 + u;
+        if (v < shard_vocab) {
+          const uint4 wv = ldg_stream_u4(
+              reinterpret_cast<const uint4*>(
+                  markov_head_shard + static_cast<size_t>(v) * kDsparkMarkovRank) +
+              lane);
+          const float bv = (lane == 0) ? base_row[v] : 0.0f;
+          const float d = dot_row(wv);
+          if (lane == 0) consider(v, bv, d);
         }
       }
     }

@@ -199,10 +199,49 @@ int main(int argc, char** argv) {
     auto r_warm = eng.generate(p_ids, 24, /*use_dspark=*/true);
     print_gen_stats("2a_warmup_graph", r_warm, tok);
 
-    // Timed single-stream run
+    // Timed single-stream run (English technical prose)
     eng.clear_prefix_cache();
     auto r_bench = eng.generate(p_ids, max_tokens, /*use_dspark=*/true);
-    print_gen_stats("2b_timed_single_stream_dspark_k5", r_bench, tok);
+    print_gen_stats("2b_timed_single_stream_english_prose", r_bench, tok);
+  }
+
+  // 2c. Timed single-stream Coding + Sky Computer-Use Agent workload (256 tokens)
+  {
+    Dsv41ChatMessage sys_msg;
+    sys_msg.role = "system";
+    sys_msg.content =
+        "You are ummInfer Sky, an autonomous macOS computer-use agent. "
+        "When asked to act, think briefly and emit structured JSON/code cleanly.";
+    Dsv41ChatMessage msg;
+    msg.role = "user";
+    msg.content =
+        "Write a clean C++20 function `normalize_utf8_url(std::string_view raw)` that "
+        "percent-encodes non-ASCII UTF-8 bytes without double-encoding existing %XX escapes, "
+        "plus 3 brief usage examples.";
+    const auto p_ids = to_int_vec(tok.render_chat({sys_msg, msg}, copts));
+    eng.clear_prefix_cache();
+    auto r_code = eng.generate(p_ids, max_tokens, /*use_dspark=*/true);
+    print_gen_stats("2c_timed_single_stream_coding_agent", r_code, tok);
+  }
+
+  // 2d. Timed single-stream Chinese Thinking + Tool Planning workload (256 tokens, effort=low)
+  {
+    const auto rc_low = resolve_reasoning_control("low");
+    Dsv41ChatOptions copts_think;
+    copts_think.thinking_mode = ThinkingMode::Thinking;
+    copts_think.reasoning_effort = rc_low.effort_name;
+    copts_think.reasoning_budget = rc_low.effort_budget;
+    copts_think.add_generation_prompt = true;
+    Dsv41ChatMessage msg;
+    msg.role = "user";
+    msg.content =
+        "我屏幕上打开了 Excalidraw 白板（2560x1440），AX=[ [1] Chk \"矩形\" (1274,150); "
+        "[2] Chk \"椭圆\" (1358,150); [3] Chk \"自由书写\" (1484,150); [4] Pop \"描边\" (426,239) ]。"
+        "请简要思考并用 JSON 步骤规划如何在画布中央 (1280,720) 画一个带叶子的水蜜桃。";
+    const auto p_ids = to_int_vec(tok.render_chat({msg}, copts_think));
+    eng.clear_prefix_cache();
+    auto r_sky = eng.generate(p_ids, max_tokens, /*use_dspark=*/true);
+    print_gen_stats("2d_timed_single_stream_sky_thinking_zh", r_sky, tok);
   }
 
   // 3. Multimodal 640x360 image + vision ViT + decode smoke test.
@@ -230,9 +269,15 @@ int main(int argc, char** argv) {
     b_txt.text = "Describe the color and shape in the center of this image in one short sentence.";
     msg.content_blocks = {b_img, b_txt};
     const auto p_ids = to_int_vec(tok.render_chat({msg}, copts));
+    // Short warmup to absorb cold cuBLASLt workspace/kernel init inside 32L ViT.
+    eng.clear_prefix_cache();
+    auto r_vis_warm = eng.generate_with_images(p_ids, {img}, 8, /*use_dspark=*/true);
+    print_gen_stats("3a_multimodal_warmup", r_vis_warm, tok);
+
+    // Timed steady-state 640x360 multimodal ViT + prefill + DSpark decode.
     eng.clear_prefix_cache();
     auto r_vis = eng.generate_with_images(p_ids, {img}, 48, /*use_dspark=*/true);
-    print_gen_stats("3_multimodal_640x360_vision", r_vis, tok);
+    print_gen_stats("3b_multimodal_640x360_vision_timed", r_vis, tok);
   }
 
   std::printf("\nDSV41_BENCH_E2E_DONE\n");

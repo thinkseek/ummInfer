@@ -1248,11 +1248,507 @@ bool test_dspark_markov(cudaStream_t stream) {
     CK(cudaFree(d_cl)); CK(cudaFree(d_qp)); CK(cudaFree(iws2.logits)); CK(cudaFree(iws2.cand_bits));
   }
 
+  // Test 5d: DSpark SWA-128 Ring-Wrap (pos=200, swa_k=133 -> 3 splits!) + PDL
+  // multi-step overwrite of ring slots [p%128] & scratch [128..132]!
+  {
+    const int H = 16;
+    const int swa_k = 133;
+    const int start_pos = 200;  // wrapped past 128!
+    SwaKvRecord* d_swa3 = nullptr;
+    bf16 *d_q3, *d_kv3, *d_o3, *d_kvnw3;
+    float *d_cs3, *d_sink3;
+    int *d_slots3, *d_idx3, *d_swak3, *d_dids3;
+    int64_t* d_pos3;
+    CK(cudaMalloc(&d_swa3, 133 * sizeof(SwaKvRecord)));
+    CK(cudaMalloc(&d_q3, B * H * kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_kv3, 133 * kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_o3, B * H * kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_kvnw3, kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_cs3, 512 * 64 * sizeof(float)));
+    CK(cudaMalloc(&d_sink3, H * sizeof(float)));
+    CK(cudaMalloc(&d_slots3, 133 * sizeof(int)));
+    CK(cudaMalloc(&d_idx3, B * 133 * sizeof(int)));
+    CK(cudaMalloc(&d_swak3, sizeof(int)));
+    CK(cudaMalloc(&d_dids3, B * sizeof(int)));
+    CK(cudaMalloc(&d_pos3, 133 * sizeof(int64_t)));
+
+    launch_dsv41_build_rope_table(d_cs3, 512, 64, 10000.0f, 0, 1.0f, 32.0f, 1.0f, stream);
+    std::vector<bf16> hkvnw(kHeadDim, f2bf(1.0f));
+    std::vector<float> hsink(H, 0.25f);
+    std::vector<bf16> hkv_init(133 * kHeadDim), hkv_over(6 * kHeadDim), hq3(B * H * kHeadDim);
+    for (auto& v : hkv_init) v = f2bf(dist(rng));
+    for (auto& v : hkv_over) v = f2bf(dist(rng) * 1.5f);
+    for (auto& v : hq3) v = f2bf(dist(rng));
+    CK(cudaMemcpy(d_kvnw3, hkvnw.data(), hkvnw.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sink3, hsink.data(), hsink.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_q3, hq3.data(), hq3.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+
+    // Step 1: populate all 133 slots with initial data, run MLA to warm L1/TEX!
+    std::vector<int> hslots_init(133);
+    std::vector<int64_t> hpos_init(133);
+    for (int i = 0; i < 133; ++i) { hslots_init[i] = i; hpos_init[i] = 73 + i; }
+    CK(cudaMemcpy(d_kv3, hkv_init.data(), hkv_init.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_slots3, hslots_init.data(), 133 * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos3, hpos_init.data(), 133 * sizeof(int64_t), cudaMemcpyHostToDevice));
+    launch_dsv41_kv_norm_rope_insert(d_kv3, kHeadDim, d_kvnw3, kRmsNormEps,
+                                     d_swa3, d_slots3, d_pos3, d_cs3, 133, stream);
+    launch_dsv41_dspark_prep_inputs(d_anchor, start_pos, B, kDsparkNoiseTokenId,
+                                    d_dids3, d_pos3, d_idx3, d_swak3, stream);
+    MlaWorkspace mws3{};
+    mws3.max_m = B; mws3.max_splits = 8;
+    CK(cudaMalloc(&mws3.work_o, B * 8 * 16 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&mws3.work_ml, B * 8 * 16 * 2 * sizeof(float)));
+    const float sc3 = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    launch_dsv41_sparse_mla(d_q3, d_swa3, d_idx3, swa_k, nullptr, nullptr, 0,
+                            d_sink3, sc3, d_pos3, d_cs3, d_o3, B, H, mws3,
+                            stream, true, true);
+
+    // Step 2: overwrite wrapped ring slot (start_pos % 128 = 72) + scratch 128..132
+    // and IMMEDIATELY run sparse_mla under PDL=true (catches stale L1/__ldg!).
+    std::vector<int> hslots_ov = {start_pos % 128, 128, 129, 130, 131, 132};
+    std::vector<int64_t> hpos_ov = {start_pos, start_pos + 1, start_pos + 2,
+                                    start_pos + 3, start_pos + 4, start_pos + 5};
+    CK(cudaMemcpy(d_kv3, hkv_over.data(), hkv_over.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_slots3, hslots_ov.data(), 6 * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos3, hpos_ov.data(), 6 * sizeof(int64_t), cudaMemcpyHostToDevice));
+    launch_dsv41_kv_norm_rope_insert(d_kv3, kHeadDim, d_kvnw3, kRmsNormEps,
+                                     d_swa3, d_slots3, d_pos3, d_cs3, 6, stream);
+    launch_dsv41_dspark_prep_inputs(d_anchor, start_pos, B, kDsparkNoiseTokenId,
+                                    d_dids3, d_pos3, d_idx3, d_swak3, stream);
+    launch_dsv41_sparse_mla(d_q3, d_swa3, d_idx3, swa_k, nullptr, nullptr, 0,
+                            d_sink3, sc3, d_pos3, d_cs3, d_o3, B, H, mws3,
+                            stream, true, true);
+    CK(cudaStreamSynchronize(stream));
+
+    // Read back updated SwaKvRecord[0..132] & cos_sin to compute exact FP32 ref!
+    std::vector<SwaKvRecord> h_swa_got(133);
+    std::vector<float> h_cs3(512 * 64);
+    std::vector<bf16> got_o3(B * H * kHeadDim);
+    CK(cudaMemcpy(h_swa_got.data(), d_swa3, 133 * sizeof(SwaKvRecord), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_cs3.data(), d_cs3, h_cs3.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_o3.data(), d_o3, got_o3.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+
+    // Dequant SWA FP8 records on CPU and compute exact non-causal 133-key attn + inv RoPE
+    std::vector<std::vector<float>> kv_f(133, std::vector<float>(kHeadDim));
+    for (int s = 0; s < 133; ++s) {
+      for (int blk = 0; blk < 16; ++blk) {
+        float sv = e8m0_cpu(h_swa_got[s].scale[blk]);
+        for (int j = 0; j < 32; ++j)
+          kv_f[s][blk * 32 + j] = fp8_e4m3_cpu(h_swa_got[s].fp8[blk * 32 + j]) * sv;
+      }
+    }
+    std::vector<float> ref_o3(B * H * kHeadDim, 0.0f);
+    for (int t = 0; t < B; ++t) {
+      const int pos = start_pos + 1 + t;
+      for (int h = 0; h < H; ++h) {
+        std::vector<float> scv(133);
+        float mx = -1e30f;
+        for (int s = 0; s < 133; ++s) {
+          double dot = 0.0;
+          for (int d = 0; d < kHeadDim; ++d)
+            dot += bf2f(hq3[(t * H + h) * kHeadDim + d]) * kv_f[s][d];
+          scv[s] = static_cast<float>(dot) * sc3;
+          mx = std::max(mx, scv[s]);
+        }
+        double den = std::exp(hsink[h] - mx);
+        std::vector<double> w(133);
+        for (int s = 0; s < 133; ++s) { w[s] = std::exp(scv[s] - mx); den += w[s]; }
+        std::vector<float> out_h(kHeadDim, 0.0f);
+        for (int d = 0; d < kHeadDim; ++d) {
+          double acc = 0.0;
+          for (int s = 0; s < 133; ++s) acc += (w[s] / den) * kv_f[s][d];
+          out_h[d] = bf2f(f2bf(static_cast<float>(acc)));
+        }
+        for (int p = 0; p < 32; ++p) {
+          float c = h_cs3[pos * 64 + p], sn = h_cs3[pos * 64 + 32 + p];
+          float xe = out_h[kNopeDim + 2 * p], xo = out_h[kNopeDim + 2 * p + 1];
+          out_h[kNopeDim + 2 * p] = xe * c + xo * sn;
+          out_h[kNopeDim + 2 * p + 1] = xo * c - xe * sn;
+        }
+        for (int d = 0; d < kHeadDim; ++d) ref_o3[(t * H + h) * kHeadDim + d] = out_h[d];
+      }
+    }
+    const auto st3 = compare_bf16(ref_o3, got_o3);
+    bool wrap_ok = (st3.rel_l2 < 5e-3 && st3.cosine > 0.99998);
+    std::printf("[TEST DSpark SWA133] RingWrap+PDL pos=%d K=133(3splits) rel_l2=%.2e cos=%.6f %s\n",
+                start_pos, st3.rel_l2, st3.cosine, wrap_ok ? "PASS" : "FAIL");
+    ok &= wrap_ok;
+
+    CK(cudaFree(d_swa3)); CK(cudaFree(d_q3)); CK(cudaFree(d_kv3)); CK(cudaFree(d_o3));
+    CK(cudaFree(d_kvnw3)); CK(cudaFree(d_cs3)); CK(cudaFree(d_sink3));
+    CK(cudaFree(d_slots3)); CK(cudaFree(d_idx3)); CK(cudaFree(d_swak3));
+    CK(cudaFree(d_dids3)); CK(cudaFree(d_pos3));
+    CK(cudaFree(mws3.work_o)); CK(cudaFree(mws3.work_ml));
+  }
+
   CK(cudaFree(d_base)); CK(cudaFree(d_emb)); CK(cudaFree(d_head));
   CK(cudaFree(d_anchor)); CK(cudaFree(d_draft_out)); CK(cudaFree(d_target_toks));
   CK(cudaFree(d_acc_out)); CK(cudaFree(d_num_acc)); CK(cudaFree(d_x));
   CK(cudaFree(d_cw)); CK(cudaFree(d_conf));
   CK(cudaFree(sc.part_keys)); CK(cudaFree(sc.counter)); CK(cudaFree(sc.markov_embeds));
+  return ok;
+}
+
+// ---- Test 6: Graph-Capturable DevPos Compressor/Inserts + Persistent Indexer -
+
+bool test_devpos_and_graph_indexer(cudaStream_t stream) {
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+  bool ok = true;
+
+  // 6a. Bit-exact equivalence between eager and _devpos compressor + comp_kv +
+  //     indexer_k across m in {1, 6}, ratio in {1, 2}, even & odd start_pos,
+  //     captured ONCE inside a CUDA Graph and replayed with changing *d_start_pos!
+  {
+    constexpr int kMaxCap = 128;
+    float *d_kv_raw, *d_sc_raw, *d_cs;
+    float *d_kv_st_e, *d_sc_st_e, *d_kv_st_g, *d_sc_st_g;
+    bf16 *d_nw, *d_knw, *d_lat_e, *d_lat_g, *d_kraw_e, *d_kraw_g;
+    CompKvRecord *d_comp_e, *d_comp_g;
+    uint8_t *d_kfp8_e, *d_kfp8_g;
+    float *d_ksc_e, *d_ksc_g;
+    int* d_start_pos;
+
+    CK(cudaMalloc(&d_kv_raw, 8 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_sc_raw, 8 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_cs, 512 * 64 * sizeof(float)));
+    CK(cudaMalloc(&d_kv_st_e, 2 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_sc_st_e, 2 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_kv_st_g, 2 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_sc_st_g, 2 * kHeadDim * sizeof(float)));
+    CK(cudaMalloc(&d_nw, kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_knw, kIndexHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_lat_e, 8 * kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_lat_g, 8 * kHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_kraw_e, 8 * kIndexHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_kraw_g, 8 * kIndexHeadDim * sizeof(bf16)));
+    CK(cudaMalloc(&d_comp_e, kMaxCap * sizeof(CompKvRecord)));
+    CK(cudaMalloc(&d_comp_g, kMaxCap * sizeof(CompKvRecord)));
+    CK(cudaMalloc(&d_kfp8_e, kMaxCap * kIndexHeadDim));
+    CK(cudaMalloc(&d_kfp8_g, kMaxCap * kIndexHeadDim));
+    CK(cudaMalloc(&d_ksc_e, kMaxCap * sizeof(float)));
+    CK(cudaMalloc(&d_ksc_g, kMaxCap * sizeof(float)));
+    CK(cudaMalloc(&d_start_pos, sizeof(int)));
+
+    launch_dsv41_build_rope_table(d_cs, 512, 64, 160000.0f, 65536, 16.0f, 32.0f,
+                                  1.0f, stream);
+    std::vector<bf16> h_nw(kHeadDim), h_knw(kIndexHeadDim);
+    for (auto& v : h_nw) v = f2bf(0.5f + 0.5f * dist(rng));
+    for (auto& v : h_knw) v = f2bf(0.5f + 0.5f * dist(rng));
+    CK(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_knw, h_knw.data(), h_knw.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+
+    // Also include a tiny fixed BF16 linear wk [128, 512] to mimic engine.cu graph!
+    std::vector<bf16> h_wk(kIndexHeadDim * kHeadDim);
+    for (auto& v : h_wk) v = f2bf(0.1f * dist(rng));
+    bf16* d_wk = nullptr;
+    CK(cudaMalloc(&d_wk, h_wk.size() * sizeof(bf16)));
+    CK(cudaMemcpy(d_wk, h_wk.data(), h_wk.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+
+    int total_mismatches = 0;
+    for (int ratio : {2, 1}) {
+      for (int m : {1, 6}) {
+        // Reset identical initial carry state & caches
+        CK(cudaMemset(d_kv_st_e, 0, 2 * kHeadDim * sizeof(float)));
+        CK(cudaMemset(d_sc_st_e, 0, 2 * kHeadDim * sizeof(float)));
+        CK(cudaMemset(d_kv_st_g, 0, 2 * kHeadDim * sizeof(float)));
+        CK(cudaMemset(d_sc_st_g, 0, 2 * kHeadDim * sizeof(float)));
+        CK(cudaMemset(d_comp_e, 0xA5, kMaxCap * sizeof(CompKvRecord)));
+        CK(cudaMemset(d_comp_g, 0xA5, kMaxCap * sizeof(CompKvRecord)));
+        CK(cudaMemset(d_kfp8_e, 0x5A, kMaxCap * kIndexHeadDim));
+        CK(cudaMemset(d_kfp8_g, 0x5A, kMaxCap * kIndexHeadDim));
+        CK(cudaMemset(d_ksc_e, 0, kMaxCap * sizeof(float)));
+        CK(cudaMemset(d_ksc_g, 0, kMaxCap * sizeof(float)));
+        CK(cudaMemset(d_lat_e, 0, 8 * kHeadDim * sizeof(bf16)));
+        CK(cudaMemset(d_lat_g, 0, 8 * kHeadDim * sizeof(bf16)));
+
+        IndexerKCache ikc_e{d_kfp8_e, d_ksc_e, kMaxCap};
+        IndexerKCache ikc_g{d_kfp8_g, d_ksc_g, kMaxCap};
+        const int max_emitted = (m + ratio - 1) / ratio;
+
+        // Capture ONE graph for this (m, ratio) and replay across even & odd start_pos!
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        launch_dsv41_compressor_pool_norm_devpos(
+            d_kv_raw, d_sc_raw, d_kv_st_g, d_sc_st_g, d_nw, kRmsNormEps,
+            d_lat_g, d_start_pos, m, ratio, stream);
+        launch_dsv41_bf16_linear_bf16(d_lat_g, kHeadDim, d_wk, d_kraw_g,
+                                      kIndexHeadDim, max_emitted, kIndexHeadDim,
+                                      kHeadDim, stream);
+        launch_dsv41_indexer_k_insert_devpos(d_kraw_g, d_knw, kRmsNormEps,
+                                             ikc_g, d_start_pos, m, ratio, d_cs,
+                                             true, stream);
+        launch_dsv41_comp_kv_rope_insert_devpos(d_lat_g, d_comp_g, d_start_pos,
+                                                m, ratio, d_cs, stream);
+        CK(cudaStreamEndCapture(stream, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        // Replay across sequential steps covering even -> odd -> even -> odd!
+        std::vector<int> start_positions =
+            (m == 1) ? std::vector<int>{0, 1, 2, 3, 4, 5, 10, 11}
+                     : std::vector<int>{0, 6, 11, 17, 22, 29};
+        for (int sp : start_positions) {
+          std::vector<float> h_kv(m * kHeadDim), h_sc(m * kHeadDim);
+          for (auto& v : h_kv) v = dist(rng);
+          for (auto& v : h_sc) v = dist(rng) * 2.0f;
+          CK(cudaMemcpy(d_kv_raw, h_kv.data(), h_kv.size() * sizeof(float),
+                        cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_sc_raw, h_sc.data(), h_sc.size() * sizeof(float),
+                        cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_start_pos, &sp, sizeof(int), cudaMemcpyHostToDevice));
+
+          // Eager reference path
+          const int n_emit = launch_dsv41_compressor_pool_norm(
+              d_kv_raw, d_sc_raw, d_kv_st_e, d_sc_st_e, d_nw, kRmsNormEps,
+              d_lat_e, sp, m, ratio, stream);
+          if (n_emit > 0) {
+            launch_dsv41_bf16_linear_bf16(d_lat_e, kHeadDim, d_wk, d_kraw_e,
+                                          kIndexHeadDim, n_emit, kIndexHeadDim,
+                                          kHeadDim, stream);
+            launch_dsv41_indexer_k_insert(d_kraw_e, d_knw, kRmsNormEps, ikc_e,
+                                          sp / ratio, n_emit, ratio, d_cs, true,
+                                          stream);
+            launch_dsv41_comp_kv_rope_insert(d_lat_e, d_comp_e, sp / ratio,
+                                             n_emit, ratio, d_cs, stream);
+          }
+
+          // Replayed CUDA Graph devpos path
+          CK(cudaGraphLaunch(exec, stream));
+          CK(cudaStreamSynchronize(stream));
+
+          // Bit-exact byte comparisons across ALL outputs & carry states!
+          auto cmp_bytes = [&](const void* a_dev, const void* b_dev, size_t nbytes) {
+            std::vector<uint8_t> ha(nbytes), hb(nbytes);
+            CK(cudaMemcpy(ha.data(), a_dev, nbytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hb.data(), b_dev, nbytes, cudaMemcpyDeviceToHost));
+            int diff = 0;
+            for (size_t i = 0; i < nbytes; ++i)
+              if (ha[i] != hb[i]) ++diff;
+            return diff;
+          };
+          total_mismatches += cmp_bytes(d_kv_st_e, d_kv_st_g, 2 * kHeadDim * sizeof(float));
+          total_mismatches += cmp_bytes(d_sc_st_e, d_sc_st_g, 2 * kHeadDim * sizeof(float));
+          if (n_emit > 0) {
+            total_mismatches += cmp_bytes(d_lat_e, d_lat_g, n_emit * kHeadDim * sizeof(bf16));
+          }
+          total_mismatches += cmp_bytes(d_comp_e, d_comp_g, kMaxCap * sizeof(CompKvRecord));
+          total_mismatches += cmp_bytes(d_kfp8_e, d_kfp8_g, kMaxCap * kIndexHeadDim);
+          total_mismatches += cmp_bytes(d_ksc_e, d_ksc_g, kMaxCap * sizeof(float));
+        }
+
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+      }
+    }
+
+    const bool devpos_ok = (total_mismatches == 0);
+    std::printf("[TEST DevPos Graph] Comp+CompKV+IdxK m={1,6} r={1,2} even/odd byte_diff=%d %s\n",
+                total_mismatches, devpos_ok ? "PASS" : "FAIL");
+    ok &= devpos_ok;
+
+    CK(cudaFree(d_kv_raw)); CK(cudaFree(d_sc_raw)); CK(cudaFree(d_cs));
+    CK(cudaFree(d_kv_st_e)); CK(cudaFree(d_sc_st_e));
+    CK(cudaFree(d_kv_st_g)); CK(cudaFree(d_sc_st_g));
+    CK(cudaFree(d_nw)); CK(cudaFree(d_knw));
+    CK(cudaFree(d_lat_e)); CK(cudaFree(d_lat_g));
+    CK(cudaFree(d_kraw_e)); CK(cudaFree(d_kraw_g));
+    CK(cudaFree(d_comp_e)); CK(cudaFree(d_comp_g));
+    CK(cudaFree(d_kfp8_e)); CK(cudaFree(d_kfp8_g));
+    CK(cudaFree(d_ksc_e)); CK(cudaFree(d_ksc_g));
+    CK(cudaFree(d_start_pos)); CK(cudaFree(d_wk));
+  }
+
+  // 6b. Bit-exact equivalence between eager indexer_logits + select and
+  //     CUDA-Graph-captured persistent indexer_logits_graph + select across
+  //     comp_len = 0, mixed {0,1,1,2,2,3}, 1, 64, 512, 5500 (multi-wave > 78*64!)
+  //     for BOTH unmasked (L20 + select_candidates) and masked (L24..36)!
+  {
+    const int M = 6;
+    const int kMaxComp = 6144;  // > 5500, multiple of 256
+    const int kLogStride = kMaxComp;
+    const int kCandBitsStride = (kMaxComp + 255) / 256;
+
+    std::vector<uint8_t> h_q(M * kIndexHeads * kIndexHeadDim), h_k(kMaxComp * kIndexHeadDim);
+    std::vector<float> h_qs(M * kIndexHeads), h_w(M * kIndexHeads), h_ks(kMaxComp);
+    for (auto& b : h_q) b = static_cast<uint8_t>(rng() & 0x7Eu);
+    for (auto& b : h_k) b = static_cast<uint8_t>(rng() & 0x7Eu);
+    for (auto& v : h_qs) v = 0.05f + 0.05f * std::abs(dist(rng));
+    for (auto& v : h_w) v = 0.2f + 0.3f * std::abs(dist(rng));
+    for (auto& v : h_ks) v = 0.05f + 0.05f * std::abs(dist(rng));
+
+    uint8_t *d_q, *d_k;
+    float *d_qs, *d_w, *d_ks;
+    int* d_clens;
+    CK(cudaMalloc(&d_q, h_q.size()));
+    CK(cudaMalloc(&d_k, h_k.size()));
+    CK(cudaMalloc(&d_qs, h_qs.size() * sizeof(float)));
+    CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    CK(cudaMalloc(&d_ks, h_ks.size() * sizeof(float)));
+    CK(cudaMalloc(&d_clens, M * sizeof(int)));
+    CK(cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    IndexerKCache ikc{d_k, d_ks, kMaxComp};
+    auto alloc_iws = [&]() {
+      IndexerWorkspace w{};
+      w.max_m = M;
+      w.logits_stride = kLogStride;
+      w.cand_bits_stride = kCandBitsStride;
+      CK(cudaMalloc(&w.logits, static_cast<size_t>(M) * kLogStride * sizeof(float)));
+      CK(cudaMalloc(&w.cand_blocks, static_cast<size_t>(M) * kCandTopkBlocks * sizeof(int)));
+      CK(cudaMalloc(&w.cand_bits, static_cast<size_t>(M) * kCandBitsStride * sizeof(uint32_t)));
+      CK(cudaMalloc(&w.topk_indices, static_cast<size_t>(M) * kIndexTopk * sizeof(int)));
+      return w;
+    };
+    IndexerWorkspace ws_e = alloc_iws();
+    IndexerWorkspace ws_g = alloc_iws();
+
+    // Capture ONE CUDA Graph running:
+    //   unmasked logits_graph -> select_candidates -> masked logits_graph -> topk512
+    cudaGraph_t g_unmask{}, g_mask{};
+    cudaGraphExec_t ex_unmask{}, ex_mask{};
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_dsv41_indexer_logits_graph(d_q, d_qs, d_w, ikc, d_clens, M, false, ws_g, stream);
+    launch_dsv41_indexer_select_candidates(d_clens, M, kCandTopkBlocks, ws_g, stream);
+    launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_g, stream);
+    CK(cudaStreamEndCapture(stream, &g_unmask));
+    CK(cudaGraphInstantiate(&ex_unmask, g_unmask, nullptr, nullptr, 0));
+
+    CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_dsv41_indexer_logits_graph(d_q, d_qs, d_w, ikc, d_clens, M, true, ws_g, stream);
+    launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_g, stream);
+    CK(cudaStreamEndCapture(stream, &g_mask));
+    CK(cudaGraphInstantiate(&ex_mask, g_mask, nullptr, nullptr, 0));
+
+    std::vector<std::vector<int>> cases = {
+        {0, 0, 0, 0, 0, 0},
+        {0, 1, 1, 2, 2, 3},
+        {1, 1, 1, 1, 1, 1},
+        {64, 64, 64, 64, 64, 64},
+        {512, 512, 512, 512, 512, 512},
+        {5495, 5496, 5497, 5498, 5499, 5500},
+    };
+
+    int logit_diffs = 0, cand_diffs = 0, bits_diffs = 0, topk_diffs = 0, mask_diffs = 0;
+    for (const auto& cl : cases) {
+      int max_cl = 0;
+      for (int v : cl) max_cl = std::max(max_cl, v);
+      CK(cudaMemcpy(d_clens, cl.data(), M * sizeof(int), cudaMemcpyHostToDevice));
+      // Poison logits & outputs to ensure zero stale reads on comp_len == 0!
+      CK(cudaMemset(ws_e.logits, 0x7F, static_cast<size_t>(M) * kLogStride * sizeof(float)));
+      CK(cudaMemset(ws_g.logits, 0x7F, static_cast<size_t>(M) * kLogStride * sizeof(float)));
+      CK(cudaMemset(ws_e.cand_bits, 0xFF, static_cast<size_t>(M) * kCandBitsStride * sizeof(uint32_t)));
+      CK(cudaMemset(ws_g.cand_bits, 0xFF, static_cast<size_t>(M) * kCandBitsStride * sizeof(uint32_t)));
+      CK(cudaMemset(ws_e.topk_indices, 0x33, static_cast<size_t>(M) * kIndexTopk * sizeof(int)));
+      CK(cudaMemset(ws_g.topk_indices, 0x33, static_cast<size_t>(M) * kIndexTopk * sizeof(int)));
+
+      // Eager unmasked
+      if (max_cl > 0) {
+        launch_dsv41_indexer_logits(d_q, d_qs, d_w, ikc, d_clens, max_cl, M, false, ws_e, stream);
+      }
+      launch_dsv41_indexer_select_candidates(d_clens, M, kCandTopkBlocks, ws_e, stream);
+      launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_e, stream);
+
+      // Graph unmasked
+      CK(cudaGraphLaunch(ex_unmask, stream));
+      CK(cudaStreamSynchronize(stream));
+
+      std::vector<float> le(M * kLogStride), lg(M * kLogStride);
+      std::vector<int> ce(M * kCandTopkBlocks), cg(M * kCandTopkBlocks);
+      std::vector<uint32_t> be(M * kCandBitsStride), bg(M * kCandBitsStride);
+      std::vector<int> te(M * kIndexTopk), tg(M * kIndexTopk);
+      CK(cudaMemcpy(le.data(), ws_e.logits, le.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(lg.data(), ws_g.logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ce.data(), ws_e.cand_blocks, ce.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(cg.data(), ws_g.cand_blocks, cg.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(be.data(), ws_e.cand_bits, be.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(bg.data(), ws_g.cand_bits, bg.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(te.data(), ws_e.topk_indices, te.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(tg.data(), ws_g.topk_indices, tg.size() * sizeof(int), cudaMemcpyDeviceToHost));
+
+      for (int t = 0; t < M; ++t) {
+        for (int p = 0; p < cl[t]; ++p) {
+          uint32_t a, b;
+          std::memcpy(&a, &le[t * kLogStride + p], 4);
+          std::memcpy(&b, &lg[t * kLogStride + p], 4);
+          if (a != b) ++logit_diffs;
+        }
+        if (cl[t] == 0) {
+          for (int i = 0; i < kIndexTopk; ++i)
+            if (tg[t * kIndexTopk + i] != -1) ++topk_diffs;
+          for (int i = 0; i < kCandTopkBlocks; ++i)
+            if (cg[t * kCandTopkBlocks + i] != -1) ++cand_diffs;
+          for (int i = 0; i < kCandBitsStride; ++i)
+            if (bg[t * kCandBitsStride + i] != 0u) ++bits_diffs;
+        }
+      }
+      for (size_t i = 0; i < ce.size(); ++i) if (ce[i] != cg[i]) ++cand_diffs;
+      for (size_t i = 0; i < be.size(); ++i) if (be[i] != bg[i]) ++bits_diffs;
+      for (size_t i = 0; i < te.size(); ++i) if (te[i] != tg[i]) ++topk_diffs;
+
+      // Now test masked logits_graph + topk512 using the cand_bits produced above!
+      if (max_cl > 0) {
+        launch_dsv41_indexer_logits(d_q, d_qs, d_w, ikc, d_clens, max_cl, M, true, ws_e, stream);
+      }
+      launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_e, stream);
+      CK(cudaGraphLaunch(ex_mask, stream));
+      CK(cudaStreamSynchronize(stream));
+
+      CK(cudaMemcpy(le.data(), ws_e.logits, le.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(lg.data(), ws_g.logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(te.data(), ws_e.topk_indices, te.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(tg.data(), ws_g.topk_indices, tg.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      for (int t = 0; t < M; ++t) {
+        for (int p = 0; p < cl[t]; ++p) {
+          uint32_t a, b;
+          std::memcpy(&a, &le[t * kLogStride + p], 4);
+          std::memcpy(&b, &lg[t * kLogStride + p], 4);
+          if (a != b) ++mask_diffs;
+        }
+      }
+      for (size_t i = 0; i < te.size(); ++i) if (te[i] != tg[i]) ++mask_diffs;
+    }
+
+    const bool idx_graph_ok =
+        (logit_diffs == 0 && cand_diffs == 0 && bits_diffs == 0 &&
+         topk_diffs == 0 && mask_diffs == 0);
+    std::printf("[TEST Indexer Graph] Persistent78 L={0,mix,1,64,512,5500} diff(log/cand/bits/topk/mask)=%d/%d/%d/%d/%d %s\n",
+                logit_diffs, cand_diffs, bits_diffs, topk_diffs, mask_diffs,
+                idx_graph_ok ? "PASS" : "FAIL");
+    ok &= idx_graph_ok;
+
+    // Quick micro-latency comparison: eager vs persistent graph logits + select
+    for (int L : {0, 64, 512, 4096, 5500}) {
+      std::vector<int> cl(M, L);
+      CK(cudaMemcpy(d_clens, cl.data(), M * sizeof(int), cudaMemcpyHostToDevice));
+      float us_eager = (L > 0) ? bench_us([&]() {
+        launch_dsv41_indexer_logits(d_q, d_qs, d_w, ikc, d_clens, L, M, false, ws_e, stream);
+        launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_e, stream);
+      }, stream) : bench_us([&]() {
+        launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_e, stream);
+      }, stream);
+      float us_graph = bench_us([&]() {
+        launch_dsv41_indexer_logits_graph(d_q, d_qs, d_w, ikc, d_clens, M, false, ws_g, stream);
+        launch_dsv41_indexer_topk512(d_clens, M, kIndexTopk, ws_g, stream);
+      }, stream);
+      std::printf("  [Bench Indexer L=%4d] eager=%.2f us  persistent_graph=%.2f us\n",
+                  L, us_eager, us_graph);
+    }
+
+    CK(cudaGraphExecDestroy(ex_unmask)); CK(cudaGraphDestroy(g_unmask));
+    CK(cudaGraphExecDestroy(ex_mask)); CK(cudaGraphDestroy(g_mask));
+    CK(cudaFree(d_q)); CK(cudaFree(d_k)); CK(cudaFree(d_qs)); CK(cudaFree(d_w));
+    CK(cudaFree(d_ks)); CK(cudaFree(d_clens));
+    CK(cudaFree(ws_e.logits)); CK(cudaFree(ws_e.cand_blocks));
+    CK(cudaFree(ws_e.cand_bits)); CK(cudaFree(ws_e.topk_indices));
+    CK(cudaFree(ws_g.logits)); CK(cudaFree(ws_g.cand_blocks));
+    CK(cudaFree(ws_g.cand_bits)); CK(cudaFree(ws_g.topk_indices));
+  }
+
   return ok;
 }
 
@@ -1686,6 +2182,7 @@ int main() {
   ok &= test_mla_and_indexer(stream);
   ok &= test_mhc_engram_lamport(stream);
   ok &= test_dspark_markov(stream);
+  ok &= test_devpos_and_graph_indexer(stream);
 
   if (!ok) {
     std::fprintf(stderr, "SOME PARITY TESTS FAILED!\n");

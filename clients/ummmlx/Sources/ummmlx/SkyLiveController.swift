@@ -1216,7 +1216,7 @@ final class SkyLiveController: ObservableObject {
             if let msg = try? SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: captured, threshold: Self.voiceprintThreshold) {
                 try? await self.sendText(msg)
             }
-            if let heard = await Self.transcribeVoiceprintCheck(pcm16: captured, baseEndpoint: endpoint) {
+            if let heard = await Self.transcribeVoiceprintCheck(pcm16: captured, baseEndpoint: endpoint, model: self.resolvedModelName) {
                 self.lastVoiceprintTranscript = heard
                 let hits = ["天气", "不错", "浏览器", "消息", "谢谢"].filter { heard.contains($0) }.count
                 if hits >= 2 {
@@ -1228,7 +1228,8 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
-    private static func transcribeVoiceprintCheck(pcm16: Data, baseEndpoint: String) async -> String? {
+    private static func transcribeVoiceprintCheck(pcm16: Data, baseEndpoint: String, model: String) async -> String? {
+        let modelId = model.isEmpty ? "deepseek-v41-native" : model
         guard var comps = URLComponents(string: baseEndpoint) else { return nil }
         if comps.scheme == "ws" { comps.scheme = "http" }
         else if comps.scheme == "wss" { comps.scheme = "https" }
@@ -1253,7 +1254,7 @@ final class SkyLiveController: ObservableObject {
         var body = Data()
         body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"vp.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
         body.append(wav)
-        body.append(contentsOf: "\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ninkling2-native\r\n--\(boundary)--\r\n".utf8)
+        body.append(contentsOf: "\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\(modelId)\r\n--\(boundary)--\r\n".utf8)
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10
