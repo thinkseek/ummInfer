@@ -2050,7 +2050,8 @@ class RealtimeApi::Impl {
   // lifecycle) but every wire frame is held by send() until commit.
   void maybe_arm_warmup(lws* wsi, RealtimeSession* session,
                         const std::string& preview_text) {
-    if (!session->ready || !session->audio_output || unified_ == nullptr) return;
+    if (!session->ready || !session->audio_output || session->computer_use ||
+        unified_ == nullptr) return;
     if (!session->vad || !session->speech_open) return;
     if (session->warmup_held || !session->response_request_id.empty()) return;
     const serve_detail::EarlyWarmupObservation observation =
@@ -2405,9 +2406,9 @@ class RealtimeApi::Impl {
               if (session->computer_use) {
                 auto append_hist = [&](const std::string& role, std::string body) {
                   if (body.empty()) return;
-                  if (body.size() > 900) body.resize(900);
+                  if (body.size() > 450) body.resize(450);
                   session->sky_history.emplace_back(role, std::move(body));
-                  while (session->sky_history.size() > 12) {
+                  while (session->sky_history.size() > 6) {
                     session->sky_history.erase(session->sky_history.begin());
                   }
                 };

@@ -11,9 +11,16 @@ cp "$BIN/ummmlx" "$APP/Contents/MacOS/ummmlx"
 cp "$ROOT/Support/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/../../LICENSE" "$APP/Contents/Resources/LICENSE"
 cp "$ROOT/ThirdParty/Voxt/NOTICE" "$APP/Contents/Resources/Voxt-NOTICE"
-# Ad-hoc signature, cdhash-only: the app must be signed for TCC to consider
-# speech and microphone access at all. Every rebuild changes the cdhash, so a
-# grant may be asked again after Scripts/build.sh runs. No certificate,
-# entitlement, or notarization.
-codesign --force --sign - --identifier dev.umminfer.ummmlx "$APP" >/dev/null
+# Prefer a persistent local Code Signing certificate (so macOS TCC preserves
+# Screen Recording & Accessibility grants across rebuilds); fall back to ad-hoc.
+SIGN_ID="${UMMMLX_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/ummmlx Dev|Apple Development|Developer ID Application/{print $2; exit}')
+fi
+if [ -n "$SIGN_ID" ]; then
+  codesign --force --sign "$SIGN_ID" --identifier dev.umminfer.ummmlx "$APP" >/dev/null
+else
+  codesign --force --sign - --identifier dev.umminfer.ummmlx "$APP" >/dev/null
+fi
 printf '%s\n' "$APP"
