@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -88,6 +89,95 @@ void print_gen_stats(const char* tag, const GenResult& r,
   std::fflush(stdout);
 }
 
+double gpu_used_gib(int g) {
+  cudaSetDevice(g);
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return -1.0;
+  return static_cast<double>(total_b - free_b) / (1024.0 * 1024.0 * 1024.0);
+}
+
+// Concise 1M-context sweep: cold prefill tok/s, needle recall, DSpark k=5
+// decode tok/s, and partial-LCP prefix-hit TTFT + speedup. Emits one parseable
+// [LONGCTX] line per length plus a recall summary.
+void run_long_ctx_sweep(const Dsv41Tokenizer& tok, Engine& eng,
+                         const std::vector<int>& gpus,
+                         const Dsv41ChatOptions& copts) {
+  const std::vector<int> lengths = {4096, 16384, 32768, 65536, 131072, 262144};
+  const std::string filler =
+      "The engineering log records each measured step, every kernel launch "
+      "cost, and the exact tensor dimensions used by the model. ";
+  const std::string needle =
+      "CONTEXT NOTE: the vault access code is 73921. Remember these digits. ";
+  const std::string question =
+      "Question: What is the five-digit vault access code from the note? "
+      "Reply with only the digits.";
+  const std::vector<int32_t> fids = tok.encode(filler);
+  const std::vector<int32_t> nids = tok.encode(needle);
+  const std::vector<int32_t> qids = tok.encode(question);
+  const std::vector<int32_t> alt_q =
+      tok.encode("Question: Briefly summarize the engineering log in one line.");
+
+  SamplingOptions greedy;  // temperature 0 => greedy
+
+  int recall_pass = 0;
+  for (int L : lengths) {
+    // Calibrate filler repeats so the rendered prompt is close to L tokens.
+    int repeats = std::max(
+        1, (L - static_cast<int>(nids.size()) - static_cast<int>(qids.size()) - 64) /
+               std::max(1, static_cast<int>(fids.size())));
+    std::string content;
+    content.reserve(static_cast<size_t>(repeats) * filler.size() * 2);
+    for (int r = 0; r < repeats / 2; ++r) content += filler;
+    content += needle;
+    for (int r = 0; r < repeats - repeats / 2; ++r) content += filler;
+    content += question;
+
+    Dsv41ChatMessage msg;
+    msg.role = "user";
+    msg.content = content;
+    std::vector<int> p1 = to_int_vec(tok.render_chat({msg}, copts));
+    const int n = static_cast<int>(p1.size());
+
+    eng.clear_prefix_cache();
+    GenResult cold = eng.generate(p1, 48, /*use_dspark=*/true, nullptr, nullptr,
+                                 greedy);
+    const double cold_tps =
+        cold.prefill_ms > 0.0
+            ? static_cast<double>(cold.prefill_tokens) * 1000.0 / cold.prefill_ms
+            : 0.0;
+    const double dec_tps =
+        (cold.decode_ms > 0.0 && cold.ids.size() > 1)
+            ? static_cast<double>(cold.ids.size() - 1) * 1000.0 / cold.decode_ms
+            : 0.0;
+    const std::string out =
+        tok.decode(to_i32_vec(cold.ids), /*skip_special=*/true);
+    const bool recall = out.find("73921") != std::string::npos;
+    if (recall) ++recall_pass;
+
+    // Build P2 sharing exactly the first ~half of P1, then a fresh question.
+    int lcp = std::min(n / 2, n - 1);
+    if (lcp < 256) lcp = std::min(256, n);
+    std::vector<int> p2(p1.begin(), p1.begin() + lcp);
+    p2.insert(p2.end(), alt_q.begin(), alt_q.end());
+    GenResult hit = eng.generate(p2, 16, /*use_dspark=*/true, nullptr, nullptr,
+                                 greedy);
+    const double speedup =
+        hit.prefill_ms > 0.0 ? cold.prefill_ms / hit.prefill_ms : 0.0;
+    const double vram = gpus.empty() ? -1.0 : gpu_used_gib(gpus[0]);
+
+    std::printf(
+        "[LONGCTX] target=%d actual=%d cold_prefill_tps=%.1f "
+        "needle_recall=%d dspark_decode_tps=%.1f constructed_lcp=%d "
+        "hit_restore=%d hit_ttft_ms=%.1f speedup=%.2fx vram_gpu0_gib=%.1f\n",
+        L, n, cold_tps, recall ? 1 : 0, dec_tps, lcp,
+        hit.prefix_cache_hit_tokens, hit.prefill_ms, speedup, vram);
+    std::fflush(stdout);
+  }
+  std::printf("[LONGCTX] needle_recall_summary=%d/%zu peak_bytes=%.2fGiB\n",
+              recall_pass, lengths.size(), eng.peak_bytes() / (1024.0 * 1024.0 * 1024.0));
+  print_vram(gpus);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -98,6 +188,7 @@ int main(int argc, char** argv) {
   bool use_cuda_graph = true;
   bool run_parity_check = true;
   bool run_vision = true;
+  bool long_ctx = false;
   std::string effort = "none";
 
   for (int i = 1; i < argc; ++i) {
@@ -117,11 +208,13 @@ int main(int argc, char** argv) {
     else if (a == "--parity") run_parity_check = (std::stoi(next()) != 0);
     else if (a == "--vision") run_vision = (std::stoi(next()) != 0);
     else if (a == "--effort") effort = next();
+    else if (a == "--long-ctx") long_ctx = (std::stoi(next()) != 0);
     else if (a == "--help" || a == "-h") {
       std::printf(
           "usage: umm-dsv41-bench --model DIR [--tp-gpus 0,1,2,3] "
           "[--max-seq 16384] [--max-tokens 256] [--cuda-graph 1] "
-          "[--parity 1] [--vision 1] [--effort none|low|medium]\n");
+          "[--parity 1] [--vision 1] [--effort none|low|medium] "
+          "[--long-ctx 1]\n");
       return 0;
     }
   }
@@ -129,6 +222,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: --model DIR is required\n");
     return 2;
   }
+  if (long_ctx) max_seq = 1048576;
 
   std::fprintf(stderr,
                "[dsv41-bench] Loading tokenizer & Engine model=%s tp=%zu "
@@ -157,6 +251,12 @@ int main(int argc, char** argv) {
   copts.reasoning_effort = rc.effort_name;
   copts.reasoning_budget = rc.effort_budget;
   copts.add_generation_prompt = true;
+
+  if (long_ctx) {
+    run_long_ctx_sweep(tok, eng, tp_gpus, copts);
+    std::printf("\nDSV41_BENCH_E2E_DONE\n");
+    return 0;
+  }
 
   // 1. Greedy correctness & DSpark bit-exact match check (32 tokens).
   {

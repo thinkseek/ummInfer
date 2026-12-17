@@ -1335,6 +1335,27 @@ __device__ __forceinline__ int block_excl_scan_i32(int c, int* sm_wsum,
   return wo + inc - c;
 }
 
+// Deterministic ascending-index fill of the first `k` positions i in [0,L) for
+// which pred(i) is true, writing them to sm_so[base .. base+k). Block scan is
+// ordered by index blocks of kSelThreads, so ties resolve to lowest index.
+template <class Pred>
+__device__ void fill_first_ascending(int L, int k, int base, int* sm_so,
+                                     int* sm_wsum, int tid, int lane, int warp,
+                                     Pred pred) {
+  int done = 0;
+  for (int b = 0; b < L && done < k; b += kSelThreads) {
+    const int i = b + tid;
+    const int hit = (i < L && pred(i)) ? 1 : 0;
+    const int pos = block_excl_scan_i32(hit, sm_wsum, lane, warp);
+    if (hit && done + pos < k) sm_so[base + done + pos] = i;
+    int blk_total = 0;
+#pragma unroll
+    for (int w = 0; w < kSelThreads / 32; ++w) blk_total += sm_wsum[w];
+    done += blk_total;
+    __syncthreads();  // guard sm_wsum reuse by the next scan
+  }
+}
+
 template <bool kBlockMode>
 __global__ void indexer_select_kernel(
     const float* __restrict__ logits, int logits_stride,
@@ -1617,46 +1638,37 @@ __global__ void indexer_select_kernel(
         if (rank < need && ngt + rank < topk) sm_so[ngt + rank] = ii;
       }
     } else {
-      // Boundary bin overflow (>1024 items, e.g. large tie plateau at 0.0):
-      // sub-bin inside [bstar_lo, bstar_hi] or take lowest indices on exact tie.
+      // Boundary bin overflow (>1024 items, e.g. 1M ctx with a 50k tie plateau):
+      // refine inside the bin with a second 4096-bin histogram; on an exact tie
+      // fill the lowest indices deterministically. All writes stay in sm_so.
+      auto is_boundary = [&](int i) {
+        const float v = eval_item(i);
+        if (!kBlockMode && !(v > -INFINITY)) return false;
+        return sel_bin(v, lo, sc) == bstar;
+      };
       float sub_hi = -INFINITY, sub_nlo = -INFINITY;
       for (int i = tid; i < L; i += kSelThreads) {
         const float v = eval_item(i);
-        if (!kBlockMode && !(v > -INFINITY)) continue;
-        if (sel_bin(v, lo, sc) == bstar && v > -INFINITY && v < INFINITY) {
+        if (is_boundary(i) && v > -INFINITY && v < INFINITY) {
           sub_hi = fmaxf(sub_hi, v);
           sub_nlo = fmaxf(sub_nlo, -v);
         }
       }
       sub_hi = block_max_f32(sub_hi, sm_red, tid, lane, warp);
       const float sub_lo = -block_max_f32(sub_nlo, sm_red, tid, lane, warp);
+
       if (sub_hi <= sub_lo) {
-        // Exact tie plateau: pick lowest `need` indices deterministically.
-        int c_tie = 0;
-        for (int i = tid; i < L; i += kSelThreads) {
-          const float v = eval_item(i);
-          if (!kBlockMode && !(v > -INFINITY)) continue;
-          if (sel_bin(v, lo, sc) == bstar) ++c_tie;
-        }
-        int pt = block_excl_scan_i32(c_tie, sm_wsum, lane, warp);
-        for (int i = tid; i < L; i += kSelThreads) {
-          const float v = eval_item(i);
-          if (!kBlockMode && !(v > -INFINITY)) continue;
-          if (sel_bin(v, lo, sc) == bstar) {
-            if (pt < need && ngt + pt < topk) sm_so[ngt + pt] = i;
-            ++pt;
-          }
-        }
+        // Exact tie plateau: lowest `need` indices win.
+        fill_first_ascending(L, need, ngt, sm_so, sm_wsum, tid, lane, warp,
+                             is_boundary);
       } else {
-        // Fine 4096-bin histogram over [sub_lo, sub_hi]
         for (int i = tid; i < kSelBins; i += kSelThreads) sm_hist[i] = 0;
         __syncthreads();
         const float sub_sc =
             static_cast<float>(kSelBins - 3) / (sub_hi - sub_lo);
         for (int i = tid; i < L; i += kSelThreads) {
           const float v = eval_item(i);
-          if (!kBlockMode && !(v > -INFINITY)) continue;
-          if (sel_bin(v, lo, sc) == bstar)
+          if (is_boundary(i))
             atomicAdd(&sm_hist[sel_bin(v, sub_lo, sub_sc)], 1);
         }
         __syncthreads();
@@ -1669,6 +1681,10 @@ __global__ void indexer_select_kernel(
         sm_pre[tid] = ex2;
         __syncthreads();
         const int ab2 = sm_pre[kSelThreads - 1 - tid];
+        if (tid == 0) {
+          sm_ctl[4] = 0;
+          sm_ctl[5] = 0;
+        }
         if (ab2 < need && ab2 + s2 >= need) {
           int acc = ab2;
           for (int e = kBinsPerThr - 1; e >= 0; --e) {
@@ -1685,33 +1701,19 @@ __global__ void indexer_select_kernel(
         const int b2 = sm_ctl[4];
         const int need2 = sm_ctl[5];
         const int ngt2 = need - need2;
-        int cg2 = 0, ce2 = 0;
-        for (int i = tid; i < L; i += kSelThreads) {
-          const float v = eval_item(i);
-          if (!kBlockMode && !(v > -INFINITY)) continue;
-          if (sel_bin(v, lo, sc) == bstar) {
-            const int sb = sel_bin(v, sub_lo, sub_sc);
-            if (sb > b2) ++cg2;
-            else if (sb == b2) ++ce2;
-          }
-        }
-        int pg2 = block_excl_scan_i32(cg2, sm_wsum, lane, warp);
-        int pe2 = block_excl_scan_i32(ce2, sm_wsum, lane, warp);
-        for (int i = tid; i < L; i += kSelThreads) {
-          const float v = eval_item(i);
-          if (!kBlockMode && !(v > -INFINITY)) continue;
-          if (sel_bin(v, lo, sc) == bstar) {
-            const int sb = sel_bin(v, sub_lo, sub_sc);
-            if (sb > b2) {
-              if (ngt + pg2 < topk) sm_so[ngt + pg2] = i;
-              ++pg2;
-            } else if (sb == b2) {
-              if (pe2 < need2 && ngt + ngt2 + pe2 < topk)
-                sm_so[ngt + ngt2 + pe2] = i;
-              ++pe2;
-            }
-          }
-        }
+        auto sub_bin = [&](int i) {
+          return sel_bin(eval_item(i), sub_lo, sub_sc);
+        };
+        // All items in sub-bins above b2 are taken (count == ngt2), then the
+        // b2 tie resolves to the lowest need2 indices.
+        fill_first_ascending(
+            L, ngt2, ngt, sm_so, sm_wsum, tid, lane, warp, [&](int i) {
+              return is_boundary(i) && sub_bin(i) > b2;
+            });
+        fill_first_ascending(
+            L, need2, ngt + ngt2, sm_so, sm_wsum, tid, lane, warp, [&](int i) {
+              return is_boundary(i) && sub_bin(i) == b2;
+            });
       }
     }
   }

@@ -143,6 +143,9 @@ struct DenseSplitKWorkspace {
   int max_sk = 0;
 };
 
+// Contract name for the fused wq_b+RoPE launcher (same split-K storage).
+using DenseFp8Workspace = DenseSplitKWorkspace;
+
 struct MoeWorkspace {
   float* router_logits = nullptr;  // [max_m, 384]
   int* topk_ids = nullptr;         // [max_m, 6]

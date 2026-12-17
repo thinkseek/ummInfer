@@ -26,6 +26,15 @@ void launch_dsv41_mxfp8_gemm(
     int x_gstride = 0, const LamportRankMailbox* publish_mbox = nullptr,
     bool enable_pdl = true, int force_sk = 0);
 
+// Fused wq_b GEMM + GPT-J RoPE for the decode path (M <= 8). Each 512-dim
+// head's last 64 dims (columns 448..511, the 8th 64-col tile: tile_n & 7 == 7)
+// rotate the half-split pairs (d, d+32) in the FP32 reduction before BF16 store.
+// cos_sin layout: [pos*64 + i] = cos, [pos*64 + 32 + i] = sin for i in 0..31.
+void launch_dsv41_mxfp8_gemm_q_rope(
+    const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y, int ldy, int m,
+    const int64_t* positions, const float* cos_sin, int n_heads,
+    DenseFp8Workspace ws, cudaStream_t stream, bool enable_pdl = true);
+
 // Fast BF16 linear (row-major W[N, K] BF16 -> FP32 or BF16 output):
 //   Used for lm_head (N=32320 TP4, K=5120), router gate (N=384/128, K=5120),
 //   compressor wkv/wgate (N=512, K=5120), indexer wk (N=128, K=512) &

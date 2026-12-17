@@ -106,7 +106,7 @@ class LiveVisualCtrlClient {
     std::string meta;
     std::string system_prompt;
     std::string tools_json;
-    int budget_tokens = 8192;
+    int budget_tokens = 16384;
     int64_t frame_seq = 0;
   };
   using ReplyCallback = std::function<void(std::string session_id, json reply)>;
@@ -381,7 +381,7 @@ struct RealtimeSession {
   // Wave 133: Real-time Sky Computer-Use + PR #1 `visual_shared` live screen
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
-  int visual_budget_tokens = 8192;
+  int visual_budget_tokens = 16384;
   int max_computer_steps = 20;
   int computer_step_count = 0;
   serve_detail::ScreenContext screen_ctx;
@@ -2359,7 +2359,7 @@ class RealtimeApi::Impl {
           session->audio_output);
       job.tools_json = serve_detail::sky_native_tool_specs_json();
       job.budget_tokens =
-          session->visual_budget_tokens <= 4096 ? 8192 : session->visual_budget_tokens;
+          session->visual_budget_tokens <= 4096 ? 16384 : session->visual_budget_tokens;
       job.frame_seq = session->screen_ctx.frame_seq;
       live_visual_ctrl_.enqueue(std::move(job));
       session->visual_memory_active = true;
@@ -3443,7 +3443,7 @@ class RealtimeApi::Impl {
                       session->audio_output);
                   job.tools_json = serve_detail::sky_native_tool_specs_json();
                   job.budget_tokens = session->visual_budget_tokens <= 4096
-                                          ? 8192
+                                          ? 16384
                                           : session->visual_budget_tokens;
                   job.frame_seq = session->screen_ctx.frame_seq;
                   live_visual_ctrl_.enqueue(std::move(job));

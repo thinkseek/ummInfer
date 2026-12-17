@@ -153,13 +153,14 @@ __device__ __forceinline__ void publish_bf16x8(
   }
 }
 
-template <bool kSplitK, bool kPublish>
+template <bool kSplitK, bool kPublish, bool kFuseQRoPE = false>
 __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
     const bf16* __restrict__ x, int ldx, const uint4* __restrict__ w_tc,
     const uint8_t* __restrict__ s_tc, bf16* __restrict__ y, int ldy, int m,
     int n, int k, int sk, int n_group, int x_gstride,
     float* __restrict__ part, int* __restrict__ counters,
-    LamportRankMailbox mbox) {
+    LamportRankMailbox mbox, const int64_t* __restrict__ positions,
+    const float* __restrict__ cos_sin) {
   pdl_launch_dependents();
 
   const int tile_n = blockIdx.x;  // 0 .. n/64 - 1 (64 output rows)
@@ -253,6 +254,7 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
 
   __syncthreads();  // sm_xs dead; reuse smem for sm_red[4][8][68]
   constexpr int kRedStride = 68;
+  constexpr int kRedPlane = kDecodeMaxM * kRedStride;
   const int g = lane >> 2;
   const int c = lane & 3;
 #pragma unroll
@@ -277,26 +279,37 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
       const int v8 = threadIdx.x & 7;
       const int r0 = v8 * 8;
       const float inv = sm_inv[t];
+      float v[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int c = r0 + k;
+        v[k] = (sm_red[0 * kRedPlane + t * kRedStride + c] +
+                sm_red[1 * kRedPlane + t * kRedStride + c] +
+                sm_red[2 * kRedPlane + t * kRedStride + c] +
+                sm_red[3 * kRedPlane + t * kRedStride + c]) *
+               inv;
+      }
+      if constexpr (kFuseQRoPE) {
+        // 8th 64-col tile of each 512-dim head = dims 448..511: interleaved
+        // GPT-J pairs (2p, 2p+1) are already in v[0..7] -> zero SMEM reads!
+        if ((tile_n & 7) == 7) {
+          const int64_t pos = ldg_cg_s64(positions + t);
+          const float* cs = cos_sin + static_cast<size_t>(pos) * 64 + v8 * 4;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            const float cc = __ldg(cs + p);
+            const float ss = __ldg(cs + 32 + p);
+            const float a = v[2 * p];
+            const float b = v[2 * p + 1];
+            v[2 * p] = a * cc - b * ss;
+            v[2 * p + 1] = a * ss + b * cc;
+          }
+        }
+      }
       uint4 ov;
       uint32_t* ow = reinterpret_cast<uint32_t*>(&ov);
 #pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        const int ra = r0 + 2 * p;
-        const int rb_i = ra + 1;
-        const float sa =
-            (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
-             sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
-             sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
-             sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra]) *
-            inv;
-        const float sb =
-            (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
-             sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
-             sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
-             sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i]) *
-            inv;
-        ow[p] = pack_bf16x2(sa, sb);
-      }
+      for (int p = 0; p < 4; ++p) ow[p] = pack_bf16x2(v[2 * p], v[2 * p + 1]);
       const int col = tile_n * 64 + r0;
       store_bf16x8_checked(y + static_cast<size_t>(t) * ldy + col, ov);
       if constexpr (kPublish) {
@@ -351,27 +364,38 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
       const int t = threadIdx.x >> 3;
       const int v8 = threadIdx.x & 7;
       const int r0 = v8 * 8;
-      float s0[4] = {}, s1[4] = {};
+      float v[8] = {};
       for (int s = 0; s < sk; ++s) {
         const float* p = pb + s * (kDecodeMaxM * 64) + t * 64 + r0;
         const uint4 u0 = ldg_cg_u4(reinterpret_cast<const uint4*>(p));
         const uint4 u1 = ldg_cg_u4(reinterpret_cast<const uint4*>(p + 4));
         const float4 f0 = *reinterpret_cast<const float4*>(&u0);
         const float4 f1 = *reinterpret_cast<const float4*>(&u1);
-        s0[0] += f0.x;
-        s0[1] += f0.y;
-        s0[2] += f0.z;
-        s0[3] += f0.w;
-        s1[0] += f1.x;
-        s1[1] += f1.y;
-        s1[2] += f1.z;
-        s1[3] += f1.w;
+        v[0] += f0.x; v[1] += f0.y; v[2] += f0.z; v[3] += f0.w;
+        v[4] += f1.x; v[5] += f1.y; v[6] += f1.z; v[7] += f1.w;
+      }
+      if constexpr (kFuseQRoPE) {
+        // 8th 64-col tile of each 512-dim head = dims 448..511: interleaved
+        // GPT-J pairs (2p, 2p+1) live in v[0..7] -> pure in-register rotation!
+        if ((tile_n & 7) == 7) {
+          const int64_t pos = ldg_cg_s64(positions + t);
+          const float* cs = cos_sin + static_cast<size_t>(pos) * 64 + v8 * 4;
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            const float cc = __ldg(cs + p);
+            const float ss = __ldg(cs + 32 + p);
+            const float a = v[2 * p];
+            const float b = v[2 * p + 1];
+            v[2 * p] = a * cc - b * ss;
+            v[2 * p + 1] = a * ss + b * cc;
+          }
+        }
       }
       uint4 ov;
-      ov.x = pack_bf16x2(s0[0], s0[1]);
-      ov.y = pack_bf16x2(s0[2], s0[3]);
-      ov.z = pack_bf16x2(s1[0], s1[1]);
-      ov.w = pack_bf16x2(s1[2], s1[3]);
+      ov.x = pack_bf16x2(v[0], v[1]);
+      ov.y = pack_bf16x2(v[2], v[3]);
+      ov.z = pack_bf16x2(v[4], v[5]);
+      ov.w = pack_bf16x2(v[6], v[7]);
       const int col = tile_n * 64 + r0;
       store_bf16x8_checked(y + static_cast<size_t>(t) * ldy + col, ov);
       if constexpr (kPublish) {
@@ -980,6 +1004,30 @@ inline void ensure_optin_smem_per_device(KernelFn fn, size_t dyn_bytes,
   }
 }
 
+// Standalone interleaved GPT-J RoPE on dims 448..511 of [m, n_heads, 512] rows;
+// one block per (token, head), 32 threads per pair (2i, 2i+1). Fallback for the
+// M > 8 prefill shape outside the fused decode m8 kernel.
+__global__ void wq_rope_interleaved_kernel(
+    bf16* __restrict__ y, int ldy, int m, int n_heads,
+    const int64_t* __restrict__ positions, const float* __restrict__ cos_sin) {
+  const int bh = blockIdx.x;
+  const int t = bh / n_heads;
+  const int h = bh - t * n_heads;
+  const int i = threadIdx.x;
+  if (t >= m || i >= 32) return;
+  const float* cs =
+      cos_sin + static_cast<size_t>(ldg_cg_s64(positions + t)) * 64;
+  bf16* base =
+      y + static_cast<size_t>(t) * ldy + static_cast<size_t>(h) * kHeadDim +
+      kNopeDim;
+  const float a = __bfloat162float(base[2 * i]);
+  const float b = __bfloat162float(base[2 * i + 1]);
+  const float c = __ldg(cs + i);
+  const float s = __ldg(cs + 32 + i);
+  base[2 * i] = __float2bfloat16_rn(a * c - b * s);
+  base[2 * i + 1] = __float2bfloat16_rn(a * s + b * c);
+}
+
 }  // namespace
 
 void repack_mxfp8_tc(const uint8_t* w_fp8_raw, const uint8_t* scale_ue8m0_raw,
@@ -1037,13 +1085,13 @@ void launch_dsv41_mxfp8_gemm(const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y,
         launch_pdl(mxfp8_gemm_m8_kernel<false, true>, grid, block, smem_bytes,
                    stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y, ldy, m,
                    w.n, w.k, 1, n_group, x_gstride, ws.part, ws.counters,
-                   mbox_val);
+                   mbox_val, nullptr, nullptr);
       } else {
         ensure_optin_smem_per_device(mxfp8_gemm_m8_kernel<false, false>, smem_bytes, mask_f_f);
         launch_pdl(mxfp8_gemm_m8_kernel<false, false>, grid, block, smem_bytes,
                    stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y, ldy, m,
                    w.n, w.k, 1, n_group, x_gstride, ws.part, ws.counters,
-                   mbox_val);
+                   mbox_val, nullptr, nullptr);
       }
     } else {
       if (pub) {
@@ -1051,13 +1099,13 @@ void launch_dsv41_mxfp8_gemm(const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y,
         launch_pdl(mxfp8_gemm_m8_kernel<true, true>, grid, block, smem_bytes,
                    stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y, ldy, m,
                    w.n, w.k, sk, n_group, x_gstride, ws.part, ws.counters,
-                   mbox_val);
+                   mbox_val, nullptr, nullptr);
       } else {
         ensure_optin_smem_per_device(mxfp8_gemm_m8_kernel<true, false>, smem_bytes, mask_t_f);
         launch_pdl(mxfp8_gemm_m8_kernel<true, false>, grid, block, smem_bytes,
                    stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y, ldy, m,
                    w.n, w.k, sk, n_group, x_gstride, ws.part, ws.counters,
-                   mbox_val);
+                   mbox_val, nullptr, nullptr);
       }
     }
     return;
@@ -1068,6 +1116,54 @@ void launch_dsv41_mxfp8_gemm(const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y,
   dim3 block(256, 1, 1);
   mxfp8_gemm_prefill_kernel<<<grid, block, 0, stream>>>(
       x, ldx, w.w_tc, w.scale_tc, y, ldy, m, w.n, w.k, n_group, x_gstride);
+}
+
+void launch_dsv41_mxfp8_gemm_q_rope(
+    const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y, int ldy, int m,
+    const int64_t* positions, const float* cos_sin, int n_heads,
+    DenseFp8Workspace ws, cudaStream_t stream, bool enable_pdl) {
+  if (m <= 0 || positions == nullptr || cos_sin == nullptr) return;
+
+  if (m <= kDecodeMaxM && (w.n % 64) == 0) {
+    const int tiles = w.n / 64;
+    const int max_sk = (ws.part && ws.counters && tiles <= ws.max_tiles)
+                           ? ws.max_sk
+                           : 1;
+    const int sk = choose_mxfp8_sk(w.n, w.k, max_sk);
+    const int k_groups = w.k / 32;
+    const int max_cta_groups = (k_groups + sk - 1) / sk;
+    const size_t xs_bytes =
+        static_cast<size_t>(max_cta_groups) * kXSlabStride * sizeof(uint4);
+    constexpr size_t kRedBytes = 4 * kDecodeMaxM * 68 * sizeof(float);
+    const size_t smem_bytes = std::max(xs_bytes, kRedBytes);
+    dim3 grid(tiles, sk, 1);
+    dim3 block(kDenseThreads, 1, 1);
+    static std::atomic<uint32_t> mask_q1{0}, mask_qk{0};
+    LamportRankMailbox no_mbox{};
+    if (sk == 1) {
+      ensure_optin_smem_per_device(mxfp8_gemm_m8_kernel<false, false, true>,
+                                   smem_bytes, mask_q1);
+      launch_pdl(mxfp8_gemm_m8_kernel<false, false, true>, grid, block,
+                 smem_bytes, stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y,
+                 ldy, m, w.n, w.k, 1, 0, 0, ws.part, ws.counters, no_mbox,
+                 positions, cos_sin);
+    } else {
+      ensure_optin_smem_per_device(mxfp8_gemm_m8_kernel<true, false, true>,
+                                   smem_bytes, mask_qk);
+      launch_pdl(mxfp8_gemm_m8_kernel<true, false, true>, grid, block,
+                 smem_bytes, stream, enable_pdl, x, ldx, w.w_tc, w.scale_tc, y,
+                 ldy, m, w.n, w.k, sk, 0, 0, ws.part, ws.counters, no_mbox,
+                 positions, cos_sin);
+    }
+    return;
+  }
+
+  // M > 8 or N % 64 != 0: tiled GEMM then the same interleaved GPT-J RoPE.
+  launch_dsv41_mxfp8_gemm(x, ldx, w, y, ldy, m, ws, stream);
+  if (n_heads > 0) {
+    wq_rope_interleaved_kernel<<<m * n_heads, 32, 0, stream>>>(
+        y, ldy, m, n_heads, positions, cos_sin);
+  }
 }
 
 void launch_dsv41_bf16_linear_f32(const bf16* x, int ldx, const bf16* w,
