@@ -569,13 +569,16 @@ inline void launch_moe_nvfp4_tc_m8_pdl(
     const float* w13_denom, const uint4* w2_tc, const uint2* s2_tc,
     const float* w2_amax, const float* w2_denom, uint4* x_slabs_scratch,
     float* x_inv_scratch, bf16* moe_inter_union,
-    float* moe_partial_scratch, int m, int tp_world, cudaStream_t st) {
+    float* moe_partial_scratch, int m, int tp_world, cudaStream_t st,
+    bool skip_stage = false) {
   const int max_uniq = (m * 8 < kExperts) ? (m * 8) : kExperts;
   const int kInter_loc = kInter / tp_world;
   const int rb_w13 = kInter_loc / 32;
 
-  stage_mlp_in_slabs_m8_kernel<<<1, 256, 0, st>>>(mlp_in, x_slabs_scratch,
-                                                  x_inv_scratch, m);
+  if (!skip_stage) {
+    stage_mlp_in_slabs_m8_kernel<<<1, 256, 0, st>>>(mlp_in, x_slabs_scratch,
+                                                    x_inv_scratch, m);
+  }
 
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -602,6 +605,438 @@ inline void launch_moe_nvfp4_tc_m8_pdl(
   cudaLaunchKernelEx(&cfg2, moe_w2_nvfp4_tc_m8_kernel, moe_inter_union, topk_idx,
                      topk_w, w2_tc, s2_tc, w2_amax, w2_denom,
                      moe_partial_scratch, m, tp_world);
+}
+
+// ---- Route A: Register-Direct SM90 TensorCore MXFP8 MoE (layers 20..23) ----
+// Exact 4-instruction E4M3 -> FP16x2 register unpack (cvt.rn.f16x2.e4m3x2) +
+// UE8M0 32-element block scale + inline Union128 + Hopper PDL!
+
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t s) {
+  return (s == 0) ? __uint_as_float(0x00400000u)
+                  : __uint_as_float(static_cast<uint32_t>(s) << 23);
+}
+
+__device__ __forceinline__ uint2 pack_lane_m16_fp8(
+    const uint8_t* row_lo, const uint8_t* row_hi, int k0, int c) {
+  const uint32_t w0 =
+      static_cast<uint32_t>(row_lo[k0 + 2 * c]) |
+      (static_cast<uint32_t>(row_lo[k0 + 2 * c + 1]) << 8) |
+      (static_cast<uint32_t>(row_hi[k0 + 2 * c]) << 16) |
+      (static_cast<uint32_t>(row_hi[k0 + 2 * c + 1]) << 24);
+  const uint32_t w1 =
+      static_cast<uint32_t>(row_lo[k0 + 2 * c + 8]) |
+      (static_cast<uint32_t>(row_lo[k0 + 2 * c + 9]) << 8) |
+      (static_cast<uint32_t>(row_hi[k0 + 2 * c + 8]) << 16) |
+      (static_cast<uint32_t>(row_hi[k0 + 2 * c + 9]) << 24);
+  return make_uint2(w0, w1);
+}
+
+__device__ __forceinline__ void dequant_e4m3_tile(uint2 q, uint32_t (&a)[4]) {
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(a[0]) : "h"(static_cast<uint16_t>(q.x & 0xFFFFu)));
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(a[1]) : "h"(static_cast<uint16_t>(q.x >> 16)));
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(a[2]) : "h"(static_cast<uint16_t>(q.y & 0xFFFFu)));
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(a[3]) : "h"(static_cast<uint16_t>(q.y >> 16)));
+}
+
+__global__ void repack_w13_mxfp8_tc_kernel(
+    const uint8_t* __restrict__ w13, const uint8_t* __restrict__ w13_scale,
+    uint4* __restrict__ w13_tc, uint2* __restrict__ s13_tc,
+    int tp_rank, int tp_world) {
+  const int kInter_loc = kInter / tp_world;
+  const int rb_cnt = kInter_loc / 32;
+  const int e = blockIdx.y;
+  const int idx = blockIdx.x;  // slab * rb_cnt + rb
+  const int slab = idx / rb_cnt;
+  const int rb = idx - slab * rb_cnt;
+  const int lane = threadIdx.x;  // 0..31
+  const int g = lane >> 2;
+  const int c = lane & 3;
+  const int k0 = slab * 16;
+  const int j_base = tp_rank * kInter_loc + rb * 32;
+
+  uint2 q[4];
+  uint8_t sb[8];
+  const int blk = slab >> 1;  // 0..71 (32-K UE8M0 block)
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+    const int j_lo = j_base + t * 16 + g;
+    const int j_hi = j_lo + 8;
+    const size_t rg_lo = static_cast<size_t>(e) * (2 * kInter) + 2 * j_lo;
+    const size_t rg_hi = static_cast<size_t>(e) * (2 * kInter) + 2 * j_hi;
+    const size_t ru_lo = rg_lo + 1;
+    const size_t ru_hi = rg_hi + 1;
+    q[t] = pack_lane_m16_fp8(w13 + rg_lo * kH, w13 + rg_hi * kH, k0, c);
+    q[2 + t] = pack_lane_m16_fp8(w13 + ru_lo * kH, w13 + ru_hi * kH, k0, c);
+    if (c == 0 && (slab & 1) == 0) {
+      sb[2 * t + 0] = w13_scale[rg_lo * 72 + blk];
+      sb[2 * t + 1] = w13_scale[rg_hi * 72 + blk];
+      sb[4 + 2 * t + 0] = w13_scale[ru_lo * 72 + blk];
+      sb[4 + 2 * t + 1] = w13_scale[ru_hi * 72 + blk];
+    }
+  }
+  const size_t base_tile =
+      (static_cast<size_t>(e) * kW13Slabs + slab) * rb_cnt + rb;
+  w13_tc[base_tile * 64 + lane * 2 + 0] = make_uint4(q[0].x, q[0].y, q[1].x, q[1].y);
+  w13_tc[base_tile * 64 + lane * 2 + 1] = make_uint4(q[2].x, q[2].y, q[3].x, q[3].y);
+  if (c == 0 && (slab & 1) == 0) {
+    const size_t blk_tile = (static_cast<size_t>(e) * 72 + blk) * rb_cnt + rb;
+    const uint32_t sx = static_cast<uint32_t>(sb[0]) |
+                        (static_cast<uint32_t>(sb[1]) << 8) |
+                        (static_cast<uint32_t>(sb[2]) << 16) |
+                        (static_cast<uint32_t>(sb[3]) << 24);
+    const uint32_t sy = static_cast<uint32_t>(sb[4]) |
+                        (static_cast<uint32_t>(sb[5]) << 8) |
+                        (static_cast<uint32_t>(sb[6]) << 16) |
+                        (static_cast<uint32_t>(sb[7]) << 24);
+    s13_tc[blk_tile * 8 + g] = make_uint2(sx, sy);
+  }
+}
+
+__global__ void repack_w2_mxfp8_tc_kernel(
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_scale,
+    uint4* __restrict__ w2_tc, uint2* __restrict__ s2_tc,
+    int tp_rank, int tp_world) {
+  const int kInter_loc = kInter / tp_world;
+  const int slabs_w2 = kInter_loc / 16;  // 18 (TP4)
+  const int blks_w2 = slabs_w2 / 2;      // 9 (TP4)
+  const int slab_base = tp_rank * slabs_w2;
+  const int e = blockIdx.y;
+  const int idx = blockIdx.x;  // s_loc * 36 + rb
+  const int s_loc = idx / kW2RowBlocks;
+  const int rb = idx - s_loc * kW2RowBlocks;
+  const int slab_glob = slab_base + s_loc;
+  const int blk_glob = slab_glob >> 1;
+  const int blk_loc = s_loc >> 1;
+  const int lane = threadIdx.x;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+  const int k0 = slab_glob * 16;
+  const int d_base = rb * 64;
+
+  uint2 q[4];
+  uint8_t sb[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const size_t row_lo = static_cast<size_t>(e) * kH + d_base + i * 16 + g;
+    const size_t row_hi = row_lo + 8;
+    q[i] = pack_lane_m16_fp8(w2 + row_lo * kInter, w2 + row_hi * kInter, k0, c);
+    if (c == 0 && (s_loc & 1) == 0) {
+      sb[2 * i + 0] = w2_scale[row_lo * 36 + blk_glob];
+      sb[2 * i + 1] = w2_scale[row_hi * 36 + blk_glob];
+    }
+  }
+  const size_t base_tile =
+      (static_cast<size_t>(e) * slabs_w2 + s_loc) * kW2RowBlocks + rb;
+  w2_tc[base_tile * 64 + lane * 2 + 0] = make_uint4(q[0].x, q[0].y, q[1].x, q[1].y);
+  w2_tc[base_tile * 64 + lane * 2 + 1] = make_uint4(q[2].x, q[2].y, q[3].x, q[3].y);
+  if (c == 0 && (s_loc & 1) == 0) {
+    const size_t blk_tile =
+        (static_cast<size_t>(e) * blks_w2 + blk_loc) * kW2RowBlocks + rb;
+    const uint32_t sx = static_cast<uint32_t>(sb[0]) |
+                        (static_cast<uint32_t>(sb[1]) << 8) |
+                        (static_cast<uint32_t>(sb[2]) << 16) |
+                        (static_cast<uint32_t>(sb[3]) << 24);
+    const uint32_t sy = static_cast<uint32_t>(sb[4]) |
+                        (static_cast<uint32_t>(sb[5]) << 8) |
+                        (static_cast<uint32_t>(sb[6]) << 16) |
+                        (static_cast<uint32_t>(sb[7]) << 24);
+    s2_tc[blk_tile * 8 + g] = make_uint2(sx, sy);
+  }
+}
+
+__global__ void __launch_bounds__(256, 4) moe_w13_swiglu_mxfp8_tc_m8_kernel(
+    const uint4* __restrict__ x_slabs, const float* __restrict__ x_inv,
+    const int* __restrict__ topk_idx,
+    const uint4* __restrict__ w13_tc, const uint2* __restrict__ s13_tc,
+    bf16* __restrict__ moe_inter_union, int m, int tp_world) {
+  __shared__ Union128 u;
+  __shared__ float s_red[8][8][64];
+
+  const int num_uniq = build_union_128(u, topk_idx, m * 8);
+  const int d = blockIdx.y;
+  if (d >= num_uniq) return;
+
+  const int e = union_expert_128(u, d);
+  const int rb = blockIdx.x;
+  const int kInter_loc = kInter / tp_world;
+  const int rb_cnt = kInter_loc / 32;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+
+  // 8 warps split 72 32-K blocks = 9 blocks (18 slabs) per warp!
+  const int blk_start = warp * 9;
+  const size_t e_base = static_cast<size_t>(e) * kW13Slabs;
+  const size_t eb_base = static_cast<size_t>(e) * 72;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;");
+#endif
+
+  float acc[4][4] = {};
+  for (int bl = 0; bl < 9; ++bl) {
+    const int blk = blk_start + bl;
+    const uint2 sv = __ldg(s13_tc + ((eb_base + blk) * rb_cnt + rb) * 8 + g);
+    const float slo[4] = {
+        ue8m0_to_f32(static_cast<uint8_t>(sv.x & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 16) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>(sv.y & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 16) & 0xFFu))};
+    const float shi[4] = {
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 8) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 24) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 8) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 24) & 0xFFu))};
+
+    const uint4 xv4 = __ldg(x_slabs + blk * 32 + lane);
+    const uint2 x0 = make_uint2(xv4.x, xv4.y);
+    const uint2 x1 = make_uint2(xv4.z, xv4.w);
+
+    const size_t tile0 = (e_base + blk * 2) * rb_cnt + rb;
+    const size_t tile1 = tile0 + rb_cnt;
+    const uint4 w0a = ldg_stream_u4(w13_tc + tile0 * 64 + lane * 2 + 0);
+    const uint4 w0b = ldg_stream_u4(w13_tc + tile0 * 64 + lane * 2 + 1);
+    const uint4 w1a = ldg_stream_u4(w13_tc + tile1 * 64 + lane * 2 + 0);
+    const uint4 w1b = ldg_stream_u4(w13_tc + tile1 * 64 + lane * 2 + 1);
+    const uint2 q0[4] = {make_uint2(w0a.x, w0a.y), make_uint2(w0a.z, w0a.w),
+                         make_uint2(w0b.x, w0b.y), make_uint2(w0b.z, w0b.w)};
+    const uint2 q1[4] = {make_uint2(w1a.x, w1a.y), make_uint2(w1a.z, w1a.w),
+                         make_uint2(w1b.x, w1b.y), make_uint2(w1b.z, w1b.w)};
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint32_t a[4];
+      float t[4] = {0.f, 0.f, 0.f, 0.f};
+      dequant_e4m3_tile(q0[i], a);
+      mma_m16n8k16_f16(t, a, x0.x, x0.y);
+      dequant_e4m3_tile(q1[i], a);
+      mma_m16n8k16_f16(t, a, x1.x, x1.y);
+      acc[i][0] = fmaf(slo[i], t[0], acc[i][0]);
+      acc[i][1] = fmaf(slo[i], t[1], acc[i][1]);
+      acc[i][2] = fmaf(shi[i], t[2], acc[i][2]);
+      acc[i][3] = fmaf(shi[i], t[3], acc[i][3]);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = i * 16 + g;
+    s_red[warp][2 * c][row] = acc[i][0];
+    s_red[warp][2 * c + 1][row] = acc[i][1];
+    s_red[warp][2 * c][row + 8] = acc[i][2];
+    s_red[warp][2 * c + 1][row + 8] = acc[i][3];
+  }
+  __syncthreads();
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+
+  const int total = m * 32;
+  if (threadIdx.x < total) {
+    const int t = threadIdx.x >> 5;
+    const int r = threadIdx.x & 31;
+    float sg = 0.f, su = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      sg += s_red[w][t][r];
+      su += s_red[w][t][r + 32];
+    }
+    const float sc = __ldg(x_inv + t);
+    const float gd = __bfloat162float(__float2bfloat16_rn(sg * sc));
+    const float ud = __bfloat162float(__float2bfloat16_rn(su * sc));
+    float tg, tu;
+    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(gd * 0.25f));
+    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(ud * 0.04f));
+    const float sig_g = 1.0f / (1.0f + expf(-gd));
+    const size_t out_off =
+        (static_cast<size_t>(d) * 8u + t) * kInter_loc + rb * 32 + r;
+    moe_inter_union[out_off] = __float2bfloat16_rn((tg * 4.0f) * sig_g * (tu * 25.0f));
+  }
+}
+
+__global__ void __launch_bounds__(256, 3) moe_w2_mxfp8_tc_m8_kernel(
+    const bf16* __restrict__ moe_inter_union,
+    const int* __restrict__ topk_idx, const float* __restrict__ topk_w,
+    const uint4* __restrict__ w2_tc, const uint2* __restrict__ s2_tc,
+    float* __restrict__ partial, int m, int tp_world) {
+  __shared__ Union128 u;
+  __shared__ int s_match_slot[8];
+  __shared__ float s_match_rw[8];
+  __shared__ int s_match_cnt;
+  __shared__ union {
+    uint4 xs[36 * 32];
+    float red[4][2][8][64];
+  } sm;
+  __shared__ float s_inv[8];
+
+  const int slots = m * 8;
+  const int num_uniq = build_union_128(u, topk_idx, slots);
+  const int d = blockIdx.y;
+  if (d >= num_uniq) return;
+
+  const int e = union_expert_128(u, d);
+  if (threadIdx.x == 0) {
+    int cnt = 0;
+    for (int s = 0; s < slots; ++s) {
+      if (topk_idx[s] == e) {
+        s_match_slot[cnt] = s;
+        s_match_rw[cnt] = topk_w[s];
+        ++cnt;
+      }
+    }
+    s_match_cnt = cnt;
+  }
+
+  const int kInter_loc = kInter / tp_world;
+  const int slabs_w2 = kInter_loc / 16;   // 18 (TP4)
+  const int blks_w2 = slabs_w2 / 2;       // 9 (TP4)
+  const int half_slabs = slabs_w2 >> 1;   // 9 (TP4)
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+  const int sub_rb = warp >> 1;
+  const int k_half = warp & 1;
+  const int rb = blockIdx.x * 4 + sub_rb;
+
+  const int s_start = k_half * half_slabs;
+  const size_t e_base = static_cast<size_t>(e) * slabs_w2;
+  const size_t eb_base = static_cast<size_t>(e) * blks_w2;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;");
+#endif
+
+  const bf16* inter_d =
+      moe_inter_union + static_cast<size_t>(d) * 8u * kInter_loc;
+  const float inv_w = stage_token_slabs(
+      sm.xs, slabs_w2, warp, warp < m,
+      inter_d + static_cast<size_t>(warp) * kInter_loc);
+  if (lane == 0) s_inv[warp] = inv_w;
+  __syncthreads();
+
+  float acc[4][4] = {};
+  for (int sl = 0; sl < half_slabs; ++sl) {
+    const int s = s_start + sl;
+    const int blk = s >> 1;
+    const size_t tile = (e_base + s) * kW2RowBlocks + rb;
+    const uint4 wa = ldg_stream_u4(w2_tc + tile * 64 + lane * 2 + 0);
+    const uint4 wb = ldg_stream_u4(w2_tc + tile * 64 + lane * 2 + 1);
+    const uint2 sv = __ldg(s2_tc + ((eb_base + blk) * kW2RowBlocks + rb) * 8 + g);
+    const uint2 xv = x_slab(sm.xs, s, lane);
+
+    const uint2 qs[4] = {make_uint2(wa.x, wa.y), make_uint2(wa.z, wa.w),
+                         make_uint2(wb.x, wb.y), make_uint2(wb.z, wb.w)};
+    const float slo[4] = {
+        ue8m0_to_f32(static_cast<uint8_t>(sv.x & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 16) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>(sv.y & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 16) & 0xFFu))};
+    const float shi[4] = {
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 8) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.x >> 24) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 8) & 0xFFu)),
+        ue8m0_to_f32(static_cast<uint8_t>((sv.y >> 24) & 0xFFu))};
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint32_t a[4];
+      float t[4] = {0.f, 0.f, 0.f, 0.f};
+      dequant_e4m3_tile(qs[i], a);
+      mma_m16n8k16_f16(t, a, xv.x, xv.y);
+      acc[i][0] = fmaf(slo[i], t[0], acc[i][0]);
+      acc[i][1] = fmaf(slo[i], t[1], acc[i][1]);
+      acc[i][2] = fmaf(shi[i], t[2], acc[i][2]);
+      acc[i][3] = fmaf(shi[i], t[3], acc[i][3]);
+    }
+  }
+
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = i * 16 + g;
+    sm.red[sub_rb][k_half][2 * c][row] = acc[i][0];
+    sm.red[sub_rb][k_half][2 * c + 1][row] = acc[i][1];
+    sm.red[sub_rb][k_half][2 * c][row + 8] = acc[i][2];
+    sm.red[sub_rb][k_half][2 * c + 1][row + 8] = acc[i][3];
+  }
+  __syncthreads();
+
+  const int match_cnt = s_match_cnt;
+  const int srb = threadIdx.x >> 6;
+  const int r = threadIdx.x & 63;
+  const int d_out = (blockIdx.x * 4 + srb) * 64 + r;
+  for (int mi = 0; mi < match_cnt; ++mi) {
+    const int slot = s_match_slot[mi];
+    const int t = slot >> 3;
+    const float rw = s_match_rw[mi];
+    const float val = (sm.red[srb][0][t][r] + sm.red[srb][1][t][r]) * s_inv[t];
+    partial[static_cast<size_t>(slot) * kH + d_out] =
+        (tp_world == 1)
+            ? (__bfloat162float(__float2bfloat16_rn(val)) * rw)
+            : (val * rw);
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
+inline void launch_repack_mxfp8_tc_tp(
+    const uint8_t* w13, const uint8_t* w13_scale, uint4* w13_tc, uint2* s13_tc,
+    const uint8_t* w2, const uint8_t* w2_scale, uint4* w2_tc, uint2* s2_tc,
+    int tp_rank, int tp_world, cudaStream_t st) {
+  const int kInter_loc = kInter / tp_world;
+  const int rb_w13 = kInter_loc / 32;
+  const int slabs_w2 = kInter_loc / 16;
+  repack_w13_mxfp8_tc_kernel<<<dim3(kW13Slabs * rb_w13, kExperts), 32, 0, st>>>(
+      w13, w13_scale, w13_tc, s13_tc, tp_rank, tp_world);
+  repack_w2_mxfp8_tc_kernel<<<dim3(slabs_w2 * kW2RowBlocks, kExperts), 32, 0,
+                              st>>>(w2, w2_scale, w2_tc, s2_tc, tp_rank,
+                                    tp_world);
+}
+
+inline void launch_moe_mxfp8_tc_m8_pdl(
+    const bf16* mlp_in, const int* topk_idx, const float* topk_w,
+    const uint4* w13_tc, const uint2* s13_tc,
+    const uint4* w2_tc, const uint2* s2_tc,
+    uint4* x_slabs_scratch, float* x_inv_scratch, bf16* moe_inter_union,
+    float* moe_partial_scratch, int m, int tp_world, cudaStream_t st,
+    bool skip_stage = false) {
+  const int max_uniq = (m * 8 < kExperts) ? (m * 8) : kExperts;
+  const int kInter_loc = kInter / tp_world;
+  const int rb_w13 = kInter_loc / 32;
+
+  if (!skip_stage) {
+    stage_mlp_in_slabs_m8_kernel<<<1, 256, 0, st>>>(mlp_in, x_slabs_scratch,
+                                                    x_inv_scratch, m);
+  }
+
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+
+  cudaLaunchConfig_t cfg1{};
+  cfg1.gridDim = dim3(rb_w13, max_uniq);
+  cfg1.blockDim = dim3(256, 1, 1);
+  cfg1.dynamicSmemBytes = 0;
+  cfg1.stream = st;
+  cfg1.attrs = attr;
+  cfg1.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg1, moe_w13_swiglu_mxfp8_tc_m8_kernel, x_slabs_scratch,
+                     x_inv_scratch, topk_idx, w13_tc, s13_tc, moe_inter_union,
+                     m, tp_world);
+
+  cudaLaunchConfig_t cfg2{};
+  cfg2.gridDim = dim3(9, max_uniq);
+  cfg2.blockDim = dim3(256, 1, 1);
+  cfg2.dynamicSmemBytes = 0;
+  cfg2.stream = st;
+  cfg2.attrs = attr;
+  cfg2.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg2, moe_w2_mxfp8_tc_m8_kernel, moe_inter_union, topk_idx,
+                     topk_w, w2_tc, s2_tc, moe_partial_scratch, m, tp_world);
 }
 
 }  // namespace umminfer::inkling2::moetc

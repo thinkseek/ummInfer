@@ -1063,8 +1063,9 @@ std::vector<int> AsrEngine::transcribe_tokens(const MelFeatures& mel, int max_ne
   }
   index_embeddings(im.embed_tokens_w, im.d_ids, im.d_hidden, S, c.text_h,
                    im.stream);
-  // prompt[3] is audio_start; placeholders start at offset 4.
-  replace_rows(im.d_hidden, im.d_audio, 4, n_audio, c.text_h, im.stream);
+  // prompt[8] is audio_start; placeholders start at kAudioPadOffset (9).
+  replace_rows(im.d_hidden, im.d_audio, QwenTokenizer::kAudioPadOffset, n_audio,
+               c.text_h, im.stream);
   im.seq_len = S;
   for (int l = 0; l < c.text_layers; ++l) {
     if (abort && abort()) {

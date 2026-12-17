@@ -180,11 +180,12 @@ void test_tokenizer_prompt_and_decode() {
   using namespace umminfer::native;
   const auto prompt = QwenTokenizer::build_asr_prompt(3);
   const std::vector<int> want = {
+      151644, 8948, 198, 151645, 198,
       151644, 872, 198, 151669, 151676, 151676, 151676, 151670,
       151645, 198, 151644, 77091, 198};
   check(prompt == want, "ASR prompt ids for 3 audio tokens");
   const auto custom = QwenTokenizer::build_asr_prompt(2, 7, 8, 9);
-  check(custom[3] == 7 && custom[4] == 8 && custom[5] == 8 && custom[6] == 9,
+  check(custom[8] == 7 && custom[9] == 8 && custom[10] == 8 && custom[11] == 9,
         "ASR prompt uses config-supplied audio token ids");
   check(throws_invalid([] { (void)QwenTokenizer::build_asr_prompt(0); }),
         "ASR prompt rejects zero audio tokens");

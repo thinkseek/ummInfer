@@ -22,14 +22,20 @@ class QwenTokenizer {
   static constexpr int kAudioStart = 151669;
   static constexpr int kAudioPad = 151676;
   static constexpr int kAudioEnd = 151670;
+  static constexpr int kAsrText = 151704;
   // First generated token prefixing the language name ("language").
   static constexpr int kLanguage = 11528;
+  static constexpr int kSystemToken = 8948;
   static constexpr int kUserToken = 872;
   static constexpr int kAssistantToken = 77091;
   static constexpr int kNewline = 198;
+  // Offset of the first audio_pad placeholder inside build_asr_prompt().
+  static constexpr int kAudioPadOffset = 9;
 
-  // <|im_start|>user\n <|audio_start|> audio_pad*N <|audio_end|>
-  // <|im_end|>\n<|im_start|>assistant\n
+  // Official Qwen3-ASR chat_template.json:
+  // <|im_start|>system\n<|im_end|>\n
+  // <|im_start|>user\n<|audio_start|> audio_pad*N <|audio_end|><|im_end|>\n
+  // <|im_start|>assistant\n
   static std::vector<int> build_asr_prompt(int audio_token_count);
   // Same prompt with the checkpoint's own audio token ids (config.json).
   static std::vector<int> build_asr_prompt(int audio_token_count, int audio_start,
