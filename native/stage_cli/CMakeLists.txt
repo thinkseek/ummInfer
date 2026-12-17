@@ -218,6 +218,19 @@ target_include_directories(inkling2_video_input_test PRIVATE
 target_link_libraries(inkling2_video_input_test PRIVATE umm_stage_common umm_video_native)
 add_test(NAME inkling2_video_input_test COMMAND inkling2_video_input_test)
 
+# DeepSeek-V4.1-Flash-1214 stage flag + 1214 reasoning control test (CUDA-free).
+add_executable(deepseek_v41_stage_test
+  deepseek_v41_stage_test.cpp
+  ${NATIVE_DIR}/qwen38/video_input.cpp
+  ${NATIVE_DIR}/qwen38/video_sampling.cpp
+  ${NATIVE_DIR}/qwen38/image_preprocess.cpp
+  ${NATIVE_DIR}/common/image_preprocess_common.cpp
+)
+target_include_directories(deepseek_v41_stage_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${NATIVE_DIR} ${NATIVE_DIR}/deepseek_v41)
+target_link_libraries(deepseek_v41_stage_test PRIVATE umm_stage_common umm_video_native)
+add_test(NAME deepseek_v41_stage_test COMMAND deepseek_v41_stage_test)
+
 # ---- Video (host contract-stub always available; CUDA kernels when UMM_STAGE_CUDA=ON) ----
 add_executable(umm-native-stage-video
   main.cpp video_stage.cpp
@@ -516,6 +529,61 @@ if(UMM_STAGE_CUDA)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
     umm_stage_common umm_native_common umm_video_native CUDA::cudart CUDA::cublas CUDA::cublasLt)
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)
+
+  # ---- Flagship DeepSeek-V4.1-Flash-1214 TP=4 + Vision + Engram + DSpark (100% Pure C++/CUDA) ----
+  add_executable(umm-native-stage-deepseek-v41
+    umm_native_stage_deepseek_v41.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_safetensors.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_engram.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_tokenizer.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_weights.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_vision.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_moe_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_mla_indexer_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_mhc_ar_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dspark_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/engine.cu
+    ${NATIVE_DIR}/qwen38/video_input.cpp
+    ${NATIVE_DIR}/qwen38/video_sampling.cpp
+    ${NATIVE_DIR}/qwen38/image_preprocess.cpp
+  )
+  target_include_directories(umm-native-stage-deepseek-v41 PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/deepseek_v41 ${NATIVE_DIR}/kv_cache ${UMM_ROOT}/include)
+  target_compile_options(umm-native-stage-deepseek-v41 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+  target_link_libraries(umm-native-stage-deepseek-v41 PRIVATE
+    umm_stage_common umm_native_common umm_video_native
+    CUDA::cudart CUDA::cublas CUDA::cublasLt)
+  set_target_properties(umm-native-stage-deepseek-v41 PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON)
+
+  add_executable(umm-dsv41-bench
+    ${NATIVE_DIR}/deepseek_v41/dsv41_bench_e2e.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_safetensors.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_engram.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_tokenizer.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_weights.cpp
+    ${NATIVE_DIR}/deepseek_v41/dsv41_vision.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_moe_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_mla_indexer_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_mhc_ar_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dspark_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/engine.cu
+  )
+  target_include_directories(umm-dsv41-bench PRIVATE
+    ${NATIVE_DIR} ${NATIVE_DIR}/deepseek_v41 ${UMM_ROOT}/include)
+  target_compile_options(umm-dsv41-bench PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+  target_link_libraries(umm-dsv41-bench PRIVATE
+    umm_native_common CUDA::cudart CUDA::cublas CUDA::cublasLt)
+  set_target_properties(umm-dsv41-bench PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON)
 
   # ---- Flagship MiniMax-H3 Video+Audio (100% Pure C++/CUDA) ----
   add_executable(umm-native-stage-h3-video
