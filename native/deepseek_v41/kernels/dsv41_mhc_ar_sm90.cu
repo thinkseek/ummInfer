@@ -88,6 +88,99 @@ __global__ void __launch_bounds__(256, 3) hc_mixes_splitk_kernel(
   }
 }
 
+// Token-tiled variant for M > 8: one CTA handles kHcTileTok tokens of one K
+// split, so each 24-row hc_fn weight slice is loaded once and reused across
+// kHcTileTok tokens instead of once per token.
+constexpr int kHcTileTok = 4;
+
+__global__ void __launch_bounds__(256, 2) hc_mixes_tile_kernel(
+    const bf16* __restrict__ residual, const float* __restrict__ hc_fn,
+    float* __restrict__ mix_part, float* __restrict__ sqr_part, int m) {
+  const int split = blockIdx.x;
+  const int tile = blockIdx.y;
+  const int t_base = tile * kHcTileTok;
+  const int n_tok = min(kHcTileTok, m - t_base);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int col0 = split * kHcSplitCols;
+
+  __shared__ float sm_x[kHcTileTok][kHcSplitCols];
+  __shared__ float sm_wsqr[kHcTileTok][8];
+
+  for (int tt = 0; tt < kHcTileTok; ++tt) {
+    const int t = t_base + tt;
+    float local_sqr = 0.0f;
+    if (tt < n_tok) {
+      const bf16* x_src =
+          residual + static_cast<size_t>(t) * kHcDim + col0;
+      for (int i = tid; i < kHcSplitCols; i += 256) {
+        const float v = __bfloat162float(x_src[i]);
+        sm_x[tt][i] = v;
+        local_sqr = fmaf(v, v, local_sqr);
+      }
+    } else {
+      for (int i = tid; i < kHcSplitCols; i += 256) sm_x[tt][i] = 0.0f;
+    }
+    local_sqr = warp_sum_f32(local_sqr);
+    if (lane == 0) sm_wsqr[tt][warp] = local_sqr;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    for (int tt = 0; tt < n_tok; ++tt) {
+      float s = (lane < 8) ? sm_wsqr[tt][lane] : 0.0f;
+      s = warp_sum_f32(s);
+      if (lane == 0)
+        sqr_part[static_cast<size_t>(split) * m + t_base + tt] = s;
+    }
+  }
+
+  const int row_base = warp * 3;
+  const float4* fn0 = reinterpret_cast<const float4*>(
+      hc_fn + static_cast<size_t>(row_base + 0) * kHcDim + col0);
+  const float4* fn1 = reinterpret_cast<const float4*>(
+      hc_fn + static_cast<size_t>(row_base + 1) * kHcDim + col0);
+  const float4* fn2 = reinterpret_cast<const float4*>(
+      hc_fn + static_cast<size_t>(row_base + 2) * kHcDim + col0);
+
+  constexpr int kVec4 = kHcSplitCols / 4;  // 160
+  float acc[kHcTileTok][3];
+#pragma unroll
+  for (int tt = 0; tt < kHcTileTok; ++tt)
+#pragma unroll
+    for (int r = 0; r < 3; ++r) acc[tt][r] = 0.0f;
+
+  for (int i = lane; i < kVec4; i += 32) {
+    const float4 w0 = __ldg(fn0 + i);
+    const float4 w1 = __ldg(fn1 + i);
+    const float4 w2 = __ldg(fn2 + i);
+#pragma unroll
+    for (int tt = 0; tt < kHcTileTok; ++tt) {
+      const float4 xv = reinterpret_cast<const float4*>(sm_x[tt])[i];
+      acc[tt][0] = fmaf(w0.x, xv.x, fmaf(w0.y, xv.y, fmaf(w0.z, xv.z, fmaf(w0.w, xv.w, acc[tt][0]))));
+      acc[tt][1] = fmaf(w1.x, xv.x, fmaf(w1.y, xv.y, fmaf(w1.z, xv.z, fmaf(w1.w, xv.w, acc[tt][1]))));
+      acc[tt][2] = fmaf(w2.x, xv.x, fmaf(w2.y, xv.y, fmaf(w2.z, xv.z, fmaf(w2.w, xv.w, acc[tt][2]))));
+    }
+  }
+
+#pragma unroll
+  for (int tt = 0; tt < kHcTileTok; ++tt) {
+    if (tt >= n_tok) continue;
+    float a0 = warp_sum_f32(acc[tt][0]);
+    float a1 = warp_sum_f32(acc[tt][1]);
+    float a2 = warp_sum_f32(acc[tt][2]);
+    if (lane == 0) {
+      float* mp = mix_part +
+          (static_cast<size_t>(split) * m + t_base + tt) * kHcMixDim;
+      mp[row_base + 0] = a0;
+      mp[row_base + 1] = a1;
+      mp[row_base + 2] = a2;
+    }
+  }
+}
+
 __global__ void hc_sinkhorn_reduce_kernel(
     const float* __restrict__ mix_part, const float* __restrict__ sqr_part,
     const float* __restrict__ hc_scale, const float* __restrict__ hc_base,
@@ -773,8 +866,14 @@ void launch_dsv41_hc_mixes(const bf16* residual, const float* hc_fn,
                            float norm_eps, float hc_eps, int sinkhorn_iters,
                            MhcWorkspace ws, cudaStream_t stream) {
   if (m <= 0) return;
-  hc_mixes_splitk_kernel<<<dim3(kHcSplits, m, 1), 256, 0, stream>>>(
-      residual, hc_fn, ws.mix_part, ws.sqr_part, m);
+  if (m <= 8) {
+    hc_mixes_splitk_kernel<<<dim3(kHcSplits, m, 1), 256, 0, stream>>>(
+        residual, hc_fn, ws.mix_part, ws.sqr_part, m);
+  } else {
+    hc_mixes_tile_kernel<<<dim3(kHcSplits, (m + kHcTileTok - 1) / kHcTileTok, 1),
+                           256, 0, stream>>>(
+        residual, hc_fn, ws.mix_part, ws.sqr_part, m);
+  }
   hc_sinkhorn_reduce_kernel<<<m, 32, 0, stream>>>(
       ws.mix_part, ws.sqr_part, hc_scale, hc_base, ws.pre, ws.post, ws.comb, m,
       norm_eps, hc_eps, sinkhorn_iters);

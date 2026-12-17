@@ -746,7 +746,12 @@ __global__ void moe_prefill_prefix_kernel(int* __restrict__ counts,
 
 // Each CTA computes up to 8 tokens of one expert `e` for one 64-row gate+up
 // block `rb`, over full hidden=5120 in 4 K-steps of 1280.
-__global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
+// Each CTA computes up to kSub*8 tokens of one expert `e` for one 64-row
+// gate+up block `rb`, over full hidden=5120 in 4 K-steps of 1280. kSub=4
+// (32 tokens) reuses weights across four 8-token subtiles for large M; kSub=1
+// (8 tokens) uses ~21 KB SMEM and low registers for small M (avg 1..6 tok/expert).
+template <int kSub>
+__global__ void __launch_bounds__(256, kSub == 1 ? 3 : 2) moe_prefill_w13_kernel(
     const bf16* __restrict__ prefill_x, const int* __restrict__ offsets,
     int num_experts, const uint4* __restrict__ w13_tc,
     const uint2* __restrict__ s13_tc, int hidden, int inter_loc,
@@ -770,20 +775,21 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
   const int c = lane & 3;
   const int blk = rb * 2 + half;
 
-  // Four 8-token X planes; each weight/scale load is reused across all four.
+  // Four 8-token X planes for kSub=4; each weight/scale load is reused across all.
   extern __shared__ uint8_t smem_raw[];
   uint4* sm_xs = reinterpret_cast<uint4*>(smem_raw);
   __shared__ float sm_red[4][kDecodeMaxM][kRows13 + 4];
   __shared__ float sm_inv[kPrefillTok];
   constexpr int kPlaneU4 = (kW13ChunkSlabs / 2) * kXSlabStride;
+  constexpr int kTileTok = kSub * kDecodeMaxM;
 
   const int chunks = hidden / kW13ChunkK;
-  for (int base = 0; base < count; base += kPrefillTok) {
-    const int n_tok = min(kPrefillTok, count - base);
+  for (int base = 0; base < count; base += kTileTok) {
+    const int n_tok = min(kTileTok, count - base);
     const int n_sub = (n_tok + kDecodeMaxM - 1) / kDecodeMaxM;
-    float tot[kPrefillSub][4][4] = {};
+    float tot[kSub][4][4] = {};
     for (int ch = 0; ch < chunks; ++ch) {
-      for (int st = 0; st < kPrefillSub; ++st) {
+      for (int st = 0; st < kSub; ++st) {
         if (st >= n_sub) continue;
         const int t0 = st * kDecodeMaxM + warp;
         const bf16* x_row =
@@ -797,6 +803,10 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
       __syncthreads();
 
       const int grp0 = ch * (kW13ChunkK / 32) + quarter * kW13WarpGroups;
+      // kSub=1 hoists the per-token activation scale out of the 10-group j loop
+      // via a per-chunk unscaled sum. kSub=4 keeps the scaled accumulator
+      // directly to avoid doubling its register footprint.
+      float csum[kSub][4][4] = {};
       for (int j = 0; j < kW13WarpGroups; ++j) {
         const int gn = grp0 + j;
         const size_t wbn =
@@ -808,21 +818,46 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
         float4 sc[2];
         e8m0x8_to_float(ldg_nc_u2(s13_tc + sbn * 8 + g), sc);
         const int s_local = quarter * (2 * kW13WarpGroups) + 2 * j;
-        for (int st = 0; st < kPrefillSub; ++st) {
+        for (int st = 0; st < kSub; ++st) {
           if (st >= n_sub) continue;
           float acc[4][4] = {};
           uint4* plane = sm_xs + static_cast<size_t>(st) * kPlaneU4;
           mxfp4_tile_group_m8(acc, w0, w1, x_slab_m8(plane, s_local, lane),
                               x_slab_m8(plane, s_local + 1, lane), sc);
+          if constexpr (kSub == 1) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              csum[st][i][0] += acc[i][0];
+              csum[st][i][1] += acc[i][1];
+              csum[st][i][2] += acc[i][2];
+              csum[st][i][3] += acc[i][3];
+            }
+          } else {
+            const int tb = st * kDecodeMaxM;
+            const float sc0 = 16384.0f * sm_inv[tb + 2 * c];
+            const float sc1 = 16384.0f * sm_inv[tb + 2 * c + 1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              tot[st][i][0] = fmaf(acc[i][0], sc0, tot[st][i][0]);
+              tot[st][i][1] = fmaf(acc[i][1], sc1, tot[st][i][1]);
+              tot[st][i][2] = fmaf(acc[i][2], sc0, tot[st][i][2]);
+              tot[st][i][3] = fmaf(acc[i][3], sc1, tot[st][i][3]);
+            }
+          }
+        }
+      }
+      if constexpr (kSub == 1) {
+        for (int st = 0; st < kSub; ++st) {
+          if (st >= n_sub) continue;
           const int tb = st * kDecodeMaxM;
           const float sc0 = 16384.0f * sm_inv[tb + 2 * c];
           const float sc1 = 16384.0f * sm_inv[tb + 2 * c + 1];
 #pragma unroll
           for (int i = 0; i < 4; ++i) {
-            tot[st][i][0] += acc[i][0] * sc0;
-            tot[st][i][1] += acc[i][1] * sc1;
-            tot[st][i][2] += acc[i][2] * sc0;
-            tot[st][i][3] += acc[i][3] * sc1;
+            tot[st][i][0] = fmaf(csum[st][i][0], sc0, tot[st][i][0]);
+            tot[st][i][1] = fmaf(csum[st][i][1], sc1, tot[st][i][1]);
+            tot[st][i][2] = fmaf(csum[st][i][2], sc0, tot[st][i][2]);
+            tot[st][i][3] = fmaf(csum[st][i][3], sc1, tot[st][i][3]);
           }
         }
       }
@@ -830,7 +865,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
     }
 
     // Reduce each 8-token subtile through the shared 8-token sm_red + SiLU.
-    for (int st = 0; st < kPrefillSub; ++st) {
+    for (int st = 0; st < kSub; ++st) {
       if (st >= n_sub) break;
       const int tb = st * kDecodeMaxM;
 #pragma unroll
@@ -865,7 +900,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
   }
 }
 
-__global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
+template <int kSub>
+__global__ void __launch_bounds__(256, kSub == 1 ? 3 : 2) moe_prefill_w2_kernel(
     const bf16* __restrict__ prefill_h, const int* __restrict__ offsets,
     int num_experts, const uint4* __restrict__ w2_tc,
     const uint2* __restrict__ s2_tc, int inter_loc, int hidden,
@@ -896,11 +932,12 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
   __shared__ float sm_inv[kPrefillTok];
   constexpr int kRedStride = kRows2 + 4;
   const int kPlaneU4 = (inter_loc / 32) * kXSlabStride;
+  constexpr int kTileTok = kSub * kDecodeMaxM;
 
-  for (int base = 0; base < count; base += kPrefillTok) {
-    const int n_tok = min(kPrefillTok, count - base);
+  for (int base = 0; base < count; base += kTileTok) {
+    const int n_tok = min(kTileTok, count - base);
     const int n_sub = (n_tok + kDecodeMaxM - 1) / kDecodeMaxM;
-    for (int st = 0; st < kPrefillSub; ++st) {
+    for (int st = 0; st < kSub; ++st) {
       if (st >= n_sub) continue;
       const int t0 = st * kDecodeMaxM + warp;
       const bf16* h_row =
@@ -912,7 +949,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
     }
     __syncthreads();
 
-    float tot[kPrefillSub][4][4] = {};
+    float tot[kSub][4][4] = {};
     for (int j = 0; j < half_groups; ++j) {
       const int gn = grp0 + j;
       const size_t wbn =
@@ -923,7 +960,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
       const uint4 w1 = ldg_stream_u4(w2_tc + (wbn + n_blocks) * 32 + lane);
       float4 sc[2];
       e8m0x8_to_float(ldg_nc_u2(s2_tc + sbn * 8 + g), sc);
-      for (int st = 0; st < kPrefillSub; ++st) {
+      for (int st = 0; st < kSub; ++st) {
         if (st >= n_sub) continue;
         uint4* plane = sm_xs + static_cast<size_t>(st) * kPlaneU4;
         mxfp4_tile_group_m8(tot[st], w0, w1, x_slab_m8(plane, gn * 2, lane),
@@ -931,7 +968,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
       }
     }
     __syncthreads();
-    for (int st = 0; st < kPrefillSub; ++st) {
+    for (int st = 0; st < kSub; ++st) {
       if (st >= n_sub) break;
       const int tb = st * kDecodeMaxM;
 #pragma unroll
@@ -1412,48 +1449,78 @@ void launch_dsv41_moe_routed(const bf16* x, Mxfp4MoeTcWeight w,
       ws.weight_slot, ws.prefill_x);
 
   const int row_blocks13 = w.inter_loc / 64;
+  // Small/medium M: avg 1..6 tokens/expert -> compact 8-token tile (21 KB
+  // SMEM, low regs, 3 CTAs/SM). Large M: 32-token tile reuses weights 4x.
+  const bool compact13 = (m <= 64);
+  const int sub13 = compact13 ? 1 : kPrefillSub;
   const size_t smem13 =
-      static_cast<size_t>(kPrefillSub) * (kW13ChunkSlabs / 2) *
+      static_cast<size_t>(sub13) * (kW13ChunkSlabs / 2) *
       kXSlabStride * sizeof(uint4);
-  static std::atomic<uint32_t> mask_pf13{0};
+  static std::atomic<uint32_t> mask_pf13_1{0}, mask_pf13_4{0};
   {
     int dev = 0;
     cudaGetDevice(&dev);
     const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
-    if (bit && !(mask_pf13.load(std::memory_order_relaxed) & bit)) {
-      cudaFuncSetAttribute(moe_prefill_w13_kernel,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem13));
-      mask_pf13.fetch_or(bit, std::memory_order_relaxed);
-    }
+    auto optin = [&](auto fn, size_t bytes, std::atomic<uint32_t>& mask) {
+      if (bit && !(mask.load(std::memory_order_relaxed) & bit)) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(bytes));
+        mask.fetch_or(bit, std::memory_order_relaxed);
+      }
+    };
+    if (compact13)
+      optin(moe_prefill_w13_kernel<1>, smem13, mask_pf13_1);
+    else
+      optin(moe_prefill_w13_kernel<kPrefillSub>, smem13, mask_pf13_4);
   }
-  moe_prefill_w13_kernel<<<dim3(row_blocks13, w.num_experts, 1), 256, smem13,
-                           stream>>>(
-      ws.prefill_x, ws.expert_offsets, w.num_experts, w.w13_tc, w.s13_tc,
-      w.hidden, w.inter_loc, ws.prefill_h, swiglu_limit);
+  if (compact13) {
+    moe_prefill_w13_kernel<1><<<dim3(row_blocks13, w.num_experts, 1), 256,
+                                smem13, stream>>>(
+        ws.prefill_x, ws.expert_offsets, w.num_experts, w.w13_tc, w.s13_tc,
+        w.hidden, w.inter_loc, ws.prefill_h, swiglu_limit);
+  } else {
+    moe_prefill_w13_kernel<kPrefillSub><<<dim3(row_blocks13, w.num_experts, 1),
+                                         256, smem13, stream>>>(
+        ws.prefill_x, ws.expert_offsets, w.num_experts, w.w13_tc, w.s13_tc,
+        w.hidden, w.inter_loc, ws.prefill_h, swiglu_limit);
+  }
 
   const int row_blocks2 = w.hidden / kRows2;
+  const bool compact2 = (m <= 64);
+  const int sub2 = compact2 ? 1 : kPrefillSub;
   const size_t xs2_bytes =
-      static_cast<size_t>(kPrefillSub) * (w.inter_loc / 32) * kXSlabStride *
+      static_cast<size_t>(sub2) * (w.inter_loc / 32) * kXSlabStride *
       sizeof(uint4);
   constexpr size_t kRed2Bytes = 2 * kDecodeMaxM * (kRows2 + 4) * sizeof(float);
   const size_t smem2 = std::max(xs2_bytes, kRed2Bytes);
-  static std::atomic<uint32_t> mask_pf2{0};
+  static std::atomic<uint32_t> mask_pf2_1{0}, mask_pf2_4{0};
   {
     int dev = 0;
     cudaGetDevice(&dev);
     const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
-    if (bit && !(mask_pf2.load(std::memory_order_relaxed) & bit)) {
-      cudaFuncSetAttribute(moe_prefill_w2_kernel,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem2));
-      mask_pf2.fetch_or(bit, std::memory_order_relaxed);
-    }
+    auto optin = [&](auto fn, std::atomic<uint32_t>& mask) {
+      if (bit && !(mask.load(std::memory_order_relaxed) & bit)) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem2));
+        mask.fetch_or(bit, std::memory_order_relaxed);
+      }
+    };
+    if (compact2)
+      optin(moe_prefill_w2_kernel<1>, mask_pf2_1);
+    else
+      optin(moe_prefill_w2_kernel<kPrefillSub>, mask_pf2_4);
   }
-  moe_prefill_w2_kernel<<<dim3(row_blocks2, w.num_experts, 1), 256, smem2,
-                          stream>>>(
-      ws.prefill_h, ws.expert_offsets, w.num_experts, w.w2_tc, w.s2_tc,
-      w.inter_loc, w.hidden, ws.prefill_y);
+  if (compact2) {
+    moe_prefill_w2_kernel<1><<<dim3(row_blocks2, w.num_experts, 1), 256,
+                               smem2, stream>>>(
+        ws.prefill_h, ws.expert_offsets, w.num_experts, w.w2_tc, w.s2_tc,
+        w.inter_loc, w.hidden, ws.prefill_y);
+  } else {
+    moe_prefill_w2_kernel<kPrefillSub><<<dim3(row_blocks2, w.num_experts, 1),
+                                        256, smem2, stream>>>(
+        ws.prefill_h, ws.expert_offsets, w.num_experts, w.w2_tc, w.s2_tc,
+        w.inter_loc, w.hidden, ws.prefill_y);
+  }
 
   moe_prefill_reduce_kernel<<<m, 256, 0, stream>>>(
       ws.prefill_y, ws.token_map, ws.weight_slot, ws.topk_weights, shared_out,

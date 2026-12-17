@@ -108,6 +108,7 @@ class LiveVisualCtrlClient {
     std::string tools_json;
     int budget_tokens = 16384;
     int64_t frame_seq = 0;
+    bool wait_idle = false;
   };
   using ReplyCallback = std::function<void(std::string session_id, json reply)>;
 
@@ -245,6 +246,7 @@ class LiveVisualCtrlClient {
             {"tools_json", job.tools_json},
             {"budget_tokens", job.budget_tokens},
             {"frame_seq", job.frame_seq},
+            {"wait_idle", job.wait_idle},
         };
         body = json_dump_safe(req);
       } catch (const std::exception& e) {
@@ -310,6 +312,10 @@ struct RealtimeSession {
   std::deque<std::string> outbound;
   Clock::time_point deadline;
   int64_t max_tokens = 128;
+  // Per-session reasoning effort forwarded to the stage as the existing
+  // `reasoning_effort` request param. Empty leaves the stage default (low).
+  // Realtime instant turns set "none" to skip the hidden <think> stall.
+  std::string reasoning_effort;
   bool ready = false;
   bool close_after_write = false;
 
@@ -563,6 +569,9 @@ json effective_session(const RealtimeSession& session,
   json effective = {{"input_audio_format", "pcm16"},
                     {"turn_detection", turn},
                     {"max_new_tokens", session.max_tokens}};
+  if (!session.reasoning_effort.empty()) {
+    effective["reasoning_effort"] = session.reasoning_effort;
+  }
   if (session.audio_output) {
     effective["audio_output"] = {{"voice", session.voice}};
     if (session.playback_ack) {
@@ -719,6 +728,9 @@ class RealtimeApi::Impl {
     // ponytail: fixed cap; a stalled WebSocket must not grow the control plane.
     if (partial_queue_.size() >= 4096) return;
     partial_queue_.emplace_back(msg.request_id, text->as_str());
+    // Wake the lws event loop now so the first delta is flushed without waiting
+    // for the 2 ms poll timer (removes a 0..2 ms TTFT stall).
+    if (running_ && context_) lws_cancel_service(context_);
   }
 
   // Called on the libwebsockets thread only. Converts stage deltas into
@@ -1541,7 +1553,7 @@ class RealtimeApi::Impl {
     }
     static const std::set<std::string> kAllowed = {
         "input_audio_format", "turn_detection", "max_new_tokens",
-        "audio_output", "computer_use"};
+        "audio_output", "computer_use", "reasoning_effort"};
     for (auto it = settings.begin(); it != settings.end(); ++it) {
       // The stage never reads these, so accepting them would report a
       // configuration that is not in effect. Presence alone is rejected,
@@ -1630,6 +1642,38 @@ class RealtimeApi::Impl {
                        ? static_cast<int64_t>(limit.get<uint64_t>())
                        : limit.get<int64_t>();
     }
+    // reasoning_effort: forwarded verbatim to the stage's existing
+    // `reasoning_effort` contract. Named levels or a 0..100 numeric budget.
+    auto valid_reasoning_effort = [](const std::string& s) {
+      static const std::set<std::string> kNames = {
+          "none", "off", "chat", "disabled", "minimal", "low", "medium",
+          "high", "xhigh", "max"};
+      std::string t;
+      t.reserve(s.size());
+      for (char ch : s) t.push_back(static_cast<char>(std::tolower(ch)));
+      if (kNames.count(t)) return true;
+      if (!t.empty() && std::all_of(t.begin(), t.end(),
+                                    [](unsigned char ch) { return std::isdigit(ch) || ch == '.'; })) {
+        try {
+          double v = std::stod(t);
+          return v >= 0.0 && v <= 100.0;
+        } catch (...) {
+          return false;
+        }
+      }
+      return false;
+    };
+    std::string reasoning_effort = session->reasoning_effort;
+    if (settings.contains("reasoning_effort")) {
+      const json& effort = settings["reasoning_effort"];
+      if (!effort.is_string() || effort.get<std::string>().empty() ||
+          !valid_reasoning_effort(effort.get<std::string>())) {
+        throw ProtocolError(
+            "reasoning_effort must be one of none/minimal/low/medium/high/"
+            "xhigh/max or a numeric 0..100 budget");
+      }
+      reasoning_effort = effort.get<std::string>();
+    }
     // audio_output: null disables the spoken response; an object enables it
     // and may name a voice. It is rejected when this process has no TTS stage.
     bool audio_output = session->audio_output;
@@ -1710,6 +1754,18 @@ class RealtimeApi::Impl {
           screen_h = std::clamp(
               static_cast<int>(cu["screen_height"].get<int64_t>()), 240, 4320);
         }
+        // computer_use.reasoning_effort overrides the top-level setting for
+        // planning turns; instant full-duplex turns can set "none".
+        if (cu.contains("reasoning_effort")) {
+          if (!cu["reasoning_effort"].is_string() ||
+              !valid_reasoning_effort(
+                  cu["reasoning_effort"].get<std::string>())) {
+            throw ProtocolError(
+                "computer_use.reasoning_effort must be a supported effort "
+                "level or numeric 0..100");
+          }
+          reasoning_effort = cu["reasoning_effort"].get<std::string>();
+        }
       } else {
         throw ProtocolError("computer_use must be a boolean, null, or object");
       }
@@ -1718,6 +1774,7 @@ class RealtimeApi::Impl {
       }
     }
     session->max_tokens = max_tokens;
+    session->reasoning_effort = reasoning_effort;
     session->audio_output = audio_output;
     session->playback_ack = audio_output && playback_ack;
     session->echo_suppression = echo_suppression;
@@ -2361,6 +2418,7 @@ class RealtimeApi::Impl {
       job.budget_tokens =
           session->visual_budget_tokens <= 4096 ? 16384 : session->visual_budget_tokens;
       job.frame_seq = session->screen_ctx.frame_seq;
+      job.wait_idle = want_interrupt;
       live_visual_ctrl_.enqueue(std::move(job));
       session->visual_memory_active = true;
       return;
@@ -2800,6 +2858,12 @@ class RealtimeApi::Impl {
     StagePayload payload;
     payload.request.inputs = Value(std::move(inputs));
     payload.request.params["max_new_tokens"] = Value(session->max_tokens);
+    // Reuse the stage's existing reasoning_effort contract (zero new params).
+    // "none" makes instant full-duplex turns skip the hidden think stall.
+    if (!session->reasoning_effort.empty()) {
+      payload.request.params["reasoning_effort"] =
+          Value(session->reasoning_effort);
+    }
     if (session->computer_use) {
       payload.request.params["visual_session_op"] = Value("query");
       payload.request.params["visual_session_id"] =
@@ -3536,6 +3600,9 @@ class RealtimeApi::Impl {
       if (!running_) return;
     }
     unified_queue_.push_back(event);
+    // Immediate wake so the lws thread drains the first VLM delta instead of
+    // waiting up to the 2 ms poll timer on the TTFT critical path.
+    if (running_ && context_) lws_cancel_service(context_);
   }
 
   void attach_unified(UnifiedEngine& engine) { unified_ = &engine; }
@@ -3637,6 +3704,12 @@ int realtime_callback(lws* wsi, lws_callback_reasons reason, void* user,
       }
       return 0;
     }
+    case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
+      // Producer threads call lws_cancel_service when a delta/event is queued.
+      // Drain on the lws thread immediately instead of waiting for the 2 ms sul
+      // poll timer (removes the 0..2 ms TTFT scheduling wait). Idempotent.
+      self->poll_sessions();
+      return 0;
     default:
       return 0;
   }
