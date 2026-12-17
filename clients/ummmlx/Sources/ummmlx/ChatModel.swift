@@ -504,7 +504,7 @@ final class ChatModel: ObservableObject {
         self.audioStream = resolvedAudio
         let defaults = UserDefaults.standard
         endpoint = defaults.string(forKey: "endpoint") ?? "http://127.0.0.1:30000/v1"
-        model = defaults.string(forKey: "model") ?? "Qwen2.5-0.5B-Instruct-4bit"
+        model = defaults.string(forKey: "model") ?? "inkling2-native"
         requestSessionID = Self.newSessionID()
         resolvedAudio.onStateChange = { [weak self] playing in
             guard let self else { return }
@@ -526,6 +526,22 @@ final class ChatModel: ObservableObject {
         var text = sessionID
         if text.hasPrefix("ummmlx-") { text.removeFirst("ummmlx-".count) }
         return String(text.prefix(8))
+    }
+
+    /// Auto-discovers the active model id from `<endpoint>/v1/models` so users
+    /// never hit a stale cached model name on connect.
+    func autoDiscoverServedModel() {
+        let ep = endpoint
+        Task { [weak self] in
+            guard let discovered = await SkyRealtimeWire.discoverServedModel(baseEndpoint: ep) else {
+                return
+            }
+            guard let self else { return }
+            if self.model != discovered {
+                self.model = discovered
+                UserDefaults.standard.set(discovered, forKey: "model")
+            }
+        }
     }
 
     /// True while a chat request or any turn is actively streaming.

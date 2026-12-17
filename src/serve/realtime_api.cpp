@@ -549,7 +549,8 @@ class RealtimeApi::Impl {
 
   void established(lws* wsi, RealtimeSession* session) {
     new (session) RealtimeSession;
-    session->unified_session = "realtime-" + std::to_string(++next_session_no_);
+    session->unified_session = "realtime-" + std::to_string(boot_nonce_) + "-" +
+                               std::to_string(++next_session_no_);
     if (atd_enabled_) {
       session->atd_generation = 1;
       session->atd_need_first_chunk = true;
@@ -2565,6 +2566,11 @@ class RealtimeApi::Impl {
   uint64_t next_request_id_ = 0;
   uint64_t next_preview_id_ = 0;
   uint64_t next_session_no_ = 0;
+  uint64_t boot_nonce_ = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count() %
+      1000000000LL);
   UnifiedEngine* unified_ = nullptr;
   std::mutex unified_mu_;
   std::condition_variable unified_cv_;
