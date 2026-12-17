@@ -739,7 +739,7 @@
         audio_output: wantVoice ? { voice, playback_ack: true } : null,
         computer_use: skyState.active ? {
           enabled: true,
-          visual_budget_tokens: 4096,
+          visual_budget_tokens: 8192,
           max_steps: 8,
           screen_width: skyState.width || 1280,
           screen_height: skyState.height || 720,
@@ -768,7 +768,7 @@
     if (!ctx) return;
     const { mad, luma } = computeFrameChangeMad(video);
     const now = Date.now();
-    if (!force && mad < 4.5 && (now - skyState.lastSentAt) < 12000) return;
+    if (!force && mad < 1.5) return;
     ctx.drawImage(video, 0, 0, outW, outH);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
     skyState.lastLuma = luma;
@@ -1148,7 +1148,7 @@
     if (skyState.active) {
       sess.computer_use = {
         enabled: true,
-        visual_budget_tokens: 4096,
+        visual_budget_tokens: 8192,
         max_steps: 8,
         screen_width: skyState.width || 1280,
         screen_height: skyState.height || 720,

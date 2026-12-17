@@ -494,13 +494,13 @@ def run_task3_form_filling(base: str, out_dir: Path) -> dict:
 
 
 # ==============================================================================
-# TASK 4: 25-Frame + 12-Turn Long Visual_Shared Stability & Anti-"!!!!!!" Gate
+# TASK 4: 25-Frame + 12-Turn 8K Rolling Visual_Shared Stability & Freshness Gate
 # ==============================================================================
 def run_task4_long_stability(base: str, out_dir: Path) -> dict:
-    print("\n=== [TASK 4] 25-Frame + 12-Turn Long Visual_Shared Anti-Degeneration Gate ===")
+    print("\n=== [TASK 4] 25-Frame + 12-Turn 8K Rolling Visual_Shared Stability & Freshness Gate ===")
     t0 = time.perf_counter()
     ws = MiniWS("127.0.0.1", 30000, "/v1/realtime?intent=transcription&model=inkling2-native")
-    # Deliberately send legacy 4096 budget to verify server auto-promotes to 1M full context!
+    # Send 8192 (8K) rolling visual window budget and verify live compaction + freshness!
     ws.send_json({
         "type": "session.update",
         "session": {
@@ -510,7 +510,7 @@ def run_task4_long_stability(base: str, out_dir: Path) -> dict:
             "audio_output": None,
             "computer_use": {
                 "enabled": True,
-                "visual_budget_tokens": 4096,
+                "visual_budget_tokens": 8192,
                 "max_steps": 4,
                 "screen_width": 640,
                 "screen_height": 360,
@@ -522,22 +522,23 @@ def run_task4_long_stability(base: str, out_dir: Path) -> dict:
     last_vis = {}
     replies = []
     degen_count = 0
-    for step in range(1, 26):
-        img = Image.new("RGB", (640, 360), (16 + (step * 5) % 40, 22, 38))
+    fresh_hits = 0
+    for step in range(1, 36):
+        img = Image.new("RGB", (1024, 576), (16 + (step * 5) % 40, 22, 38))
         d = ImageDraw.Draw(img)
-        d.text((32, 40), f"Long Session Frame #{step:02d}  |  Counter = {step * 100}", fill=(125, 211, 252), font=load_font(26))
-        d.text((32, 110), f"Active Metric: Latency={11 + step % 4}ms  Throughput={960 + step * 3} tok/s", fill=(74, 222, 128), font=load_font(20))
+        d.text((36, 48), f"Long Session Frame #{step:02d}  |  Counter = {step * 100}", fill=(125, 211, 252), font=load_font(34))
+        d.text((36, 130), f"Active Metric: Latency={11 + step % 4}ms  Throughput={960 + step * 3} tok/s", fill=(74, 222, 128), font=load_font(26))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=80)
         ws.send_json({
             "type": "input_screen_frame",
             "image": f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}",
-            "width": 640, "height": 360,
+            "width": 1024, "height": 576,
             "front_app": "Monitor", "window_title": f"Frame {step}", "frame_seq": step,
         })
         last_vis = ws.recv_json(15.0)
 
-        if step % 2 == 1 and len(replies) < 12:
+        if step % 3 == 1 and len(replies) < 12:
             ws.send_json({"type": "input_text", "text": f"用一句话告诉我现在屏幕是第几帧、Counter 是多少？不要调用工具。"})
             rtxt = ""
             while True:
@@ -549,6 +550,8 @@ def run_task4_long_stability(base: str, out_dir: Path) -> dict:
             bad = has_degenerate_loop(rtxt)
             if bad:
                 degen_count += 1
+            if str(step * 100) in rtxt or str(step) in rtxt:
+                fresh_hits += 1
             replies.append({"frame": step, "reply": rtxt.strip(), "degenerate": bad})
 
     ws.close()
@@ -557,8 +560,16 @@ def run_task4_long_stability(base: str, out_dir: Path) -> dict:
     compactions = int(last_vis.get("compactions", -1))
     cur_tokens = int(last_vis.get("cur_tokens", 0))
     over = int(last_vis.get("over_base_max", 0))
-    passed = (budget >= 65536) and (compactions == 0) and (degen_count == 0) and (over == 0) and (len(replies) == 12)
-    print(f"  25 frames + 12 turns | budget={budget} cur={cur_tokens} compactions={compactions} degen={degen_count}/12 wall={wall_ms/1000:.1f}s")
+    passed = (
+        (budget == 8192)
+        and (cur_tokens <= 8192)
+        and (compactions >= 1)
+        and (degen_count == 0)
+        and (over == 0)
+        and (len(replies) == 12)
+        and (fresh_hits >= 11)
+    )
+    print(f"  25 frames + 12 turns | budget={budget} cur={cur_tokens} compactions={compactions} fresh={fresh_hits}/12 degen={degen_count}/12 wall={wall_ms/1000:.1f}s")
     print(f"  Last turn (#23): {replies[-1]['reply']}")
     return {
         "task": "long_25frame_12turn_visual_shared_stability",
@@ -568,6 +579,7 @@ def run_task4_long_stability(base: str, out_dir: Path) -> dict:
         "budget_tokens": budget,
         "cur_tokens": cur_tokens,
         "compactions": compactions,
+        "fresh_hits": fresh_hits,
         "over_base_max": over,
         "degenerate_turns": degen_count,
         "wall_ms": round(wall_ms, 1),

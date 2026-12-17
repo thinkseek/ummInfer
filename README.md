@@ -28,9 +28,10 @@
    - Full pure C++20/CUDA implementation of **`FireRedTeam/FireRedASR2-LLM`**: Kaldi 80-dim log-Mel Fbank + CMVN → Conv2dSubsampling → 16-layer RelPos Conformer Encoder (cuBLAS BF16 TensorCore + analytic `_rel_shift`) → 2× Adapter → Merged-LoRA (`r=64, α=16`) `Qwen2-7B-Instruct` Hopper SM90 W8A16 decoder.
    - Fits on one dedicated GPU (**`10.1 GiB` VRAM**, **`2.02 s`** load), delivering **`0.0% CER`** on Mandarin, English, quiet mic (`12%` gain), and CN/EN technical code-switching in **`82–246 ms`** (28–44× faster than real-time) with per-step cooperative barge-in cancellation (`0 ms` abort lag).
 
-4. **Full-Duplex Interruptible Streaming Vision + Voice Interaction (Zero-TTS Fast Mode)**
-   - **Interruptible Mid-Decode Video Append (`visual_live_append`)**: Live screen or camera frames arriving **mid-generation** queue lock-free through `InklingControlServer` (`< 1 ms`, never blocking decode) and inject directly onto live GPU KV at the very next ~8 ms decode block (`11.4 ms/frame`, zero re-prefill, `DFlash2` KV synced), letting the model seamlessly react to new frames mid-sentence! Human voice/visual barge-in commits the exact partial generated prefix into 1M `visual_shared` KV (zero loss).
-   - **Full-Duplex Audio Front-End (`native/atd`)**: `Fish Realtime-1 Mini ATD` (`14.4 ms/step` semantic turn-taking & barge-in) + `CAM++` neural speaker lock (with guided 4s enrollment + clean speech AGC) feeding raw AGC-normalized 16 kHz PCM16 directly into 8.3B `FireRedASR2-LLM` — zero TTS overhead in default Sky Live mode.
+4. **Full-Duplex Interruptible Streaming Vision + Voice Interaction (8K Rolling Visual Window + Bounded Thinking)**
+   - **8K (`8192`) Rolling `visual_shared` Window + Interruptible Mid-Decode Video Append (`visual_live_append`)**: Continuous 1024px screen watching with 8×4 tile-aware perceptual change detection & active app/window tracking (zero idle frame pileup!), `recent_window=2048` + `nonvis_scale=1.0` so the newest frames stay 100% lossless while stale screenshots compact cleanly at `8,192` tokens (`over_base_max=0`). Live frames arriving **mid-generation** queue lock-free through `InklingControlServer` (`< 1 ms`, never blocking decode) and inject directly onto live GPU KV at the very next ~8 ms decode block.
+   - **Fast Bounded Thinking (`--effort 0.25`) + Reliable macOS Desktop Control**: `Inkling-2-Mini` runs concise bounded reasoning (`14–60` thinking tokens on real-time Sky turns, zero-empty-reply forced answer continuation) paired with atomic clipboard `Cmd+V` Unicode/Chinese/IME typing (with pasteboard backup/restore), automatic `ummmlx` step-aside on behind-window clicks, Chinese/English macOS app-alias resolution, and server-side duplicate-action loop guard.
+   - **Full-Duplex Audio Front-End (`native/atd`)**: `Fish Realtime-1 Mini ATD` (`14.4 ms/step` semantic turn-taking & barge-in) + `CAM++` neural speaker lock (guided 5s enrollment + `AVCaptureSession` 16 kHz HPF capture + server utterance normalization) feeding clean 16 kHz PCM16 directly into 8.3B `FireRedASR2-LLM` — zero TTS overhead in default Sky Live mode.
 
 5. **Modular Pure C++/CUDA Visual Generation & 4-Layer Live Hot-Reload**
    - Optional co-resident **`MiniMax-H3`** (`native/h3` + `native/h3_video`) provides ultra-fast visual generation (`0.43 s` 1024×1024 image, `1.33 s` video + 32 kHz stereo audio, native I2I edit & first-frame I2V) when an interaction needs generated media.
@@ -113,11 +114,11 @@ Verified live via [benchmarks/realtime_agent_complex_bench.py](benchmarks/realti
 
 | # | Complex Real-World Task | Result | Key Verified Metrics |
 | --- | --- | :---: | --- |
-| 1 | **Autonomous Multi-Element Drawing + VLM Self-Audit** | **PASS** | Generated & rendered 960×540 night coastal lighthouse painting ([task1_lighthouse_painting.png](docs/media/bench_artifacts/task1_lighthouse_painting.png)) in `5.93 s`; VLM visual audit `9/10` (`1.80 s`) |
+| 1 | **Autonomous Multi-Element Drawing + VLM Self-Audit** | **PASS** | Generated & rendered 960×540 night coastal lighthouse painting ([task1_lighthouse_painting.png](docs/media/bench_artifacts/task1_lighthouse_painting.png)) with bounded thinking (`8.72 s`); VLM visual audit **`10/10`** (`1.93 s`) |
 | 2 | **Multi-Step E-Commerce Price Search & Comparison** | **PASS** | Live `web_search` + Apple Store `fetch_url` → exact 3-product Markdown table (`7999 + 10799 + 1899 = 20697 元`) |
-| 3 | **Voice + Visual Form Recognition + AX Action Plan** | **PASS** | `FireRedASR2-LLM` (`693 ms`) + Vision (`visual_shared`) → 10 exact AX-coordinate commands (`4/4` fields filled, `clicked_submit=False` safety hold, `723 ms`) |
-| 4 | **25-Frame + 12-Turn Long `visual_shared` Stability** | **PASS** | Auto-promoted `1,044,480`-token full KV budget, **`compactions=0`**, **`degen=0/12`**, exact Frame #23 Counter recall |
-| 5 | **CAM++ Neural Voiceprint Lock** | **PASS** | Live `/v1/realtime` `input_audio_buffer.enroll_speaker` → `speaker.enrolled (campplus, 304.8 ms)` / `speaker.cleared` |
+| 3 | **Voice + Visual Form Recognition + AX Action Plan** | **PASS** | `FireRedASR2-LLM` (`696 ms`) + Vision (`visual_shared`) → 10 exact AX-coordinate commands (`4/4` fields filled, `clicked_submit=False` safety hold) |
+| 4 | **35-Frame + 12-Turn 8K Rolling `visual_shared` Stability & Freshness** | **PASS** | Strict **`8,192`-token (8K)** rolling window, **`27` live compactions**, **`over_base_max=0`**, **`12/12` fresh frame recall**, **`degen=0/12`** |
+| 5 | **CAM++ Neural Voiceprint Lock** | **PASS** | Live `/v1/realtime` `input_audio_buffer.enroll_speaker` → `speaker.enrolled (campplus, 284.5 ms)` / `speaker.cleared` |
 | 6 | **Full-Duplex Interruptible Streaming-Video Append + Barge-In** | **PASS** | Mid-decode `live_mid_decode_queued` injection of `ALERT: RED-9942` seamlessly incorporated mid-stream (`saw_RED9942=True`); visual barge-in `cancelled=True` + partial-KV commit → instant `BLUE-7718` recall |
 
 ---

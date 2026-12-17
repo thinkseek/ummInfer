@@ -68,7 +68,7 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
     var framesIngested: Int = 0
     var liveFramesInjected: Int = 0
     var curTokens: Int = 0
-    var budgetTokens: Int = 1_044_480
+    var budgetTokens: Int = 8_192
     var compactions: Int = 0
     var evictedTokens: Int = 0
     var overBaseMax: Int = 0
@@ -76,7 +76,7 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
     var lastCompactMs: Double = 0
 
     var compactSummary: String {
-        let budgetStr = budgetTokens >= 1_000_000 ? "1M" : "\(budgetTokens)"
+        let budgetStr = budgetTokens >= 1_000_000 ? "1M" : (budgetTokens == 8_192 ? "8K" : "\(budgetTokens)")
         let inj = liveFramesInjected > 0 ? " · live+\(liveFramesInjected)" : ""
         return "visual_shared: \(framesIngested)f\(inj) · \(curTokens)/\(budgetStr) tok · \(compactions) cmp · over=\(overBaseMax)"
     }
@@ -153,7 +153,7 @@ enum SkyRealtimeWire {
     static func encodeSessionUpdate(
         screenWidth: Int,
         screenHeight: Int,
-        visualBudgetTokens: Int = 131_072,
+        visualBudgetTokens: Int = 8_192,
         maxSteps: Int = 12,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil
@@ -328,7 +328,9 @@ final class SkyLiveController: ObservableObject {
 
     private func startScreenWatcher() {
         screenCapture.start(
-            intervalSeconds: 1.0,
+            intervalSeconds: 0.7,
+            maxWidth: 1024,
+            jpegQuality: 0.78,
             onFrame: { [weak self] frame in
                 self?.sendScreenFrame(frame)
             },
@@ -496,11 +498,11 @@ final class SkyLiveController: ObservableObject {
         activeAssistantLogID = nil
         Task { [weak self] in
             guard let self else { return }
-            // Capture one fresh frame right before sending the prompt so visual
-            // memory includes the latest screen state immediately!
+            // Capture and synchronously await sending one fresh frame BEFORE
+            // sending input_text so the server NEVER races against stale screen KV!
             if self.hasScreenPermission,
                let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
-                self.sendScreenFrame(fresh)
+                await self.sendScreenFrameNow(fresh)
             }
             do {
                 let payload = try SkyRealtimeWire.encodeJSON([
@@ -575,9 +577,17 @@ final class SkyLiveController: ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            if let json = try? SkyRealtimeWire.encodeScreenFrame(frame) {
-                try? await self.sendText(json)
-            }
+            await self.sendScreenFrameNow(frame)
+        }
+    }
+
+    private func sendScreenFrameNow(_ frame: SkyScreenFrame) async {
+        guard isActive else { return }
+        if let img = NSImage(data: frame.jpegData) {
+            self.latestPreviewImage = img
+        }
+        if let json = try? SkyRealtimeWire.encodeScreenFrame(frame) {
+            try? await self.sendText(json)
         }
     }
 
@@ -761,6 +771,16 @@ final class SkyLiveController: ObservableObject {
             audioPlayer.stop()
             activeAudioResponseID = ""
             status = "Listening…"
+            // Immediately sync any recent screen change when the user starts
+            // speaking so the upcoming voice command sees the exact current screen!
+            if hasScreenPermission {
+                Task { [weak self] in
+                    guard let self, self.isActive else { return }
+                    if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: true) {
+                        await self.sendScreenFrameNow(fresh)
+                    }
+                }
+            }
 
         case "audio.delta":
             guard isVoiceReplyEnabled,
@@ -891,6 +911,9 @@ final class SkyLiveController: ObservableObject {
                 },
             ]
             if let f = postFrame {
+                if let img = NSImage(data: f.jpegData) {
+                    self.latestPreviewImage = img
+                }
                 payload["image"] = "data:image/jpeg;base64," + f.jpegData.base64EncodedString()
                 payload["width"] = f.logicalWidth
                 payload["height"] = f.logicalHeight

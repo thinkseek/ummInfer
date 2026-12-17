@@ -70,7 +70,8 @@ class LiveVisualCtrlClient {
     std::string image_url;
     std::string meta;
     std::string system_prompt;
-    int budget_tokens = 1044480;
+    int budget_tokens = 8192;
+    int64_t frame_seq = 0;
   };
   using ReplyCallback = std::function<void(std::string session_id, json reply)>;
 
@@ -89,6 +90,7 @@ class LiveVisualCtrlClient {
     if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
     stop_flag_.store(true, std::memory_order_release);
     cv_.notify_all();
+    inflight_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
   }
 
@@ -108,6 +110,44 @@ class LiveVisualCtrlClient {
       pending_by_sid_[sid] = std::move(job);
     }
     cv_.notify_one();
+  }
+
+  // Synchronizes pending/in-flight background frame ingestion for `sid` right
+  // before a query runs so `query` NEVER races ahead of the latest screen frame
+  // and never ingests the same frame_seq twice.
+  // Returns true if the caller should attach `latest_screen_image_url` directly
+  // on the query (because we cancelled an unstarted pending job or latest_seq
+  // has not been ingested yet).
+  bool prepare_for_query(const std::string& sid, int64_t latest_seq) {
+    if (!enabled()) return true;
+    std::unique_lock<std::mutex> lk(mu_);
+    // Drop any queued-but-not-yet-sent job for this session; query will attach
+    // the exact latest frame synchronously in one shot.
+    if (pending_by_sid_.erase(sid) > 0) {
+      return true;
+    }
+    // If the worker is currently mid-RPC for `sid`, wait briefly (~45ms at 8K)
+    // so that frame finishes landing cleanly in KV before query acquires the engine.
+    if (inflight_sid_ == sid) {
+      inflight_cv_.wait_for(lk, std::chrono::milliseconds(600), [&]() {
+        return inflight_sid_ != sid || stop_flag_.load(std::memory_order_acquire);
+      });
+    }
+    auto it = last_ingested_seq_by_sid_.find(sid);
+    const int64_t done_seq = (it != last_ingested_seq_by_sid_.end()) ? it->second : 0;
+    return latest_seq > done_seq;
+  }
+
+  void mark_ingested(const std::string& sid, int64_t seq) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& cur = last_ingested_seq_by_sid_[sid];
+    if (seq > cur) cur = seq;
+  }
+
+  void drop_session(const std::string& sid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_by_sid_.erase(sid);
+    last_ingested_seq_by_sid_.erase(sid);
   }
 
  private:
@@ -143,7 +183,21 @@ class LiveVisualCtrlClient {
         if (it == pending_by_sid_.end()) continue;
         job = std::move(it->second);
         pending_by_sid_.erase(it);
+        inflight_sid_ = job.session_id;
+        inflight_seq_ = job.frame_seq;
       }
+      auto clear_inflight = [&](bool ok_ingested) {
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          if (ok_ingested && job.frame_seq > 0) {
+            auto& cur = last_ingested_seq_by_sid_[job.session_id];
+            if (job.frame_seq > cur) cur = job.frame_seq;
+          }
+          inflight_sid_.clear();
+          inflight_seq_ = 0;
+        }
+        inflight_cv_.notify_all();
+      };
       json req = {
           {"op", "visual_live_append"},
           {"session_id", job.session_id},
@@ -151,9 +205,11 @@ class LiveVisualCtrlClient {
           {"meta", job.meta},
           {"system_prompt", job.system_prompt},
           {"budget_tokens", job.budget_tokens},
+          {"frame_seq", job.frame_seq},
       };
       const std::string body = req.dump();
       if (zmq_send(sock, body.data(), body.size(), 0) < 0) {
+        clear_inflight(false);
         reset_sock();
         continue;
       }
@@ -162,16 +218,21 @@ class LiveVisualCtrlClient {
       const int rc = zmq_msg_recv(&msg, sock, 0);
       if (rc <= 0) {
         zmq_msg_close(&msg);
+        clear_inflight(false);
         reset_sock();
         continue;
       }
       std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
                       static_cast<size_t>(rc));
       zmq_msg_close(&msg);
+      bool ok_ingested = false;
       try {
         json rep = json::parse(raw);
+        ok_ingested = (rep.value("status", "") == "ok");
+        clear_inflight(ok_ingested);
         if (on_reply_) on_reply_(job.session_id, std::move(rep));
       } catch (...) {
+        clear_inflight(false);
       }
     }
     if (sock) zmq_close(sock);
@@ -184,8 +245,12 @@ class LiveVisualCtrlClient {
   std::atomic<bool> stop_flag_{false};
   std::mutex mu_;
   std::condition_variable cv_;
+  std::condition_variable inflight_cv_;
   std::deque<std::string> order_;
   std::unordered_map<std::string, FrameJob> pending_by_sid_;
+  std::string inflight_sid_;
+  int64_t inflight_seq_ = 0;
+  std::unordered_map<std::string, int64_t> last_ingested_seq_by_sid_;
   std::thread worker_;
 };
 
@@ -272,7 +337,7 @@ struct RealtimeSession {
   // Wave 133: Real-time Sky Computer-Use + PR #1 `visual_shared` live screen
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
-  int visual_budget_tokens = 4096;
+  int visual_budget_tokens = 8192;
   int max_computer_steps = 8;
   int computer_step_count = 0;
   serve_detail::ScreenContext screen_ctx;
@@ -288,6 +353,9 @@ struct RealtimeSession {
   std::string last_user_goal;
   std::string active_sky_user_text;
   std::vector<std::pair<std::string, std::string>> sky_history;
+  std::string last_sky_batch_sig;
+  int consecutive_repeat_batches = 0;
+  bool repeat_batch_warning_pending = false;
 };
 
 std::string header(lws* wsi, lws_token_indexes token) {
@@ -740,6 +808,9 @@ class RealtimeApi::Impl {
       unified_->release(session->visual_ingest_request_id);
       disown_unified_response(session->visual_ingest_request_id);
       session->visual_ingest_request_id.clear();
+    }
+    if (live_visual_ctrl_.enabled() && !session->unified_session.empty()) {
+      live_visual_ctrl_.drop_session(session->unified_session);
     }
     session->visual_memory_active = false;
     sessions_.erase(wsi);
@@ -1953,7 +2024,7 @@ class RealtimeApi::Impl {
 
   static std::string format_screen_meta(const serve_detail::ScreenContext& ctx) {
     std::ostringstream oss;
-    oss << "[Live screen frame #" << ctx.frame_seq << " " << ctx.width << "x"
+    oss << "[CURRENT SCREEN Frame #" << ctx.frame_seq << " " << ctx.width << "x"
         << ctx.height << " cursor=(" << static_cast<int>(ctx.cursor_x) << ","
         << static_cast<int>(ctx.cursor_y) << ")";
     if (!ctx.front_app.empty()) oss << " app=" << ctx.front_app;
@@ -2027,6 +2098,12 @@ class RealtimeApi::Impl {
         if (session == nullptr || session->close_after_write ||
             session->unified_session != sid) {
           continue;
+        }
+        if (rep.contains("frame_seq") && rep["frame_seq"].is_number_integer()) {
+          const int64_t rseq = rep["frame_seq"].get<int64_t>();
+          if (rseq >= session->screen_ctx.frame_seq) {
+            session->latest_screen_dirty = false;
+          }
         }
         rep["type"] = "screen.memory.updated";
         send(wsi, session, rep);
@@ -2111,9 +2188,9 @@ class RealtimeApi::Impl {
           session->screen_ctx.width, session->screen_ctx.height,
           session->audio_output);
       job.budget_tokens =
-          session->visual_budget_tokens <= 4096 ? 1044480 : session->visual_budget_tokens;
+          session->visual_budget_tokens <= 4096 ? 8192 : session->visual_budget_tokens;
+      job.frame_seq = session->screen_ctx.frame_seq;
       live_visual_ctrl_.enqueue(std::move(job));
-      session->latest_screen_dirty = false;
       session->visual_memory_active = true;
       return;
     }
@@ -2132,6 +2209,9 @@ class RealtimeApi::Impl {
     const std::string text = event["text"].get<std::string>();
     session->last_user_goal = text;
     session->computer_step_count = 0;
+    session->last_sky_batch_sig.clear();
+    session->consecutive_repeat_batches = 0;
+    session->repeat_batch_warning_pending = false;
     session->pending_safety_check_id.clear();
     session->pending_safety_commands.clear();
     session->segment_id += 1;
@@ -2143,14 +2223,42 @@ class RealtimeApi::Impl {
                          const std::vector<serve_detail::SkyCommand>& cmds) {
     json arr = json::array();
     bool has_done = false;
+    std::string sig;
     for (const auto& c : cmds) {
       arr.push_back(serve_detail::sky_command_to_json(c));
       if (c.kind == serve_detail::SkyCommandKind::kDone) has_done = true;
+      if (!sig.empty()) sig += "; ";
+      sig += c.raw;
     }
+    if (!has_done && !sig.empty() && sig == session->last_sky_batch_sig) {
+      session->consecutive_repeat_batches += 1;
+    } else {
+      session->last_sky_batch_sig = sig;
+      session->consecutive_repeat_batches = 0;
+    }
+    if (session->consecutive_repeat_batches >= 2) {
+      std::cerr << "realtime sky_loop_guard sid=" << session->unified_session
+                << " repeated_sig=\"" << sig << "\" count="
+                << (session->consecutive_repeat_batches + 1) << "\n";
+      send(wsi, session,
+           {{"type", "computer.step_limit_reached"},
+            {"steps", session->computer_step_count},
+            {"max_steps", session->max_computer_steps},
+            {"reason", "duplicate_action_loop_guard"}});
+      return;
+    }
+    session->repeat_batch_warning_pending =
+        (session->consecutive_repeat_batches >= 1);
     session->next_sky_batch_no += 1;
     session->computer_step_count += 1;
     const std::string batch_id =
         "sky-" + std::to_string(session->next_sky_batch_no);
+    std::cerr << "realtime sky_cmds sid=" << session->unified_session
+              << " batch=" << batch_id
+              << " step=" << session->computer_step_count << "/"
+              << session->max_computer_steps
+              << " done=" << (has_done ? 1 : 0)
+              << " cmds=\"" << sig << "\"\n";
     send(wsi, session,
          {{"type", "computer.commands"},
           {"batch_id", batch_id},
@@ -2204,8 +2312,14 @@ class RealtimeApi::Impl {
         oss << "\n";
       }
     }
-    oss << format_screen_meta(session->screen_ctx)
-        << "\nUse the tool results above and the updated screen to answer the "
+    oss << format_screen_meta(session->screen_ctx);
+    if (session->repeat_batch_warning_pending) {
+      session->repeat_batch_warning_pending = false;
+      oss << "\n[WARNING: You repeated the exact same command as the previous step. "
+             "Check the updated screen/app/AX carefully; try different coordinates/tool "
+             "or emit `<sky_cmd>done ...</sky_cmd>` if the goal is already complete or blocked.]";
+    }
+    oss << "\nUse the tool results above and the updated screen to answer the "
            "user's goal ("
         << session->last_user_goal
         << ") concisely, or call another tool if needed. Emit `<sky_cmd>done "
@@ -2284,6 +2398,9 @@ class RealtimeApi::Impl {
     if (session->computer_use) {
       if (session->computer_step_count == 0) {
         session->last_user_goal = text;
+        session->last_sky_batch_sig.clear();
+        session->consecutive_repeat_batches = 0;
+        session->repeat_batch_warning_pending = false;
       }
       session->active_sky_user_text = text;
     }
@@ -2306,9 +2423,16 @@ class RealtimeApi::Impl {
     }
     Value::Map message;
     message["role"] = Value("user");
-    const bool attach_screen = session->computer_use &&
-                               session->latest_screen_dirty &&
-                               !session->latest_screen_image_url.empty();
+    bool attach_screen = session->computer_use &&
+                         session->latest_screen_dirty &&
+                         !session->latest_screen_image_url.empty();
+    if (attach_screen && live_visual_ctrl_.enabled()) {
+      attach_screen = live_visual_ctrl_.prepare_for_query(
+          session->unified_session, session->screen_ctx.frame_seq);
+      if (!attach_screen) {
+        session->latest_screen_dirty = false;
+      }
+    }
     if (attach_screen) {
       Value::Array parts;
       Value::Map img_part;
@@ -2323,6 +2447,10 @@ class RealtimeApi::Impl {
       parts.push_back(Value(std::move(txt_part)));
       message["content"] = Value(std::move(parts));
       session->latest_screen_dirty = false;
+      if (live_visual_ctrl_.enabled() && session->screen_ctx.frame_seq > 0) {
+        live_visual_ctrl_.mark_ingested(session->unified_session,
+                                        session->screen_ctx.frame_seq);
+      }
     } else {
       message["content"] = Value(text);
     }

@@ -2122,6 +2122,12 @@ void test_realtime_spoken_audio_format_and_leg_error() {
     h3.start_pump();
     std::thread rt3_thread([&] { rt3.listen(); });
 
+    // Opt into GTCRN-to-ASR forwarding for this contract test (default off for
+    // FireRedASR2-LLM to avoid smearing quiet consonants on clean mic input).
+    struct ScopedGtcrnEnv {
+      ScopedGtcrnEnv() { setenv("UMM_ASR_USE_GTCRN", "1", 1); }
+      ~ScopedGtcrnEnv() { unsetenv("UMM_ASR_USE_GTCRN"); }
+    } scoped_gtcrn;
     const std::string ws_url3 =
         "ws://127.0.0.1:" + std::to_string(rt3.bound_port()) +
         "/v1/realtime?intent=transcription&model=omni";

@@ -78,6 +78,7 @@ struct SkyCommandExecOutcome: Sendable {
 @MainActor
 final class SkyDesktopExecutor {
     private var isAborted: Bool = false
+    private var lastTargetPID: pid_t?
 
     static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
         if prompt {
@@ -89,6 +90,142 @@ final class SkyDesktopExecutor {
 
     func abortCurrentBatch() {
         isAborted = true
+    }
+
+    /// Resolves common English/Chinese macOS app names & aliases (e.g. "Chrome"
+    /// -> "Google Chrome", "浏览器" -> installed browser, "文本编辑" -> "TextEdit").
+    nonisolated static func resolveAppName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        let key = trimmed.lowercased()
+        let directAliases: [String: [String]] = [
+            "chrome": ["Google Chrome"],
+            "google chrome": ["Google Chrome"],
+            "谷歌浏览器": ["Google Chrome"],
+            "谷歌": ["Google Chrome"],
+            "浏览器": ["Google Chrome", "Safari"],
+            "browser": ["Google Chrome", "Safari"],
+            "safari": ["Safari"],
+            "safari浏览器": ["Safari"],
+            "文本编辑": ["TextEdit"],
+            "记事本": ["TextEdit"],
+            "textedit": ["TextEdit"],
+            "备忘录": ["Notes"],
+            "notes": ["Notes"],
+            "终端": ["Terminal"],
+            "terminal": ["Terminal"],
+            "访达": ["Finder"],
+            "finder": ["Finder"],
+            "计算器": ["Calculator"],
+            "calculator": ["Calculator"],
+            "系统设置": ["System Settings", "System Preferences"],
+            "设置": ["System Settings", "System Preferences"],
+            "settings": ["System Settings", "System Preferences"],
+            "system settings": ["System Settings", "System Preferences"],
+            "日历": ["Calendar"],
+            "calendar": ["Calendar"],
+            "邮件": ["Mail"],
+            "mail": ["Mail"],
+            "音乐": ["Music"],
+            "music": ["Music"],
+            "微信": ["WeChat"],
+            "wechat": ["WeChat"],
+            "飞书": ["Lark", "Feishu"],
+            "lark": ["Lark", "Feishu"],
+            "feishu": ["Feishu", "Lark"],
+            "vscode": ["Visual Studio Code"],
+            "vs code": ["Visual Studio Code"],
+        ]
+        let searchDirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
+        func isInstalled(_ name: String) -> Bool {
+            let fm = FileManager.default
+            for dir in searchDirs {
+                if fm.fileExists(atPath: "\(dir)/\(name).app") { return true }
+            }
+            return false
+        }
+        if let candidates = directAliases[key] {
+            for c in candidates where isInstalled(c) {
+                return c
+            }
+            return candidates[0]
+        }
+        if isInstalled(trimmed) {
+            return trimmed
+        }
+        let fm = FileManager.default
+        for dir in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for item in items where item.hasSuffix(".app") {
+                let base = String(item.dropLast(4))
+                if base.lowercased() == key || base.lowercased().contains(key) {
+                    return base
+                }
+            }
+        }
+        return trimmed
+    }
+
+    /// Moves `ummmlx`'s own windows behind other apps when a click/drag point
+    /// targets coordinates behind our window (since ScreenCaptureKit excludes
+    /// `ummmlx`'s window from screenshots).
+    private func stepAsideIfOwnWindowCovers(_ cgPoint: CGPoint) async {
+        guard let mainScreen = NSScreen.screens.first else { return }
+        let screenHeight = mainScreen.frame.height
+        let appKitPoint = NSPoint(x: cgPoint.x, y: screenHeight - cgPoint.y)
+        var movedAside = false
+        for win in NSApp.windows where win.isVisible && !win.ignoresMouseEvents {
+            if win.frame.contains(appKitPoint) {
+                win.orderBack(nil)
+                movedAside = true
+            }
+        }
+        if movedAside {
+            NSApp.deactivate()
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+    }
+
+    /// Ensures `ummmlx` itself does not hold keyboard focus when posting `type`,
+    /// `hotkey`, or `press` so AI input lands in the target app rather than our UI.
+    private func ensureExternalAppFocused() async -> String {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != myPID {
+            lastTargetPID = front.processIdentifier
+            return front.localizedName ?? "Desktop"
+        }
+        var targetPID = lastTargetPID
+        if let pid = targetPID,
+           NSRunningApplication(processIdentifier: pid)?.isTerminated != false {
+            targetPID = nil
+        }
+        if targetPID == nil {
+            targetPID = SkyScreenCapture.resolveTopmostExternalApp()?.pid
+        }
+        if let pid = targetPID,
+           let app = NSRunningApplication(processIdentifier: pid) {
+            app.activate(options: [.activateAllWindows])
+            lastTargetPID = pid
+            for _ in 0..<8 {
+                try? await Task.sleep(nanoseconds: 35_000_000)
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    break
+                }
+            }
+            return app.localizedName ?? "App"
+        }
+        return NSWorkspace.shared.frontmostApplication?.localizedName ?? "Desktop"
+    }
+
+    private func currentFrontAppName() -> String {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != myPID {
+            lastTargetPID = front.processIdentifier
+            return front.localizedName ?? "Desktop"
+        }
+        return SkyScreenCapture.resolveTopmostExternalApp()?.name ?? "Desktop"
     }
 
     func executeBatch(
@@ -138,11 +275,17 @@ final class SkyDesktopExecutor {
                 throw NSError(domain: "SkyTool", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP(S) URL: \(rawURL)"])
             }
             let opened = NSWorkspace.shared.open(url)
-            return opened ? "Opened \(rawURL) in default browser." : "Failed to open \(rawURL)."
+            if opened {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                let frontName = currentFrontAppName()
+                return "Opened \(rawURL) in \(frontName)."
+            }
+            return "Failed to open \(rawURL)."
 
         case "open_app":
-            let app = (cmd.app ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !app.isEmpty else { return nil }
+            let rawApp = (cmd.app ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawApp.isEmpty else { return nil }
+            let app = Self.resolveAppName(rawApp)
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             proc.arguments = ["-a", app]
@@ -150,9 +293,21 @@ final class SkyDesktopExecutor {
             proc.waitUntilExit()
             if proc.terminationStatus != 0 {
                 throw NSError(domain: "SkyTool", code: Int(proc.terminationStatus),
-                              userInfo: [NSLocalizedDescriptionKey: "Could not open app '\(app)'"])
+                              userInfo: [NSLocalizedDescriptionKey: "Could not open app '\(rawApp)' (resolved '\(app)')"])
             }
-            return "Opened app: \(app)"
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            for _ in 0..<14 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != myPID,
+                   (front.localizedName?.localizedCaseInsensitiveContains(app) == true ||
+                    app.localizedCaseInsensitiveContains(front.localizedName ?? "") == true) {
+                    lastTargetPID = front.processIdentifier
+                    break
+                }
+            }
+            let frontName = currentFrontAppName()
+            return "Opened app '\(app)' (frontmost: \(frontName))"
 
         case "shell":
             let command = (cmd.command ?? cmd.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -162,14 +317,17 @@ final class SkyDesktopExecutor {
         case "move":
             guard let x = cmd.x, let y = cmd.y else { return nil }
             await smoothMove(to: CGPoint(x: x, y: y), speed: cmd.speed, overlay: overlay)
+            return "Moved cursor to (\(Int(x)),\(Int(y)))"
 
         case "click", "double_click", "right_click":
             let target: CGPoint
             if let x = cmd.x, let y = cmd.y {
                 target = CGPoint(x: x, y: y)
+                await stepAsideIfOwnWindowCovers(target)
                 await smoothMove(to: target, speed: cmd.speed, overlay: overlay)
             } else {
                 target = CGEvent(source: nil)?.location ?? .zero
+                await stepAsideIfOwnWindowCovers(target)
             }
             guard !isAborted else { return nil }
             overlay?.pulseCursor(at: target)
@@ -189,11 +347,17 @@ final class SkyDesktopExecutor {
                 try? await Task.sleep(nanoseconds: 35_000_000)
                 postMouse(.leftMouseUp, at: target, button: .left, clickState: 1)
             }
+            // Wait briefly so the clicked window/text field finishes taking focus
+            // before a chained `type` or `hotkey` runs in the same batch!
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            let frontName = currentFrontAppName()
+            return "\(cmd.kind) at (\(Int(target.x)),\(Int(target.y))) on \(frontName)"
 
         case "drag":
             guard let x1 = cmd.x, let y1 = cmd.y, let x2 = cmd.x2, let y2 = cmd.y2 else { return nil }
             let start = CGPoint(x: x1, y: y1)
             let end = CGPoint(x: x2, y: y2)
+            await stepAsideIfOwnWindowCovers(start)
             await smoothMove(to: start, speed: cmd.speed, overlay: overlay)
             guard !isAborted else { return nil }
             postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
@@ -211,10 +375,13 @@ final class SkyDesktopExecutor {
                 try? await Task.sleep(nanoseconds: 14_000_000)
             }
             postMouse(.leftMouseUp, at: end, button: .left, clickState: 1)
+            return "Dragged (\(Int(x1)),\(Int(y1)))->(\(Int(x2)),\(Int(y2)))"
 
         case "scroll":
             let dy = Int32((cmd.dy ?? 0).rounded())
             let dx = Int32((cmd.dx ?? 0).rounded())
+            let cur = CGEvent(source: nil)?.location ?? .zero
+            await stepAsideIfOwnWindowCovers(cur)
             if let ev = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .pixel,
@@ -226,22 +393,37 @@ final class SkyDesktopExecutor {
                 ev.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
                 ev.post(tap: .cghidEventTap)
             }
+            return "Scrolled dy=\(dy),dx=\(dx)"
 
         case "type":
             guard let text = cmd.text, !text.isEmpty else { return nil }
-            try await typeUnicode(text)
+            let frontName = await ensureExternalAppFocused()
+            try await typeTextReliably(text)
+            let preview = String(text.prefix(48))
+            return "Typed \"\(preview)\" into \(frontName)"
 
         case "hotkey":
             guard let keys = cmd.keys, !keys.isEmpty else { return nil }
-            postHotkey(keys)
+            let norm = keys.lowercased().replacingOccurrences(of: " ", with: "")
+            let frontName: String
+            if norm == "cmd+space" || norm == "command+space" {
+                frontName = "Spotlight"
+            } else {
+                frontName = await ensureExternalAppFocused()
+            }
+            await postHotkey(keys)
+            return "Pressed hotkey \(keys) in \(frontName)"
 
         case "press":
             guard let key = cmd.key, !key.isEmpty else { return nil }
-            postKeyPress(key, flags: [])
+            let frontName = await ensureExternalAppFocused()
+            await postKeyPress(key, flags: [])
+            return "Pressed \(key) in \(frontName)"
 
         case "wait":
             let ms = min(max(cmd.ms ?? 300, 10), 10_000)
             try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+            return "Waited \(ms)ms"
 
         case "annotate":
             guard let overlay else { return nil }
@@ -492,30 +674,53 @@ final class SkyDesktopExecutor {
         ev.post(tap: .cghidEventTap)
     }
 
-    private func typeUnicode(_ text: String) async throws {
-        // Inject via CGEventKeyboardSetUnicodeString in small bursts for full
-        // Chinese / Unicode / symbol fidelity without touching the clipboard.
-        let utf16 = Array(text.utf16)
-        var i = 0
-        while i < utf16.count {
-            if isAborted { return }
-            let end = min(i + 16, utf16.count)
-            var slice = Array(utf16[i..<end])
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
-                up.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+    /// Reliable macOS text injection working across ALL native, browser, Electron,
+    /// Terminal, and Chinese Pinyin IME contexts via atomic clipboard Cmd+V paste
+    /// with full pasteboard backup & restore (avoids `CGEventKeyboardSetUnicodeString`
+    /// multi-char drops and virtualKey=0 IME garbling).
+    private func typeTextReliably(_ text: String) async throws {
+        guard !isAborted else { return }
+        let pb = NSPasteboard.general
+        // Snapshot existing pasteboard items so we never clobber the user's clipboard.
+        var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types {
+                    if let d = item.data(forType: t) {
+                        dict[t] = d
+                    }
+                }
+                if !dict.isEmpty {
+                    savedItems.append(dict)
+                }
             }
-            i = end
-            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        let pasteChangeCount = pb.changeCount
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        await postKeyPress("v", flags: .maskCommand)
+        try? await Task.sleep(nanoseconds: 160_000_000)
+
+        // Restore user's clipboard only if nothing else changed it during paste.
+        if pb.changeCount == pasteChangeCount {
+            pb.clearContents()
+            if !savedItems.isEmpty {
+                let restored: [NSPasteboardItem] = savedItems.map { dict in
+                    let item = NSPasteboardItem()
+                    for (t, d) in dict {
+                        item.setData(d, forType: t)
+                    }
+                    return item
+                }
+                pb.writeObjects(restored)
+            }
         }
     }
 
-    private func postHotkey(_ combo: String) {
+    private func postHotkey(_ combo: String) async {
         let parts = combo.lowercased().split(separator: "+").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -531,11 +736,11 @@ final class SkyDesktopExecutor {
             }
         }
         if !keyName.isEmpty {
-            postKeyPress(keyName, flags: flags)
+            await postKeyPress(keyName, flags: flags)
         }
     }
 
-    private func postKeyPress(_ key: String, flags: CGEventFlags) {
+    private func postKeyPress(_ key: String, flags: CGEventFlags) async {
         guard let code = Self.virtualKeyCode(for: key.lowercased()) else { return }
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
            let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
@@ -544,7 +749,9 @@ final class SkyDesktopExecutor {
             down.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
             up.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
             down.post(tap: .cghidEventTap)
+            try? await Task.sleep(nanoseconds: 18_000_000)
             up.post(tap: .cghidEventTap)
+            try? await Task.sleep(nanoseconds: 55_000_000)
         }
     }
 
@@ -560,6 +767,22 @@ final class SkyDesktopExecutor {
         case "right": return CGKeyCode(kVK_RightArrow)
         case "down": return CGKeyCode(kVK_DownArrow)
         case "up": return CGKeyCode(kVK_UpArrow)
+        case "home": return CGKeyCode(kVK_Home)
+        case "end": return CGKeyCode(kVK_End)
+        case "pageup": return CGKeyCode(kVK_PageUp)
+        case "pagedown": return CGKeyCode(kVK_PageDown)
+        case "f1": return CGKeyCode(kVK_F1)
+        case "f2": return CGKeyCode(kVK_F2)
+        case "f3": return CGKeyCode(kVK_F3)
+        case "f4": return CGKeyCode(kVK_F4)
+        case "f5": return CGKeyCode(kVK_F5)
+        case "f6": return CGKeyCode(kVK_F6)
+        case "f7": return CGKeyCode(kVK_F7)
+        case "f8": return CGKeyCode(kVK_F8)
+        case "f9": return CGKeyCode(kVK_F9)
+        case "f10": return CGKeyCode(kVK_F10)
+        case "f11": return CGKeyCode(kVK_F11)
+        case "f12": return CGKeyCode(kVK_F12)
         case "a": return CGKeyCode(kVK_ANSI_A)
         case "b": return CGKeyCode(kVK_ANSI_B)
         case "c": return CGKeyCode(kVK_ANSI_C)
@@ -600,6 +823,10 @@ final class SkyDesktopExecutor {
         case "=": return CGKeyCode(kVK_ANSI_Equal)
         case "[": return CGKeyCode(kVK_ANSI_LeftBracket)
         case "]": return CGKeyCode(kVK_ANSI_RightBracket)
+        case ";": return CGKeyCode(kVK_ANSI_Semicolon)
+        case "'": return CGKeyCode(kVK_ANSI_Quote)
+        case "\\": return CGKeyCode(kVK_ANSI_Backslash)
+        case "`": return CGKeyCode(kVK_ANSI_Grave)
         case "/": return CGKeyCode(kVK_ANSI_Slash)
         case ".": return CGKeyCode(kVK_ANSI_Period)
         case ",": return CGKeyCode(kVK_ANSI_Comma)
