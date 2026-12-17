@@ -121,21 +121,34 @@ __device__ __forceinline__ void mxfp8_tile_group_m8(
   }
 }
 
-__device__ __forceinline__ void publish_bf16_elem(
+__device__ __forceinline__ void store_bf16x8_checked(bf16* dst, uint4 ov) {
+  if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+    *reinterpret_cast<uint4*>(dst) = ov;
+  } else {
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
+    d32[0] = ov.x;
+    d32[1] = ov.y;
+    d32[2] = ov.z;
+    d32[3] = ov.w;
+  }
+}
+
+__device__ __forceinline__ void publish_bf16x8(
     const LamportRankMailbox& mbox, uint32_t stage, int tok, int col,
-    uint16_t bits) {
-  if (bits == kBf16NegZero) bits = 0u;
-  const size_t idx =
-      (static_cast<size_t>(stage * mbox.tp_world + mbox.tp_rank) *
-           mbox.capacity_m +
-       tok) *
-          kHidden +
-      col;
+    uint4 ov) {
+  const uint4 sv = sanitize_bf16x8(ov);
+  const size_t u4_idx =
+      (((static_cast<size_t>(stage * mbox.tp_world + mbox.tp_rank) *
+             mbox.capacity_m +
+         tok) *
+        kHidden) +
+       col) >>
+      3;
   if (mbox.mcast) {
-    mbox.mcast[idx] = bits;
+    reinterpret_cast<uint4*>(mbox.mcast)[u4_idx] = sv;
   } else {
     for (int r = 0; r < mbox.tp_world; ++r) {
-      mbox.peers[r][idx] = bits;
+      reinterpret_cast<uint4*>(mbox.peers[r])[u4_idx] = sv;
     }
   }
 }
@@ -258,20 +271,36 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
     if constexpr (kPublish) {
       stage = ld_volatile_u32(mbox.stage_state + 0);
     }
-    for (int i = threadIdx.x; i < m * 64; i += kDenseThreads) {
-      const int t = i >> 6;
-      const int r = i & 63;
-      const float sum =
-          (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r]) *
-          sm_inv[t];
-      const bf16 bv = __float2bfloat16_rn(sum);
-      const int col = tile_n * 64 + r;
-      y[static_cast<size_t>(t) * ldy + col] = bv;
+    // 64 cols = 8 uint4s per token -> m * 8 <= 64 threads, 16-byte stores!
+    if (threadIdx.x < m * 8) {
+      const int t = threadIdx.x >> 3;
+      const int v8 = threadIdx.x & 7;
+      const int r0 = v8 * 8;
+      const float inv = sm_inv[t];
+      uint4 ov;
+      uint32_t* ow = reinterpret_cast<uint32_t*>(&ov);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int ra = r0 + 2 * p;
+        const int rb_i = ra + 1;
+        const float sa =
+            (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
+             sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
+             sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra] +
+             sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + ra]) *
+            inv;
+        const float sb =
+            (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
+             sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
+             sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i] +
+             sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + rb_i]) *
+            inv;
+        ow[p] = pack_bf16x2(sa, sb);
+      }
+      const int col = tile_n * 64 + r0;
+      store_bf16x8_checked(y + static_cast<size_t>(t) * ldy + col, ov);
       if constexpr (kPublish) {
-        publish_bf16_elem(mbox, stage, t, col, __bfloat16_as_ushort(bv));
+        publish_bf16x8(mbox, stage, t, col, ov);
       }
     }
     if constexpr (kPublish) {
@@ -280,18 +309,36 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
       }
     }
   } else {
+    // Vectorized 16-byte float4 partial writes (m * 16 <= 128 threads!).
     float* pp =
         part + (static_cast<size_t>(tile_n) * sk + split) * (kDecodeMaxM * 64);
-    for (int i = threadIdx.x; i < m * 64; i += kDenseThreads) {
-      const int t = i >> 6;
-      const int r = i & 63;
-      const float sum =
-          (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r]) *
-          sm_inv[t];
-      pp[t * 64 + r] = sum;
+    if (threadIdx.x < m * 16) {
+      const int t = threadIdx.x >> 4;
+      const int v4 = threadIdx.x & 15;
+      const int r0 = v4 * 4;
+      const float inv = sm_inv[t];
+      float4 fv;
+      fv.x = (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 0] +
+              sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 0] +
+              sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 0] +
+              sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 0]) *
+             inv;
+      fv.y = (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 1] +
+              sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 1] +
+              sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 1] +
+              sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 1]) *
+             inv;
+      fv.z = (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 2] +
+              sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 2] +
+              sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 2] +
+              sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 2]) *
+             inv;
+      fv.w = (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 3] +
+              sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 3] +
+              sm_red[2 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 3] +
+              sm_red[3 * (kDecodeMaxM * kRedStride) + t * kRedStride + r0 + 3]) *
+             inv;
+      *reinterpret_cast<float4*>(pp + t * 64 + r0) = fv;
     }
     if (!arrive_last_cta(counters + tile_n, sk)) return;
 
@@ -300,18 +347,35 @@ __global__ void __launch_bounds__(kDenseThreads, 4) mxfp8_gemm_m8_kernel(
       stage = ld_volatile_u32(mbox.stage_state + 0);
     }
     const float* pb = part + static_cast<size_t>(tile_n) * sk * (kDecodeMaxM * 64);
-    for (int i = threadIdx.x; i < m * 64; i += kDenseThreads) {
-      const int t = i >> 6;
-      const int r = i & 63;
-      float sum = 0.f;
+    if (threadIdx.x < m * 8) {
+      const int t = threadIdx.x >> 3;
+      const int v8 = threadIdx.x & 7;
+      const int r0 = v8 * 8;
+      float s0[4] = {}, s1[4] = {};
       for (int s = 0; s < sk; ++s) {
-        sum += ldg_cg_f32(pb + s * (kDecodeMaxM * 64) + t * 64 + r);
+        const float* p = pb + s * (kDecodeMaxM * 64) + t * 64 + r0;
+        const uint4 u0 = ldg_cg_u4(reinterpret_cast<const uint4*>(p));
+        const uint4 u1 = ldg_cg_u4(reinterpret_cast<const uint4*>(p + 4));
+        const float4 f0 = *reinterpret_cast<const float4*>(&u0);
+        const float4 f1 = *reinterpret_cast<const float4*>(&u1);
+        s0[0] += f0.x;
+        s0[1] += f0.y;
+        s0[2] += f0.z;
+        s0[3] += f0.w;
+        s1[0] += f1.x;
+        s1[1] += f1.y;
+        s1[2] += f1.z;
+        s1[3] += f1.w;
       }
-      const bf16 bv = __float2bfloat16_rn(sum);
-      const int col = tile_n * 64 + r;
-      y[static_cast<size_t>(t) * ldy + col] = bv;
+      uint4 ov;
+      ov.x = pack_bf16x2(s0[0], s0[1]);
+      ov.y = pack_bf16x2(s0[2], s0[3]);
+      ov.z = pack_bf16x2(s1[0], s1[1]);
+      ov.w = pack_bf16x2(s1[2], s1[3]);
+      const int col = tile_n * 64 + r0;
+      store_bf16x8_checked(y + static_cast<size_t>(t) * ldy + col, ov);
       if constexpr (kPublish) {
-        publish_bf16_elem(mbox, stage, t, col, __bfloat16_as_ushort(bv));
+        publish_bf16x8(mbox, stage, t, col, ov);
       }
     }
     if constexpr (kPublish) {
@@ -354,8 +418,8 @@ __global__ void __launch_bounds__(256, 2) mxfp8_gemm_prefill_kernel(
   const int rb = rb_base + nw;
   const bool valid_rb = (rb < n_blocks);
 
-  // [4 token-tiles of 8][2 slab-pairs = 4 slabs = 64 K][32 lanes] = 8192 B
-  __shared__ uint4 sm_xs[kNT][2 * 32];
+  // [4 token-tiles of 8][2 slab-pairs = 4 slabs = 64 K][kXSlabStride]
+  __shared__ uint4 sm_xs[kNT][2 * kXSlabStride];
   __shared__ float sm_inv[kBM];
   // Epilogue K-half reduction: [32][128 + 4]
   __shared__ float sm_red[kBM][kBN + 4];
@@ -424,7 +488,7 @@ __global__ void __launch_bounds__(256, 2) mxfp8_gemm_prefill_kernel(
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const __half2 h2 = __floats2half2_rn(v[2 * c] * up, v[2 * c + 1] * up);
-      const int idx = ((s_local >> 1) * 32 + tok_in8 * 4 + c) * 4 +
+      const int idx = ((s_local >> 1) * kXSlabStride + tok_in8 * 4 + c) * 4 +
                       (s_local & 1) * 2 + hi_local;
       xw[idx] = *reinterpret_cast<const uint32_t*>(&h2);
     }
@@ -547,6 +611,7 @@ template <typename OutT>
 __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
     const bf16* __restrict__ x, int ldx, const bf16* __restrict__ w,
     OutT* __restrict__ y, int ldy, int m, int n, int k, float out_scale) {
+  pdl_launch_dependents();
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -554,14 +619,14 @@ __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
   const int kw = warp >> 2;  // 0..1 -> 64-K half inside 128-K step
   const int row0 = blockIdx.x * 64 + nw * 16;
 
-  // Bank-conflict-free SMEM:
-  //   sm_w[8][16][72] BF16 = 18,432 B (stride 36 u32 -> 4*g + c mod 32!)
-  //   sm_x[8][136]    BF16 =  2,176 B (stride 68 u32 -> 4*g + c mod 32!)
-  //   sm_red[2][8][68] F32 =  4,352 B (reuses sm_w after loop!)
+  // Bank-conflict-free SMEM with double-buffered X (only 1 __syncthreads/step!):
+  //   sm_w[8][16][72]   BF16 = 18,432 B (warp-private, stride 36 u32)
+  //   sm_x[2][8][136]   BF16 =  4,352 B (stride 68 u32) -> total 22,784 B (4 CTAs/SM!)
+  //   sm_red[2][8][68]  F32  =  4,352 B (reuses pipe after loop!)
   __shared__ union {
     struct {
       bf16 w[8][16][72];
-      bf16 x[8][136];
+      bf16 x[2][8][136];
     } pipe;
     float red[2][8][68];
   } sm;
@@ -601,10 +666,10 @@ __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
   if (n_steps > 0) load_w_step(0, pw0, pw1, pw2, pw3);
 
   uint32_t* sm_w_u32 = reinterpret_cast<uint32_t*>(sm.pipe.w[warp]);
-  uint32_t* sm_x_u32 = reinterpret_cast<uint32_t*>(sm.pipe.x);
 
   for (int step = 0; step < n_steps; ++step) {
     const int k_off = step * 128;
+    const int buf = step & 1;
     // Cooperatively load X[0..m-1, k_off..k_off+127] (128 u4s -> 128 threads!).
     if (tid < 128) {
       const int t = tid >> 4;     // 0..7
@@ -614,7 +679,7 @@ __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
         xv = ldg_cg_u4(reinterpret_cast<const uint4*>(
             x + static_cast<size_t>(t) * ldx + k_off + u * 8));
       }
-      *reinterpret_cast<uint4*>(&sm.pipe.x[t][u * 8]) = xv;
+      *reinterpret_cast<uint4*>(&sm.pipe.x[buf][t][u * 8]) = xv;
     }
     // Store prefetched step weights into warp-private SMEM.
     *reinterpret_cast<uint4*>(&sm.pipe.w[warp][r_ld + 0][u_ld * 8]) = pw0;
@@ -629,6 +694,7 @@ __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
     __syncthreads();
 
     // 4 x BF16 m16n8k16 MMAs across K=64 (zero bank conflicts!).
+    uint32_t* sm_x_u32 = reinterpret_cast<uint32_t*>(sm.pipe.x[buf]);
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
       uint32_t a[4];
@@ -640,8 +706,9 @@ __global__ void __launch_bounds__(256, 4) bf16_linear_tc_n64_m8_kernel(
       const uint32_t b1 = sm_x_u32[g * 68 + kw * 32 + s * 8 + c + 4];
       mma_m16n8k16_bf16(acc, a, b0, b1);
     }
-    __syncthreads();
+    __syncwarp();
   }
+  __syncthreads();
 
   // Combine kw=0 and kw=1 via sm.red[2][8][68] and write output.
   const int r_lo = nw * 16 + g;
@@ -674,6 +741,7 @@ __global__ void __launch_bounds__(256, 3) bf16_linear_tc_n16_f32_m8_kernel(
     const bf16* __restrict__ x, int ldx, const bf16* __restrict__ w,
     float* __restrict__ y, int ldy, int m, int n, int k, int sk,
     float out_scale) {
+  pdl_launch_dependents();
   const int tid = threadIdx.x;
   const int warp = tid >> 5;  // 0..7 -> 8-way K split inside CTA!
   const int lane = tid & 31;
@@ -879,22 +947,20 @@ __global__ void __launch_bounds__(256, 3) bf16_linear_kernel(
   }
 }
 
-// Heuristic Split-K for H20 (78 SMs x 4 CTAs/SM = 312 slots) keeping CTA
-// K-chunk <= 1920 (60 groups -> 30 KB xs + 16 KB ring < 48 KB default SMEM)
-// and total CTAs ~224..320 for peak HBM3 saturation.
+// Heuristic Split-K for H20 (78 SMs x 4 CTAs/SM = 312 slots): fits the largest
+// integer Split-K inside ONE full 312-CTA wave (avoiding wave-2 tail quantization
+// on tiles=80 shapes like wo_b and shared_w2 where sk=3 -> 240 CTAs beats sk=4!)
+// while keeping CTA K-chunk <= 60 groups (<= 31.7 KB xs SMEM).
 int choose_mxfp8_sk(int n, int k, int max_sk) {
   const int tiles = n / 64;
   const int k_groups = k / 32;
-  int min_sk = (k_groups + 59) / 60;
-  int sk = std::max(1, min_sk);
-  if (tiles < 220) {
-    int target = (240 + tiles - 1) / tiles;
-    int p = 1;
-    while (p < target && p < 8) p <<= 1;
-    sk = std::max(sk, p);
+  const int min_sk = std::max(1, (k_groups + 59) / 60);
+  int sk = min_sk;
+  if (tiles < 312) {
+    int wave_sk = 312 / tiles;
+    while (wave_sk > min_sk && (k_groups / wave_sk) < 6) --wave_sk;
+    sk = std::max(sk, wave_sk);
   }
-  while (sk > 2 && (k_groups / sk) < 8) sk >>= 1;
-  while (sk > 1 && (k_groups / sk) < 4) sk >>= 1;
   if (max_sk > 0) sk = std::min(sk, max_sk);
   while (((k_groups + sk - 1) / sk) > 60 && sk < max_sk) ++sk;
   return std::max(1, sk);
@@ -953,7 +1019,7 @@ void launch_dsv41_mxfp8_gemm(const bf16* x, int ldx, Mxfp8TcWeight w, bf16* y,
     const int k_groups = w.k / 32;
     const int max_cta_groups = (k_groups + sk - 1) / sk;
     const size_t xs_bytes =
-        static_cast<size_t>(max_cta_groups) * 32 * sizeof(uint4);
+        static_cast<size_t>(max_cta_groups) * kXSlabStride * sizeof(uint4);
     constexpr size_t kRedBytes = 4 * kDecodeMaxM * 68 * sizeof(float);
     const size_t smem_bytes = std::max(xs_bytes, kRedBytes);
 
@@ -1020,13 +1086,13 @@ void launch_dsv41_bf16_linear_f32(const bf16* x, int ldx, const bf16* w,
       if (sk > 1) {
         cudaMemsetAsync(y, 0, static_cast<size_t>(m) * ldy * sizeof(float),
                         stream);
-        bf16_linear_tc_n16_f32_m8_kernel<true>
-            <<<dim3(n_tiles, sk, 1), 256, 0, stream>>>(
-                x, ldx, w, y, ldy, m, n, k, sk, out_scale);
+        launch_pdl(bf16_linear_tc_n16_f32_m8_kernel<true>,
+                   dim3(n_tiles, sk, 1), dim3(256, 1, 1), 0, stream, true, x,
+                   ldx, w, y, ldy, m, n, k, sk, out_scale);
       } else {
-        bf16_linear_tc_n16_f32_m8_kernel<false>
-            <<<dim3(n_tiles, 1, 1), 256, 0, stream>>>(
-                x, ldx, w, y, ldy, m, n, k, 1, out_scale);
+        launch_pdl(bf16_linear_tc_n16_f32_m8_kernel<false>,
+                   dim3(n_tiles, 1, 1), dim3(256, 1, 1), 0, stream, true, x,
+                   ldx, w, y, ldy, m, n, k, 1, out_scale);
       }
       return;
     }

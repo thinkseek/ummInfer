@@ -686,11 +686,14 @@ class Dsv41ControlServer {
   std::thread thread_;
 };
 
-// Repetition-loop detector (exact same guard as inkling2_stage.cpp).
+// Repetition-loop detector tuned for structured DSML/tool-calling models:
+// requires >= 3x repeats for short/medium spans (6..32 tokens), >= 4x for tiny
+// spans (3..5 tokens), and 2x only for long loops (>= 32 tokens) so repeated
+// structured clauses never get falsely truncated.
 size_t detect_repeat_tail(const std::vector<int>& ids) {
   const size_t n = ids.size();
-  const size_t max_k2 = std::min<size_t>(32, n / 2);
-  for (size_t k = 7; k <= max_k2; ++k) {
+  const size_t max_k2 = std::min<size_t>(64, n / 2);
+  for (size_t k = 32; k <= max_k2; ++k) {
     bool match = true;
     for (size_t j = 0; j < k; ++j) {
       if (ids[n - k + j] != ids[n - 2 * k + j]) {
@@ -701,11 +704,24 @@ size_t detect_repeat_tail(const std::vector<int>& ids) {
     if (match) return k;
   }
   const size_t max_k3 = std::min<size_t>(32, n / 3);
-  for (size_t k = 3; k <= max_k3; ++k) {
+  for (size_t k = 6; k <= max_k3; ++k) {
     bool match = true;
     for (size_t j = 0; j < k; ++j) {
       const int a = ids[n - k + j];
       if (a != ids[n - 2 * k + j] || a != ids[n - 3 * k + j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return k;
+  }
+  const size_t max_k4 = std::min<size_t>(5, n / 4);
+  for (size_t k = 3; k <= max_k4; ++k) {
+    bool match = true;
+    for (size_t j = 0; j < k; ++j) {
+      const int a = ids[n - k + j];
+      if (a != ids[n - 2 * k + j] || a != ids[n - 3 * k + j] ||
+          a != ids[n - 4 * k + j]) {
         match = false;
         break;
       }
@@ -1038,12 +1054,6 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             return true;
           }
           visible_ids.push_back(id);
-          const size_t rep_k = detect_repeat_tail(visible_ids);
-          if (rep_k > 0) {
-            visible_ids.resize(visible_ids.size() - rep_k);
-            visible_cap_reached = true;
-            return false;
-          }
           // Preserve DSML / grounding special tokens when decoding so
           // SkyTagStreamFilter sees exact `<｜DSML｜ calls>` and `<｜box｜>`.
           const bool keep_markup =
@@ -1058,6 +1068,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             if (!vis.empty()) {
               visible_accum += vis;
               emit_stream_text(vis);
+            }
+          }
+          // Only run repetition-loop cutoff outside open structured tool-call
+          // blocks so parallel DSML drawing batches are never chopped mid-tag!
+          if (!sky_filter.in_structured_tag()) {
+            const size_t rep_k = detect_repeat_tail(visible_ids);
+            if (rep_k > 0) {
+              visible_ids.resize(visible_ids.size() - rep_k);
+              visible_cap_reached = true;
+              return false;
             }
           }
           if (static_cast<int>(visible_ids.size()) >= max_new_tokens) {

@@ -24,7 +24,7 @@ constexpr int kHcDim = kHcMult * kHidden;  // 20480
 constexpr int kHcSplits = 32;
 constexpr int kHcSplitCols = kHcDim / kHcSplits;  // 640
 
-__global__ void __launch_bounds__(256, 4) hc_mixes_splitk_kernel(
+__global__ void __launch_bounds__(256, 3) hc_mixes_splitk_kernel(
     const bf16* __restrict__ residual, const float* __restrict__ hc_fn,
     float* __restrict__ mix_part, float* __restrict__ sqr_part, int m) {
   const int split = blockIdx.x;
@@ -187,7 +187,7 @@ __global__ void hc_pre_rmsnorm_kernel(
 
   float p[kHcMult];
 #pragma unroll
-  for (int s = 0; s < kHcMult; ++s) p[s] = __ldg(pre_mix + t * kHcMult + s);
+  for (int s = 0; s < kHcMult; ++s) p[s] = ldg_cg_f32(pre_mix + t * kHcMult + s);
 
   float acc[16] = {};
   const size_t t_off = static_cast<size_t>(t) * kHcMult * kHidden;
@@ -295,10 +295,10 @@ __global__ void hc_post_kernel(const bf16* __restrict__ x,
   float cm[kHcMult][kHcMult];
 #pragma unroll
   for (int dst = 0; dst < kHcMult; ++dst) {
-    pm[dst] = __ldg(post + t * kHcMult + dst);
+    pm[dst] = ldg_cg_f32(post + t * kHcMult + dst);
 #pragma unroll
     for (int src = 0; src < kHcMult; ++src) {
-      cm[src][dst] = __ldg(comb + (t * kHcMult + src) * kHcMult + dst);
+      cm[src][dst] = ldg_cg_f32(comb + (t * kHcMult + src) * kHcMult + dst);
     }
   }
 
@@ -582,7 +582,8 @@ __global__ void __launch_bounds__(kHidThreads, 2)
   const int lane = tid & 31;
   if (t >= m) return;
 
-  // Preload static weights & residual streams BEFORE pdl_wait()!
+  // Preload static RMSNorm weights BEFORE pdl_wait(); mutable residual & mHC
+  // coefficients MUST be loaded via L2-coherent cg loads AFTER pdl_wait()!
   uint4 gamma_v[2];
   if constexpr (!kResidualOnly) {
     const uint4* gp = reinterpret_cast<const uint4*>(norm_w);
@@ -590,42 +591,46 @@ __global__ void __launch_bounds__(kHidThreads, 2)
     gamma_v[1] = __ldg(gp + tid + kHidThreads);
   }
 
+  pdl_wait();
+
   const size_t r_base = static_cast<size_t>(t) * kHcMult * kHidden;
-  uint4 res_v[2][kHcMult];
-#pragma unroll
-  for (int src = 0; src < kHcMult; ++src) {
-    const uint4* rp =
-        reinterpret_cast<const uint4*>(residual_in + r_base + src * kHidden);
-    res_v[0][src] = ldg_cg_u4(rp + tid);
-    res_v[1][src] = ldg_cg_u4(rp + tid + kHidThreads);
-  }
 
   float pm[kHcMult], pre_m[kHcMult], cm[kHcMult][kHcMult];
 #pragma unroll
   for (int dst = 0; dst < kHcMult; ++dst) {
-    pm[dst] = __ldg(post + t * kHcMult + dst);
+    pm[dst] = ldg_cg_f32(post + t * kHcMult + dst);
     if constexpr (!kResidualOnly) {
-      pre_m[dst] = __ldg(pre_mix + t * kHcMult + dst);
+      pre_m[dst] = ldg_cg_f32(pre_mix + t * kHcMult + dst);
     }
 #pragma unroll
     for (int src = 0; src < kHcMult; ++src) {
-      cm[src][dst] = __ldg(comb + (t * kHcMult + src) * kHcMult + dst);
+      cm[src][dst] = ldg_cg_f32(comb + (t * kHcMult + src) * kHcMult + dst);
     }
   }
-
-  pdl_wait();
 
   const uint32_t active_stage = ld_volatile_u32(mbox.stage_state + 1);
   const uint4 sentinel_u4 = make_uint4(0x80008000u, 0x80008000u, 0x80008000u,
                                        0x80008000u);
 
-  float prenorm[2][8];
+  // Store collapsed BF16x8 in compact uint4s (8 regs total -> 0 stack frame!).
+  uint4 prenorm_u4[2];
   float sqr_sum = 0.0f;
 
+#pragma unroll
   for (int trip = 0; trip < 2; ++trip) {
     const int frag = tid + trip * kHidThreads;
-    // Poll all tp_world rank slots until every rank's fragment clears -0.0.
-    uint4 rank_vals[kMaxTpWorld];
+    // Load residual_in[0..3] for this trip while polling Lamport slots!
+    uint4 res_v[kHcMult];
+#pragma unroll
+    for (int src = 0; src < kHcMult; ++src) {
+      const uint4* rp =
+          reinterpret_cast<const uint4*>(residual_in + r_base + src * kHidden);
+      res_v[src] = ldg_cg_u4(rp + frag);
+    }
+
+    // Poll all tp_world rank slots in deterministic rank order and accumulate
+    // directly into FP32 red[8] (zero stack frame, identical FP32 sum order!).
+    float red[8] = {};
     for (int r = 0; r < mbox.tp_world; ++r) {
       const size_t slot_u4 =
           ((static_cast<size_t>(active_stage * mbox.tp_world + r) *
@@ -638,14 +643,7 @@ __global__ void __launch_bounds__(kHidThreads, 2)
       while (u4_has_bf16_negzero(v)) {
         v = ld_volatile_u4(ptr);
       }
-      rank_vals[r] = v;
-    }
-
-    // FP32 rank-order reduction -> BF16 round (matches unfused all-reduce).
-    float red[8] = {};
-    for (int r = 0; r < mbox.tp_world; ++r) {
-      const __nv_bfloat162* rh =
-          reinterpret_cast<const __nv_bfloat162*>(&rank_vals[r]);
+      const __nv_bfloat162* rh = reinterpret_cast<const __nv_bfloat162*>(&v);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float2 f = __bfloat1622float2(rh[j]);
@@ -663,7 +661,7 @@ __global__ void __launch_bounds__(kHidThreads, 2)
 #pragma unroll
     for (int src = 0; src < kHcMult; ++src) {
       const __nv_bfloat162* rh =
-          reinterpret_cast<const __nv_bfloat162*>(&res_v[trip][src]);
+          reinterpret_cast<const __nv_bfloat162*>(&res_v[src]);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float2 f = __bfloat1622float2(rh[j]);
@@ -700,12 +698,17 @@ __global__ void __launch_bounds__(kHidThreads, 2)
     }
 
     if constexpr (!kResidualOnly) {
+      uint4 pv;
+      uint32_t* pw = reinterpret_cast<uint32_t*>(&pv);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float c_bf = __bfloat162float(__float2bfloat16_rn(col_acc[i]));
-        prenorm[trip][i] = c_bf;
-        sqr_sum = fmaf(c_bf, c_bf, sqr_sum);
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t pk = pack_bf16x2(col_acc[2 * j], col_acc[2 * j + 1]);
+        pw[j] = pk;
+        const float2 cf =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
+        sqr_sum = fmaf(cf.x, cf.x, fmaf(cf.y, cf.y, sqr_sum));
       }
+      prenorm_u4[trip] = pv;
     }
 
     // Immediately clear consumed mailbox slots back to 0x8000 sentinel.
@@ -741,17 +744,20 @@ __global__ void __launch_bounds__(kHidThreads, 2)
 
     uint4* nout =
         reinterpret_cast<uint4*>(norm_out + static_cast<size_t>(t) * kHidden);
+#pragma unroll
     for (int trip = 0; trip < 2; ++trip) {
       const int frag = tid + trip * kHidThreads;
       const __nv_bfloat162* gh =
           reinterpret_cast<const __nv_bfloat162*>(&gamma_v[trip]);
+      const __nv_bfloat162* ph =
+          reinterpret_cast<const __nv_bfloat162*>(&prenorm_u4[trip]);
       uint4 ov;
       uint32_t* ow = reinterpret_cast<uint32_t*>(&ov);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float2 gf = __bfloat1622float2(gh[j]);
-        ow[j] = pack_bf16x2(prenorm[trip][2 * j] * inv_rms * gf.x,
-                            prenorm[trip][2 * j + 1] * inv_rms * gf.y);
+        const float2 pf = __bfloat1622float2(ph[j]);
+        ow[j] = pack_bf16x2(pf.x * inv_rms * gf.x, pf.y * inv_rms * gf.y);
       }
       nout[frag] = ov;
     }

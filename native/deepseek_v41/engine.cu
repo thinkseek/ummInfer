@@ -112,6 +112,12 @@ inline void cpu_relax() {
 // fits in one shot; prefill chunks larger than this use chunked P2P reduce.
 constexpr int kLamportCapM = 16;
 constexpr int kMaxPrefillChunk = 512;
+// Backbone SWA ring capacity: must exceed kMaxPrefillChunk (512) + kSwaWindow (128) = 640
+// so neither M=6 verify nor 512-token chunked prefill can ever overwrite live causal
+// SWA slots before sparse_mla reads them (40 * 1024 * 544B = 22.3 MB VRAM total,
+// and makes M=6 verify SWA backup/restore 100% unnecessary!).
+constexpr int kSwaRingSlots = 1024;
+constexpr int kSwaRingMask = kSwaRingSlots - 1;
 constexpr int kDsparkSwaSlots = kSwaWindow + kDsparkBlockSize;  // 133
 constexpr size_t kMaxPrefixEntries = 4;
 
@@ -241,44 +247,67 @@ __global__ void dsv41_lamport_collect_plain_bf16_kernel(
   }
 }
 
-// Build per-token positions, SWA ring write slots, SWA attention indices
-// [M, 128] (causal, padded with -1), and compressed lengths [M] for ratio 2 & 1.
+// Build per-token positions, backbone SWA ring write slots (`pos & 1023`),
+// causal SWA-128 attention indices [M, 128] (mapped mod 1024, padded with -1),
+// compressed lengths [M] for ratio 2 & 1, and scalar `*step_start_pos` for
+// graph-capturable devpos compressor/indexer kernels.
 __global__ void dsv41_build_step_meta_kernel(
     int start_pos, int m, int64_t* __restrict__ positions,
     int* __restrict__ swa_slots, int* __restrict__ swa_indices,
-    int* __restrict__ comp_lens_r2, int* __restrict__ comp_lens_r1) {
+    int* __restrict__ comp_lens_r2, int* __restrict__ comp_lens_r1,
+    int* __restrict__ step_start_pos) {
   const int t = blockIdx.x;
   const int tid = threadIdx.x;  // 0..127
   if (t >= m) return;
   const int pos = start_pos + t;
   if (tid == 0) {
+    if (t == 0 && step_start_pos != nullptr) {
+      *step_start_pos = start_pos;
+    }
     positions[t] = static_cast<int64_t>(pos);
-    swa_slots[t] = pos % kSwaWindow;
+    swa_slots[t] = pos & kSwaRingMask;
     comp_lens_r2[t] = (pos + 1) / 2;
     comp_lens_r1[t] = pos + 1;
   }
-  // Causal SWA-128 window: attend to [max(0, pos - 127) .. pos] mapped mod 128.
+  // Causal SWA-128 window: attend to [max(0, pos - 127) .. pos] mapped mod 1024.
   const int win_start = (pos >= kSwaWindow - 1) ? (pos - (kSwaWindow - 1)) : 0;
   const int win_len = pos - win_start + 1;
   if (tid < kSwaWindow) {
     swa_indices[t * kSwaWindow + tid] =
-        (tid < win_len) ? ((win_start + tid) % kSwaWindow) : -1;
+        (tid < win_len) ? ((win_start + tid) & kSwaRingMask) : -1;
   }
 }
 
+// Single-block DSpark context metadata for `dspark_swa_` (128-slot context ring).
+__global__ void dsv41_dspark_ctx_meta_kernel(int start_pos, int count,
+                                             int64_t* __restrict__ positions,
+                                             int* __restrict__ swa_slots) {
+  const int t = threadIdx.x;
+  if (t >= count) return;
+  const int pos = start_pos + t;
+  positions[t] = static_cast<int64_t>(pos);
+  swa_slots[t] = pos & (kSwaWindow - 1);
+}
+
 // Fixed-stride-133 DSpark k=5 input preparation (CUDA-graph invariant stride!).
+// `anchor_tok` is passed directly as a scalar (eliminating a host->dev memcpy!);
+// `anchor_pos` (= cur_pos_) is the position of `anchor_tok`; `dspark_swa_`
+// holds context positions [0 .. anchor_pos - 1], so:
+//   - draft tokens [anchor, NOISE, NOISE, NOISE, NOISE] live at [anchor_pos .. anchor_pos+4]
+//   - valid SWA context slots = min(anchor_pos, 128) (matching model.py:1027,1057!).
 __global__ void dsv41_dspark_prep_fixed133_kernel(
-    const int* __restrict__ anchor_token_dev, int start_pos, int block_size,
-    int noise_token_id, int* __restrict__ draft_ids,
+    int anchor_tok, int* __restrict__ anchor_token_dev, int anchor_pos,
+    int block_size, int noise_token_id, int* __restrict__ draft_ids,
     int64_t* __restrict__ positions, int* __restrict__ draft_swa_slots,
     int* __restrict__ swa_indices_133) {
   const int tid = threadIdx.x;  // 0..255
+  if (tid == 0) anchor_token_dev[0] = anchor_tok;
   if (tid < block_size) {
-    draft_ids[tid] = (tid == 0) ? anchor_token_dev[0] : noise_token_id;
-    positions[tid] = static_cast<int64_t>(start_pos + 1 + tid);
+    draft_ids[tid] = (tid == 0) ? anchor_tok : noise_token_id;
+    positions[tid] = static_cast<int64_t>(anchor_pos + tid);
     draft_swa_slots[tid] = kSwaWindow + tid;
   }
-  const int ctx_len = (start_pos + 1 < kSwaWindow) ? (start_pos + 1) : kSwaWindow;
+  const int ctx_len = (anchor_pos < kSwaWindow) ? anchor_pos : kSwaWindow;
   const int total_slots = kDsparkSwaSlots;  // 133
   for (int i = tid; i < block_size * total_slots; i += blockDim.x) {
     const int col = i % total_slots;
@@ -292,37 +321,26 @@ __global__ void dsv41_dspark_prep_fixed133_kernel(
   }
 }
 
-// Backup the 6 SWA-128 ring slots across all 40 backbone layers before M=6 verify.
-__global__ void dsv41_swa_backup_kernel(
-    const K::SwaKvRecord* __restrict__ swa_all,
-    K::SwaKvRecord* __restrict__ backup, int start_pos, int width) {
-  const int layer = blockIdx.x;  // 0..39
-  const int k = blockIdx.y;      // 0..width-1
-  const int tid = threadIdx.x;   // 0..33 (34 x 16B = 544B exact)
-  if (tid >= 34) return;
-  const int slot = (start_pos + k) % kSwaWindow;
-  const uint4* src = reinterpret_cast<const uint4*>(
-      swa_all + static_cast<size_t>(layer) * kSwaWindow + slot);
-  uint4* dst = reinterpret_cast<uint4*>(
-      backup + (static_cast<size_t>(layer) * width + k));
-  dst[tid] = src[tid];
-}
-
-// Restore rejected SWA-128 ring slots [commit_len..width-1] after partial verify.
-__global__ void dsv41_swa_restore_rejected_kernel(
-    K::SwaKvRecord* __restrict__ swa_all,
-    const K::SwaKvRecord* __restrict__ backup, int start_pos, int commit_len,
-    int width) {
-  const int layer = blockIdx.x;  // 0..39
-  const int k = blockIdx.y;      // 0..width-1
-  const int tid = threadIdx.x;   // 0..33
-  if (k < commit_len || tid >= 34) return;
-  const int slot = (start_pos + k) % kSwaWindow;
-  const uint4* src = reinterpret_cast<const uint4*>(
-      backup + (static_cast<size_t>(layer) * width + k));
-  uint4* dst = reinterpret_cast<uint4*>(
-      swa_all + static_cast<size_t>(layer) * kSwaWindow + slot);
-  dst[tid] = src[tid];
+// O(1) ratio=2 compressor carry-state restoration after partial verify when
+// `(anchor_pos + commit_len)` is odd: copies the single even tail token
+// `row_idx = commit_len - 1` from `d_comp_kv_raw_[0..2]` / `d_comp_sc_raw_[0..2]`
+// into slot 0 of `comp_kv_state_` / `comp_sc_state_` (layers 2, 8, 14).
+// Requires ZERO pre-verify backup and ZERO compressor replay!
+__global__ void dsv41_set_comp_carry_kernel(
+    const float* __restrict__ kv0, const float* __restrict__ kv1,
+    const float* __restrict__ kv2, const float* __restrict__ sc0,
+    const float* __restrict__ sc1, const float* __restrict__ sc2,
+    float* __restrict__ comp_kv_state, float* __restrict__ comp_sc_state,
+    int row_idx) {
+  const int slot = blockIdx.x;  // 0..2
+  const int d = threadIdx.x;    // 0..511
+  if (slot >= 3 || d >= kHeadDim) return;
+  const float* kv_src = (slot == 0) ? kv0 : ((slot == 1) ? kv1 : kv2);
+  const float* sc_src = (slot == 0) ? sc0 : ((slot == 1) ? sc1 : sc2);
+  const size_t src_off = static_cast<size_t>(row_idx) * kHeadDim + d;
+  const size_t dst_off = static_cast<size_t>(slot) * 2 * kHeadDim + d;
+  comp_kv_state[dst_off] = kv_src[src_off];
+  comp_sc_state[dst_off] = sc_src[src_off];
 }
 
 // Compact CompKvRecord array [old_len] -> [keep_count] via keep_idx[0..keep_count-1].
@@ -352,12 +370,13 @@ __global__ void dsv41_compact_idx_k_kernel(
   if (tid == 0) tmp_sc[i] = src_sc[old_i];
 }
 
-// Realign SWA-128 ring after visual_shared compaction so tail tokens live at
-// `(new_pos) % 128` corresponding to `keep_cols[new_pos] % 128`.
+// Realign SWA ring after visual_shared compaction so the `win = min(keep_count, 128)`
+// tail tokens are staged into `swa_tmp[layer * 128 + k]` and copied back to
+// `(keep_count - win + k) % ring_slots` (works for both 1024-slot backbone and 128-slot DSpark!).
 __global__ void dsv41_realign_swa_ring_kernel(
     const K::SwaKvRecord* __restrict__ swa_in,
     K::SwaKvRecord* __restrict__ swa_tmp, const int* __restrict__ keep_cols,
-    int keep_count, int stride_records) {
+    int keep_count, int stride_records, int ring_slots) {
   const int layer = blockIdx.x;
   const int k = blockIdx.y;     // 0..win-1
   const int tid = threadIdx.x;  // 0..33 (544B)
@@ -365,26 +384,28 @@ __global__ void dsv41_realign_swa_ring_kernel(
   if (k >= win || tid >= 34) return;
   const int new_pos = keep_count - win + k;
   const int old_pos = keep_cols[new_pos];
-  const int old_slot = old_pos % kSwaWindow;
-  const int new_slot = new_pos % kSwaWindow;
+  const int old_slot = old_pos % ring_slots;
   const uint4* s = reinterpret_cast<const uint4*>(
       swa_in + static_cast<size_t>(layer) * stride_records + old_slot);
   uint4* d = reinterpret_cast<uint4*>(
-      swa_tmp + static_cast<size_t>(layer) * kSwaWindow + new_slot);
+      swa_tmp + static_cast<size_t>(layer) * kSwaWindow + k);
   d[tid] = s[tid];
 }
 
 __global__ void dsv41_copy_swa_ring_back_kernel(
     K::SwaKvRecord* __restrict__ swa_out,
-    const K::SwaKvRecord* __restrict__ swa_tmp, int stride_records) {
+    const K::SwaKvRecord* __restrict__ swa_tmp, int keep_count,
+    int stride_records, int ring_slots) {
   const int layer = blockIdx.x;
-  const int slot = blockIdx.y;  // 0..127
+  const int k = blockIdx.y;     // 0..win-1
   const int tid = threadIdx.x;  // 0..33
-  if (tid >= 34) return;
+  const int win = (keep_count < kSwaWindow) ? keep_count : kSwaWindow;
+  if (k >= win || tid >= 34) return;
+  const int new_slot = (keep_count - win + k) % ring_slots;
   const uint4* s = reinterpret_cast<const uint4*>(
-      swa_tmp + static_cast<size_t>(layer) * kSwaWindow + slot);
+      swa_tmp + static_cast<size_t>(layer) * kSwaWindow + k);
   uint4* d = reinterpret_cast<uint4*>(
-      swa_out + static_cast<size_t>(layer) * stride_records + slot);
+      swa_out + static_cast<size_t>(layer) * stride_records + new_slot);
   d[tid] = s[tid];
 }
 
@@ -594,14 +615,15 @@ struct TpRankContext {
   std::shared_ptr<Dsv41EngramEngine> shared_engram;
 };
 
-// Segmented static CUDA Graph cache for one fixed batch width M (1 or 6).
-// Segment indices:
-//   0: Embed + L0..L1 (excluding Engram H2D wait boundary)
-//   1..8: post-indexer Attention + MoE segments between indexer layers
-//         {2, 8, 14, 20, 24, 28, 32, 36} -> next indexer or final norm/head.
+// Two-graph CUDA Graph cache for one fixed batch width M (1 or 6):
+//   Seg 0: Embed + L0 (~230 us, overlaps 100% of CPU Engram lookup + H2D DMA!)
+//   Seg 1: MONOLITHIC L1..L39 (all 8 devpos compressors + persistent FP8
+//          indexers inline!) + LM Head (+ greedy TP4 sample & verify) ->
+//          ZERO mid-step eager kernels, ZERO 4-thread launch skew across L1..L39!
 struct SegmentedGraphSet {
-  static constexpr int kNumSegments = 9;
+  static constexpr int kNumSegments = 2;
   bool captured = false;
+  bool greedy_tail = false;
   int m = 0;
   cudaGraph_t graphs[kNumSegments]{};
   cudaGraphExec_t execs[kNumSegments]{};
@@ -618,6 +640,7 @@ struct SegmentedGraphSet {
       }
     }
     captured = false;
+    greedy_tail = false;
     m = 0;
   }
   ~SegmentedGraphSet() { destroy(); }
@@ -670,8 +693,7 @@ struct Engine::Impl {
   float* cos_sin_yarn_ = nullptr;  // theta=160000, YaRN factor=16 (L=2..39)
 
   // Persistent KV caches.
-  K::SwaKvRecord* swa_cache_ = nullptr;       // [40 * 128]
-  K::SwaKvRecord* swa_backup_ = nullptr;      // [40 * 6] verify rollback
+  K::SwaKvRecord* swa_cache_ = nullptr;       // [40 * 1024] collision-free ring
   K::SwaKvRecord* dspark_swa_ = nullptr;      // [3 * 133] (128 ctx + 5 draft)
   std::array<int, kNumKvSourceSlots> comp_cap_{};
   std::array<K::CompKvRecord*, kNumKvSourceSlots> comp_kv_{};
@@ -679,8 +701,6 @@ struct Engine::Impl {
   // Compressor carry state for ratio=2 layers (slots 0,1,2 = layers 2,8,14).
   float* comp_kv_state_ = nullptr;       // [3 * 2 * 512]
   float* comp_sc_state_ = nullptr;       // [3 * 2 * 512]
-  float* comp_kv_state_snap_ = nullptr;  // [3 * 2 * 512] verify rollback
-  float* comp_sc_state_snap_ = nullptr;  // [3 * 2 * 512] verify rollback
 
   // Dynamic workspaces (grown monotonically up to max_m_).
   int ws_max_m_ = 0;
@@ -694,6 +714,7 @@ struct Engine::Impl {
   // Activation buffers.
   int* d_ids_ = nullptr;
   int64_t* d_positions_ = nullptr;
+  int* d_step_start_pos_ = nullptr;
   int* d_swa_slots_ = nullptr;
   int* d_swa_indices_ = nullptr;
   int* d_comp_lens_r2_ = nullptr;
@@ -767,11 +788,28 @@ struct Engine::Impl {
   int* h_pinned_out_ = nullptr;      // [16] (argmax / accepted tokens + count)
   int* h_pinned_draft_ = nullptr;    // [8]  ([anchor, d1..d5] for CPU Engram)
 
-  // Static segmented CUDA graphs for decode M=1 and verify M=6.
+  // Static segmented CUDA graphs for decode M=1, verify M=6, DSpark draft, and
+  // per-commit-len (1..6) DSpark context injection.
   SegmentedGraphSet graph_m1_;
   SegmentedGraphSet graph_m6_;
   cudaGraph_t dspark_graph_ = nullptr;
   cudaGraphExec_t dspark_graph_exec_ = nullptr;
+  bool dspark_graph_greedy_ = false;
+  cudaGraph_t dspark_inject_graphs_[kDsparkVerifyWidth]{};
+  cudaGraphExec_t dspark_inject_execs_[kDsparkVerifyWidth]{};
+
+  void destroy_dspark_inject_graphs() noexcept {
+    for (int i = 0; i < kDsparkVerifyWidth; ++i) {
+      if (dspark_inject_execs_[i]) {
+        cudaGraphExecDestroy(dspark_inject_execs_[i]);
+        dspark_inject_execs_[i] = nullptr;
+      }
+      if (dspark_inject_graphs_[i]) {
+        cudaGraphDestroy(dspark_inject_graphs_[i]);
+        dspark_inject_graphs_[i] = nullptr;
+      }
+    }
+  }
 
   int cur_pos_ = 0;
 
@@ -880,7 +918,7 @@ struct Engine::Impl {
       EngramOptions eopts;
       eopts.madvise_random = true;
       eopts.madvise_hugepage = true;
-      eopts.mlock_tables = env_flag("UMM_DSV41_ENGRAM_MLOCK", false);
+      eopts.mlock_tables = env_flag("UMM_DSV41_ENGRAM_MLOCK", true);
       eopts.load_tables = env_flag("UMM_DSV41_ENGRAM_LOAD", true);
       engram_ = std::make_shared<Dsv41EngramEngine>(cfg_, model_dir_, eopts);
     }
@@ -892,6 +930,21 @@ struct Engine::Impl {
     allocate_static_caches();
     ensure_workspace(std::min(max_seq_, kMaxPrefillChunk));
     ensure_engram_staging(kMaxPrefillChunk);
+
+    // Eager-load 32-layer Vision ViT + 2-layer Aligner on rank 0 (~1.1 GB VRAM,
+    // ~0.5 s) so status reports `vision_loaded: true` immediately and first-frame
+    // Sky visual turns incur zero cold-load spike. Gracefully skips on text-only
+    // partial dev subsets lacking vision shards.
+    if (tp_rank_ == 0 && cfg_.vision_config.enabled() &&
+        env_flag("UMM_DSV41_LOAD_VISION", true)) {
+      try {
+        ensure_vision_loaded();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr,
+                     "dsv41: eager vision load skipped (%s); will lazy-load on first image\n",
+                     e.what());
+      }
+    }
 
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     load_ms_ = ms_since(t0);
@@ -914,6 +967,7 @@ struct Engine::Impl {
     graph_m6_.destroy();
     if (dspark_graph_exec_) cudaGraphExecDestroy(dspark_graph_exec_);
     if (dspark_graph_) cudaGraphDestroy(dspark_graph_);
+    destroy_dspark_inject_graphs();
 
     prefix_cache_.clear();
     visual_sessions_.clear();
@@ -954,13 +1008,11 @@ struct Engine::Impl {
         static_cast<float>(cfg_.text_config.rope_scaling.beta_fast),
         static_cast<float>(cfg_.text_config.rope_scaling.beta_slow), stream_);
 
-    // SWA-128 rings (40 backbone layers + 3 DSpark layers x 133 slots).
+    // SWA rings: 40 backbone layers x 1024 slots (collision-free across M=6 verify
+    // & 512-token prefill) + 3 DSpark layers x 133 slots (128 ctx + 5 draft).
     DSV41_CUDA_CHECK(
-        cudaMalloc(&swa_cache_, static_cast<size_t>(kLayers) * kSwaWindow *
+        cudaMalloc(&swa_cache_, static_cast<size_t>(kLayers) * kSwaRingSlots *
                                     sizeof(K::SwaKvRecord)));
-    DSV41_CUDA_CHECK(
-        cudaMalloc(&swa_backup_, static_cast<size_t>(kLayers) *
-                                     kDsparkVerifyWidth * sizeof(K::SwaKvRecord)));
     DSV41_CUDA_CHECK(
         cudaMalloc(&dspark_swa_, static_cast<size_t>(kDsparkLayers) *
                                      kDsparkSwaSlots * sizeof(K::SwaKvRecord)));
@@ -982,8 +1034,6 @@ struct Engine::Impl {
     const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
     DSV41_CUDA_CHECK(cudaMalloc(&comp_kv_state_, st_bytes));
     DSV41_CUDA_CHECK(cudaMalloc(&comp_sc_state_, st_bytes));
-    DSV41_CUDA_CHECK(cudaMalloc(&comp_kv_state_snap_, st_bytes));
-    DSV41_CUDA_CHECK(cudaMalloc(&comp_sc_state_snap_, st_bytes));
 
     // Fixed-size LM head + DSpark scratch.
     DSV41_CUDA_CHECK(cudaMalloc(
@@ -1029,7 +1079,6 @@ struct Engine::Impl {
     cf(cos_sin_base_);
     cf(cos_sin_yarn_);
     cf(swa_cache_);
-    cf(swa_backup_);
     cf(dspark_swa_);
     for (int s = 0; s < kNumKvSourceSlots; ++s) {
       cf(comp_kv_[s]);
@@ -1038,8 +1087,6 @@ struct Engine::Impl {
     }
     cf(comp_kv_state_);
     cf(comp_sc_state_);
-    cf(comp_kv_state_snap_);
-    cf(comp_sc_state_snap_);
     cf(d_logits_shard_);
     cf(d_sampled_tokens_);
     cf(d_dspark_anchor_);
@@ -1081,9 +1128,10 @@ struct Engine::Impl {
     for (int i = 0; i < 2; ++i) {
       if (h_engram_pinned_[i]) cudaFreeHost(h_engram_pinned_[i]);
       if (d_engram_staged_[i]) cudaFree(d_engram_staged_[i]);
-      DSV41_CUDA_CHECK(cudaMallocHost(
+      DSV41_CUDA_CHECK(cudaHostAlloc(
           &h_engram_pinned_[i],
-          static_cast<size_t>(cap) * kEngramEmbedDim * sizeof(uint16_t)));
+          static_cast<size_t>(cap) * kEngramEmbedDim * sizeof(uint16_t),
+          cudaHostAllocPortable));
       DSV41_CUDA_CHECK(cudaMalloc(
           &d_engram_staged_[i],
           static_cast<size_t>(cap) * kEngramEmbedDim * sizeof(bf16)));
@@ -1129,6 +1177,7 @@ struct Engine::Impl {
     cf(mhc_ws_.comb);
     cf(d_ids_);
     cf(d_positions_);
+    cf(d_step_start_pos_);
     cf(d_swa_slots_);
     cf(d_swa_indices_);
     cf(d_comp_lens_r2_);
@@ -1177,6 +1226,8 @@ struct Engine::Impl {
       cudaGraphDestroy(dspark_graph_);
       dspark_graph_ = nullptr;
     }
+    dspark_graph_greedy_ = false;
+    destroy_dspark_inject_graphs();
     free_workspace();
 
     ws_max_m_ = req_m;
@@ -1258,6 +1309,8 @@ struct Engine::Impl {
     // Step metadata & activations.
     DSV41_CUDA_CHECK(cudaMalloc(&d_ids_, M * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_positions_, M * sizeof(int64_t)));
+    DSV41_CUDA_CHECK(cudaMalloc(&d_step_start_pos_, sizeof(int)));
+    DSV41_CUDA_CHECK(cudaMemset(d_step_start_pos_, 0, sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_swa_slots_, M * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_swa_indices_, M * kSwaWindow * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_comp_lens_r2_, M * sizeof(int)));
@@ -1293,6 +1346,7 @@ struct Engine::Impl {
       DSV41_CUDA_CHECK(cudaMalloc(&d_comp_sc_raw_[s], M * kHeadDim * sizeof(float)));
     }
     DSV41_CUDA_CHECK(cudaMalloc(&d_comp_latent_, M * kHeadDim * sizeof(bf16)));
+    DSV41_CUDA_CHECK(cudaMemset(d_comp_latent_, 0, M * kHeadDim * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_idx_k_raw_, M * kIndexHeadDim * sizeof(bf16)));
     DSV41_CUDA_CHECK(
         cudaMalloc(&d_idx_q_bf16_, M * kIndexHeads * kIndexHeadDim * sizeof(bf16)));
@@ -1347,6 +1401,16 @@ struct Engine::Impl {
         comp_kv_state_, 0, 3u * 2u * kHeadDim * sizeof(float), stream_));
     DSV41_CUDA_CHECK(cudaMemsetAsync(
         comp_sc_state_, 0, 3u * 2u * kHeadDim * sizeof(float), stream_));
+    DSV41_CUDA_CHECK(cudaMemsetAsync(
+        dspark_swa_, 0,
+        static_cast<size_t>(kDsparkLayers) * kDsparkSwaSlots *
+            sizeof(K::SwaKvRecord),
+        stream_));
+  }
+
+  void init_text_decode_masks(int m) {
+    DSV41_CUDA_CHECK(cudaMemsetAsync(d_is_image_mask_, 0, m, stream_));
+    DSV41_CUDA_CHECK(cudaMemsetAsync(d_engram_mask_, 1, m, stream_));
   }
 
   // Lazy-load 32-layer Vision ViT + 2-layer Aligner on first image request.
@@ -1465,10 +1529,12 @@ struct Engine::Impl {
     return pv;
   }
 
-  // Kick off async CPU Host-RAM Engram lookup + H2D memcpy on engram_h2d_stream_
-  // BEFORE launching GPU layer 0 (overlaps L0 for slot 0 and L1..L13 for slot 1!).
-  double prefetch_engram_async(const int* token_ids, const uint8_t* engram_mask,
-                               int start_pos, int m, bool record_history) {
+  // CPU-only Host-RAM Engram hash + BF16 table gather into `h_engram_pinned_[0..1]`.
+  // In TP=2/4, ONLY rank 0 calls this (eliminating 4x redundant 203 GB RAM reads!);
+  // all ranks then DMA from rank 0's portable pinned buffer on `engram_h2d_stream_`.
+  double compute_engram_cpu_only(const int* token_ids,
+                                 const uint8_t* engram_mask, int start_pos,
+                                 int m, bool record_history) {
     if (!engram_ || !engram_->tables_loaded() || !engram_session_ || m <= 0) {
       return 0.0;
     }
@@ -1493,20 +1559,43 @@ struct Engine::Impl {
     engram_session_->hash_tokens(token_ids, m, start_pos, engram_mask,
                                  h_engram_hashes_.data());
 
-    const size_t copy_bytes =
-        static_cast<size_t>(m) * kEngramEmbedDim * sizeof(uint16_t);
     for (int slot = 0; slot < std::min(n_eng, 2); ++slot) {
       engram_->lookup_bf16(slot, h_engram_hashes_.data(), m,
                            h_engram_pinned_[slot],
                            /*strided_by_all_layers=*/true);
-      DSV41_CUDA_CHECK(cudaMemcpyAsync(d_engram_staged_[slot],
-                                       h_engram_pinned_[slot], copy_bytes,
-                                       cudaMemcpyHostToDevice,
+    }
+    return ms_since(t0);
+  }
+
+  // Enqueue async H2D DMA from a portable pinned host source `[2]` onto this
+  // rank's `engram_h2d_stream_` and record `engram_ready_ev_[0..1]`.
+  void upload_engram_async_from_host(uint16_t* const pinned_src[2], int m) {
+    if (!engram_ || !engram_->tables_loaded() || m <= 0) return;
+    ensure_engram_staging(m);
+    const int n_eng = std::min(engram_->num_engram_layers(), 2);
+    const size_t copy_bytes =
+        static_cast<size_t>(m) * kEngramEmbedDim * sizeof(uint16_t);
+    for (int slot = 0; slot < n_eng; ++slot) {
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(d_engram_staged_[slot], pinned_src[slot],
+                                       copy_bytes, cudaMemcpyHostToDevice,
                                        engram_h2d_stream_));
       DSV41_CUDA_CHECK(
           cudaEventRecord(engram_ready_ev_[slot], engram_h2d_stream_));
     }
-    return ms_since(t0);
+  }
+
+  // Kick off async CPU Host-RAM Engram lookup + H2D memcpy on engram_h2d_stream_
+  // BEFORE launching GPU layer 0 (overlaps L0 for slot 0 and L1..L13 for slot 1!).
+  double prefetch_engram_async(const int* token_ids, const uint8_t* engram_mask,
+                               int start_pos, int m, bool record_history) {
+    if (!engram_ || !engram_->tables_loaded() || !engram_session_ || m <= 0) {
+      return 0.0;
+    }
+    const double cpu_ms =
+        compute_engram_cpu_only(token_ids, engram_mask, start_pos, m,
+                                record_history);
+    upload_engram_async_from_host(h_engram_pinned_, m);
+    return cpu_ms;
   }
 
   // Plain BF16 All-Reduce for arbitrary m (chunks via Lamport when m > kLamportCapM).
@@ -1522,11 +1611,11 @@ struct Engine::Impl {
     }
   }
 
-  // Run one backbone layer `L` (`0..39`) eagerly OR inside graph capture.
-  // `run_compressor_and_indexer` = false skips the dynamic start_pos/max_comp_len
-  // boundary inside a static graph segment (those run immediately between segments).
+  // Run one backbone layer `L` (`0..39`) pre-attention block eagerly.
   void run_backbone_layer_pre_attn(int L, int m, int start_pos,
-                                   bool has_engram_staged, bf16*& h_cur) {
+                                   bool has_engram_staged, bf16*& h_cur,
+                                   float* pre_cur, float* pre_next) {
+    (void)start_pos;
     const auto& lw = weights_->layers[static_cast<size_t>(L)];
     // (a) Engram at layers 1 & 14 (BEFORE DSpark capture & BEFORE attention!)
     if (lw.has_engram && has_engram_staged) {
@@ -1549,16 +1638,19 @@ struct Engine::Impl {
       K::launch_dsv41_capture_hc_mean(h_cur, d_main_hidden_,
                                       L - kDsparkTargetLayers[0], m, stream_);
     }
-    // (c1) Attention mHC mixes (on concurrent mhc_stream_) + pre-RMSNorm + wqa_wkv + wq_b.
+    // (c1) Attention mHC mixes (on concurrent mhc_stream_ -> writes `pre_next`)
+    //      + pre-RMSNorm (reads `pre_cur`, zero D2D copy!) + wqa_wkv + wq_b.
     DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
     DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
+    K::MhcWorkspace mws = mhc_ws_;
+    mws.pre = pre_next;
     K::launch_dsv41_hc_mixes(h_cur, lw.hc_attn_fn, lw.hc_attn_scale,
                              lw.hc_attn_base, m, kRmsNormEps, kHcEps,
-                             kHcSinkhornIters, mhc_ws_, mhc_stream_);
+                             kHcSinkhornIters, mws, mhc_stream_);
     DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
     K::launch_dsv41_hc_pre_rmsnorm(
-        h_cur, d_pre_mix_, reinterpret_cast<const bf16*>(lw.attn_norm),
+        h_cur, pre_cur, reinterpret_cast<const bf16*>(lw.attn_norm),
         kRmsNormEps, d_x_, nullptr, m, stream_);
 
     const float* rope_tbl = (lw.compress_ratio > 0) ? cos_sin_yarn_ : cos_sin_base_;
@@ -1568,7 +1660,7 @@ struct Engine::Impl {
         d_qkv_, kQLoraRank + kHeadDim, d_qr_, kQLoraRank,
         reinterpret_cast<const bf16*>(lw.q_norm),
         reinterpret_cast<const bf16*>(lw.kv_norm), kRmsNormEps,
-        swa_cache_ + static_cast<size_t>(L) * kSwaWindow, d_swa_slots_,
+        swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_slots_,
         d_positions_, rope_tbl, m, stream_);
     K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.wq_b, d_q_,
                                n_heads_loc_ * kHeadDim, m, dense_ws_, stream_);
@@ -1576,14 +1668,14 @@ struct Engine::Impl {
                            stream_);
   }
 
-  // Dynamic compressor + indexer boundary (called eagerly at L in {2,8,14,20,24,28,32,36}).
-  void run_backbone_layer_comp_and_indexer(int L, int m, int start_pos) {
+  // Static-shape compressor & indexer projections (100% CUDA-Graph capturable!).
+  // Depends only on `d_x_`, `d_qr_`, and `d_positions_` (independent of start_pos).
+  void run_backbone_layer_comp_and_indexer_static(int L, int m) {
     const auto& lw = weights_->layers[static_cast<size_t>(L)];
     const int slot = layer_kv_source_slot(L);
     const int ratio = lw.compress_ratio;
     if (slot < 0 || ratio <= 0) return;
 
-    // Compressor at kv_source layers [2, 8, 14, 20].
     if (lw.has_compressor) {
       if (ratio > 1) {
         K::launch_dsv41_bf16_f32w_linear_f32(
@@ -1597,6 +1689,32 @@ struct Engine::Impl {
             d_x_, kHidden, reinterpret_cast<const bf16*>(lw.comp_wkv_bf16),
             d_comp_kv_raw_[slot], kHeadDim, m, kHeadDim, kHidden, stream_);
       }
+    }
+
+    if (lw.has_indexer_q) {
+      K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.idx_wq_b,
+                                 d_idx_q_bf16_, kIndexHeads * kIndexHeadDim, m,
+                                 dense_ws_, stream_);
+      K::launch_dsv41_indexer_q_rope_quant(
+          d_idx_q_bf16_, d_idx_q_fp8_, d_idx_q_scale_, d_positions_,
+          cos_sin_yarn_, m, /*simulate_fp4=*/true, stream_);
+      K::launch_dsv41_bf16_linear_f32(
+          d_x_, kHidden, reinterpret_cast<const bf16*>(lw.idx_weights_proj),
+          d_idx_weights_, kIndexHeads, m, kIndexHeads, kHidden, stream_,
+          /*out_scale=*/1.0f / 64.0f);
+    }
+  }
+
+  // Dynamic position-dependent compressor pool/insert & indexer logits/topk
+  // (called between static graph segments at L in {2,8,14,20,24,28,32,36}).
+  void run_backbone_layer_comp_and_indexer_dynamic(int L, int m, int start_pos) {
+    const auto& lw = weights_->layers[static_cast<size_t>(L)];
+    const int slot = layer_kv_source_slot(L);
+    const int ratio = lw.compress_ratio;
+    if (slot < 0 || ratio <= 0) return;
+
+    // Compressor carry-pool & cache insert at kv_source layers [2, 8, 14, 20].
+    if (lw.has_compressor) {
       float* kv_st = (ratio > 1) ? (comp_kv_state_ + slot * 2 * kHeadDim) : nullptr;
       float* sc_st = (ratio > 1) ? (comp_sc_state_ + slot * 2 * kHeadDim) : nullptr;
       const int n_emitted = K::launch_dsv41_compressor_pool_norm(
@@ -1621,21 +1739,11 @@ struct Engine::Impl {
       }
     }
 
-    // Indexer at index_source layers [2, 8, 14, 20, 24, 28, 32, 36].
+    // Indexer logits + candidate/topk selection at [2, 8, 14, 20, 24, 28, 32, 36].
     if (lw.has_indexer_q) {
       const int max_comp_len = (start_pos + m) / ratio;
       const int* comp_lens = (ratio == 2) ? d_comp_lens_r2_ : d_comp_lens_r1_;
       if (max_comp_len > 0) {
-        K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.idx_wq_b,
-                                   d_idx_q_bf16_, kIndexHeads * kIndexHeadDim, m,
-                                   dense_ws_, stream_);
-        K::launch_dsv41_indexer_q_rope_quant(
-            d_idx_q_bf16_, d_idx_q_fp8_, d_idx_q_scale_, d_positions_,
-            cos_sin_yarn_, m, /*simulate_fp4=*/true, stream_);
-        K::launch_dsv41_bf16_linear_f32(
-            d_x_, kHidden, reinterpret_cast<const bf16*>(lw.idx_weights_proj),
-            d_idx_weights_, kIndexHeads, m, kIndexHeads, kHidden, stream_,
-            /*out_scale=*/1.0f / 64.0f);
         const bool use_cand_mask = (L > kCandSourceLayer);
         K::launch_dsv41_indexer_logits(
             d_idx_q_fp8_, d_idx_q_scale_, d_idx_weights_, idx_k_cache_[slot],
@@ -1654,9 +1762,69 @@ struct Engine::Impl {
     }
   }
 
+  void run_backbone_layer_comp_and_indexer(int L, int m, int start_pos) {
+    run_backbone_layer_comp_and_indexer_static(L, m);
+    run_backbone_layer_comp_and_indexer_dynamic(L, m, start_pos);
+  }
+
+  // 100% CUDA-Graph capturable compressor + persistent FP8 indexer pipeline
+  // (reads `*d_step_start_pos_` and `comp_lens` on device -> zero host-dependent
+  // launch shapes so ALL 39 layers L1..L39 capture into ONE monolithic Seg 1!).
+  void run_backbone_layer_comp_and_indexer_graph(int L, int m) {
+    const auto& lw = weights_->layers[static_cast<size_t>(L)];
+    const int slot = layer_kv_source_slot(L);
+    const int ratio = lw.compress_ratio;
+    if (slot < 0 || ratio <= 0) return;
+
+    run_backbone_layer_comp_and_indexer_static(L, m);
+
+    // Compressor carry-pool & cache insert at kv_source layers [2, 8, 14, 20].
+    if (lw.has_compressor) {
+      float* kv_st = (ratio > 1) ? (comp_kv_state_ + slot * 2 * kHeadDim) : nullptr;
+      float* sc_st = (ratio > 1) ? (comp_sc_state_ + slot * 2 * kHeadDim) : nullptr;
+      K::launch_dsv41_compressor_pool_norm_devpos(
+          d_comp_kv_raw_[slot], (ratio > 1) ? d_comp_sc_raw_[slot] : nullptr,
+          kv_st, sc_st, reinterpret_cast<const bf16*>(lw.comp_norm), kRmsNormEps,
+          d_comp_latent_, d_step_start_pos_, m, ratio, stream_);
+      const int max_emitted = (m + ratio - 1) / ratio;
+      // CRITICAL ordering (spec §5.3): Indexer K reads PRE-RoPE latent FIRST,
+      // THEN CompKV applies RoPE + FP4 quant and writes comp_kv_[slot]!
+      K::launch_dsv41_bf16_linear_bf16(
+          d_comp_latent_, kHeadDim, reinterpret_cast<const bf16*>(lw.idx_wk),
+          d_idx_k_raw_, kIndexHeadDim, max_emitted, kIndexHeadDim, kHeadDim,
+          stream_);
+      K::launch_dsv41_indexer_k_insert_devpos(
+          d_idx_k_raw_, reinterpret_cast<const bf16*>(lw.idx_k_norm),
+          kRmsNormEps, idx_k_cache_[slot], d_step_start_pos_, m, ratio,
+          cos_sin_yarn_, /*simulate_fp4=*/true, stream_);
+      K::launch_dsv41_comp_kv_rope_insert_devpos(
+          d_comp_latent_, comp_kv_[slot], d_step_start_pos_, m, ratio,
+          cos_sin_yarn_, stream_);
+    }
+
+    // Persistent fixed-grid FP8 indexer logits + candidate/topk selection at
+    // [2, 8, 14, 20, 24, 28, 32, 36] (handles comp_len == 0 cleanly on device!).
+    if (lw.has_indexer_q) {
+      const int* comp_lens = (ratio == 2) ? d_comp_lens_r2_ : d_comp_lens_r1_;
+      const bool use_cand_mask = (L > kCandSourceLayer);
+      K::launch_dsv41_indexer_logits_graph(
+          d_idx_q_fp8_, d_idx_q_scale_, d_idx_weights_, idx_k_cache_[slot],
+          comp_lens, m, use_cand_mask, idx_ws_, stream_);
+      if (L == kCandSourceLayer) {
+        K::launch_dsv41_indexer_select_candidates(
+            comp_lens, m, kCandTopKBlocks, idx_ws_, stream_);
+      }
+      K::launch_dsv41_indexer_topk512(comp_lens, m, kIndexTopK, idx_ws_,
+                                      stream_);
+    }
+  }
+
   // Post-indexer Attention (Sparse MLA -> wo_a -> wo_b -> AR+mHC) + MoE FFN.
+  // Double-buffers `pre_cur` / `pre_next` via pointer swap (ZERO D2D memcpy!).
   void run_backbone_layer_post_idx_and_moe(int L, int m, bf16*& h_cur,
-                                           bf16*& h_alt, bool use_fast_lamport,
+                                           bf16*& h_alt, float*& pre_cur,
+                                           float*& pre_next,
+                                           bool use_fast_lamport,
                                            bool mhc_already_joined = false) {
     const auto& lw = weights_->layers[static_cast<size_t>(L)];
     const int slot = layer_kv_source_slot(L);
@@ -1671,7 +1839,7 @@ struct Engine::Impl {
     // 16-head strided slices for TP=1/TP=2).
     if (n_heads_loc_ <= 16) {
       K::launch_dsv41_sparse_mla(
-          d_q_, swa_cache_ + static_cast<size_t>(L) * kSwaWindow, d_swa_indices_,
+          d_q_, swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_indices_,
           kSwaWindow, comp_ptr, comp_idx_ptr, comp_k, lw.attn_sink,
           kSoftmaxScale, d_positions_, rope_tbl, d_attn_out_, m, n_heads_loc_,
           mla_ws_, stream_, /*apply_inv_rope=*/true);
@@ -1680,7 +1848,7 @@ struct Engine::Impl {
         const int nh = std::min(16, n_heads_loc_ - h0);
         K::launch_dsv41_sparse_mla(
             d_q_ + static_cast<size_t>(h0) * kHeadDim,
-            swa_cache_ + static_cast<size_t>(L) * kSwaWindow, d_swa_indices_,
+            swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_indices_,
             kSwaWindow, comp_ptr, comp_idx_ptr, comp_k, lw.attn_sink + h0,
             kSoftmaxScale, d_positions_, rope_tbl,
             d_attn_out_ + static_cast<size_t>(h0) * kHeadDim, 1, nh, mla_ws_,
@@ -1692,7 +1860,7 @@ struct Engine::Impl {
         dsv41_slice_heads_kernel<<<dim3(m, nh, 1), 64, 0, stream_>>>(
             d_q_, d_q_slice16_, m, n_heads_loc_, h0, nh);
         K::launch_dsv41_sparse_mla(
-            d_q_slice16_, swa_cache_ + static_cast<size_t>(L) * kSwaWindow,
+            d_q_slice16_, swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots,
             d_swa_indices_, kSwaWindow, comp_ptr, comp_idx_ptr, comp_k,
             lw.attn_sink + h0, kSoftmaxScale, d_positions_, rope_tbl,
             d_o_slice16_, m, nh, mla_ws_, stream_, /*apply_inv_rope=*/true);
@@ -1707,19 +1875,17 @@ struct Engine::Impl {
         o_groups_loc_ * kOLoraRank, m, dense_ws_, stream_,
         /*n_group=*/kOLoraRank, /*x_gstride=*/8 * kHeadDim);
 
-    // Wait for concurrent attn mHC mixes to land (skip if already joined at
-    // prior CUDA graph segment end to maintain strict graph isolation).
-    if (!mhc_already_joined) {
-      DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
-    }
-
     if (use_fast_lamport && tp_world_ > 1) {
       K::launch_dsv41_mxfp8_gemm(
           d_wo_a_out_, o_groups_loc_ * kOLoraRank, lw.wo_b, d_y_tmp_, kHidden,
           m, dense_ws_, stream_, 0, 0, /*publish_mbox=*/&mbox_);
-      // Fused Lamport AR + attn mHC post + FFN hc_pre(attn_pre) + ffn_norm!
+      // Join attn mHC mixes AFTER wo_b so wo_b also overlaps with mhc_stream_!
+      if (!mhc_already_joined) {
+        DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
+      }
+      // Fused Lamport AR + attn mHC post + FFN hc_pre(pre_next) + ffn_norm!
       K::launch_dsv41_lamport_collect_mhc_rmsnorm(
-          mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, mhc_ws_.pre,
+          mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, pre_next,
           reinterpret_cast<const bf16*>(lw.ffn_norm), kRmsNormEps, h_alt, d_x_,
           m, /*residual_only=*/false, stream_);
       std::swap(h_cur, h_alt);
@@ -1728,20 +1894,27 @@ struct Engine::Impl {
                                  lw.wo_b, d_y_tmp_, kHidden, m, dense_ws_,
                                  stream_);
       if (tp_world_ > 1) all_reduce_bf16_inplace(d_y_tmp_, m);
+      if (!mhc_already_joined) {
+        DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
+      }
       K::launch_dsv41_hc_post(d_y_tmp_, h_cur, mhc_ws_.post, mhc_ws_.comb,
                               h_alt, m, stream_);
       std::swap(h_cur, h_alt);
       K::launch_dsv41_hc_pre_rmsnorm(
-          h_cur, mhc_ws_.pre, reinterpret_cast<const bf16*>(lw.ffn_norm),
+          h_cur, pre_next, reinterpret_cast<const bf16*>(lw.ffn_norm),
           kRmsNormEps, d_x_, nullptr, m, stream_);
     }
+    // `pre_next` (attn_pre) is now consumed; swap so FFN hc_mixes writes `pre_next`!
+    std::swap(pre_cur, pre_next);
 
-    // (d) FFN sub-block: concurrent FFN mHC mixes + Shared MLP + 384-expert MoE.
+    // (d) FFN sub-block: concurrent FFN mHC mixes (writes `pre_next`) + Shared + MoE.
     DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
     DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
+    K::MhcWorkspace mws = mhc_ws_;
+    mws.pre = pre_next;
     K::launch_dsv41_hc_mixes(h_cur, lw.hc_ffn_fn, lw.hc_ffn_scale,
                              lw.hc_ffn_base, m, kRmsNormEps, kHcEps,
-                             kHcSinkhornIters, mhc_ws_, mhc_stream_);
+                             kHcSinkhornIters, mws, mhc_stream_);
     DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
     K::launch_dsv41_shared_mlp(d_x_, lw.shared_w13, lw.shared_w2,
@@ -1759,7 +1932,7 @@ struct Engine::Impl {
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
       const bool is_last = (L + 1 == kLayers);
       K::launch_dsv41_lamport_collect_mhc_rmsnorm(
-          mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, mhc_ws_.pre,
+          mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, pre_next,
           is_last ? reinterpret_cast<const bf16*>(weights_->global.final_norm)
                   : nullptr,
           kRmsNormEps, h_alt, is_last ? d_x_ : nullptr, m,
@@ -1776,31 +1949,28 @@ struct Engine::Impl {
       std::swap(h_cur, h_alt);
       if (L + 1 == kLayers) {
         K::launch_dsv41_hc_pre_rmsnorm(
-            h_cur, mhc_ws_.pre,
+            h_cur, pre_next,
             reinterpret_cast<const bf16*>(weights_->global.final_norm),
             kRmsNormEps, d_x_, nullptr, m, stream_);
       }
     }
 
-    // Propagate FFN pre_mix as next layer's incoming pre_mix!
-    if (L + 1 < kLayers) {
-      DSV41_CUDA_CHECK(cudaMemcpyAsync(
-          d_pre_mix_, mhc_ws_.pre, static_cast<size_t>(m) * kHcMult * sizeof(float),
-          cudaMemcpyDeviceToDevice, stream_));
-    }
+    // Zero-copy double-buffer flip: next layer's `pre_cur` IS this layer's `pre_next`!
+    std::swap(pre_cur, pre_next);
   }
 
-  // Embed `m` tokens from `d_ids_` (+ optional vision scatter) -> `d_h_a_` & identity `d_pre_mix_`.
-  void run_embed_and_expand(int m, const bf16* vis_embeds, const int* vis_pos,
-                            int n_vis, bool use_fast_lamport) {
+  // Embed `m` tokens from `ids_dev` (+ optional vision scatter) -> `d_h_a_` & identity `d_pre_mix_`.
+  void run_embed_and_expand(int m, const int* ids_dev, const bf16* vis_embeds,
+                            const int* vis_pos, int n_vis,
+                            bool use_fast_lamport) {
     if (tp_world_ == 1 && n_vis == 0) {
       K::launch_dsv41_embed_expand_hc(
-          d_ids_, reinterpret_cast<const bf16*>(weights_->global.embed_weight),
+          ids_dev, reinterpret_cast<const bf16*>(weights_->global.embed_weight),
           d_h_a_, d_pre_mix_, m, vocab_start_, vocab_loc_, stream_);
       return;
     }
     dsv41_embed_lookup_partial_kernel<<<m, 320, 0, stream_>>>(
-        d_ids_, reinterpret_cast<const bf16*>(weights_->global.embed_weight),
+        ids_dev, reinterpret_cast<const bf16*>(weights_->global.embed_weight),
         d_embed_tmp_, m, vocab_start_, vocab_loc_);
     if (tp_world_ > 1) {
       if (use_fast_lamport && m <= kLamportCapM) {
@@ -1820,28 +1990,26 @@ struct Engine::Impl {
         d_embed_tmp_, d_h_a_, d_pre_mix_, m);
   }
 
-  // Capture the 9 static segments of the 40-layer decode/verify pass for fixed `m` (1 or 6).
-  // Every static segment runs entirely on GPU with zero host/dynamic scalar dependence;
-  // the 8 tiny compressor/indexer boundaries run eagerly between segments with exact live pos!
-  void ensure_segmented_graph(SegmentedGraphSet& gs, int m) {
-    if (gs.captured && gs.m == m) return;
+  // Capture the 2-graph decode/verify pass for fixed `m` (1 or 6):
+  //   Seg 0: Embed + L0 (~230 us -> hides 100% of CPU Engram + both-layer H2D!)
+  //   Seg 1: MONOLITHIC L1..L39 (all 8 devpos compressors + persistent FP8
+  //          indexers inline!) + LM Head (+ greedy TP4 sample & verify)
+  // Every layer forks and joins `mhc_stream_` cleanly inside its own segment.
+  void ensure_segmented_graph(SegmentedGraphSet& gs, int m,
+                              bool capture_greedy_tail) {
+    if (gs.captured && gs.m == m && gs.greedy_tail == capture_greedy_tail) {
+      return;
+    }
     gs.destroy();
     gs.m = m;
+    gs.greedy_tail = capture_greedy_tail;
     const bool fast_lam = (tp_world_ > 1 && m <= kLamportCapM);
     const bool has_eng = (engram_ && engram_->tables_loaded());
 
-    // Segment layer boundaries: index_source_layer_ids = {2, 8, 14, 20, 24, 28, 32, 36}.
-    // Seg 0: embed + L0..L1 + L2_pre
-    // Seg 1: L2_post .. L7 + L8_pre
-    // Seg 2: L8_post .. L13 + L14_pre
-    // Seg 3: L14_post .. L19 + L20_pre
-    // Seg 4: L20_post .. L23 + L24_pre
-    // Seg 5: L24_post .. L27 + L28_pre
-    // Seg 6: L28_post .. L31 + L32_pre
-    // Seg 7: L32_post .. L35 + L36_pre
-    // Seg 8: L36_post .. L39 + LM Head
     bf16* h_cur = d_h_a_;
     bf16* h_alt = d_h_b_;
+    float* pre_cur = d_pre_mix_;
+    float* pre_next = mhc_ws_.pre;
 
     auto begin_cap = [&]() {
       DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1856,12 +2024,6 @@ struct Engine::Impl {
                                             nullptr, 0));
     };
 
-    // Note: Engram stream wait events happen OUTSIDE capture (right before L1 / L14)
-    // or we wait on engram_ready_ev_ right before Seg 0 (for slot 0) and before Seg 2 (for slot 1)
-    // so cudaStreamBeginCapture never forks onto an external uncaptured H2D stream!
-    // That's why we emit Engram wait BEFORE launching Seg 0 (if L0 doesn't need it,
-    // wait happens right before L1 -> actually wait at Seg 0 entry still overlaps CPU prep + prev step,
-    // AND wait before Seg 2 overlaps ALL of L2..L13 -> 1.2+ ms!).
     auto run_pre_for_graph = [&](int L) {
       const auto& lw = weights_->layers[static_cast<size_t>(L)];
       if (lw.has_engram && has_eng) {
@@ -1884,13 +2046,15 @@ struct Engine::Impl {
       }
       DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
+      K::MhcWorkspace mws = mhc_ws_;
+      mws.pre = pre_next;
       K::launch_dsv41_hc_mixes(h_cur, lw.hc_attn_fn, lw.hc_attn_scale,
                                lw.hc_attn_base, m, kRmsNormEps, kHcEps,
-                               kHcSinkhornIters, mhc_ws_, mhc_stream_);
+                               kHcSinkhornIters, mws, mhc_stream_);
       DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
       K::launch_dsv41_hc_pre_rmsnorm(
-          h_cur, d_pre_mix_, reinterpret_cast<const bf16*>(lw.attn_norm),
+          h_cur, pre_cur, reinterpret_cast<const bf16*>(lw.attn_norm),
           kRmsNormEps, d_x_, nullptr, m, stream_);
       const float* rope_tbl = (lw.compress_ratio > 0) ? cos_sin_yarn_ : cos_sin_base_;
       K::launch_dsv41_mxfp8_gemm(d_x_, kHidden, lw.wqa_wkv, d_qkv_,
@@ -1899,7 +2063,7 @@ struct Engine::Impl {
           d_qkv_, kQLoraRank + kHeadDim, d_qr_, kQLoraRank,
           reinterpret_cast<const bf16*>(lw.q_norm),
           reinterpret_cast<const bf16*>(lw.kv_norm), kRmsNormEps,
-          swa_cache_ + static_cast<size_t>(L) * kSwaWindow, d_swa_slots_,
+          swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_slots_,
           d_positions_, rope_tbl, m, stream_);
       K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.wq_b, d_q_,
                                  n_heads_loc_ * kHeadDim, m, dense_ws_, stream_);
@@ -1907,100 +2071,133 @@ struct Engine::Impl {
                              n_heads_loc_, stream_);
     };
 
-    constexpr std::array<int, 8> kIdxLayers = kIndexSourceLayers;
-    // Seg 0: embed + L0 + L1 + L2_pre (join mhc_stream_ before end_cap so no
-    // forked side stream stays unjoined across graph boundaries!).
+    // Seg 0: Embed + L0 (reads `d_draft_tokens_` directly for M=6 verify -> zero copy!)
+    const int* graph_ids = (m == kDsparkVerifyWidth) ? d_draft_tokens_ : d_ids_;
     begin_cap();
-    run_embed_and_expand(m, nullptr, nullptr, 0, fast_lam);
-    for (int L = 0; L < kIdxLayers[0]; ++L) {
-      run_pre_for_graph(L);
-      run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, fast_lam, false);
-    }
-    run_pre_for_graph(kIdxLayers[0]);
-    DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
+    run_embed_and_expand(m, graph_ids, nullptr, nullptr, 0, fast_lam);
+    run_pre_for_graph(0);
+    run_backbone_layer_post_idx_and_moe(0, m, h_cur, h_alt, pre_cur, pre_next,
+                                        fast_lam, /*mhc_already_joined=*/false);
     end_cap(0);
 
-    // Segs 1..7: kIdxLayers[s-1]_post .. kIdxLayers[s]_pre
-    for (int s = 1; s <= 7; ++s) {
-      begin_cap();
-      run_backbone_layer_post_idx_and_moe(kIdxLayers[s - 1], m, h_cur, h_alt,
-                                          fast_lam, /*mhc_already_joined=*/true);
-      for (int L = kIdxLayers[s - 1] + 1; L < kIdxLayers[s]; ++L) {
-        run_pre_for_graph(L);
-        run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, fast_lam, false);
-      }
-      run_pre_for_graph(kIdxLayers[s]);
-      DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
-      end_cap(s);
-    }
-
-    // Seg 8: L36_post .. L39 + LM Head (vocab-sharded FP32 logits)
+    // Seg 1: MONOLITHIC L1..L39 + all 8 compressors/indexers + LM Head (+ greedy tail)!
     begin_cap();
-    run_backbone_layer_post_idx_and_moe(kIdxLayers[7], m, h_cur, h_alt, fast_lam,
-                                        /*mhc_already_joined=*/true);
-    for (int L = kIdxLayers[7] + 1; L < kLayers; ++L) {
+    for (int L = 1; L < kLayers; ++L) {
       run_pre_for_graph(L);
-      run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, fast_lam, false);
+      run_backbone_layer_comp_and_indexer_graph(L, m);
+      run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, pre_cur, pre_next,
+                                          fast_lam, /*mhc_already_joined=*/false);
     }
     K::launch_dsv41_bf16_linear_f32(
         d_x_, kHidden, reinterpret_cast<const bf16*>(weights_->global.head_weight),
         d_logits_shard_, vocab_loc_, m, vocab_loc_, kHidden, stream_);
-    end_cap(8);
+    if (capture_greedy_tail) {
+      K::launch_dsv41_tp_sample_logits(
+          d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
+          /*temperature=*/0.0f, /*seed=*/0, /*step_pos=*/0, mbox_,
+          dspark_scratch_, stream_);
+      if (m == kDsparkVerifyWidth) {
+        K::launch_dsv41_spec_verify_greedy(
+            d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
+            d_accepted_out_, d_num_accepted_, stream_);
+      }
+    }
+    end_cap(1);
 
     gs.captured = true;
   }
 
-  // Forward pass for decode/verify `m` in [1..6] using captured segmented graphs
-  // (or eager fallback when `use_cuda_graph_ == false`).
-  void forward_decode_or_verify(int m, int start_pos, bool has_engram_staged,
-                                const SamplingOptions& sampling, int step_pos) {
+  // Two-phase graphed decode/verify launchers so CPU Host-RAM Engram lookup (~66 us)
+  // + both-layer H2D DMA (~12 us) execute CONCURRENTLY while all GPUs run Seg 0
+  // (Embed + L0, ~230 us -> 0 us critical-path Engram stall!), followed by ONE
+  // monolithic `cudaGraphLaunch(gs.execs[1])` covering ALL of L1..L39 + tail!
+  void launch_decode_seg0(int m, int start_pos, bool capture_greedy_tail) {
     dsv41_build_step_meta_kernel<<<m, 128, 0, stream_>>>(
         start_pos, m, d_positions_, d_swa_slots_, d_swa_indices_,
-        d_comp_lens_r2_, d_comp_lens_r1_);
-    // Decode tokens are always text (not image patches).
-    DSV41_CUDA_CHECK(cudaMemsetAsync(d_is_image_mask_, 0, m, stream_));
-    DSV41_CUDA_CHECK(cudaMemsetAsync(d_engram_mask_, 1, m, stream_));
+        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
+    SegmentedGraphSet& gs = (m == 1) ? graph_m1_ : graph_m6_;
+    ensure_segmented_graph(gs, m, capture_greedy_tail);
+    DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[0], stream_));
+  }
 
-    const bool can_graph = use_cuda_graph_ && (m == 1 || m == kDsparkVerifyWidth);
-    if (can_graph) {
-      SegmentedGraphSet& gs = (m == 1) ? graph_m1_ : graph_m6_;
-      ensure_segmented_graph(gs, m);
-
-      if (has_engram_staged) {
-        DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, engram_ready_ev_[0], 0));
+  void launch_decode_seg1_to_9(int m, int start_pos, bool has_engram_staged,
+                               const SamplingOptions& sampling, int step_pos,
+                               bool run_greedy_verify_if_m6) {
+    (void)start_pos;
+    SegmentedGraphSet& gs = (m == 1) ? graph_m1_ : graph_m6_;
+    if (has_engram_staged && engram_) {
+      // Both L1 & L14 H2D DMAs execute in-order on `engram_h2d_stream_`, so
+      // waiting once on the last slot's event guarantees BOTH are resident!
+      const int last_ev = std::min(engram_->num_engram_layers(), 2) - 1;
+      if (last_ev >= 0) {
+        DSV41_CUDA_CHECK(
+            cudaStreamWaitEvent(stream_, engram_ready_ev_[last_ev], 0));
       }
-      DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[0], stream_));
-      run_backbone_layer_comp_and_indexer(kIndexSourceLayers[0], m, start_pos);
-
-      for (int s = 1; s <= 7; ++s) {
-        if (s == 2 && has_engram_staged) {
-          // Wait for Engram L14 H2D right before Seg 2 (which executes L14_pre)!
-          DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, engram_ready_ev_[1], 0));
-        }
-        DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[s], stream_));
-        run_backbone_layer_comp_and_indexer(kIndexSourceLayers[s], m, start_pos);
-      }
-      DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[8], stream_));
-    } else {
-      const bool fast_lam = (tp_world_ > 1 && m <= kLamportCapM);
-      bf16* h_cur = d_h_a_;
-      bf16* h_alt = d_h_b_;
-      run_embed_and_expand(m, nullptr, nullptr, 0, fast_lam);
-      for (int L = 0; L < kLayers; ++L) {
-        run_backbone_layer_pre_attn(L, m, start_pos, has_engram_staged, h_cur);
-        run_backbone_layer_comp_and_indexer(L, m, start_pos);
-        run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, fast_lam);
-      }
-      K::launch_dsv41_bf16_linear_f32(
-          d_x_, kHidden, reinterpret_cast<const bf16*>(weights_->global.head_weight),
-          d_logits_shard_, vocab_loc_, m, vocab_loc_, kHidden, stream_);
     }
+    // Single monolithic graph launch for ALL 39 layers (L1..L39) + 8 indexers + LM Head!
+    DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[1], stream_));
+    if (gs.greedy_tail) return;
 
-    // Vocab-sharded TP4 argmax / Gumbel-max sampling.
     K::launch_dsv41_tp_sample_logits(
         d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
         sampling.temperature, sampling.seed, step_pos, mbox_, dspark_scratch_,
         stream_);
+    if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth) {
+      K::launch_dsv41_spec_verify_greedy(
+          d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
+          d_accepted_out_, d_num_accepted_, stream_);
+    }
+  }
+
+  // Forward pass for decode/verify `m` in [1..6] using captured 2-segment graphs
+  // (or eager fallback when `use_cuda_graph_ == false`).
+  // Assumes text decode masks (`d_is_image_mask_=0`, `d_engram_mask_=1`) are
+  // already initialized by `init_text_decode_masks()`.
+  void forward_decode_or_verify(int m, int start_pos, bool has_engram_staged,
+                                const SamplingOptions& sampling, int step_pos,
+                                bool run_greedy_verify_if_m6 = false) {
+    const bool greedy = (sampling.temperature <= 0.0f);
+    const bool can_graph = use_cuda_graph_ && (m == 1 || m == kDsparkVerifyWidth);
+    const bool graph_greedy_tail =
+        can_graph && greedy && (m == 1 || run_greedy_verify_if_m6);
+    if (can_graph) {
+      launch_decode_seg0(m, start_pos, graph_greedy_tail);
+      launch_decode_seg1_to_9(m, start_pos, has_engram_staged, sampling,
+                              step_pos, run_greedy_verify_if_m6);
+      return;
+    }
+
+    dsv41_build_step_meta_kernel<<<m, 128, 0, stream_>>>(
+        start_pos, m, d_positions_, d_swa_slots_, d_swa_indices_,
+        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
+    const bool fast_lam = (tp_world_ > 1 && m <= kLamportCapM);
+    bf16* h_cur = d_h_a_;
+    bf16* h_alt = d_h_b_;
+    float* pre_cur = d_pre_mix_;
+    float* pre_next = mhc_ws_.pre;
+    const int* ids_dev = (m == kDsparkVerifyWidth) ? d_draft_tokens_ : d_ids_;
+    run_embed_and_expand(m, ids_dev, nullptr, nullptr, 0, fast_lam);
+    for (int L = 0; L < kLayers; ++L) {
+      run_backbone_layer_pre_attn(L, m, start_pos, has_engram_staged, h_cur,
+                                  pre_cur, pre_next);
+      run_backbone_layer_comp_and_indexer(L, m, start_pos);
+      run_backbone_layer_post_idx_and_moe(L, m, h_cur, h_alt, pre_cur,
+                                          pre_next, fast_lam);
+    }
+    K::launch_dsv41_bf16_linear_f32(
+        d_x_, kHidden, reinterpret_cast<const bf16*>(weights_->global.head_weight),
+        d_logits_shard_, vocab_loc_, m, vocab_loc_, kHidden, stream_);
+
+    // Vocab-sharded TP4 argmax / Gumbel-max sampling (+ optional greedy verify).
+    K::launch_dsv41_tp_sample_logits(
+        d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
+        sampling.temperature, sampling.seed, step_pos, mbox_, dspark_scratch_,
+        stream_);
+    if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth) {
+      K::launch_dsv41_spec_verify_greedy(
+          d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
+          d_accepted_out_, d_num_accepted_, stream_);
+    }
   }
 
   // Prefill slice [start_pos .. start_pos + m - 1] (chunked cleanly for large prompts).
@@ -2054,7 +2251,7 @@ struct Engine::Impl {
 
       dsv41_build_step_meta_kernel<<<chunk, 128, 0, stream_>>>(
           pos_cursor, chunk, d_positions_, d_swa_slots_, d_swa_indices_,
-          d_comp_lens_r2_, d_comp_lens_r1_);
+          d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
 
       // Extract vision positions belonging to this chunk [offset .. offset + chunk).
       const bf16* chunk_vis_emb = nullptr;
@@ -2083,14 +2280,18 @@ struct Engine::Impl {
       const bool has_eng = (engram_ && engram_->tables_loaded());
       bf16* h_cur = d_h_a_;
       bf16* h_alt = d_h_b_;
+      float* pre_cur = d_pre_mix_;
+      float* pre_next = mhc_ws_.pre;
 
-      run_embed_and_expand(chunk, chunk_vis_emb,
+      run_embed_and_expand(chunk, d_ids_, chunk_vis_emb,
                            chunk_n_vis > 0 ? vision_pos_dev_ : nullptr,
                            chunk_n_vis, fast_lam);
       for (int L = 0; L < kLayers; ++L) {
-        run_backbone_layer_pre_attn(L, chunk, pos_cursor, has_eng, h_cur);
+        run_backbone_layer_pre_attn(L, chunk, pos_cursor, has_eng, h_cur,
+                                    pre_cur, pre_next);
         run_backbone_layer_comp_and_indexer(L, chunk, pos_cursor);
-        run_backbone_layer_post_idx_and_moe(L, chunk, h_cur, h_alt, fast_lam);
+        run_backbone_layer_post_idx_and_moe(L, chunk, h_cur, h_alt, pre_cur,
+                                            pre_next, fast_lam);
       }
 
       if (inject_dspark_ctx && enable_dspark_ && weights_->dspark.loaded) {
@@ -2119,35 +2320,90 @@ struct Engine::Impl {
 
   // ---- DSpark k=5 Markov Speculative Drafter (mtp.0..2) ---------------------
 
-  // Project captured target hidden states d_main_hidden_[0..count-1] into all 3
-  // DSpark layers' SWA-128 context rings at positions [ctx_start_pos..+count-1].
-  void dspark_inject_context(int ctx_start_pos, int count) {
-    if (!weights_->dspark.loaded || count <= 0) return;
+  // Body of DSpark context injection (100% static for fixed `eff_count`, captured
+  // into `dspark_inject_graphs_[0..5]` for decode commit_len=1..6!).
+  void run_dspark_inject_body(const bf16* mh_ptr, int eff_count) {
     const auto& ds = weights_->dspark;
-    // main_x = main_norm(main_proj(main_hidden))  ([count, 15360] -> [count, 5120])
-    K::launch_dsv41_mxfp8_gemm(d_main_hidden_, 3 * kHidden, ds.main_proj,
-                               d_y_tmp_, kHidden, count, dense_ws_, stream_);
+    // main_x = main_norm(main_proj(main_hidden))  ([eff_count, 15360] -> [eff_count, 5120])
+    K::launch_dsv41_mxfp8_gemm(mh_ptr, 3 * kHidden, ds.main_proj,
+                               d_y_tmp_, kHidden, eff_count, dense_ws_, stream_);
     K::launch_dsv41_rmsnorm(d_y_tmp_, reinterpret_cast<const bf16*>(ds.main_norm),
-                            kRmsNormEps, d_main_x_, count, kHidden, stream_);
-
-    dsv41_build_step_meta_kernel<<<count, 128, 0, stream_>>>(
-        ctx_start_pos, count, d_positions_, d_swa_slots_, d_swa_indices_,
-        d_comp_lens_r2_, d_comp_lens_r1_);
+                            kRmsNormEps, d_main_x_, eff_count, kHidden, stream_);
 
     for (int ml = 0; ml < kDsparkLayers; ++ml) {
       const auto& mlw = ds.layers[static_cast<size_t>(ml)];
       K::launch_dsv41_mxfp8_gemm(d_main_x_, kHidden, mlw.wqa_wkv, d_qkv_,
-                                 kQLoraRank + kHeadDim, count, dense_ws_, stream_);
+                                 kQLoraRank + kHeadDim, eff_count, dense_ws_,
+                                 stream_);
       K::launch_dsv41_kv_norm_rope_insert(
           d_qkv_ + kQLoraRank, kQLoraRank + kHeadDim,
           reinterpret_cast<const bf16*>(mlw.kv_norm), kRmsNormEps,
           dspark_swa_ + static_cast<size_t>(ml) * kDsparkSwaSlots, d_swa_slots_,
-          d_positions_, cos_sin_base_, count, stream_);
+          d_positions_, cos_sin_base_, eff_count, stream_);
     }
   }
 
-  // Run the 3 DSpark layers + final norm + lm_head on the 5 draft tokens.
-  void run_dspark_body_and_base_logits() {
+  // Project captured target hidden states d_main_hidden_[0..count-1] into all 3
+  // DSpark layers' SWA-128 context rings at positions [ctx_start_pos..+count-1].
+  // When count > 128 (long prefill chunks), slice to ONLY the last 128 tokens so
+  // concurrent threads never race on overlapping `pos % 128` ring slots!
+  void dspark_inject_context(int ctx_start_pos, int count) {
+    if (!weights_->dspark.loaded || count <= 0) return;
+    const int skip = (count > kSwaWindow) ? (count - kSwaWindow) : 0;
+    const int eff_count = count - skip;
+    const int eff_start = ctx_start_pos + skip;
+    const bf16* mh_ptr =
+        d_main_hidden_ + static_cast<size_t>(skip) * (3 * kHidden);
+
+    dsv41_dspark_ctx_meta_kernel<<<1, eff_count, 0, stream_>>>(
+        eff_start, eff_count, d_positions_, d_swa_slots_);
+
+    if (use_cuda_graph_ && skip == 0 && eff_count >= 1 &&
+        eff_count <= kDsparkVerifyWidth) {
+      const int idx = eff_count - 1;
+      if (dspark_inject_execs_[idx] == nullptr) {
+        DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        DSV41_CUDA_CHECK(
+            cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        run_dspark_inject_body(d_main_hidden_, eff_count);
+        DSV41_CUDA_CHECK(
+            cudaStreamEndCapture(stream_, &dspark_inject_graphs_[idx]));
+        DSV41_CUDA_CHECK(cudaGraphInstantiate(&dspark_inject_execs_[idx],
+                                              dspark_inject_graphs_[idx],
+                                              nullptr, nullptr, 0));
+      }
+      DSV41_CUDA_CHECK(cudaGraphLaunch(dspark_inject_execs_[idx], stream_));
+      return;
+    }
+    run_dspark_inject_body(mh_ptr, eff_count);
+  }
+
+  void ensure_dspark_inject_graphs() {
+    if (!use_cuda_graph_ || !weights_->dspark.loaded) return;
+    bool any_missing = false;
+    for (int i = 0; i < kDsparkVerifyWidth; ++i) {
+      if (dspark_inject_execs_[i] == nullptr) any_missing = true;
+    }
+    if (!any_missing) return;
+    DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (int c = 1; c <= kDsparkVerifyWidth; ++c) {
+      const int idx = c - 1;
+      if (dspark_inject_execs_[idx] != nullptr) continue;
+      DSV41_CUDA_CHECK(
+          cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+      run_dspark_inject_body(d_main_hidden_, c);
+      DSV41_CUDA_CHECK(
+          cudaStreamEndCapture(stream_, &dspark_inject_graphs_[idx]));
+      DSV41_CUDA_CHECK(cudaGraphInstantiate(&dspark_inject_execs_[idx],
+                                            dspark_inject_graphs_[idx],
+                                            nullptr, nullptr, 0));
+    }
+  }
+
+  // Run the 3 DSpark layers + final norm + lm_head on the 5 draft tokens
+  // (double-buffered pre_mix -> zero D2D copies; optionally fused with greedy
+  // 5-step Markov head inside a single CUDA Graph!).
+  void run_dspark_body_and_base_logits(bool include_greedy_markov = false) {
     const auto& ds = weights_->dspark;
     constexpr int B = kDsparkBlockSize;  // 5
     const bool fast_lam = (tp_world_ > 1);
@@ -2155,13 +2411,15 @@ struct Engine::Impl {
 
     bf16* h_cur = d_h_a_;
     bf16* h_alt = d_h_b_;
+    float* pre_cur = d_pre_mix_;
+    float* pre_next = mhc_ws_.pre;
 
     // Embed 5 draft tokens [anchor, 128799, 128799, 128799, 128799].
     if (tp_world_ == 1) {
       K::launch_dsv41_embed_expand_hc(
           d_dspark_ids_,
           reinterpret_cast<const bf16*>(weights_->global.embed_weight), h_cur,
-          d_pre_mix_, B, vocab_start_, vocab_loc_, stream_);
+          pre_cur, B, vocab_start_, vocab_loc_, stream_);
     } else {
       dsv41_embed_lookup_partial_kernel<<<B, 320, 0, stream_>>>(
           d_dspark_ids_,
@@ -2172,7 +2430,7 @@ struct Engine::Impl {
       dsv41_lamport_collect_plain_bf16_kernel<<<B, 320, 0, stream_>>>(
           mbox_, d_embed_tmp_, B);
       dsv41_expand_hc_identity_kernel<<<B, 320, 0, stream_>>>(
-          d_embed_tmp_, h_cur, d_pre_mix_, B);
+          d_embed_tmp_, h_cur, pre_cur, B);
     }
 
     for (int ml = 0; ml < kDsparkLayers; ++ml) {
@@ -2183,13 +2441,15 @@ struct Engine::Impl {
       // Attention sub-block (SWA-128 context + 5 draft tokens bidirectional).
       DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
+      K::MhcWorkspace mws = mhc_ws_;
+      mws.pre = pre_next;
       K::launch_dsv41_hc_mixes(h_cur, mlw.hc_attn_fn, mlw.hc_attn_scale,
                                mlw.hc_attn_base, B, kRmsNormEps, kHcEps,
-                               kHcSinkhornIters, mhc_ws_, mhc_stream_);
+                               kHcSinkhornIters, mws, mhc_stream_);
       DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
       K::launch_dsv41_hc_pre_rmsnorm(
-          h_cur, d_pre_mix_, reinterpret_cast<const bf16*>(mlw.attn_norm),
+          h_cur, pre_cur, reinterpret_cast<const bf16*>(mlw.attn_norm),
           kRmsNormEps, d_x_, nullptr, B, stream_);
       K::launch_dsv41_mxfp8_gemm(d_x_, kHidden, mlw.wqa_wkv, d_qkv_,
                                  kQLoraRank + kHeadDim, B, dense_ws_, stream_);
@@ -2229,13 +2489,13 @@ struct Engine::Impl {
           o_groups_loc_ * kOLoraRank, B, dense_ws_, stream_,
           /*n_group=*/kOLoraRank, /*x_gstride=*/8 * kHeadDim);
 
-      DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
       if (fast_lam) {
         K::launch_dsv41_mxfp8_gemm(
             d_wo_a_out_, o_groups_loc_ * kOLoraRank, mlw.wo_b, d_y_tmp_,
             kHidden, B, dense_ws_, stream_, 0, 0, /*publish_mbox=*/&mbox_);
+        DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
         K::launch_dsv41_lamport_collect_mhc_rmsnorm(
-            mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, mhc_ws_.pre,
+            mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, pre_next,
             reinterpret_cast<const bf16*>(mlw.ffn_norm), kRmsNormEps, h_alt,
             d_x_, B, /*residual_only=*/false, stream_);
         std::swap(h_cur, h_alt);
@@ -2243,20 +2503,23 @@ struct Engine::Impl {
         K::launch_dsv41_mxfp8_gemm(d_wo_a_out_, o_groups_loc_ * kOLoraRank,
                                    mlw.wo_b, d_y_tmp_, kHidden, B, dense_ws_,
                                    stream_);
+        DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
         K::launch_dsv41_hc_post(d_y_tmp_, h_cur, mhc_ws_.post, mhc_ws_.comb,
                                 h_alt, B, stream_);
         std::swap(h_cur, h_alt);
         K::launch_dsv41_hc_pre_rmsnorm(
-            h_cur, mhc_ws_.pre, reinterpret_cast<const bf16*>(mlw.ffn_norm),
+            h_cur, pre_next, reinterpret_cast<const bf16*>(mlw.ffn_norm),
             kRmsNormEps, d_x_, nullptr, B, stream_);
       }
+      std::swap(pre_cur, pre_next);
 
       // MoE sub-block (128 experts, Top-3, routed_scaling=1.5, no VL bias).
       DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
+      mws.pre = pre_next;
       K::launch_dsv41_hc_mixes(h_cur, mlw.hc_ffn_fn, mlw.hc_ffn_scale,
                                mlw.hc_ffn_base, B, kRmsNormEps, kHcEps,
-                               kHcSinkhornIters, mhc_ws_, mhc_stream_);
+                               kHcSinkhornIters, mws, mhc_stream_);
       DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
       K::launch_dsv41_shared_mlp(d_x_, mlw.shared_w13, mlw.shared_w2,
@@ -2267,14 +2530,23 @@ struct Engine::Impl {
           nullptr, nullptr, B, kDsparkExperts, kDsparkTopK,
           kRoutedScalingFactor, moe_ws_, stream_);
 
+      const bool is_last_ml = (ml + 1 == kDsparkLayers);
       if (fast_lam) {
         K::launch_dsv41_moe_routed(d_x_, mlw.routed_experts, moe_ws_.shared_out,
                                    d_y_tmp_, B, kDsparkTopK, kSwigluLimit,
                                    moe_ws_, stream_, /*publish_mbox=*/&mbox_);
         DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
-        K::launch_dsv41_lamport_collect_mhc_rmsnorm(
-            mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, nullptr, nullptr,
-            kRmsNormEps, h_alt, nullptr, B, /*residual_only=*/true, stream_);
+        if (is_last_ml && include_greedy_markov) {
+          // Fuse last DSpark Lamport AR + mHC post + collapse + mtp.2.norm!
+          K::launch_dsv41_lamport_collect_mhc_rmsnorm(
+              mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, pre_next,
+              reinterpret_cast<const bf16*>(ds.final_norm), kRmsNormEps, h_alt,
+              d_dspark_norm_, B, /*residual_only=*/false, stream_);
+        } else {
+          K::launch_dsv41_lamport_collect_mhc_rmsnorm(
+              mbox_, h_cur, mhc_ws_.post, mhc_ws_.comb, nullptr, nullptr,
+              kRmsNormEps, h_alt, nullptr, B, /*residual_only=*/true, stream_);
+        }
         std::swap(h_cur, h_alt);
       } else {
         K::launch_dsv41_moe_routed(d_x_, mlw.routed_experts, moe_ws_.shared_out,
@@ -2285,105 +2557,108 @@ struct Engine::Impl {
                                 h_alt, B, stream_);
         std::swap(h_cur, h_alt);
       }
-
-      DSV41_CUDA_CHECK(cudaMemcpyAsync(
-          d_pre_mix_, mhc_ws_.pre, static_cast<size_t>(B) * kHcMult * sizeof(float),
-          cudaMemcpyDeviceToDevice, stream_));
+      std::swap(pre_cur, pre_next);
     }
 
-    // Final collapse + mtp.2.norm (preserving d_dspark_prenorm_ for confidence head!).
-    K::launch_dsv41_hc_pre_rmsnorm(
-        h_cur, d_pre_mix_, reinterpret_cast<const bf16*>(ds.final_norm),
-        kRmsNormEps, d_dspark_norm_, d_dspark_prenorm_, B, stream_);
+    if (!(fast_lam && include_greedy_markov)) {
+      K::launch_dsv41_hc_pre_rmsnorm(
+          h_cur, pre_cur, reinterpret_cast<const bf16*>(ds.final_norm),
+          kRmsNormEps, d_dspark_norm_, d_dspark_prenorm_, B, stream_);
+    }
     K::launch_dsv41_bf16_linear_f32(
         d_dspark_norm_, kHidden,
         reinterpret_cast<const bf16*>(weights_->global.head_weight),
         d_logits_shard_, vocab_loc_, B, vocab_loc_, kHidden, stream_);
+
+    if (include_greedy_markov) {
+      K::launch_dsv41_dspark_markov_5step(
+          d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
+          reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
+          d_draft_tokens_, nullptr, nullptr, kDsparkBlockSize, vocab_start_,
+          vocab_loc_, /*temperature=*/0.0f, /*seed=*/0, /*step_pos=*/0, mbox_,
+          dspark_scratch_, stream_);
+    }
   }
 
-  void ensure_dspark_graph() {
-    if (dspark_graph_exec_ != nullptr) return;
+  void ensure_dspark_graph(bool capture_greedy_markov) {
+    if (dspark_graph_exec_ != nullptr &&
+        dspark_graph_greedy_ == capture_greedy_markov) {
+      return;
+    }
+    if (dspark_graph_exec_) {
+      cudaGraphExecDestroy(dspark_graph_exec_);
+      dspark_graph_exec_ = nullptr;
+    }
+    if (dspark_graph_) {
+      cudaGraphDestroy(dspark_graph_);
+      dspark_graph_ = nullptr;
+    }
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     DSV41_CUDA_CHECK(cudaStreamSynchronize(mhc_stream_));
     DSV41_CUDA_CHECK(
         cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
-    run_dspark_body_and_base_logits();
+    run_dspark_body_and_base_logits(capture_greedy_markov);
     DSV41_CUDA_CHECK(cudaStreamEndCapture(stream_, &dspark_graph_));
     DSV41_CUDA_CHECK(cudaGraphInstantiate(&dspark_graph_exec_, dspark_graph_,
                                           nullptr, nullptr, 0));
+    dspark_graph_greedy_ = capture_greedy_markov;
   }
 
   // Run DSpark k=5 draft step, producing 6 verify tokens `[anchor, d1..d5]` in
-  // `d_draft_tokens_` and copied into `h_pinned_draft_[0..5]`.
+  // `d_draft_tokens_` (optionally copied to `h_pinned_draft_[0..5]` and synced).
   void run_dspark_draft(int anchor_tok, int anchor_pos,
-                        const SamplingOptions& sampling) {
+                        const SamplingOptions& sampling,
+                        bool copy_to_host = true, bool sync_host = true) {
     const auto& ds = weights_->dspark;
-    DSV41_CUDA_CHECK(cudaMemcpyAsync(d_dspark_anchor_, &anchor_tok, sizeof(int),
-                                     cudaMemcpyHostToDevice, stream_));
+    const bool greedy = (sampling.temperature <= 0.0f);
     dsv41_dspark_prep_fixed133_kernel<<<1, 256, 0, stream_>>>(
-        d_dspark_anchor_, anchor_pos, kDsparkBlockSize, kDsparkNoiseTokenId,
-        d_dspark_ids_, d_dspark_pos_, d_dspark_swa_slots_, d_dspark_swa_idx_);
+        anchor_tok, d_dspark_anchor_, anchor_pos, kDsparkBlockSize,
+        kDsparkNoiseTokenId, d_dspark_ids_, d_dspark_pos_, d_dspark_swa_slots_,
+        d_dspark_swa_idx_);
 
     if (use_cuda_graph_) {
-      ensure_dspark_graph();
+      ensure_dspark_graph(greedy);
       DSV41_CUDA_CHECK(cudaGraphLaunch(dspark_graph_exec_, stream_));
-    } else {
-      run_dspark_body_and_base_logits();
-    }
-
-    K::launch_dsv41_dspark_markov_5step(
-        d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
-        reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
-        d_draft_tokens_, nullptr, dspark_scratch_.markov_embeds,
-        kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
-        sampling.seed, anchor_pos + 1, mbox_, dspark_scratch_, stream_);
-
-    if (ds.confidence_proj_f32 != nullptr) {
-      K::launch_dsv41_dspark_confidence_f32(
-          d_dspark_prenorm_, dspark_scratch_.markov_embeds,
-          ds.confidence_proj_f32, d_dspark_conf_, kDsparkBlockSize, stream_);
-    }
-
-    DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_draft_, d_draft_tokens_,
-                                     kDsparkVerifyWidth * sizeof(int),
-                                     cudaMemcpyDeviceToHost, stream_));
-    DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-  }
-
-  // Backup SWA-128 & ratio=2 compressor carry state before M=6 speculative verify.
-  void backup_verify_state(int anchor_pos) {
-    dsv41_swa_backup_kernel<<<dim3(kLayers, kDsparkVerifyWidth, 1), 64, 0, stream_>>>(
-        swa_cache_, swa_backup_, anchor_pos, kDsparkVerifyWidth);
-    const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
-    DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_kv_state_snap_, comp_kv_state_,
-                                     st_bytes, cudaMemcpyDeviceToDevice, stream_));
-    DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_sc_state_snap_, comp_sc_state_,
-                                     st_bytes, cudaMemcpyDeviceToDevice, stream_));
-  }
-
-  // Roll back rejected verify slots [commit_len .. 5] and commit exact DSpark ctx.
-  void finalize_verify_state(int anchor_pos, int commit_len) {
-    if (commit_len < kDsparkVerifyWidth) {
-      dsv41_swa_restore_rejected_kernel<<<dim3(kLayers, kDsparkVerifyWidth, 1), 64, 0,
-                                          stream_>>>(
-          swa_cache_, swa_backup_, anchor_pos, commit_len, kDsparkVerifyWidth);
-      // Restore pre-verify ratio=2 compressor carry state and replay ONLY the
-      // `commit_len` accepted tokens' already-computed raw compressor outputs!
-      const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
-      DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_kv_state_, comp_kv_state_snap_,
-                                       st_bytes, cudaMemcpyDeviceToDevice, stream_));
-      DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_sc_state_, comp_sc_state_snap_,
-                                       st_bytes, cudaMemcpyDeviceToDevice, stream_));
-      for (int slot = 0; slot < 3; ++slot) {
-        const int L = kKvSourceLayers[static_cast<size_t>(slot)];
-        const auto& lw = weights_->layers[static_cast<size_t>(L)];
-        (void)K::launch_dsv41_compressor_pool_norm(
-            d_comp_kv_raw_[slot], d_comp_sc_raw_[slot],
-            comp_kv_state_ + slot * 2 * kHeadDim,
-            comp_sc_state_ + slot * 2 * kHeadDim,
-            reinterpret_cast<const bf16*>(lw.comp_norm), kRmsNormEps,
-            d_comp_latent_, anchor_pos, commit_len, 2, stream_);
+      if (!greedy) {
+        K::launch_dsv41_dspark_markov_5step(
+            d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
+            reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
+            d_draft_tokens_, nullptr, dspark_scratch_.markov_embeds,
+            kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
+            sampling.seed, anchor_pos + 1, mbox_, dspark_scratch_, stream_);
       }
+    } else {
+      run_dspark_body_and_base_logits(/*include_greedy_markov=*/greedy);
+      if (!greedy) {
+        K::launch_dsv41_dspark_markov_5step(
+            d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
+            reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
+            d_draft_tokens_, nullptr, dspark_scratch_.markov_embeds,
+            kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
+            sampling.seed, anchor_pos + 1, mbox_, dspark_scratch_, stream_);
+      }
+    }
+
+    if (copy_to_host) {
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_draft_, d_draft_tokens_,
+                                       kDsparkVerifyWidth * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream_));
+    }
+    if (sync_host) {
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+  }
+
+  // Finalize M=6 speculative verify state and inject committed tokens into DSpark SWA:
+  //   - Backbone SWA ring has 1024 slots (> 128 + 6), so ZERO SWA backup or restore!
+  //   - Ratio=2 compressor carry state is only needed when `(anchor_pos + commit_len)`
+  //     is odd and `commit_len < 6`: O(1) 3-block copy of `row = commit_len - 1`!
+  void finalize_verify_state(int anchor_pos, int commit_len) {
+    if (commit_len < kDsparkVerifyWidth && (((anchor_pos + commit_len) & 1) == 1)) {
+      dsv41_set_comp_carry_kernel<<<3, kHeadDim, 0, stream_>>>(
+          d_comp_kv_raw_[0], d_comp_kv_raw_[1], d_comp_kv_raw_[2],
+          d_comp_sc_raw_[0], d_comp_sc_raw_[1], d_comp_sc_raw_[2],
+          comp_kv_state_, comp_sc_state_, commit_len - 1);
     }
     // Inject ONLY the committed tokens' captured hidden states into DSpark SWA!
     if (enable_dspark_ && weights_->dspark.loaded) {
@@ -2412,10 +2687,30 @@ struct Engine::Impl {
       return;
     }
 
-    const auto t_dec = std::chrono::steady_clock::now();
     const bool can_dspark = use_dspark && enable_dspark_ &&
                             weights_->dspark.loaded &&
                             sampling.temperature <= 0.0f;
+    const bool has_eng = (engram_ && engram_->tables_loaded());
+    const bool greedy = (sampling.temperature <= 0.0f);
+    init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
+
+    if (use_cuda_graph_) {
+      if (can_dspark) {
+        ensure_segmented_graph(graph_m6_, kDsparkVerifyWidth, greedy);
+        ensure_dspark_graph(greedy);
+        ensure_dspark_inject_graphs();
+      } else {
+        ensure_segmented_graph(graph_m1_, 1, greedy);
+      }
+    }
+
+    const auto t_dec = std::chrono::steady_clock::now();
+    bool draft_ready = false;
+    if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_) {
+      run_dspark_draft(cur_tok, cur_pos_, sampling, /*copy_to_host=*/true,
+                       /*sync_host=*/true);
+      draft_ready = true;
+    }
 
     while (static_cast<int>(res.ids.size()) < max_new_tokens) {
       if (abort_cb && abort_cb()) {
@@ -2432,15 +2727,21 @@ struct Engine::Impl {
           if (inject_live_frame_mid_decode_single(*live_sid, cur_tok, live_f,
                                                   can_dspark, sampling, next_tok) &&
               next_tok >= 0) {
+            init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
             if (on_live_frame) {
               on_live_frame(visual_sessions_.at(*live_sid).stats);
             }
             cur_tok = next_tok;
             res.ids.push_back(cur_tok);
             ++res.decode_steps;
+            draft_ready = false;
             if (cur_tok == kEosId) break;
             if (on_token && !on_token(cur_tok)) {
               throw GenerationAborted("aborted by callback after live frame");
+            }
+            if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_) {
+              run_dspark_draft(cur_tok, cur_pos_, sampling, true, true);
+              draft_ready = true;
             }
             continue;
           }
@@ -2449,12 +2750,22 @@ struct Engine::Impl {
 
       if (!can_dspark) {
         const int pos = cur_pos_;
-        res.engram_h2d_ms +=
-            prefetch_engram_async(&cur_tok, nullptr, pos, 1, /*record_history=*/true);
         DSV41_CUDA_CHECK(cudaMemcpyAsync(d_ids_, &cur_tok, sizeof(int),
                                          cudaMemcpyHostToDevice, stream_));
-        forward_decode_or_verify(1, pos, engram_ && engram_->tables_loaded(),
-                                 sampling, pos);
+        if (use_cuda_graph_) {
+          launch_decode_seg0(1, pos, greedy);
+          if (has_eng) {
+            res.engram_h2d_ms +=
+                prefetch_engram_async(&cur_tok, nullptr, pos, 1,
+                                      /*record_history=*/true);
+          }
+          launch_decode_seg1_to_9(1, pos, has_eng, sampling, pos, false);
+        } else {
+          res.engram_h2d_ms +=
+              prefetch_engram_async(&cur_tok, nullptr, pos, 1,
+                                    /*record_history=*/true);
+          forward_decode_or_verify(1, pos, has_eng, sampling, pos);
+        }
         DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_out_, d_sampled_tokens_,
                                          sizeof(int), cudaMemcpyDeviceToHost,
                                          stream_));
@@ -2469,20 +2780,30 @@ struct Engine::Impl {
         }
       } else {
         const int anchor_pos = cur_pos_;
-        run_dspark_draft(cur_tok, anchor_pos, sampling);
-        res.engram_h2d_ms += prefetch_engram_async(
-            h_pinned_draft_, nullptr, anchor_pos, kDsparkVerifyWidth,
-            /*record_history=*/false);
-        backup_verify_state(anchor_pos);
-        DSV41_CUDA_CHECK(cudaMemcpyAsync(
-            d_ids_, d_draft_tokens_, kDsparkVerifyWidth * sizeof(int),
-            cudaMemcpyDeviceToDevice, stream_));
-        forward_decode_or_verify(kDsparkVerifyWidth, anchor_pos,
-                                 engram_ && engram_->tables_loaded(), sampling,
-                                 anchor_pos);
-        K::launch_dsv41_spec_verify_greedy(
-            d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
-            d_accepted_out_, d_num_accepted_, stream_);
+        if (!draft_ready) {
+          run_dspark_draft(cur_tok, anchor_pos, sampling, true, true);
+          draft_ready = true;
+        }
+        if (use_cuda_graph_) {
+          // Kick off Seg 0 (Embed + L0) BEFORE CPU Engram gather so 100% of CPU
+          // lookup + H2D DMA hides behind L0 (~210 us GPU)!
+          launch_decode_seg0(kDsparkVerifyWidth, anchor_pos, greedy);
+          if (has_eng) {
+            res.engram_h2d_ms += prefetch_engram_async(
+                h_pinned_draft_, nullptr, anchor_pos, kDsparkVerifyWidth,
+                /*record_history=*/false);
+          }
+          launch_decode_seg1_to_9(kDsparkVerifyWidth, anchor_pos, has_eng,
+                                  sampling, anchor_pos,
+                                  /*run_greedy_verify_if_m6=*/true);
+        } else {
+          res.engram_h2d_ms += prefetch_engram_async(
+              h_pinned_draft_, nullptr, anchor_pos, kDsparkVerifyWidth,
+              /*record_history=*/false);
+          forward_decode_or_verify(kDsparkVerifyWidth, anchor_pos, has_eng,
+                                   sampling, anchor_pos,
+                                   /*run_greedy_verify_if_m6=*/true);
+        }
         DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_out_, d_accepted_out_,
                                          kDsparkVerifyWidth * sizeof(int),
                                          cudaMemcpyDeviceToHost, stream_));
@@ -2505,11 +2826,11 @@ struct Engine::Impl {
             engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
           }
         }
-        finalize_verify_state(anchor_pos, commit_len);
         ++res.mtp_rounds;
         res.mtp_accepted += n_acc;
 
         bool hit_eos = false;
+        bool cb_abort = false;
         for (int k = 0; k < commit_len; ++k) {
           if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
           const int tok = h_pinned_out_[k];
@@ -2520,10 +2841,30 @@ struct Engine::Impl {
             break;
           }
           if (on_token && !on_token(tok)) {
-            throw GenerationAborted("aborted by stream callback during DSpark");
+            cb_abort = true;
+            break;
           }
         }
         cur_tok = h_pinned_out_[commit_len - 1];
+        const int next_pos = anchor_pos + commit_len;
+        const bool continue_decode =
+            !hit_eos && !cb_abort &&
+            static_cast<int>(res.ids.size()) < max_new_tokens &&
+            (next_pos + kDsparkVerifyWidth < max_seq_) &&
+            !(abort_cb && abort_cb());
+
+        // Fused finalize + next draft on the same stream (zero idle gap!).
+        finalize_verify_state(anchor_pos, commit_len);
+        if (continue_decode) {
+          run_dspark_draft(cur_tok, next_pos, sampling, true, true);
+          draft_ready = true;
+        } else {
+          draft_ready = false;
+          DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+        if (cb_abort) {
+          throw GenerationAborted("aborted by stream callback during DSpark");
+        }
         if (hit_eos) break;
       }
     }
@@ -2553,7 +2894,7 @@ struct Engine::Impl {
 
     size_t tot = 0;
     const size_t swa_bytes =
-        static_cast<size_t>(kLayers) * kSwaWindow * sizeof(K::SwaKvRecord);
+        static_cast<size_t>(kLayers) * kSwaRingSlots * sizeof(K::SwaKvRecord);
     tot += alloc_buf(snap.swa, swa_bytes);
     DSV41_CUDA_CHECK(cudaMemcpyAsync(snap.swa, swa_cache_, swa_bytes, kind, stream_));
 
@@ -2600,7 +2941,7 @@ struct Engine::Impl {
     const cudaMemcpyKind kind =
         snap.host_pinned ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     const size_t swa_bytes =
-        static_cast<size_t>(kLayers) * kSwaWindow * sizeof(K::SwaKvRecord);
+        static_cast<size_t>(kLayers) * kSwaRingSlots * sizeof(K::SwaKvRecord);
     if (snap.swa) {
       DSV41_CUDA_CHECK(
           cudaMemcpyAsync(swa_cache_, snap.swa, swa_bytes, kind, stream_));
@@ -2726,20 +3067,22 @@ struct Engine::Impl {
           stream_));
     }
 
-    // 3. Realign all 40 backbone SWA-128 rings + optional 3 DSpark SWA rings.
+    // 3. Realign all 40 backbone SWA-1024 rings + optional 3 DSpark SWA-128 rings.
     const int win = std::min(keep_count, kSwaWindow);
     dsv41_realign_swa_ring_kernel<<<dim3(kLayers, win, 1), 64, 0, stream_>>>(
-        swa_cache_, d_compact_swa_tmp_, d_keep_cols_, keep_count, kSwaWindow);
-    dsv41_copy_swa_ring_back_kernel<<<dim3(kLayers, kSwaWindow, 1), 64, 0, stream_>>>(
-        swa_cache_, d_compact_swa_tmp_, kSwaWindow);
+        swa_cache_, d_compact_swa_tmp_, d_keep_cols_, keep_count, kSwaRingSlots,
+        kSwaRingSlots);
+    dsv41_copy_swa_ring_back_kernel<<<dim3(kLayers, win, 1), 64, 0, stream_>>>(
+        swa_cache_, d_compact_swa_tmp_, keep_count, kSwaRingSlots, kSwaRingSlots);
 
     if (compact_dspark && enable_dspark_ && weights_->dspark.loaded) {
       dsv41_realign_swa_ring_kernel<<<dim3(kDsparkLayers, win, 1), 64, 0, stream_>>>(
           dspark_swa_, d_compact_swa_tmp_, d_keep_cols_, keep_count,
-          kDsparkSwaSlots);
-      dsv41_copy_swa_ring_back_kernel<<<dim3(kDsparkLayers, kSwaWindow, 1), 64, 0,
+          kDsparkSwaSlots, kSwaWindow);
+      dsv41_copy_swa_ring_back_kernel<<<dim3(kDsparkLayers, win, 1), 64, 0,
                                         stream_>>>(
-          dspark_swa_, d_compact_swa_tmp_, kDsparkSwaSlots);
+          dspark_swa_, d_compact_swa_tmp_, keep_count, kDsparkSwaSlots,
+          kSwaWindow);
     }
 
     // 4. Compact host-side Engram rolling token history cleanly.
@@ -3456,7 +3799,7 @@ struct Engine::FullTpCluster {
       EngramOptions eopts;
       eopts.madvise_random = true;
       eopts.madvise_hugepage = true;
-      eopts.mlock_tables = env_flag("UMM_DSV41_ENGRAM_MLOCK", false);
+      eopts.mlock_tables = env_flag("UMM_DSV41_ENGRAM_MLOCK", true);
       eopts.load_tables = env_flag("UMM_DSV41_ENGRAM_LOAD", true);
       shared_engram = std::make_shared<Dsv41EngramEngine>(cfg, model_dir, eopts);
     }
@@ -3615,19 +3958,24 @@ struct Engine::FullTpCluster {
                             sampling.temperature <= 0.0f;
     const bool has_eng =
         (ranks[0]->engram_ && ranks[0]->engram_->tables_loaded());
+    const bool greedy = (sampling.temperature <= 0.0f);
 
-    // Pre-capture segmented CUDA Graphs on all ranks in lockstep before step 0!
-    if (ranks[0]->use_cuda_graph_) {
-      run_parallel([&](int r) {
-        auto* impl = ranks[static_cast<size_t>(r)];
+    // Initialize text decode masks & pre-capture segmented CUDA Graphs on all
+    // ranks in lockstep before step 0!
+    run_parallel([&](int r) {
+      auto* impl = ranks[static_cast<size_t>(r)];
+      impl->init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
+      if (impl->use_cuda_graph_) {
         if (can_dspark) {
-          impl->ensure_segmented_graph(impl->graph_m6_, kDsparkVerifyWidth);
-          impl->ensure_dspark_graph();
+          impl->ensure_segmented_graph(impl->graph_m6_, kDsparkVerifyWidth,
+                                       greedy);
+          impl->ensure_dspark_graph(greedy);
+          impl->ensure_dspark_inject_graphs();
         } else {
-          impl->ensure_segmented_graph(impl->graph_m1_, 1);
+          impl->ensure_segmented_graph(impl->graph_m1_, 1, greedy);
         }
-      });
-    }
+      }
+    });
 
     struct SpinGuard {
       FullTpCluster* self;
@@ -3635,7 +3983,50 @@ struct Engine::FullTpCluster {
     } spin_guard{this};
     fast_spin.store(true, std::memory_order_release);
 
+    const bool use_graph = ranks[0]->use_cuda_graph_;
+    const bool prof_steps = env_flag("UMM_DSV41_PROFILE_STEPS", false);
+    cudaEvent_t ev_v0 = nullptr, ev_v1 = nullptr, ev_v2 = nullptr;
+    cudaEvent_t ev_f0 = nullptr, ev_f1 = nullptr, ev_f2 = nullptr;
+    double prof_seg0_ms = 0.0, prof_seg1_9_ms = 0.0;
+    double prof_inject_ms = 0.0, prof_draft_ms = 0.0;
+    int prof_verify_n = 0, prof_draft_n = 0;
+    struct ProfGuard {
+      int dev0;
+      cudaEvent_t *a, *b, *c, *d, *e, *f;
+      ~ProfGuard() {
+        if (*a) {
+          cudaSetDevice(dev0);
+          cudaEventDestroy(*a);
+          cudaEventDestroy(*b);
+          cudaEventDestroy(*c);
+          cudaEventDestroy(*d);
+          cudaEventDestroy(*e);
+          cudaEventDestroy(*f);
+        }
+      }
+    } prof_guard{gpus[0], &ev_v0, &ev_v1, &ev_v2, &ev_f0, &ev_f1, &ev_f2};
+    if (prof_steps) {
+      DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_v0));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_v1));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_v2));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_f0));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_f1));
+      DSV41_CUDA_CHECK(cudaEventCreate(&ev_f2));
+    }
+
     const auto t_dec = std::chrono::steady_clock::now();
+    bool draft_ready = false;
+    if (can_dspark && ranks[0]->cur_pos_ + kDsparkVerifyWidth < ranks[0]->max_seq_) {
+      const int init_pos = ranks[0]->cur_pos_;
+      run_parallel([&](int r) {
+        ranks[static_cast<size_t>(r)]->run_dspark_draft(
+            cur_tok, init_pos, sampling, /*copy_to_host=*/(r == 0),
+            /*sync_host=*/(r == 0));
+      });
+      draft_ready = true;
+    }
+
     while (static_cast<int>(res.ids.size()) < max_new_tokens) {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during TP decode");
@@ -3658,11 +4049,23 @@ struct Engine::FullTpCluster {
             cur_tok = next_tok;
             res.ids.push_back(cur_tok);
             ++res.decode_steps;
+            draft_ready = false;
             if (cur_tok == kEosId) break;
             if (on_token && !on_token(cur_tok)) {
               throw GenerationAborted("aborted by callback after live frame");
             }
             fast_spin.store(true, std::memory_order_release);
+            const int new_pos = ranks[0]->cur_pos_;
+            run_parallel([&](int r) {
+              auto* impl = ranks[static_cast<size_t>(r)];
+              impl->init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
+              if (can_dspark && new_pos + kDsparkVerifyWidth < impl->max_seq_) {
+                impl->run_dspark_draft(cur_tok, new_pos, sampling, (r == 0),
+                                       (r == 0));
+              }
+            });
+            draft_ready = (can_dspark &&
+                           new_pos + kDsparkVerifyWidth < ranks[0]->max_seq_);
             continue;
           }
           fast_spin.store(true, std::memory_order_release);
@@ -3671,73 +4074,212 @@ struct Engine::FullTpCluster {
 
       if (!can_dspark) {
         const int pos = ranks[0]->cur_pos_;
-        double eng_ms = 0.0;
-        run_parallel([&](int r) {
-          auto* impl = ranks[static_cast<size_t>(r)];
-          const double em = impl->prefetch_engram_async(
-              &cur_tok, nullptr, pos, 1, /*record_history=*/true);
-          if (r == 0) eng_ms = em;
-          DSV41_CUDA_CHECK(cudaMemcpyAsync(impl->d_ids_, &cur_tok, sizeof(int),
-                                           cudaMemcpyHostToDevice, impl->stream_));
-          impl->forward_decode_or_verify(1, pos, has_eng, sampling, pos);
-          if (r == 0) {
-            DSV41_CUDA_CHECK(cudaMemcpyAsync(
-                impl->h_pinned_out_, impl->d_sampled_tokens_, sizeof(int),
-                cudaMemcpyDeviceToHost, impl->stream_));
+        if (use_graph) {
+          // Kick off Seg 0 (Embed + L0) on all 4 GPUs BEFORE CPU Engram gather!
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            DSV41_CUDA_CHECK(cudaMemcpyAsync(impl->d_ids_, &cur_tok, sizeof(int),
+                                             cudaMemcpyHostToDevice,
+                                             impl->stream_));
+            impl->launch_decode_seg0(1, pos, greedy);
+          });
+          if (has_eng) {
+            DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+            res.engram_h2d_ms += ranks[0]->compute_engram_cpu_only(
+                &cur_tok, nullptr, pos, 1, /*record_history=*/true);
           }
-          DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
-          impl->cur_pos_ = pos + 1;
-        });
-        res.engram_h2d_ms += eng_ms;
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (has_eng) {
+              if (r != 0 && impl->engram_session_) {
+                if (static_cast<int>(impl->engram_hist_ids_.size()) < pos + 1) {
+                  impl->engram_hist_ids_.resize(static_cast<size_t>(pos + 1), kPadId);
+                  impl->engram_hist_mask_.resize(static_cast<size_t>(pos + 1), 1);
+                }
+                impl->engram_hist_ids_[static_cast<size_t>(pos)] = cur_tok;
+                impl->engram_hist_mask_[static_cast<size_t>(pos)] = 1;
+              }
+              impl->upload_engram_async_from_host(ranks[0]->h_engram_pinned_, 1);
+            }
+            impl->launch_decode_seg1_to_9(1, pos, has_eng, sampling, pos, false);
+            if (r == 0) {
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_, impl->d_sampled_tokens_, sizeof(int),
+                  cudaMemcpyDeviceToHost, impl->stream_));
+              DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+            }
+            impl->cur_pos_ = pos + 1;
+          });
+        } else {
+          if (has_eng) {
+            DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+            res.engram_h2d_ms += ranks[0]->compute_engram_cpu_only(
+                &cur_tok, nullptr, pos, 1, /*record_history=*/true);
+          }
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (has_eng) {
+              if (r != 0 && impl->engram_session_) {
+                if (static_cast<int>(impl->engram_hist_ids_.size()) < pos + 1) {
+                  impl->engram_hist_ids_.resize(static_cast<size_t>(pos + 1), kPadId);
+                  impl->engram_hist_mask_.resize(static_cast<size_t>(pos + 1), 1);
+                }
+                impl->engram_hist_ids_[static_cast<size_t>(pos)] = cur_tok;
+                impl->engram_hist_mask_[static_cast<size_t>(pos)] = 1;
+              }
+              impl->upload_engram_async_from_host(ranks[0]->h_engram_pinned_, 1);
+            }
+            DSV41_CUDA_CHECK(cudaMemcpyAsync(impl->d_ids_, &cur_tok, sizeof(int),
+                                             cudaMemcpyHostToDevice,
+                                             impl->stream_));
+            impl->forward_decode_or_verify(1, pos, has_eng, sampling, pos);
+            if (r == 0) {
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_, impl->d_sampled_tokens_, sizeof(int),
+                  cudaMemcpyDeviceToHost, impl->stream_));
+              DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+            }
+            impl->cur_pos_ = pos + 1;
+          });
+        }
         cur_tok = ranks[0]->h_pinned_out_[0];
         res.ids.push_back(cur_tok);
         ++res.decode_steps;
         if (cur_tok == kEosId) break;
         if (on_token && !on_token(cur_tok)) {
+          run_parallel([&](int r) {
+            DSV41_CUDA_CHECK(cudaStreamSynchronize(
+                ranks[static_cast<size_t>(r)]->stream_));
+          });
           throw GenerationAborted("aborted by stream callback during TP m=1");
         }
       } else {
         const int anchor_pos = ranks[0]->cur_pos_;
-        // 1. DSpark k=5 draft across all TP ranks in lockstep.
-        run_parallel([&](int r) {
-          ranks[static_cast<size_t>(r)]->run_dspark_draft(cur_tok, anchor_pos,
-                                                          sampling);
-        });
-        // 2. M=6 verify with async Host-RAM Engram prefetch + SWA/compressor rollback.
-        double eng_ms = 0.0;
-        run_parallel([&](int r) {
-          auto* impl = ranks[static_cast<size_t>(r)];
-          const double em = impl->prefetch_engram_async(
-              ranks[0]->h_pinned_draft_, nullptr, anchor_pos, kDsparkVerifyWidth,
-              /*record_history=*/false);
-          if (r == 0) eng_ms = em;
-          impl->backup_verify_state(anchor_pos);
-          DSV41_CUDA_CHECK(cudaMemcpyAsync(
-              impl->d_ids_, impl->d_draft_tokens_,
-              kDsparkVerifyWidth * sizeof(int), cudaMemcpyDeviceToDevice,
-              impl->stream_));
-          impl->forward_decode_or_verify(kDsparkVerifyWidth, anchor_pos, has_eng,
-                                         sampling, anchor_pos);
-          K::launch_dsv41_spec_verify_greedy(
-              impl->d_draft_tokens_, impl->d_sampled_tokens_, kDsparkBlockSize,
-              impl->d_accepted_out_, impl->d_num_accepted_, impl->stream_);
-          if (r == 0) {
-            DSV41_CUDA_CHECK(cudaMemcpyAsync(
-                impl->h_pinned_out_, impl->d_accepted_out_,
-                kDsparkVerifyWidth * sizeof(int), cudaMemcpyDeviceToHost,
-                impl->stream_));
-            DSV41_CUDA_CHECK(cudaMemcpyAsync(
-                impl->h_pinned_out_ + kDsparkVerifyWidth, impl->d_num_accepted_,
-                sizeof(int), cudaMemcpyDeviceToHost, impl->stream_));
+        if (!draft_ready) {
+          run_parallel([&](int r) {
+            ranks[static_cast<size_t>(r)]->run_dspark_draft(
+                cur_tok, anchor_pos, sampling, (r == 0), (r == 0));
+          });
+          draft_ready = true;
+        }
+        if (use_graph) {
+          // 1a. Kick off Seg 0 (Embed + L0, ~210 us GPU) on all 4 GPUs FIRST,
+          //     reading `d_draft_tokens_` directly (zero d_ids_ copy, zero SWA backup!).
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (prof_steps && r == 0) {
+              DSV41_CUDA_CHECK(cudaEventRecord(ev_v0, impl->stream_));
+            }
+            impl->launch_decode_seg0(kDsparkVerifyWidth, anchor_pos, greedy);
+            if (prof_steps && r == 0) {
+              DSV41_CUDA_CHECK(cudaEventRecord(ev_v1, impl->stream_));
+            }
+          });
+          // 1b. CONCURRENTLY while GPUs execute Embed + L0, Rank 0 CPU hashes &
+          //     gathers 288 Engram rows (~51 us << 210 us -> 0.00 us critical path!).
+          if (has_eng) {
+            DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+            res.engram_h2d_ms += ranks[0]->compute_engram_cpu_only(
+                ranks[0]->h_pinned_draft_, nullptr, anchor_pos,
+                kDsparkVerifyWidth, /*record_history=*/false);
           }
-          DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
-        });
-        res.engram_h2d_ms += eng_ms;
+          // 2. Upload 73.7 KB Engram on side stream + launch monolithic Seg 1
+          //    (ALL L1..L39 + 8 devpos compressors/indexers + LM Head + greedy
+          //    tp_sample & spec_verify in ONE graph launch!). Only rank 0 syncs!
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (has_eng) {
+              impl->upload_engram_async_from_host(ranks[0]->h_engram_pinned_,
+                                                  kDsparkVerifyWidth);
+            }
+            impl->launch_decode_seg1_to_9(kDsparkVerifyWidth, anchor_pos,
+                                          has_eng, sampling, anchor_pos,
+                                          /*run_greedy_verify_if_m6=*/true);
+            if (r == 0) {
+              if (prof_steps) {
+                DSV41_CUDA_CHECK(cudaEventRecord(ev_v2, impl->stream_));
+              }
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_, impl->d_accepted_out_,
+                  kDsparkVerifyWidth * sizeof(int), cudaMemcpyDeviceToHost,
+                  impl->stream_));
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_ + kDsparkVerifyWidth,
+                  impl->d_num_accepted_, sizeof(int), cudaMemcpyDeviceToHost,
+                  impl->stream_));
+              DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+            }
+          });
+          if (prof_steps) {
+            float ms0 = 0.0f, ms19 = 0.0f;
+            DSV41_CUDA_CHECK(cudaEventElapsedTime(&ms0, ev_v0, ev_v1));
+            DSV41_CUDA_CHECK(cudaEventElapsedTime(&ms19, ev_v1, ev_v2));
+            prof_seg0_ms += ms0;
+            prof_seg1_9_ms += ms19;
+            ++prof_verify_n;
+          }
+        } else {
+          if (has_eng) {
+            DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+            res.engram_h2d_ms += ranks[0]->compute_engram_cpu_only(
+                ranks[0]->h_pinned_draft_, nullptr, anchor_pos,
+                kDsparkVerifyWidth, /*record_history=*/false);
+          }
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (has_eng) {
+              impl->upload_engram_async_from_host(ranks[0]->h_engram_pinned_,
+                                                  kDsparkVerifyWidth);
+            }
+            impl->forward_decode_or_verify(kDsparkVerifyWidth, anchor_pos,
+                                           has_eng, sampling, anchor_pos,
+                                           /*run_greedy_verify_if_m6=*/true);
+            if (r == 0) {
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_, impl->d_accepted_out_,
+                  kDsparkVerifyWidth * sizeof(int), cudaMemcpyDeviceToHost,
+                  impl->stream_));
+              DSV41_CUDA_CHECK(cudaMemcpyAsync(
+                  impl->h_pinned_out_ + kDsparkVerifyWidth,
+                  impl->d_num_accepted_, sizeof(int), cudaMemcpyDeviceToHost,
+                  impl->stream_));
+              DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+            }
+          });
+        }
 
         const int n_acc = std::clamp(
             ranks[0]->h_pinned_out_[kDsparkVerifyWidth], 0, kDsparkBlockSize);
         const int commit_len = n_acc + 1;
+        ++res.mtp_rounds;
+        res.mtp_accepted += n_acc;
 
+        bool hit_eos = false;
+        bool cb_abort = false;
+        for (int k = 0; k < commit_len; ++k) {
+          if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
+          const int tok = ranks[0]->h_pinned_out_[k];
+          res.ids.push_back(tok);
+          ++res.decode_steps;
+          if (tok == kEosId) {
+            hit_eos = true;
+            break;
+          }
+          if (on_token && !on_token(tok)) {
+            cb_abort = true;
+            break;
+          }
+        }
+        cur_tok = ranks[0]->h_pinned_out_[commit_len - 1];
+        const int next_pos = anchor_pos + commit_len;
+        const bool continue_decode =
+            !hit_eos && !cb_abort &&
+            static_cast<int>(res.ids.size()) < max_new_tokens &&
+            (next_pos + kDsparkVerifyWidth < ranks[0]->max_seq_) &&
+            !(abort_cb && abort_cb());
+
+        // 3. Fused Finalize (O(1) comp carry + graphed dspark_inject_context) +
+        //    Next Round's DSpark k=5 Draft in ONE `run_parallel` with ZERO gap!
         run_parallel([&](int r) {
           auto* impl = ranks[static_cast<size_t>(r)];
           if (impl->engram_session_) {
@@ -3751,33 +4293,62 @@ struct Engine::FullTpCluster {
               impl->engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
             }
           }
+          if (prof_steps && r == 0) {
+            DSV41_CUDA_CHECK(cudaEventRecord(ev_f0, impl->stream_));
+          }
           impl->finalize_verify_state(anchor_pos, commit_len);
-          DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+          if (prof_steps && r == 0) {
+            DSV41_CUDA_CHECK(cudaEventRecord(ev_f1, impl->stream_));
+          }
+          if (continue_decode) {
+            impl->run_dspark_draft(cur_tok, next_pos, sampling,
+                                   /*copy_to_host=*/(r == 0),
+                                   /*sync_host=*/false);
+            if (prof_steps && r == 0) {
+              DSV41_CUDA_CHECK(cudaEventRecord(ev_f2, impl->stream_));
+            }
+            if (r == 0) {
+              DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+            }
+          } else {
+            DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+          }
         });
-
-        ++res.mtp_rounds;
-        res.mtp_accepted += n_acc;
-
-        bool hit_eos = false;
-        for (int k = 0; k < commit_len; ++k) {
-          if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
-          const int tok = ranks[0]->h_pinned_out_[k];
-          res.ids.push_back(tok);
-          ++res.decode_steps;
-          if (tok == kEosId) {
-            hit_eos = true;
-            break;
-          }
-          if (on_token && !on_token(tok)) {
-            throw GenerationAborted("aborted by stream callback during TP DSpark");
-          }
+        if (prof_steps && continue_decode) {
+          float msi = 0.0f, msd = 0.0f;
+          DSV41_CUDA_CHECK(cudaEventElapsedTime(&msi, ev_f0, ev_f1));
+          DSV41_CUDA_CHECK(cudaEventElapsedTime(&msd, ev_f1, ev_f2));
+          prof_inject_ms += msi;
+          prof_draft_ms += msd;
+          ++prof_draft_n;
         }
-        cur_tok = ranks[0]->h_pinned_out_[commit_len - 1];
+        draft_ready = continue_decode;
+
+        if (cb_abort) {
+          throw GenerationAborted("aborted by stream callback during TP DSpark");
+        }
         if (hit_eos) break;
       }
     }
+    if (!can_dspark) {
+      run_parallel([&](int r) {
+        DSV41_CUDA_CHECK(
+            cudaStreamSynchronize(ranks[static_cast<size_t>(r)]->stream_));
+      });
+    }
     res.decode_ms = ms_since(t_dec);
     res.peak_bytes = ranks[0]->peak_bytes_;
+    if (prof_steps && prof_verify_n > 0) {
+      const double dn = std::max(1, prof_draft_n);
+      const double vn = static_cast<double>(prof_verify_n);
+      std::fprintf(
+          stderr,
+          "[dsv41-prof] rounds=%d avg_ms: wall=%.3f seg0=%.3f seg1_9=%.3f "
+          "inject=%.3f draft=%.3f engram_cpu_overlapped=%.3f\n",
+          prof_verify_n, res.decode_ms / vn, prof_seg0_ms / vn,
+          prof_seg1_9_ms / vn, prof_inject_ms / dn, prof_draft_ms / dn,
+          res.engram_h2d_ms / vn);
+    }
   }
 
   GenResult generate(const std::vector<int>& prompt_ids,

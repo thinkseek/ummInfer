@@ -23,6 +23,16 @@ struct EngramOptions {
   bool madvise_hugepage = true;
   bool mlock_tables = false;  // pin 203 GB pages in RAM (requires RLIMIT_MEMLOCK)
   bool load_tables = true;    // false => hash-only mode (no 203 GB shards needed)
+  // Parallel host-RAM pre-warm: pulls all ~203 GB Engram tables into Linux
+  // page cache and populates every process PTE during init so decode lookup
+  // hits zero page faults (< 0.1 ms/step). Auto-skipped if available host RAM
+  // is below (table_bytes + prewarm_min_headroom_bytes) unless force_prewarm.
+  bool prewarm_tables = true;
+  bool force_prewarm = false;
+  int prewarm_threads = 0;  // 0 => auto (min(32, max(8, hw_threads)))
+  size_t prewarm_chunk_bytes = 32ULL << 20;        // 32 MiB work-stealing chunks
+  size_t prewarm_min_headroom_bytes = 64ULL << 30; // 64 GiB RAM safety margin
+  bool prewarm_log = true;  // emit one-line pre-warm summary to stderr
 };
 
 // Disjoint prime bucket layout + per-layer PCG64 hash multipliers.
@@ -127,7 +137,20 @@ class Dsv41EngramEngine {
     return tables_.at(static_cast<size_t>(engram_layer_idx));
   }
   bool tables_loaded() const { return tables_loaded_; }
+  bool tables_prewarmed() const { return tables_prewarmed_; }
+  double prewarm_ms() const { return prewarm_ms_; }
+  double prewarm_gbps() const {
+    return (prewarm_ms_ > 0.0 && tables_prewarmed_)
+               ? (static_cast<double>(total_table_bytes_) / (prewarm_ms_ * 1e6))
+               : 0.0;
+  }
   size_t resident_table_bytes() const { return total_table_bytes_; }
+
+  // Explicitly pre-warm all loaded Engram tables into Linux page cache and
+  // populate process PTEs using parallel sequential readahead + page touches.
+  // Returns elapsed wall time in milliseconds.
+  double prewarm_host_ram(int num_threads = 0,
+                          size_t chunk_bytes = 32ULL << 20);
 
   // Create a per-request hash state session.
   EngramHashSession create_session(int max_seq_len = 131072) const {
@@ -161,13 +184,26 @@ class Dsv41EngramEngine {
                              int64_t num_embeddings);
 
  private:
+  struct PrewarmRegion {
+    int fd = -1;
+    const uint8_t* ptr = nullptr;
+    size_t file_off = 0;
+    size_t len = 0;
+  };
+
   Dsv41TextConfig text_cfg_;
   EngramLayout layout_;
   EngramTokenMap token_map_;
   std::unique_ptr<Dsv41Safetensors> engram_shards_;
   std::vector<EngramLayerTable> tables_;
+  std::vector<PrewarmRegion> prewarm_regions_;
   bool tables_loaded_ = false;
+  bool tables_prewarmed_ = false;
+  bool madvise_random_ = true;
+  [[maybe_unused]] bool madvise_hugepage_ = true;
   bool mlocked_ = false;
+  double prewarm_ms_ = 0.0;
+  uint64_t prewarm_checksum_ = 0;
   size_t total_table_bytes_ = 0;
 };
 

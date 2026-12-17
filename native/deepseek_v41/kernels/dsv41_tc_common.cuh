@@ -74,6 +74,24 @@ __device__ __forceinline__ int ldg_cg_s32(const int* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t ldg_cg_u32(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint8_t ldg_cg_u8(const uint8_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return static_cast<uint8_t>(v);
+}
+
+__device__ __forceinline__ int64_t ldg_cg_s64(const int64_t* ptr) {
+  int64_t v;
+  asm volatile("ld.global.cg.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* p) {
   uint32_t v;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
@@ -135,7 +153,7 @@ __device__ __forceinline__ void e8m0x8_to_float(uint2 s, float4 (&f)[2]) {
 // Exact SM90 E4M3x2 -> FP16x2 (1 PTX instruction).
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2(uint16_t raw2) {
   uint32_t out;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
+  asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
   return out;
 }
 
@@ -143,7 +161,8 @@ __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2(uint16_t raw2) {
 __device__ __forceinline__ uint32_t cvt_f32x4_to_e4m3x4(float a, float b,
                                                         float c, float d) {
   uint32_t out;
-  asm("{ .reg .b16 lo, hi; "
+  asm volatile(
+      "{ .reg .b16 lo, hi; "
       "  cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1; "
       "  cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3; "
       "  mov.b32 %0, {lo, hi}; }"
@@ -155,7 +174,9 @@ __device__ __forceinline__ uint32_t cvt_f32x4_to_e4m3x4(float a, float b,
 // Exact SM90 2 floats -> packed BF16x2 (RN).
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
   uint32_t out;
-  asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+  asm volatile("cvt.rn.bf16x2.f32 %0, %2, %1;"
+               : "=r"(out)
+               : "f"(lo), "f"(hi));
   return out;
 }
 
@@ -265,14 +286,18 @@ __device__ __forceinline__ bool arrive_last_cta(int* counter, int expected) {
 
 // ---- BF16 -> power-of-two scaled FP16 activation staging (M <= 8) -----------
 
+// Padded stride (33 uint4s = 132 banks = 4 mod 32) eliminates 8-way SMEM bank
+// conflicts in stage_token_slabs_m8 while keeping x_slab_m8 0-conflict uint4!
+constexpr int kXSlabStride = 33;
+
 // Read activation fragment {b0, b1} for 16-wide K slab s in xs layout.
 __device__ __forceinline__ uint2 x_slab_m8(const uint4* xs, int s, int lane) {
-  const uint4 v = xs[(s >> 1) * 32 + lane];
+  const uint4 v = xs[(s >> 1) * kXSlabStride + lane];
   return (s & 1) ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
 }
 
 // Stage one token row [0, num_slabs * 16) BF16 -> exact power-of-two scaled
-// FP16 m16n8k16 B-fragments in xs[num_slabs / 2][32].
+// FP16 m16n8k16 B-fragments in xs[num_slabs / 2][kXSlabStride].
 // Called by warp = token (0..7). Returns inv_scale = 2^-sigma.
 __device__ __forceinline__ float stage_token_slabs_m8(
     uint4* xs, int num_slabs, int token, bool valid,
@@ -320,7 +345,8 @@ __device__ __forceinline__ float stage_token_slabs_m8(
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const __half2 h2 = __floats2half2_rn(v[2 * c] * up, v[2 * c + 1] * up);
-      const int idx = ((s >> 1) * 32 + token * 4 + c) * 4 + (s & 1) * 2 + hi;
+      const int idx =
+          ((s >> 1) * kXSlabStride + token * 4 + c) * 4 + (s & 1) * 2 + hi;
       xw[idx] = *reinterpret_cast<const uint32_t*>(&h2);
     }
   }

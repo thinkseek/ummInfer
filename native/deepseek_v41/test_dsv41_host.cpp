@@ -10,12 +10,16 @@
 #include "dsv41_safetensors.hpp"
 #include "dsv41_tokenizer.hpp"
 
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -188,10 +192,12 @@ static void test_safetensors(const std::string& model_dir, bool allow_missing) {
   std::printf("[PASS] test_safetensors (parallel open, mmap==pread, TP=4 row/col slice, MXFP4/UE8M0)\n");
 }
 
-static void test_engram(const std::string& model_dir, bool load_tables) {
+static void test_engram(const std::string& model_dir, bool load_tables,
+                        int prewarm_threads = 0) {
   auto cfg = Dsv41Config::from_model_dir(model_dir);
   EngramOptions opts;
   opts.load_tables = load_tables;
+  opts.prewarm_threads = prewarm_threads;
   const auto t0 = std::chrono::steady_clock::now();
   Dsv41EngramEngine eng(cfg, model_dir, opts);
   const auto t1 = std::chrono::steady_clock::now();
@@ -210,6 +216,41 @@ static void test_engram(const std::string& model_dir, bool load_tables) {
   CHECK(eng.layout().multipliers[1] == exp_m1);
   CHECK(eng.layout().primes[0][0][0] == 16000057LL);
   CHECK(eng.layout().primes[1][2][7] == 16000889LL);
+
+  // Exhaustive 65,536-pair (FP8 E4M3FN x UE8M0) bit-exactness check for
+  // lookup_bf16 fast integer exponent path + edge fallback vs lookup_fp32.
+  {
+    EngramOptions synth_opts;
+    synth_opts.load_tables = false;
+    Dsv41EngramEngine synth(cfg, model_dir, synth_opts);
+    // 256 rows x 256 FP8 weights (all 256 FP8 codes in every row),
+    // 8 scale cols per row cycling through all 256 UE8M0 scale values.
+    // Pack 256 rows = 256 scales x 256 FP8 codes (all 8 blocks of row r use scale r).
+    std::vector<uint8_t> w_synth(256ULL * 256ULL);
+    std::vector<uint8_t> s_synth(256ULL * 8ULL);
+    for (int sc = 0; sc < 256; ++sc) {
+      for (int w = 0; w < 256; ++w) {
+        w_synth[static_cast<size_t>(sc * 256 + w)] = static_cast<uint8_t>(w);
+      }
+      for (int b = 0; b < 8; ++b) {
+        s_synth[static_cast<size_t>(sc * 8 + b)] = static_cast<uint8_t>(sc);
+      }
+    }
+    synth.attach_external_table(0, w_synth.data(), s_synth.data(), 256);
+    // 11 tokens x 24 cols = 264 rows covering every scale 0..255.
+    std::vector<int64_t> row_ids(11ULL * 24ULL);
+    for (size_t i = 0; i < row_ids.size(); ++i) {
+      row_ids[i] = static_cast<int64_t>(i % 256);
+    }
+    std::vector<uint16_t> out_bf16(11ULL * 24ULL * 256ULL);
+    std::vector<float> out_fp32(11ULL * 24ULL * 256ULL);
+    synth.lookup_bf16(0, row_ids.data(), 11, out_bf16.data(), false);
+    synth.lookup_fp32(0, row_ids.data(), 11, out_fp32.data(), false);
+    for (size_t i = 0; i < out_fp32.size(); ++i) {
+      const uint16_t ref_bf16 = float_to_bf16_bits(out_fp32[i]);
+      CHECK(out_bf16[i] == ref_bf16);
+    }
+  }
 
   // Verify prefill + incremental decode hashing matches single-shot hashing!
   auto s_full = eng.create_session(64);
@@ -232,27 +273,132 @@ static void test_engram(const std::string& model_dir, bool load_tables) {
     CHECK(eng.resident_table_bytes() > 200ULL * 1000 * 1000 * 1000);
     std::vector<uint16_t> out_bf16(ids.size() * 24 * 256);
     std::vector<float> out_fp32(ids.size() * 24 * 256);
-    const auto l0 = std::chrono::steady_clock::now();
-    eng.lookup_bf16(0, h_full.data(), static_cast<int>(ids.size()),
-                    out_bf16.data(), true);
-    const auto l1 = std::chrono::steady_clock::now();
-    eng.lookup_fp32(0, h_full.data(), static_cast<int>(ids.size()),
-                    out_fp32.data(), true);
-    const double lookup_us =
-        std::chrono::duration<double, std::micro>(l1 - l0).count();
-    int nz = 0;
-    for (size_t i = 0; i < out_fp32.size(); ++i) {
-      CHECK(std::isfinite(out_fp32[i]));
-      CHECK(out_bf16[i] == float_to_bf16_bits(out_fp32[i]));
-      if (out_fp32[i] != 0.0f) ++nz;
+    for (int li = 0; li < eng.num_engram_layers(); ++li) {
+      eng.lookup_bf16(li, h_full.data(), static_cast<int>(ids.size()),
+                      out_bf16.data(), true);
+      eng.lookup_fp32(li, h_full.data(), static_cast<int>(ids.size()),
+                      out_fp32.data(), true);
+      int nz = 0;
+      for (size_t i = 0; i < out_fp32.size(); ++i) {
+        CHECK(std::isfinite(out_fp32[i]));
+        CHECK(out_bf16[i] == float_to_bf16_bits(out_fp32[i]));
+        if (out_fp32[i] != 0.0f) ++nz;
+      }
+      CHECK(nz > 0);
     }
-    CHECK(nz > 0);
-    std::printf("[PASS] test_engram (init=%.1f ms, resident=%.2f GB, lookup 10 tok=%.1f us)\n",
-                init_ms, static_cast<double>(eng.resident_table_bytes()) / 1e9,
-                lookup_us);
+
+    // Benchmark uniform random lookups across the ENTIRE 202.76 GB tables
+    // (both layer 1 & layer 14) for M=1 and M=6 (DSpark k=5 verify step),
+    // verifying ZERO major and ZERO minor page faults via getrusage!
+    constexpr int kBenchSteps = 200;
+    std::mt19937_64 rng(20261217ULL);
+    auto run_bench = [&](int m_tokens) {
+      std::vector<std::vector<int64_t>> step_hashes(kBenchSteps);
+      for (int s = 0; s < kBenchSteps; ++s) {
+        step_hashes[static_cast<size_t>(s)].resize(
+            static_cast<size_t>(m_tokens * 2 * 24));
+        for (int t = 0; t < m_tokens; ++t) {
+          for (int li = 0; li < 2; ++li) {
+            const int64_t lim = eng.table(li).num_embeddings;
+            for (int c = 0; c < 24; ++c) {
+              step_hashes[static_cast<size_t>(s)]
+                         [static_cast<size_t>((t * 2 + li) * 24 + c)] =
+                             static_cast<int64_t>(rng() %
+                                                  static_cast<uint64_t>(lim));
+            }
+          }
+        }
+      }
+      std::vector<uint16_t> buf_bf16_0(static_cast<size_t>(m_tokens * 24 * 256));
+      std::vector<uint16_t> buf_bf16_1(static_cast<size_t>(m_tokens * 24 * 256));
+      std::vector<uint8_t> buf_fp8(static_cast<size_t>(m_tokens * 24 * 256));
+      std::vector<uint8_t> buf_sc(static_cast<size_t>(m_tokens * 24 * 8));
+      // Pre-touch output staging buffers so output allocation faults are excluded.
+      std::memset(buf_bf16_0.data(), 0, buf_bf16_0.size() * sizeof(uint16_t));
+      std::memset(buf_bf16_1.data(), 0, buf_bf16_1.size() * sizeof(uint16_t));
+      std::memset(buf_fp8.data(), 0, buf_fp8.size());
+      std::memset(buf_sc.data(), 0, buf_sc.size());
+
+      // Warmup 5 iterations (CPU frequency ramp / instruction cache).
+      for (int s = 0; s < 5; ++s) {
+        eng.lookup_bf16(0, step_hashes[static_cast<size_t>(s)].data(), m_tokens,
+                        buf_bf16_0.data(), true);
+        eng.lookup_bf16(1, step_hashes[static_cast<size_t>(s)].data(), m_tokens,
+                        buf_bf16_1.data(), true);
+      }
+
+      struct rusage ru0 {}, ru1 {};
+      ::getrusage(RUSAGE_SELF, &ru0);
+      std::vector<double> lat_bf16_us;
+      lat_bf16_us.reserve(kBenchSteps);
+      for (int s = 0; s < kBenchSteps; ++s) {
+        const auto a = std::chrono::steady_clock::now();
+        eng.lookup_bf16(0, step_hashes[static_cast<size_t>(s)].data(), m_tokens,
+                        buf_bf16_0.data(), true);
+        eng.lookup_bf16(1, step_hashes[static_cast<size_t>(s)].data(), m_tokens,
+                        buf_bf16_1.data(), true);
+        const auto b = std::chrono::steady_clock::now();
+        lat_bf16_us.push_back(
+            std::chrono::duration<double, std::micro>(b - a).count());
+      }
+      ::getrusage(RUSAGE_SELF, &ru1);
+      const long majflt = ru1.ru_majflt - ru0.ru_majflt;
+      const long minflt = ru1.ru_minflt - ru0.ru_minflt;
+
+      std::vector<double> lat_raw_us;
+      lat_raw_us.reserve(kBenchSteps);
+      for (int s = 0; s < kBenchSteps; ++s) {
+        const auto a = std::chrono::steady_clock::now();
+        eng.lookup_raw_mxfp8(0, step_hashes[static_cast<size_t>(s)].data(),
+                             m_tokens, buf_fp8.data(), buf_sc.data(), true);
+        eng.lookup_raw_mxfp8(1, step_hashes[static_cast<size_t>(s)].data(),
+                             m_tokens, buf_fp8.data(), buf_sc.data(), true);
+        const auto b = std::chrono::steady_clock::now();
+        lat_raw_us.push_back(
+            std::chrono::duration<double, std::micro>(b - a).count());
+      }
+
+      auto summarize = [](std::vector<double>& v, double* avg, double* p50,
+                          double* p99) {
+        double sum = 0.0;
+        for (double x : v) sum += x;
+        *avg = sum / static_cast<double>(v.size());
+        std::sort(v.begin(), v.end());
+        *p50 = v[v.size() / 2];
+        *p99 = v[(v.size() * 99) / 100];
+      };
+      double b_avg = 0, b_p50 = 0, b_p99 = 0;
+      double r_avg = 0, r_p50 = 0, r_p99 = 0;
+      summarize(lat_bf16_us, &b_avg, &b_p50, &b_p99);
+      summarize(lat_raw_us, &r_avg, &r_p50, &r_p99);
+
+      std::printf(
+          "[BENCH] engram M=%d (2 layers, %d random rows/step x %d steps): "
+          "bf16 avg=%.1f us p50=%.1f us p99=%.1f us | "
+          "raw_mxfp8 avg=%.1f us p50=%.1f us | "
+          "majflt=%ld minflt=%ld\n",
+          m_tokens, m_tokens * 2 * 24, kBenchSteps, b_avg, b_p50, b_p99, r_avg,
+          r_p50, majflt, minflt);
+      if (eng.tables_prewarmed()) {
+        CHECK(majflt == 0);
+        CHECK(minflt == 0);
+      }
+    };
+
+    run_bench(1);
+    run_bench(6);
+
+    std::printf(
+        "[PASS] test_engram (init=%.1f ms, prewarmed=%d prewarm=%.1f ms "
+        "%.2f GB/s, resident=%.2f GB, 65536/65536 BF16 bit-exact)\n",
+        init_ms, eng.tables_prewarmed() ? 1 : 0, eng.prewarm_ms(),
+        eng.prewarm_gbps(),
+        static_cast<double>(eng.resident_table_bytes()) / 1e9);
   } else {
-    std::printf("[PASS] test_engram (hash-only init=%.1f ms, compressed_vocab=99092, PCG64 & primes exact)\n",
-                init_ms);
+    std::printf(
+        "[PASS] test_engram (hash-only init=%.1f ms, compressed_vocab=99092, "
+        "PCG64 & primes exact, 65536/65536 BF16 bit-exact)\n",
+        init_ms);
   }
 }
 
@@ -433,21 +579,30 @@ int main(int argc, char** argv) {
   const std::string model_dir = argv[1];
   bool full_48 = false;
   bool dump_engram = false;
+  bool engram_only = false;
+  int prewarm_threads = 0;
   for (int i = 2; i < argc; ++i) {
     if (std::string(argv[i]) == "--full-48") full_48 = true;
     if (std::string(argv[i]) == "--dump-engram-parity") dump_engram = true;
+    if (std::string(argv[i]) == "--engram-only") engram_only = true;
+    if (std::string(argv[i]) == "--prewarm-threads" && i + 1 < argc) {
+      prewarm_threads = std::atoi(argv[++i]);
+    }
   }
 
-  test_config(model_dir);
-  test_safetensors(model_dir, !full_48);
-  test_tokenizer_and_parser(model_dir);
-  test_engram(model_dir, full_48);
+  if (!engram_only) {
+    test_config(model_dir);
+    test_safetensors(model_dir, !full_48);
+    test_tokenizer_and_parser(model_dir);
+  }
+  test_engram(model_dir, full_48, prewarm_threads);
 
   if (dump_engram) {
     // Emit deterministic JSON parity payload for cross-checking against Python engram.py & AutoTokenizer!
     auto cfg = Dsv41Config::from_model_dir(model_dir);
     EngramOptions opts;
     opts.load_tables = full_48;
+    opts.prewarm_tables = false;
     Dsv41EngramEngine eng(cfg, model_dir, opts);
     Dsv41Tokenizer tok(model_dir);
     auto sess = eng.create_session(256);

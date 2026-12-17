@@ -29,9 +29,12 @@ void launch_dsv41_embed_expand_hc(const int* token_ids, const bf16* embed_w,
                                   cudaStream_t stream);
 
 // Prepare DSpark k=5 draft inputs:
+//   start_pos: last context KV position already inserted in swa_cache (so
+//     ctx_len = min(128, start_pos + 1) covers slots 0..ctx_len-1, and the
+//     draft block starts at anchor_pos = start_pos + 1).
 //   draft_ids[0] = *anchor_token_dev, draft_ids[1..4] = 128799 (noise token),
 //   positions[i] = start_pos + 1 + i,
-//   swa_indices[5, 133] = non-causal window [0..min(128,start_pos+1)-1] + [128..132].
+//   swa_indices[5, total_k] = non-causal [0..ctx_len-1] + [128..128+block_size-1].
 void launch_dsv41_dspark_prep_inputs(const int* anchor_token_dev, int start_pos,
                                      int block_size, int noise_token_id,
                                      int* draft_ids_out, int64_t* positions_out,

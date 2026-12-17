@@ -1771,7 +1771,11 @@ class SkyTagStreamFilter {
   static constexpr std::string_view kErrCloseTag = "</sky_cmd_error>";
   static constexpr std::string_view kThinkOpenTag = "<think>";
   static constexpr std::string_view kThinkCloseTag = "</think>";
+  static constexpr std::string_view kBudgetOpenTag = "<budget_tokens>";
+  static constexpr std::string_view kBudgetCloseTag = "</budget_tokens>";
   // Full-width vertical bar `｜` = U+FF5C = \xEF\xBD\x9C.
+  static constexpr std::string_view kDsmlBudgetOpen =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C<budget_tokens>";
   static constexpr std::string_view kDsmlCallsOpen =
       "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
   static constexpr std::string_view kDsmlCallsClose =
@@ -1822,6 +1826,12 @@ class SkyTagStreamFilter {
     in_tag_ = in_think ? TagKind::kThink : TagKind::kNone;
   }
 
+  // True while inside an unclosed structured tag (DSML/tool_call/sky_cmd/etc.)
+  // so repeat-loop guards never truncate valid multi-call tool batches mid-tag.
+  bool in_structured_tag() const noexcept {
+    return in_tag_ != TagKind::kNone;
+  }
+
   // Feed next streamed text chunk; returns clean visible prose safe to emit
   // immediately via `response.text.delta`.
   std::string feed(std::string_view chunk) {
@@ -1860,6 +1870,8 @@ class SkyTagStreamFilter {
         consider(kErrOpenTag, TagKind::kError);
         consider(kThinkOpenTag, TagKind::kThink);
         consider(kThinkCloseTag, TagKind::kNone, /*orphan_close=*/true);
+        consider(kDsmlBudgetOpen, TagKind::kBudget);
+        consider(kBudgetOpenTag, TagKind::kBudget);
         consider(kDsmlCallsOpen, TagKind::kDsmlCalls);
         consider(kDsmlCallsCompactOpen, TagKind::kDsmlCallsCompact);
         consider(kDsmlFnCallsOpen, TagKind::kDsmlFnCalls);
@@ -1883,6 +1895,8 @@ class SkyTagStreamFilter {
         keep = std::max(keep, partial_suffix_len(pending_, kErrOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kThinkOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kThinkCloseTag));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlBudgetOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kBudgetOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlCallsOpen));
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlCallsCompactOpen));
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlFnCallsOpen));
@@ -1956,6 +1970,7 @@ class SkyTagStreamFilter {
     kToolCall,
     kError,
     kThink,
+    kBudget,
     kDsmlCalls,
     kDsmlCallsCompact,
     kDsmlFnCalls,
@@ -1972,6 +1987,7 @@ class SkyTagStreamFilter {
       case TagKind::kToolCall: return kToolCloseTag;
       case TagKind::kError: return kErrCloseTag;
       case TagKind::kThink: return kThinkCloseTag;
+      case TagKind::kBudget: return kBudgetCloseTag;
       case TagKind::kDsmlCalls: return kDsmlCallsClose;
       case TagKind::kDsmlCallsCompact: return kDsmlCallsCompactClose;
       case TagKind::kDsmlFnCalls: return kDsmlFnCallsClose;
@@ -1996,6 +2012,8 @@ class SkyTagStreamFilter {
         thinking_.append(cmd_buf_);
         break;
       }
+      case TagKind::kBudget:
+        break;
       case TagKind::kDsmlCalls:
       case TagKind::kDsmlCallsCompact:
       case TagKind::kDsmlFnCalls:
