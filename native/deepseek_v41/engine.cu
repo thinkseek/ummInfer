@@ -34,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -108,10 +109,16 @@ inline void cpu_relax() {
 #endif
 }
 
-// Capacity of Lamport mailbox per generation (tokens). Decode/verify M <= 6
-// fits in one shot; prefill chunks larger than this use chunked P2P reduce.
-constexpr int kLamportCapM = 16;
 constexpr int kMaxPrefillChunk = 512;
+// Lamport mailbox capacity (tokens per generation). Sized to a full 512-token
+// prefill chunk so plain BF16 all-reduce completes in ONE NVSwitch barrier;
+// the fused GEMM-publish decode/verify path stays restricted to m<=kDecodeMaxM.
+constexpr int kLamportCapM = kMaxPrefillChunk;
+// Eager-prefill indexer logits/candidate scratch rows. Only the 64-row logits
+// window is materialized at 1M context (~256 MB vs 2.0 GiB for M=512); the
+// indexer is micro-batched in chunks of this size. topk_indices stays full M
+// because sparse attention consumes every row of the chunk.
+constexpr int kPrefillIdxBatch = 64;
 // Backbone SWA ring capacity: must exceed kMaxPrefillChunk (512) + kSwaWindow (128) = 640
 // so neither M=6 verify nor 512-token chunked prefill can ever overwrite live causal
 // SWA slots before sparse_mla reads them (40 * 1024 * 544B = 22.3 MB VRAM total,
@@ -120,6 +127,9 @@ constexpr int kSwaRingSlots = 1024;
 constexpr int kSwaRingMask = kSwaRingSlots - 1;
 constexpr int kDsparkSwaSlots = kSwaWindow + kDsparkBlockSize;  // 133
 constexpr size_t kMaxPrefixEntries = 4;
+// Minimum reusable LCP for a partial prefix-cache hit (below this a full
+// recompute is cheaper than the restore + SWA warmup).
+constexpr int kPrefixLcpMin = 256;
 
 // ---- Device helper kernels (embed scatter, SWA/CompKV backup & compaction) --
 
@@ -671,9 +681,12 @@ struct Engine::Impl {
 
   cudaStream_t stream_ = nullptr;
   cudaStream_t mhc_stream_ = nullptr;
+  cudaStream_t shared_stream_ = nullptr;  // concurrent shared-expert MLP
   cudaStream_t engram_h2d_stream_ = nullptr;
   cudaEvent_t main_to_mhc_ev_ = nullptr;
   cudaEvent_t mhc_to_main_ev_ = nullptr;
+  cudaEvent_t shared_fork_ev_ = nullptr;
+  cudaEvent_t shared_done_ev_ = nullptr;
   cudaEvent_t engram_ready_ev_[2]{};
   cudaEvent_t step_done_ev_ = nullptr;
 
@@ -705,6 +718,9 @@ struct Engine::Impl {
   // Dynamic workspaces (grown monotonically up to max_m_).
   int ws_max_m_ = 0;
   K::DenseSplitKWorkspace dense_ws_{};
+  // Small private split-K workspace for shared_mlp on shared_stream_ (must not
+  // share dense_ws_.counters/partials with the main-stream GEMMs).
+  K::DenseSplitKWorkspace shared_dense_ws_{};
   K::MoeWorkspace moe_ws_{};
   K::MlaWorkspace mla_ws_{};
   K::IndexerWorkspace idx_ws_{};
@@ -753,6 +769,13 @@ struct Engine::Impl {
   bf16* d_engram_staged_[2]{};       // [cap_m, 6144] device
   bf16* d_engram_kv_ = nullptr;      // [cap_m, 25600] device
   std::vector<int64_t> h_engram_hashes_;
+
+  // Prefill-only ping-pong host banks [2 banks][2 engram layers] + events that
+  // guard host-bank reuse (H2D done) and device-staging reuse (GPU consumed).
+  int pf_bank_cap_ = 0;
+  uint16_t* h_pf_bank_[2][2]{};
+  cudaEvent_t pf_bank_done_ev_[2]{};
+  cudaEvent_t pf_gpu_done_ev_ = nullptr;
 
   // LM Head & DSpark buffers.
   float* d_logits_shard_ = nullptr;  // [kDsparkVerifyWidth, vocab_loc]
@@ -867,14 +890,24 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(
         cudaStreamCreateWithFlags(&mhc_stream_, cudaStreamNonBlocking));
     DSV41_CUDA_CHECK(
+        cudaStreamCreateWithFlags(&shared_stream_, cudaStreamNonBlocking));
+    DSV41_CUDA_CHECK(
         cudaStreamCreateWithFlags(&engram_h2d_stream_, cudaStreamNonBlocking));
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&main_to_mhc_ev_, cudaEventDisableTiming));
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&mhc_to_main_ev_, cudaEventDisableTiming));
+    DSV41_CUDA_CHECK(
+        cudaEventCreateWithFlags(&shared_fork_ev_, cudaEventDisableTiming));
+    DSV41_CUDA_CHECK(
+        cudaEventCreateWithFlags(&shared_done_ev_, cudaEventDisableTiming));
+    DSV41_CUDA_CHECK(
+        cudaEventCreateWithFlags(&pf_gpu_done_ev_, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
       DSV41_CUDA_CHECK(
           cudaEventCreateWithFlags(&engram_ready_ev_[i], cudaEventDisableTiming));
+      DSV41_CUDA_CHECK(
+          cudaEventCreateWithFlags(&pf_bank_done_ev_[i], cudaEventDisableTiming));
     }
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&step_done_ev_, cudaEventDisableTiming));
@@ -961,6 +994,7 @@ struct Engine::Impl {
     cudaSetDevice(gpu_);
     if (stream_) cudaStreamSynchronize(stream_);
     if (mhc_stream_) cudaStreamSynchronize(mhc_stream_);
+    if (shared_stream_) cudaStreamSynchronize(shared_stream_);
     if (engram_h2d_stream_) cudaStreamSynchronize(engram_h2d_stream_);
 
     graph_m1_.destroy();
@@ -983,10 +1017,15 @@ struct Engine::Impl {
     if (step_done_ev_) cudaEventDestroy(step_done_ev_);
     for (int i = 0; i < 2; ++i) {
       if (engram_ready_ev_[i]) cudaEventDestroy(engram_ready_ev_[i]);
+      if (pf_bank_done_ev_[i]) cudaEventDestroy(pf_bank_done_ev_[i]);
     }
+    if (pf_gpu_done_ev_) cudaEventDestroy(pf_gpu_done_ev_);
+    if (shared_fork_ev_) cudaEventDestroy(shared_fork_ev_);
+    if (shared_done_ev_) cudaEventDestroy(shared_done_ev_);
     if (mhc_to_main_ev_) cudaEventDestroy(mhc_to_main_ev_);
     if (main_to_mhc_ev_) cudaEventDestroy(main_to_mhc_ev_);
     if (engram_h2d_stream_) cudaStreamDestroy(engram_h2d_stream_);
+    if (shared_stream_) cudaStreamDestroy(shared_stream_);
     if (mhc_stream_) cudaStreamDestroy(mhc_stream_);
     if (stream_) cudaStreamDestroy(stream_);
   }
@@ -1117,6 +1156,15 @@ struct Engine::Impl {
       }
       cf(d_engram_staged_[i]);
     }
+    for (int b = 0; b < 2; ++b) {
+      for (int s = 0; s < 2; ++s) {
+        if (h_pf_bank_[b][s]) {
+          cudaFreeHost(h_pf_bank_[b][s]);
+          h_pf_bank_[b][s] = nullptr;
+        }
+      }
+    }
+    pf_bank_cap_ = 0;
     cf(d_engram_kv_);
     if (h_pinned_out_) { cudaFreeHost(h_pinned_out_); h_pinned_out_ = nullptr; }
     if (h_pinned_draft_) { cudaFreeHost(h_pinned_draft_); h_pinned_draft_ = nullptr; }
@@ -1142,12 +1190,30 @@ struct Engine::Impl {
     engram_stage_cap_m_ = cap;
   }
 
+  // Two ping-pong pinned host banks for background prefill Engram lookup.
+  void ensure_pf_banks(int need_m) {
+    if (need_m <= pf_bank_cap_) return;
+    const int cap = std::max(need_m, kMaxPrefillChunk);
+    for (int b = 0; b < 2; ++b) {
+      for (int s = 0; s < 2; ++s) {
+        if (h_pf_bank_[b][s]) cudaFreeHost(h_pf_bank_[b][s]);
+        DSV41_CUDA_CHECK(cudaHostAlloc(
+            &h_pf_bank_[b][s],
+            static_cast<size_t>(cap) * kEngramEmbedDim * sizeof(uint16_t),
+            cudaHostAllocPortable));
+      }
+    }
+    pf_bank_cap_ = cap;
+  }
+
   void free_workspace() noexcept {
     auto cf = [](auto*& p) {
       if (p) { cudaFree(p); p = nullptr; }
     };
     cf(dense_ws_.part);
     cf(dense_ws_.counters);
+    cf(shared_dense_ws_.part);
+    cf(shared_dense_ws_.counters);
     cf(moe_ws_.router_logits);
     cf(moe_ws_.topk_ids);
     cf(moe_ws_.topk_weights);
@@ -1263,8 +1329,10 @@ struct Engine::Impl {
     const size_t moe_cnt = static_cast<size_t>(moe_ws_.max_union) * rb13 + rb2;
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.counters, moe_cnt * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMemset(moe_ws_.counters, 0, moe_cnt * sizeof(int)));
+    // Generic m>8 shared_mlp lays gate_up [m,2I] then act [m,I] contiguously
+    // (act offset m*2I), so reserve 3*I rows; the m<=8 kernel uses only 2I.
     DSV41_CUDA_CHECK(
-        cudaMalloc(&moe_ws_.shared_inter, M * 2 * inter_loc_ * sizeof(bf16)));
+        cudaMalloc(&moe_ws_.shared_inter, M * 3 * inter_loc_ * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.shared_out, M * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.expert_counts, kExperts * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.expert_offsets, (kExperts + 1) * sizeof(int)));
@@ -1283,17 +1351,39 @@ struct Engine::Impl {
         &mla_ws_.work_ml, M * mla_ws_.max_splits * 16 * 2 * sizeof(float)));
 
     // Indexer workspace (stride = comp_cap_[3], max for ratio=1 layer 20).
+    // At max_seq=1M the logits row is ~1 MiB; materializing M=512 rows would
+    // cost 2.0 GiB. Only kPrefillIdxBatch=64 rows are resident; eager prefill
+    // micro-batches the indexer in 64-row chunks (see run_indexer_batch).
+    // cand_blocks/cand_bits stay full-M: the L=20 candidate bitmap is consumed
+    // by the masked logits at L=24/28/32/36 across the layer loop.
     idx_ws_.max_m = ws_max_m_;
     idx_ws_.logits_stride = align_up(comp_cap_[3], 64);
     idx_ws_.cand_bits_stride = (idx_ws_.logits_stride + 255) / 256;
+    const int idx_rows = std::max(kPrefillIdxBatch, K::kDecodeMaxM);
     DSV41_CUDA_CHECK(cudaMalloc(
-        &idx_ws_.logits, M * idx_ws_.logits_stride * sizeof(float)));
+        &idx_ws_.logits,
+        static_cast<size_t>(idx_rows) * idx_ws_.logits_stride * sizeof(float)));
     DSV41_CUDA_CHECK(cudaMalloc(
         &idx_ws_.cand_blocks, M * kCandTopKBlocks * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(
         &idx_ws_.cand_bits, M * idx_ws_.cand_bits_stride * sizeof(uint32_t)));
     DSV41_CUDA_CHECK(cudaMalloc(
         &idx_ws_.topk_indices, M * kIndexTopK * sizeof(int)));
+
+    // Dedicated small split-K workspace for shared_mlp on shared_stream_.
+    // Largest shared GEMM N is kHidden=5120 -> 80 64-col tiles (TP1/TP4).
+    shared_dense_ws_.max_tiles = 128;
+    shared_dense_ws_.max_sk = 16;
+    DSV41_CUDA_CHECK(cudaMalloc(
+        &shared_dense_ws_.part,
+        static_cast<size_t>(shared_dense_ws_.max_tiles) *
+            shared_dense_ws_.max_sk * 8 * 64 * sizeof(float)));
+    DSV41_CUDA_CHECK(cudaMalloc(&shared_dense_ws_.counters,
+                                static_cast<size_t>(shared_dense_ws_.max_tiles) *
+                                    sizeof(int)));
+    DSV41_CUDA_CHECK(cudaMemset(
+        shared_dense_ws_.counters, 0,
+        static_cast<size_t>(shared_dense_ws_.max_tiles) * sizeof(int)));
 
     // mHC workspace.
     mhc_ws_.max_m = ws_max_m_;
@@ -1598,6 +1688,47 @@ struct Engine::Impl {
     return cpu_ms;
   }
 
+  // Record chunk token ids into the rolling Engram history (main thread, in
+  // token order). The expensive hash/lookup itself runs on the prefetch worker.
+  void record_engram_history(const int* token_ids, const uint8_t* engram_mask,
+                             int start_pos, int m) {
+    if (static_cast<int>(engram_hist_ids_.size()) < start_pos + m) {
+      engram_hist_ids_.resize(static_cast<size_t>(start_pos + m), kPadId);
+      engram_hist_mask_.resize(static_cast<size_t>(start_pos + m), 1);
+    }
+    for (int i = 0; i < m; ++i) {
+      engram_hist_ids_[static_cast<size_t>(start_pos + i)] = token_ids[i];
+      engram_hist_mask_[static_cast<size_t>(start_pos + i)] =
+          engram_mask ? engram_mask[i] : 1;
+    }
+  }
+
+  // CPU hash + Host-RAM table gather into one ping-pong pinned bank. Runs on
+  // the prefetch task; the main thread observes it via future.get() so worker
+  // exceptions propagate. Syncs the bank's previous H2D completion before
+  // overwriting it (the DMA source must stay valid). Returns CPU ms.
+  double engram_cpu_into_bank(const int* token_ids, const uint8_t* engram_mask,
+                            int start_pos, int m, int bank) {
+    if (!engram_ || !engram_->tables_loaded() || !engram_session_ || m <= 0) {
+      return 0.0;
+    }
+    cudaSetDevice(gpu_);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (pf_bank_done_ev_[bank]) {
+      cudaEventSynchronize(pf_bank_done_ev_[bank]);
+    }
+    const int n_eng = engram_->num_engram_layers();
+    const int n_cols = engram_session_->num_hash_cols();
+    std::vector<int64_t> hashes(static_cast<size_t>(m) * n_eng * n_cols);
+    engram_session_->hash_tokens(token_ids, m, start_pos, engram_mask,
+                                  hashes.data());
+    for (int slot = 0; slot < std::min(n_eng, 2); ++slot) {
+      engram_->lookup_bf16(slot, hashes.data(), m, h_pf_bank_[bank][slot],
+                           /*strided_by_all_layers=*/true);
+    }
+    return ms_since(t0);
+  }
+
   // Plain BF16 All-Reduce for arbitrary m (chunks via Lamport when m > kLamportCapM).
   void all_reduce_bf16_inplace(bf16* buf, int m) {
     if (tp_world_ <= 1 || m <= 0) return;
@@ -1609,6 +1740,15 @@ struct Engine::Impl {
       dsv41_lamport_collect_plain_bf16_kernel<<<chunk, 320, 0, stream_>>>(
           mbox_, ptr, chunk);
     }
+  }
+
+  // Fused wq_b LoRA GEMM (1280 -> n_heads*512) + interleaved GPT-J Q RoPE on
+  // all 40 backbone layers (indexer reads d_qr_, never pre-RoPE d_q_).
+  void run_wq_b_qrope(int L, int m, const float* rope_tbl) {
+    const auto& lw = weights_->layers[static_cast<size_t>(L)];
+    K::launch_dsv41_mxfp8_gemm_q_rope(
+        d_qr_, kQLoraRank, lw.wq_b, d_q_, n_heads_loc_ * kHeadDim, m,
+        d_positions_, rope_tbl, n_heads_loc_, dense_ws_, stream_);
   }
 
   // Run one backbone layer `L` (`0..39`) pre-attention block eagerly.
@@ -1662,10 +1802,7 @@ struct Engine::Impl {
         reinterpret_cast<const bf16*>(lw.kv_norm), kRmsNormEps,
         swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_slots_,
         d_positions_, rope_tbl, m, stream_);
-    K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.wq_b, d_q_,
-                               n_heads_loc_ * kHeadDim, m, dense_ws_, stream_);
-    K::launch_dsv41_q_rope(d_q_, d_q_, d_positions_, rope_tbl, m, n_heads_loc_,
-                           stream_);
+    run_wq_b_qrope(L, m, rope_tbl);
   }
 
   // Static-shape compressor & indexer projections (100% CUDA-Graph capturable!).
@@ -1702,6 +1839,43 @@ struct Engine::Impl {
           d_x_, kHidden, reinterpret_cast<const bf16*>(lw.idx_weights_proj),
           d_idx_weights_, kIndexHeads, m, kIndexHeads, kHidden, stream_,
           /*out_scale=*/1.0f / 64.0f);
+    }
+  }
+
+  // Eager indexer logits/candidate/topk for one layer, micro-batched in
+  // kPrefillIdxBatch-row windows so the per-query logits scratch stays at 64
+  // rows even for a 512-token chunk (the 1M-context VRAM win). Every batch is
+  // independent per query row; candidate/topk pointers are offset to the batch
+  // so the full-M cand/topk arrays are populated at the correct global rows.
+  void run_indexer_dynamic_batches(int L, int m, int start_pos) {
+    const auto& lw = weights_->layers[static_cast<size_t>(L)];
+    const int slot = layer_kv_source_slot(L);
+    const int ratio = lw.compress_ratio;
+    const bool use_cand_mask = (L > kCandSourceLayer);
+    const int* comp_lens_all =
+        (ratio == 2) ? d_comp_lens_r2_ : d_comp_lens_r1_;
+    for (int b = 0; b < m; b += kPrefillIdxBatch) {
+      const int mb = std::min(kPrefillIdxBatch, m - b);
+      const int max_comp_len = (start_pos + b + mb) / ratio;
+      K::IndexerWorkspace iws = idx_ws_;
+      iws.cand_blocks =
+          idx_ws_.cand_blocks + static_cast<size_t>(b) * kCandTopKBlocks;
+      iws.cand_bits =
+          idx_ws_.cand_bits + static_cast<size_t>(b) * idx_ws_.cand_bits_stride;
+      iws.topk_indices =
+          idx_ws_.topk_indices + static_cast<size_t>(b) * kIndexTopK;
+      K::launch_dsv41_indexer_logits(
+          d_idx_q_fp8_ + static_cast<size_t>(b) * kIndexHeads * kIndexHeadDim,
+          d_idx_q_scale_ + static_cast<size_t>(b) * kIndexHeads,
+          d_idx_weights_ + static_cast<size_t>(b) * kIndexHeads,
+          idx_k_cache_[slot], comp_lens_all + b, max_comp_len, mb,
+          use_cand_mask, iws, stream_);
+      if (L == kCandSourceLayer) {
+        K::launch_dsv41_indexer_select_candidates(
+            comp_lens_all + b, mb, kCandTopKBlocks, iws, stream_);
+      }
+      K::launch_dsv41_indexer_topk512(comp_lens_all + b, mb, kIndexTopK, iws,
+                                      stream_);
     }
   }
 
@@ -1742,18 +1916,8 @@ struct Engine::Impl {
     // Indexer logits + candidate/topk selection at [2, 8, 14, 20, 24, 28, 32, 36].
     if (lw.has_indexer_q) {
       const int max_comp_len = (start_pos + m) / ratio;
-      const int* comp_lens = (ratio == 2) ? d_comp_lens_r2_ : d_comp_lens_r1_;
       if (max_comp_len > 0) {
-        const bool use_cand_mask = (L > kCandSourceLayer);
-        K::launch_dsv41_indexer_logits(
-            d_idx_q_fp8_, d_idx_q_scale_, d_idx_weights_, idx_k_cache_[slot],
-            comp_lens, max_comp_len, m, use_cand_mask, idx_ws_, stream_);
-        if (L == kCandSourceLayer) {
-          K::launch_dsv41_indexer_select_candidates(
-              comp_lens, m, kCandTopKBlocks, idx_ws_, stream_);
-        }
-        K::launch_dsv41_indexer_topk512(comp_lens, m, kIndexTopK, idx_ws_,
-                                        stream_);
+        run_indexer_dynamic_batches(L, m, start_pos);
       } else {
         DSV41_CUDA_CHECK(cudaMemsetAsync(
             idx_ws_.topk_indices, 0xFF,
@@ -1908,6 +2072,16 @@ struct Engine::Impl {
     std::swap(pre_cur, pre_next);
 
     // (d) FFN sub-block: concurrent FFN mHC mixes (writes `pre_next`) + Shared + MoE.
+    // Fork the shared expert onto its own stream with a private split-K workspace
+    // so it overlaps the FFN mHC Sinkhorn mixes and the router. It joins back
+    // below, before moe_routed's W2 kernel reads `shared_out`.
+    DSV41_CUDA_CHECK(cudaEventRecord(shared_fork_ev_, stream_));
+    DSV41_CUDA_CHECK(cudaStreamWaitEvent(shared_stream_, shared_fork_ev_, 0));
+    K::launch_dsv41_shared_mlp(d_x_, lw.shared_w13, lw.shared_w2,
+                               moe_ws_.shared_inter, moe_ws_.shared_out, m,
+                               kSwigluLimit, shared_dense_ws_, shared_stream_);
+    DSV41_CUDA_CHECK(cudaEventRecord(shared_done_ev_, shared_stream_));
+
     DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
     DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
     K::MhcWorkspace mws = mhc_ws_;
@@ -1917,13 +2091,13 @@ struct Engine::Impl {
                              kHcSinkhornIters, mws, mhc_stream_);
     DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
 
-    K::launch_dsv41_shared_mlp(d_x_, lw.shared_w13, lw.shared_w2,
-                               moe_ws_.shared_inter, moe_ws_.shared_out, m,
-                               kSwigluLimit, dense_ws_, stream_);
     K::launch_dsv41_moe_route(
         d_x_, reinterpret_cast<const bf16*>(lw.gate_weight), lw.gate_bias,
         lw.gate_bias_vl, d_is_image_mask_, m, kExperts, kTopK,
         kRoutedScalingFactor, moe_ws_, stream_);
+
+    // Join the shared expert before the routed W2 reduction consumes shared_out.
+    DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, shared_done_ev_, 0));
 
     if (use_fast_lamport && tp_world_ > 1) {
       K::launch_dsv41_moe_routed(d_x_, lw.routed_experts, moe_ws_.shared_out,
@@ -1973,7 +2147,7 @@ struct Engine::Impl {
         ids_dev, reinterpret_cast<const bf16*>(weights_->global.embed_weight),
         d_embed_tmp_, m, vocab_start_, vocab_loc_);
     if (tp_world_ > 1) {
-      if (use_fast_lamport && m <= kLamportCapM) {
+      if (use_fast_lamport && m <= K::kDecodeMaxM) {
         K::launch_dsv41_lamport_publish(d_embed_tmp_, m, mbox_, stream_,
                                         /*enable_pdl=*/false);
         dsv41_lamport_collect_plain_bf16_kernel<<<m, 320, 0, stream_>>>(
@@ -2003,7 +2177,7 @@ struct Engine::Impl {
     gs.destroy();
     gs.m = m;
     gs.greedy_tail = capture_greedy_tail;
-    const bool fast_lam = (tp_world_ > 1 && m <= kLamportCapM);
+    const bool fast_lam = (tp_world_ > 1 && m <= K::kDecodeMaxM);
     const bool has_eng = (engram_ && engram_->tables_loaded());
 
     bf16* h_cur = d_h_a_;
@@ -2014,6 +2188,7 @@ struct Engine::Impl {
     auto begin_cap = [&]() {
       DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
       DSV41_CUDA_CHECK(cudaStreamSynchronize(mhc_stream_));
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(shared_stream_));
       DSV41_CUDA_CHECK(
           cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
     };
@@ -2065,10 +2240,7 @@ struct Engine::Impl {
           reinterpret_cast<const bf16*>(lw.kv_norm), kRmsNormEps,
           swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_slots_,
           d_positions_, rope_tbl, m, stream_);
-      K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, lw.wq_b, d_q_,
-                                 n_heads_loc_ * kHeadDim, m, dense_ws_, stream_);
-      K::launch_dsv41_q_rope(d_q_, d_q_, d_positions_, rope_tbl, m,
-                             n_heads_loc_, stream_);
+      run_wq_b_qrope(L, m, rope_tbl);
     };
 
     // Seg 0: Embed + L0 (reads `d_draft_tokens_` directly for M=6 verify -> zero copy!)
@@ -2170,7 +2342,7 @@ struct Engine::Impl {
     dsv41_build_step_meta_kernel<<<m, 128, 0, stream_>>>(
         start_pos, m, d_positions_, d_swa_slots_, d_swa_indices_,
         d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
-    const bool fast_lam = (tp_world_ > 1 && m <= kLamportCapM);
+    const bool fast_lam = (tp_world_ > 1 && m <= K::kDecodeMaxM);
     bf16* h_cur = d_h_a_;
     bf16* h_alt = d_h_b_;
     float* pre_cur = d_pre_mix_;
@@ -2223,14 +2395,56 @@ struct Engine::Impl {
       DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
+    // Zero-stall double-buffered Engram prefetch: chunk c+1's CPU hash/lookup
+    // runs on a background task into ping-pong bank (c+1)&1 while the GPU runs
+    // chunk c. The main thread observes each task with get() at the top of the
+    // next iteration, which both propagates worker exceptions and keeps the
+    // engram_session_ calls strictly sequential in token order.
+    const bool pf_eng =
+        engram_ && engram_->tables_loaded() && engram_session_;
+    if (pf_eng) {
+      ensure_pf_banks(kMaxPrefillChunk);
+      DSV41_CUDA_CHECK(cudaEventRecord(pf_gpu_done_ev_, stream_));
+      for (int b = 0; b < 2; ++b) {
+        DSV41_CUDA_CHECK(cudaEventRecord(pf_bank_done_ev_[b],
+                                         engram_h2d_stream_));
+      }
+    }
+    std::future<double> pf_fut;
+    int pf_idx = 0;
+    auto launch_pf_cpu = [&](int cidx, int off, int pos, int m) {
+      const int bank = cidx & 1;
+      const uint8_t* msk = engram_mask ? (engram_mask + off) : nullptr;
+      const int* ids_p = ids + off;
+      pf_fut = std::async(std::launch::async,
+                          [this, ids_p, msk, pos, m, bank]() {
+                            return engram_cpu_into_bank(ids_p, msk, pos, m,
+                                                       bank);
+                          });
+    };
+    if (pf_eng) {
+      launch_pf_cpu(0, 0, start_pos, std::min(kMaxPrefillChunk, total_m));
+    }
+
     while (offset < total_m) {
       const int chunk = std::min(kMaxPrefillChunk, total_m - offset);
       ensure_workspace(chunk);
 
-      // Start async Host-RAM Engram prefetch for this chunk on side stream!
-      eng_ms_acc += prefetch_engram_async(
-          ids + offset, engram_mask ? (engram_mask + offset) : nullptr,
-          pos_cursor, chunk, /*record_history=*/true);
+      if (pf_eng) {
+        eng_ms_acc += pf_fut.get();  // propagate worker errors + CPU ms
+        record_engram_history(ids + offset,
+                             engram_mask ? (engram_mask + offset) : nullptr,
+                             pos_cursor, chunk);
+        // Wait for the previous chunk's GPU read of the single device staging
+        // buffer before DMA-ing this chunk into it.
+        DSV41_CUDA_CHECK(
+            cudaStreamWaitEvent(engram_h2d_stream_, pf_gpu_done_ev_, 0));
+        uint16_t* src[2] = {h_pf_bank_[pf_idx & 1][0],
+                             h_pf_bank_[pf_idx & 1][1]};
+        upload_engram_async_from_host(src, chunk);
+        DSV41_CUDA_CHECK(cudaEventRecord(pf_bank_done_ev_[pf_idx & 1],
+                                       engram_h2d_stream_));
+      }
 
       DSV41_CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids + offset,
                                        static_cast<size_t>(chunk) * sizeof(int),
@@ -2276,7 +2490,9 @@ struct Engine::Impl {
         }
       }
 
-      const bool fast_lam = (tp_world_ > 1 && chunk <= kLamportCapM);
+      // Fused GEMM-publish Lamport epilogue is only valid for decode/verify
+      // M<=8; 512-token prefill uses the plain single-barrier all_reduce.
+      const bool fast_lam = (tp_world_ > 1 && chunk <= K::kDecodeMaxM);
       const bool has_eng = (engram_ && engram_->tables_loaded());
       bf16* h_cur = d_h_a_;
       bf16* h_alt = d_h_b_;
@@ -2292,6 +2508,11 @@ struct Engine::Impl {
         run_backbone_layer_comp_and_indexer(L, chunk, pos_cursor);
         run_backbone_layer_post_idx_and_moe(L, chunk, h_cur, h_alt, pre_cur,
                                             pre_next, fast_lam);
+      }
+      // All engram device reads (layers 1 & 14) are enqueued on stream_; let
+      // the next chunk's H2D overwrite the staging buffer only after this.
+      if (pf_eng) {
+        DSV41_CUDA_CHECK(cudaEventRecord(pf_gpu_done_ev_, stream_));
       }
 
       if (inject_dspark_ctx && enable_dspark_ && weights_->dspark.loaded) {
@@ -2313,6 +2534,11 @@ struct Engine::Impl {
 
       pos_cursor += chunk;
       offset += chunk;
+      ++pf_idx;
+      if (pf_eng && offset < total_m) {
+        const int next_chunk = std::min(kMaxPrefillChunk, total_m - offset);
+        launch_pf_cpu(pf_idx, offset, pos_cursor, next_chunk);
+      }
     }
     cur_pos_ = pos_cursor;
     if (out_engram_ms) *out_engram_ms = eng_ms_acc;
@@ -2458,10 +2684,9 @@ struct Engine::Impl {
           reinterpret_cast<const bf16*>(mlw.q_norm),
           reinterpret_cast<const bf16*>(mlw.kv_norm), kRmsNormEps, layer_swa,
           d_dspark_swa_slots_, d_dspark_pos_, cos_sin_base_, B, stream_);
-      K::launch_dsv41_mxfp8_gemm(d_qr_, kQLoraRank, mlw.wq_b, d_q_,
-                                 n_heads_loc_ * kHeadDim, B, dense_ws_, stream_);
-      K::launch_dsv41_q_rope(d_q_, d_q_, d_dspark_pos_, cos_sin_base_, B,
-                             n_heads_loc_, stream_);
+      K::launch_dsv41_mxfp8_gemm_q_rope(
+          d_qr_, kQLoraRank, mlw.wq_b, d_q_, n_heads_loc_ * kHeadDim, B,
+          d_dspark_pos_, cos_sin_base_, n_heads_loc_, dense_ws_, stream_);
 
       if (n_heads_loc_ <= 16) {
         K::launch_dsv41_sparse_mla(
@@ -3266,14 +3491,18 @@ struct Engine::Impl {
   double feed_indexer_scores_to_controller(StreamVisualSession& sess,
                                            int prev_start, int nprev, int m) {
     if (nprev <= 0 || m <= 0 || !sess.ctrl) return 0.0;
-    const int nq = std::min(m, std::max(1, sess.cfg.sample_queries));
     const int stride = idx_ws_.logits_stride;
     if (prev_start + nprev > stride) return 0.0;
+    // The resident logits window holds only the final kPrefillIdxBatch rows of
+    // the last micro-batch; map the sampled trailing query rows into it.
+    const int last_b = (m - 1) / kPrefillIdxBatch * kPrefillIdxBatch;
+    const int nq = std::min(std::min(m, std::max(1, sess.cfg.sample_queries)),
+                            m - last_b);
 
     std::vector<float> row_scores(static_cast<size_t>(nprev), 0.0f);
     std::vector<float> host_row(static_cast<size_t>(nprev), 0.0f);
     for (int qi = 0; qi < nq; ++qi) {
-      const int row_idx = m - nq + qi;
+      const int row_idx = (m - nq + qi) - last_b;
       DSV41_CUDA_CHECK(cudaMemcpyAsync(
           host_row.data(),
           idx_ws_.logits + static_cast<size_t>(row_idx) * stride + prev_start,
@@ -3484,25 +3713,90 @@ struct Engine::Impl {
 
   // ---- Standard generate / forward_logits / prefix cache --------------------
 
+  // Find the cached entry with the longest common prefix. Returns the index
+  // (or -1) and writes the LCP length to *out_lcp. An exact full snapshot match
+  // (lcp == pe.len) restores zero-recompute; a partial hit (kPrefixLcpMin <=
+  // lcp < pe.len) restores a truncated even prefix and replays only the tail.
   int find_best_prefix_hit(const std::vector<int>& prompt_ids,
-                           bool need_dspark) const {
+                           bool need_dspark, int* out_lcp = nullptr) const {
     int best_idx = -1;
-    int best_len = 0;
+    int best_lcp = 0;
+    bool best_exact = false;
     const int n = static_cast<int>(prompt_ids.size());
     for (int i = 0; i < static_cast<int>(prefix_cache_.size()); ++i) {
       const auto& pe = prefix_cache_[static_cast<size_t>(i)];
       if (need_dspark && !pe.has_dspark) continue;
-      if (pe.len <= 0 || pe.len > n) continue;
+      if (pe.len <= 0) continue;
+      // LCP is bounded by the new prompt; a snapshot longer than the query is
+      // still a valid partial hit (the shared prefix is the reusable part).
       int match = 0;
-      const int lim = std::min(pe.len, static_cast<int>(pe.token_ids.size()));
+      const int lim = std::min({pe.len, static_cast<int>(pe.token_ids.size()), n});
       while (match < lim && pe.token_ids[match] == prompt_ids[match]) ++match;
-      // Only reuse exact full snapshot match (since SWA/compressor states are at `pe.len`).
-      if (match == pe.len && pe.len > best_len) {
-        best_len = pe.len;
+      if (match < kPrefixLcpMin) continue;
+      const bool exact = (match == pe.len);
+      if (match > best_lcp || (match == best_lcp && exact && !best_exact)) {
+        best_lcp = match;
         best_idx = i;
+        best_exact = exact;
       }
     }
+    if (out_lcp) *out_lcp = best_lcp;
     return best_idx;
+  }
+
+  // Restore only the first `restore_len` tokens of a snapshot's compressed KV +
+  // Indexer K, with an EMPTY ratio-2 carry (restore_len is even). The SWA ring
+  // is intentionally not restored: prefill of [restore_len, lcp) (~128 tokens)
+  // warms it and every token of the new suffix has a fully fresh SWA window.
+  // Engram history is truncated and replayed in token order.
+  void restore_prefix_live_kv_from(const Dsv41KvSnapshot& snap,
+                                    int restore_len) {
+    const cudaMemcpyKind kind =
+        snap.host_pinned ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    for (int s = 0; s < kNumKvSourceSlots; ++s) {
+      const int ratio = (s < 3) ? 2 : 1;
+      const int clen = restore_len / ratio;
+      if (clen > 0 && snap.comp_kv[s]) {
+        DSV41_CUDA_CHECK(cudaMemcpyAsync(
+            comp_kv_[s], snap.comp_kv[s],
+            static_cast<size_t>(clen) * sizeof(K::CompKvRecord), kind, stream_));
+        DSV41_CUDA_CHECK(cudaMemcpyAsync(
+            idx_k_cache_[s].k_fp8, snap.idx_k_fp8[s],
+            static_cast<size_t>(clen) * kIndexHeadDim, kind, stream_));
+        DSV41_CUDA_CHECK(cudaMemcpyAsync(
+            idx_k_cache_[s].k_scale, snap.idx_k_scale[s],
+            static_cast<size_t>(clen) * sizeof(float), kind, stream_));
+      }
+    }
+    // Even restore_len => no pending odd ratio-2 carry token.
+    const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
+    DSV41_CUDA_CHECK(cudaMemsetAsync(comp_kv_state_, 0, st_bytes, stream_));
+    DSV41_CUDA_CHECK(cudaMemsetAsync(comp_sc_state_, 0, st_bytes, stream_));
+    DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cur_pos_ = restore_len;
+
+    engram_hist_ids_.assign(
+        snap.engram_history_ids.begin(),
+        snap.engram_history_ids.begin() +
+            std::min<size_t>(restore_len, snap.engram_history_ids.size()));
+    engram_hist_mask_.assign(
+        snap.engram_history_mask.begin(),
+        snap.engram_history_mask.begin() +
+            std::min<size_t>(restore_len, snap.engram_history_mask.size()));
+    if (engram_session_) {
+      engram_session_->reset();
+      if (!engram_hist_ids_.empty()) {
+        std::vector<int64_t> dummy(
+            engram_hist_ids_.size() *
+            static_cast<size_t>(engram_session_->num_layers() *
+                                engram_session_->num_hash_cols()));
+        engram_session_->hash_tokens(
+            engram_hist_ids_.data(),
+            static_cast<int>(engram_hist_ids_.size()), 0,
+            engram_hist_mask_.empty() ? nullptr : engram_hist_mask_.data(),
+            dummy.data());
+      }
+    }
   }
 
   void save_prefix_snapshot(const std::vector<int>& prompt_ids, bool has_dspark,
@@ -3550,21 +3844,34 @@ struct Engine::Impl {
 
     int first_tok = 0;
     const auto t_pre = std::chrono::steady_clock::now();
-    int hit_idx = images.empty() ? find_best_prefix_hit(pv.expanded_ids, run_ds) : -1;
+    int best_lcp = 0;
+    int hit_idx = images.empty()
+                       ? find_best_prefix_hit(pv.expanded_ids, run_ds, &best_lcp)
+                       : -1;
     if (hit_idx >= 0) {
       const auto& pe = prefix_cache_[static_cast<size_t>(hit_idx)];
-      restore_live_kv_from(pe);
-      res.prefix_cache_hit_tokens = pe.len;
-      const int rem = p_len - pe.len;
-      if (rem == 0 && pe.has_first_tok && sampling.temperature <= 0.0f) {
+      const bool exact_hit = (best_lcp == pe.len);
+      int restore_len = pe.len;
+      if (exact_hit) {
+        restore_live_kv_from(pe);
+      } else {
+        // Even restore point ~128 tokens before the LCP tail: empty ratio-2
+        // carry plus a 128-token SWA warmup inside the recomputed suffix.
+        restore_len = ((best_lcp - kSwaWindow) / 2) * 2;
+        restore_prefix_live_kv_from(pe, restore_len);
+      }
+      res.prefix_cache_hit_tokens = restore_len;
+      const int rem = p_len - restore_len;
+      if (exact_hit && rem == 0 && pe.has_first_tok &&
+          sampling.temperature <= 0.0f) {
         first_tok = pe.first_gen_tok;
         res.prefill_tokens = 0;
       } else if (rem > 0) {
         res.prefill_tokens = rem;
         double eng_ms = 0.0;
-        prefill_slice(pv.expanded_ids.data() + pe.len, nullptr, nullptr, pe.len,
-                      rem, run_ds, /*compute_last_logits=*/true, sampling,
-                      nullptr, nullptr, 0, &eng_ms);
+        prefill_slice(pv.expanded_ids.data() + restore_len, nullptr, nullptr,
+                      restore_len, rem, run_ds, /*compute_last_logits=*/true,
+                      sampling, nullptr, nullptr, 0, &eng_ms);
         res.engram_h2d_ms += eng_ms;
         DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_out_, d_sampled_tokens_,
                                          sizeof(int), cudaMemcpyDeviceToHost,
@@ -3604,11 +3911,13 @@ struct Engine::Impl {
                                        stream_));
       DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
       first_tok = h_pinned_out_[0];
-      if (images.empty() && sampling.temperature <= 0.0f) {
-        save_prefix_snapshot(pv.expanded_ids, run_ds, true, first_tok);
-      }
     }
+    // Time prefill/TTFT before the host-side prefix snapshot copy so the metric
+    // excludes the cache-save cost (large at 1M context).
     res.prefill_ms = ms_since(t_pre);
+    if (hit_idx < 0 && images.empty() && sampling.temperature <= 0.0f) {
+      save_prefix_snapshot(pv.expanded_ids, run_ds, true, first_tok);
+    }
 
     run_decode_loop_single(first_tok, max_new_tokens, run_ds, res, on_token,
                            abort_cb, sampling);
@@ -4385,24 +4694,34 @@ struct Engine::FullTpCluster {
     res.vision_tokens = pv.num_vision_tokens;
 
     const auto t_pre = std::chrono::steady_clock::now();
+    int best_lcp = 0;
     const int hit_idx =
-        images.empty() ? ranks[0]->find_best_prefix_hit(pv.expanded_ids, run_ds) : -1;
+        images.empty()
+            ? ranks[0]->find_best_prefix_hit(pv.expanded_ids, run_ds, &best_lcp)
+            : -1;
     int first_tok = 0;
 
     if (hit_idx >= 0 && sampling.temperature <= 0.0f) {
-      const int hit_len = ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)].len;
-      const bool exact_hit =
-          (hit_len == p_len) &&
-          ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)].has_first_tok;
-      res.prefix_cache_hit_tokens = hit_len;
-      res.prefill_tokens = p_len - hit_len;
+      const auto& pe0 =
+          ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)];
+      const bool full_match = (best_lcp == pe0.len);
+      const bool zero_reuse =
+          full_match && pe0.len == p_len && pe0.has_first_tok;
+      const int restore_len =
+          full_match ? pe0.len : std::max(0, ((best_lcp - kSwaWindow) / 2) * 2);
+      res.prefix_cache_hit_tokens = restore_len;
+      res.prefill_tokens = p_len - restore_len;
       run_parallel([&](int r) {
         auto* impl = ranks[static_cast<size_t>(r)];
-        impl->restore_live_kv_from(
-            impl->prefix_cache_[static_cast<size_t>(hit_idx)]);
-        if (!exact_hit && p_len > hit_len) {
-          impl->prefill_slice(pv.expanded_ids.data() + hit_len, nullptr, nullptr,
-                              hit_len, p_len - hit_len, run_ds,
+        const auto& pe = impl->prefix_cache_[static_cast<size_t>(hit_idx)];
+        if (full_match) {
+          impl->restore_live_kv_from(pe);
+        } else {
+          impl->restore_prefix_live_kv_from(pe, restore_len);
+        }
+        if (!zero_reuse && p_len > restore_len) {
+          impl->prefill_slice(pv.expanded_ids.data() + restore_len, nullptr,
+                              nullptr, restore_len, p_len - restore_len, run_ds,
                               /*compute_last_logits=*/true, sampling, nullptr,
                               nullptr, 0);
           if (r == 0) {
@@ -4413,8 +4732,10 @@ struct Engine::FullTpCluster {
           DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
         }
       });
-      first_tok = exact_hit
-                      ? ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)].first_gen_tok
+      first_tok = zero_reuse
+                      ? ranks[0]
+                            ->prefix_cache_[static_cast<size_t>(hit_idx)]
+                            .first_gen_tok
                       : ranks[0]->h_pinned_out_[0];
     } else {
       res.prefill_tokens = p_len;
@@ -4441,14 +4762,15 @@ struct Engine::FullTpCluster {
       });
       res.engram_h2d_ms += eng_ms;
       first_tok = ranks[0]->h_pinned_out_[0];
-      if (images.empty() && sampling.temperature <= 0.0f) {
-        run_parallel([&](int r) {
-          ranks[static_cast<size_t>(r)]->save_prefix_snapshot(
-              pv.expanded_ids, run_ds, true, first_tok);
-        });
-      }
     }
+    // Exclude the host prefix-snapshot copy from prefill/TTFT timing.
     res.prefill_ms = ms_since(t_pre);
+    if (hit_idx < 0 && images.empty() && sampling.temperature <= 0.0f) {
+      run_parallel([&](int r) {
+        ranks[static_cast<size_t>(r)]->save_prefix_snapshot(
+            pv.expanded_ids, run_ds, true, first_tok);
+      });
+    }
 
     run_decode_loop_tp(first_tok, max_new_tokens, run_ds, res, on_token,
                        abort_cb, sampling);

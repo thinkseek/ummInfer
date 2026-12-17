@@ -739,7 +739,7 @@
         audio_output: wantVoice ? { voice, playback_ack: true } : null,
         computer_use: skyState.active ? {
           enabled: true,
-          visual_budget_tokens: 8192,
+          visual_budget_tokens: 16384,
           max_steps: 8,
           screen_width: skyState.width || 1280,
           screen_height: skyState.height || 720,
@@ -1148,7 +1148,7 @@
     if (skyState.active) {
       sess.computer_use = {
         enabled: true,
-        visual_budget_tokens: 8192,
+        visual_budget_tokens: 16384,
         max_steps: 8,
         screen_width: skyState.width || 1280,
         screen_height: skyState.height || 720,

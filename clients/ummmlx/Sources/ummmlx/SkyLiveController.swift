@@ -68,7 +68,7 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
     var framesIngested: Int = 0
     var liveFramesInjected: Int = 0
     var curTokens: Int = 0
-    var budgetTokens: Int = 8_192
+    var budgetTokens: Int = 16_384
     var compactions: Int = 0
     var evictedTokens: Int = 0
     var overBaseMax: Int = 0
@@ -76,7 +76,9 @@ struct SkyVisualMemoryHUD: Equatable, Sendable {
     var lastCompactMs: Double = 0
 
     var compactSummary: String {
-        let budgetStr = budgetTokens >= 1_000_000 ? "1M" : (budgetTokens == 8_192 ? "8K" : "\(budgetTokens)")
+        let budgetStr = budgetTokens >= 1_000_000 ? "1M"
+            : (budgetTokens == 16_384 ? "16K"
+               : (budgetTokens == 8_192 ? "8K" : "\(budgetTokens)"))
         let inj = liveFramesInjected > 0 ? " · live+\(liveFramesInjected)" : ""
         return "visual_shared: \(framesIngested)f\(inj) · \(curTokens)/\(budgetStr) tok · \(compactions) cmp · over=\(overBaseMax)"
     }
@@ -153,7 +155,7 @@ enum SkyRealtimeWire {
     static func encodeSessionUpdate(
         screenWidth: Int,
         screenHeight: Int,
-        visualBudgetTokens: Int = 8_192,
+        visualBudgetTokens: Int = 16_384,
         maxSteps: Int = 24,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil

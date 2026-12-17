@@ -188,16 +188,24 @@ struct SkyLiveTests {
         #expect(clearObj["audio"] is NSNull)
     }
 
-    @Test("Default visual window is 8K and localized tile diff detects subtle screen edits")
-    func eightKWindowAndTileDiffAndAppAliases() throws {
+    @Test("Default visual window is 16K and localized tile diff detects subtle screen edits")
+    func sixteenKWindowAndTileDiffAndAppAliases() throws {
         let raw = try SkyRealtimeWire.encodeSessionUpdate(screenWidth: 2560, screenHeight: 1440)
         let obj = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         let sess = try #require(obj["session"] as? [String: Any])
         let cu = try #require(sess["computer_use"] as? [String: Any])
-        #expect(cu["visual_budget_tokens"] as? Int == 8192)
+        #expect(cu["visual_budget_tokens"] as? Int == 16384)
 
-        let hud = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 7850, budgetTokens: 8192, compactions: 4, overBaseMax: 0)
-        #expect(hud.compactSummary.contains("7850/8K tok"))
+        let hud = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 15850, budgetTokens: 16384, compactions: 4, overBaseMax: 0)
+        #expect(hud.compactSummary.contains("15850/16K tok"))
+
+        // Explicit 8192 still renders the legacy "8K" label.
+        let hud8K = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 7850, budgetTokens: 8192, compactions: 4, overBaseMax: 0)
+        #expect(hud8K.compactSummary.contains("7850/8K tok"))
+
+        // Explicit 1M renders "1M".
+        let hud1M = SkyVisualMemoryHUD(framesIngested: 100, curTokens: 1_000_000, budgetTokens: 1_048_576, overBaseMax: 0)
+        #expect(hud1M.compactSummary.contains("1000000/1M tok"))
 
         // Modify only ONE 8x9 tile out of 32 tiles (simulates a blinking cursor
         // or loading spinner) -> changedTiles == 1 (< 3), so passive watcher

@@ -326,6 +326,10 @@ constexpr int kW13ChunkK = 1280;  // 5120 / 4 = 1280 -> 4 chunks, 40 groups/chun
 constexpr int kW13ChunkSlabs = kW13ChunkK / 16;  // 80 slabs
 constexpr int kW13WarpGroups = 10;               // 40 / 4 = 10 groups per warp
 constexpr int kRows13 = 128;                     // 64 gate + 64 up
+// Prefill weight reuse: one MXFP4 weight/scale load feeds 4 x 8-token subtiles
+// = 32 tokens, cutting per-expert weight HBM reads by 4x.
+constexpr int kPrefillSub = 4;
+constexpr int kPrefillTok = kPrefillSub * kDecodeMaxM;
 
 __global__ void __launch_bounds__(kMoeThreads, 4) moe_w13_act_m8_kernel(
     const bf16* __restrict__ x, const int* __restrict__ topk_ids, int slots,
@@ -742,7 +746,7 @@ __global__ void moe_prefill_prefix_kernel(int* __restrict__ counts,
 
 // Each CTA computes up to 8 tokens of one expert `e` for one 64-row gate+up
 // block `rb`, over full hidden=5120 in 4 K-steps of 1280.
-__global__ void __launch_bounds__(256, 2) moe_prefill_w13_kernel(
+__global__ void __launch_bounds__(256, 1) moe_prefill_w13_kernel(
     const bf16* __restrict__ prefill_x, const int* __restrict__ offsets,
     int num_experts, const uint4* __restrict__ w13_tc,
     const uint2* __restrict__ s13_tc, int hidden, int inter_loc,
@@ -766,28 +770,33 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_kernel(
   const int c = lane & 3;
   const int blk = rb * 2 + half;
 
-  __shared__ uint4 sm_xs[(kW13ChunkSlabs / 2) * kXSlabStride];
+  // Four 8-token X planes; each weight/scale load is reused across all four.
+  extern __shared__ uint8_t smem_raw[];
+  uint4* sm_xs = reinterpret_cast<uint4*>(smem_raw);
   __shared__ float sm_red[4][kDecodeMaxM][kRows13 + 4];
-  __shared__ float sm_inv[kDecodeMaxM];
+  __shared__ float sm_inv[kPrefillTok];
+  constexpr int kPlaneU4 = (kW13ChunkSlabs / 2) * kXSlabStride;
 
   const int chunks = hidden / kW13ChunkK;
-  for (int base = 0; base < count; base += kDecodeMaxM) {
-    const int n_tok = min(kDecodeMaxM, count - base);
-    float tot_gate[kDecodeMaxM];
-    float tot_up[kDecodeMaxM];
-    // Accumulate full K in registers via sm_red across chunks.
-    float acc_total[4][4] = {};
+  for (int base = 0; base < count; base += kPrefillTok) {
+    const int n_tok = min(kPrefillTok, count - base);
+    const int n_sub = (n_tok + kDecodeMaxM - 1) / kDecodeMaxM;
+    float tot[kPrefillSub][4][4] = {};
     for (int ch = 0; ch < chunks; ++ch) {
-      const bf16* x_row =
-          prefill_x + static_cast<size_t>(start + base + warp) * hidden +
-          ch * kW13ChunkK;
-      const float inv_w =
-          stage_token_slabs_m8(sm_xs, kW13ChunkSlabs, warp, warp < n_tok, x_row);
-      if (lane == 0) sm_inv[warp] = inv_w;
+      for (int st = 0; st < kPrefillSub; ++st) {
+        if (st >= n_sub) continue;
+        const int t0 = st * kDecodeMaxM + warp;
+        const bf16* x_row =
+            prefill_x + static_cast<size_t>(start + base + t0) * hidden +
+            ch * kW13ChunkK;
+        const float inv_w = stage_token_slabs_m8(
+            sm_xs + static_cast<size_t>(st) * kPlaneU4, kW13ChunkSlabs, warp,
+            t0 < n_tok, x_row);
+        if (lane == 0) sm_inv[t0] = inv_w;
+      }
       __syncthreads();
 
       const int grp0 = ch * (kW13ChunkK / 32) + quarter * kW13WarpGroups;
-      float acc[4][4] = {};
       for (int j = 0; j < kW13WarpGroups; ++j) {
         const int gn = grp0 + j;
         const size_t wbn =
@@ -799,54 +808,64 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_kernel(
         float4 sc[2];
         e8m0x8_to_float(ldg_nc_u2(s13_tc + sbn * 8 + g), sc);
         const int s_local = quarter * (2 * kW13WarpGroups) + 2 * j;
-        mxfp4_tile_group_m8(acc, w0, w1, x_slab_m8(sm_xs, s_local, lane),
-                            x_slab_m8(sm_xs, s_local + 1, lane), sc);
-      }
-      // Undo per-chunk inv_w before accumulating across chunks.
-      const float sc0 = 16384.0f * sm_inv[2 * c];
-      const float sc1 = 16384.0f * sm_inv[2 * c + 1];
+        for (int st = 0; st < kPrefillSub; ++st) {
+          if (st >= n_sub) continue;
+          float acc[4][4] = {};
+          uint4* plane = sm_xs + static_cast<size_t>(st) * kPlaneU4;
+          mxfp4_tile_group_m8(acc, w0, w1, x_slab_m8(plane, s_local, lane),
+                              x_slab_m8(plane, s_local + 1, lane), sc);
+          const int tb = st * kDecodeMaxM;
+          const float sc0 = 16384.0f * sm_inv[tb + 2 * c];
+          const float sc1 = 16384.0f * sm_inv[tb + 2 * c + 1];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        acc_total[i][0] += acc[i][0] * sc0;
-        acc_total[i][1] += acc[i][1] * sc1;
-        acc_total[i][2] += acc[i][2] * sc0;
-        acc_total[i][3] += acc[i][3] * sc1;
+          for (int i = 0; i < 4; ++i) {
+            tot[st][i][0] += acc[i][0] * sc0;
+            tot[st][i][1] += acc[i][1] * sc1;
+            tot[st][i][2] += acc[i][2] * sc0;
+            tot[st][i][3] += acc[i][3] * sc1;
+          }
+        }
       }
       __syncthreads();
     }
-    (void)tot_gate;
-    (void)tot_up;
+
+    // Reduce each 8-token subtile through the shared 8-token sm_red + SiLU.
+    for (int st = 0; st < kPrefillSub; ++st) {
+      if (st >= n_sub) break;
+      const int tb = st * kDecodeMaxM;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int row = half * 64 + i * 16 + g;
-      sm_red[quarter][2 * c][row] = acc_total[i][0];
-      sm_red[quarter][2 * c + 1][row] = acc_total[i][1];
-      sm_red[quarter][2 * c][row + 8] = acc_total[i][2];
-      sm_red[quarter][2 * c + 1][row + 8] = acc_total[i][3];
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_tok * 64; i += blockDim.x) {
-      const int t = i >> 6;
-      const int r = i & 63;
-      float gate = sm_red[0][t][r] + sm_red[1][t][r] + sm_red[2][t][r] +
-                   sm_red[3][t][r];
-      float up = sm_red[0][t][64 + r] + sm_red[1][t][64 + r] +
-                 sm_red[2][t][64 + r] + sm_red[3][t][64 + r];
-      gate = bf16_round_f32(gate);
-      up = bf16_round_f32(up);
-      if (swiglu_limit > 0.0f) {
-        gate = fminf(gate, swiglu_limit);
-        up = fmaxf(-swiglu_limit, fminf(up, swiglu_limit));
+      for (int i = 0; i < 4; ++i) {
+        const int row = half * 64 + i * 16 + g;
+        sm_red[quarter][2 * c][row] = tot[st][i][0];
+        sm_red[quarter][2 * c + 1][row] = tot[st][i][1];
+        sm_red[quarter][2 * c][row + 8] = tot[st][i][2];
+        sm_red[quarter][2 * c + 1][row + 8] = tot[st][i][3];
       }
-      const float act = (gate / (1.0f + expf(-gate))) * up;
-      prefill_h[static_cast<size_t>(start + base + t) * inter_loc + rb * 64 +
-                r] = __float2bfloat16_rn(act);
+      __syncthreads();
+      const int sub_tok = min(kDecodeMaxM, n_tok - tb);
+      for (int i = threadIdx.x; i < sub_tok * 64; i += blockDim.x) {
+        const int t = i >> 6;
+        const int r = i & 63;
+        float gate = sm_red[0][t][r] + sm_red[1][t][r] + sm_red[2][t][r] +
+                     sm_red[3][t][r];
+        float up = sm_red[0][t][64 + r] + sm_red[1][t][64 + r] +
+                   sm_red[2][t][64 + r] + sm_red[3][t][64 + r];
+        gate = bf16_round_f32(gate);
+        up = bf16_round_f32(up);
+        if (swiglu_limit > 0.0f) {
+          gate = fminf(gate, swiglu_limit);
+          up = fmaxf(-swiglu_limit, fminf(up, swiglu_limit));
+        }
+        const float act = (gate / (1.0f + expf(-gate))) * up;
+        prefill_h[static_cast<size_t>(start + base + tb + t) * inter_loc +
+                  rb * 64 + r] = __float2bfloat16_rn(act);
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 }
 
-__global__ void __launch_bounds__(256, 2) moe_prefill_w2_kernel(
+__global__ void __launch_bounds__(256, 1) moe_prefill_w2_kernel(
     const bf16* __restrict__ prefill_h, const int* __restrict__ offsets,
     int num_experts, const uint4* __restrict__ w2_tc,
     const uint2* __restrict__ s2_tc, int inter_loc, int hidden,
@@ -874,19 +893,26 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_kernel(
   extern __shared__ uint8_t smem_raw[];
   uint4* sm_xs = reinterpret_cast<uint4*>(smem_raw);
   float* sm_red = reinterpret_cast<float*>(smem_raw);
-  __shared__ float sm_inv[kDecodeMaxM];
+  __shared__ float sm_inv[kPrefillTok];
   constexpr int kRedStride = kRows2 + 4;
+  const int kPlaneU4 = (inter_loc / 32) * kXSlabStride;
 
-  for (int base = 0; base < count; base += kDecodeMaxM) {
-    const int n_tok = min(kDecodeMaxM, count - base);
-    const bf16* h_row =
-        prefill_h + static_cast<size_t>(start + base + warp) * inter_loc;
-    const float inv_w =
-        stage_token_slabs_m8(sm_xs, k_slabs, warp, warp < n_tok, h_row);
-    if (lane == 0) sm_inv[warp] = inv_w;
+  for (int base = 0; base < count; base += kPrefillTok) {
+    const int n_tok = min(kPrefillTok, count - base);
+    const int n_sub = (n_tok + kDecodeMaxM - 1) / kDecodeMaxM;
+    for (int st = 0; st < kPrefillSub; ++st) {
+      if (st >= n_sub) continue;
+      const int t0 = st * kDecodeMaxM + warp;
+      const bf16* h_row =
+          prefill_h + static_cast<size_t>(start + base + t0) * inter_loc;
+      const float inv_w = stage_token_slabs_m8(
+          sm_xs + static_cast<size_t>(st) * kPlaneU4, k_slabs, warp,
+          t0 < n_tok, h_row);
+      if (lane == 0) sm_inv[t0] = inv_w;
+    }
     __syncthreads();
 
-    float acc[4][4] = {};
+    float tot[kPrefillSub][4][4] = {};
     for (int j = 0; j < half_groups; ++j) {
       const int gn = grp0 + j;
       const size_t wbn =
@@ -897,31 +923,40 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w2_kernel(
       const uint4 w1 = ldg_stream_u4(w2_tc + (wbn + n_blocks) * 32 + lane);
       float4 sc[2];
       e8m0x8_to_float(ldg_nc_u2(s2_tc + sbn * 8 + g), sc);
-      mxfp4_tile_group_m8(acc, w0, w1, x_slab_m8(sm_xs, gn * 2, lane),
-                          x_slab_m8(sm_xs, gn * 2 + 1, lane), sc);
+      for (int st = 0; st < kPrefillSub; ++st) {
+        if (st >= n_sub) continue;
+        uint4* plane = sm_xs + static_cast<size_t>(st) * kPlaneU4;
+        mxfp4_tile_group_m8(tot[st], w0, w1, x_slab_m8(plane, gn * 2, lane),
+                           x_slab_m8(plane, gn * 2 + 1, lane), sc);
+      }
     }
     __syncthreads();
+    for (int st = 0; st < kPrefillSub; ++st) {
+      if (st >= n_sub) break;
+      const int tb = st * kDecodeMaxM;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int row = quarter * 64 + i * 16 + g;
-      float* hbase = sm_red + half * (kDecodeMaxM * kRedStride);
-      hbase[(2 * c) * kRedStride + row] = acc[i][0];
-      hbase[(2 * c + 1) * kRedStride + row] = acc[i][1];
-      hbase[(2 * c) * kRedStride + row + 8] = acc[i][2];
-      hbase[(2 * c + 1) * kRedStride + row + 8] = acc[i][3];
+      for (int i = 0; i < 4; ++i) {
+        const int row = quarter * 64 + i * 16 + g;
+        float* hbase = sm_red + half * (kDecodeMaxM * kRedStride);
+        hbase[(2 * c) * kRedStride + row] = tot[st][i][0];
+        hbase[(2 * c + 1) * kRedStride + row] = tot[st][i][1];
+        hbase[(2 * c) * kRedStride + row + 8] = tot[st][i][2];
+        hbase[(2 * c + 1) * kRedStride + row + 8] = tot[st][i][3];
+      }
+      __syncthreads();
+      const int sub_tok = min(kDecodeMaxM, n_tok - tb);
+      for (int i = threadIdx.x; i < sub_tok * kRows2; i += blockDim.x) {
+        const int t = i / kRows2;
+        const int r = i - t * kRows2;
+        const float v =
+            (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
+             sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r]) *
+            (16384.0f * sm_inv[tb + t]);
+        prefill_y[static_cast<size_t>(start + base + tb + t) * hidden +
+                  rb * kRows2 + r] = __float2bfloat16_rn(v);
+      }
+      __syncthreads();
     }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_tok * kRows2; i += blockDim.x) {
-      const int t = i / kRows2;
-      const int r = i - t * kRows2;
-      const float v =
-          (sm_red[0 * (kDecodeMaxM * kRedStride) + t * kRedStride + r] +
-           sm_red[1 * (kDecodeMaxM * kRedStride) + t * kRedStride + r]) *
-          (16384.0f * sm_inv[t]);
-      prefill_y[static_cast<size_t>(start + base + t) * hidden + rb * kRows2 +
-                r] = __float2bfloat16_rn(v);
-    }
-    __syncthreads();
   }
 }
 
@@ -1377,16 +1412,44 @@ void launch_dsv41_moe_routed(const bf16* x, Mxfp4MoeTcWeight w,
       ws.weight_slot, ws.prefill_x);
 
   const int row_blocks13 = w.inter_loc / 64;
-  moe_prefill_w13_kernel<<<dim3(row_blocks13, w.num_experts, 1), 256, 0,
+  const size_t smem13 =
+      static_cast<size_t>(kPrefillSub) * (kW13ChunkSlabs / 2) *
+      kXSlabStride * sizeof(uint4);
+  static std::atomic<uint32_t> mask_pf13{0};
+  {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    if (bit && !(mask_pf13.load(std::memory_order_relaxed) & bit)) {
+      cudaFuncSetAttribute(moe_prefill_w13_kernel,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(smem13));
+      mask_pf13.fetch_or(bit, std::memory_order_relaxed);
+    }
+  }
+  moe_prefill_w13_kernel<<<dim3(row_blocks13, w.num_experts, 1), 256, smem13,
                            stream>>>(
       ws.prefill_x, ws.expert_offsets, w.num_experts, w.w13_tc, w.s13_tc,
       w.hidden, w.inter_loc, ws.prefill_h, swiglu_limit);
 
   const int row_blocks2 = w.hidden / kRows2;
   const size_t xs2_bytes =
-      static_cast<size_t>(w.inter_loc / 32) * kXSlabStride * sizeof(uint4);
+      static_cast<size_t>(kPrefillSub) * (w.inter_loc / 32) * kXSlabStride *
+      sizeof(uint4);
   constexpr size_t kRed2Bytes = 2 * kDecodeMaxM * (kRows2 + 4) * sizeof(float);
   const size_t smem2 = std::max(xs2_bytes, kRed2Bytes);
+  static std::atomic<uint32_t> mask_pf2{0};
+  {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    if (bit && !(mask_pf2.load(std::memory_order_relaxed) & bit)) {
+      cudaFuncSetAttribute(moe_prefill_w2_kernel,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(smem2));
+      mask_pf2.fetch_or(bit, std::memory_order_relaxed);
+    }
+  }
   moe_prefill_w2_kernel<<<dim3(row_blocks2, w.num_experts, 1), 256, smem2,
                           stream>>>(
       ws.prefill_h, ws.expert_offsets, w.num_experts, w.w2_tc, w.s2_tc,

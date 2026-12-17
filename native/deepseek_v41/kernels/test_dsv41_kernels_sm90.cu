@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -2164,6 +2165,280 @@ void run_h20_microbench(cudaStream_t stream) {
               ms_graph_step, 4.2f / (ms_graph_step * 1e-3f), 4.3f / (ms_graph_step * 1e-3f));
 }
 
+// ---- W1b SSD: fused wq_b+RoPE, 32-token prefill MoE, 1M indexer select ------
+
+bool test_w1b_ssd_kernels(cudaStream_t stream) {
+  bool ok = true;
+
+  // (a) Fused wq_b MXFP8 GEMM + half-split GPT-J RoPE (d, d+32) on dims 448..511.
+  {
+    constexpr int k = kQLoraRank, nh = 4, n = nh * kHeadDim;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> ed(120, 128);
+    float us_fused = 0, us_unfused = 0;
+    for (int m : {1, 8}) {
+      std::vector<bf16> hx(m * k);
+      for (auto& v : hx) v = f2bf(dist(rng) * 0.5f);
+      std::vector<uint8_t> hw((size_t)n * k), hs((n / 32) * (k / 32));
+      for (auto& b : hw) b = f32_to_fp8_cpu(dist(rng) * 2.0f);
+      for (auto& s : hs) s = (uint8_t)ed(rng);
+      std::vector<int64_t> hp(m);
+      for (int t = 0; t < m; ++t) hp[t] = t * 3 + 1;
+      bf16 *dx, *dy; uint8_t *dw, *ds; float* dcs; int64_t* dp;
+      Mxfp8TcWeight wt{}; wt.n = n; wt.k = k;
+      CK(cudaMalloc(&dx, hx.size() * sizeof(bf16)));
+      CK(cudaMalloc(&dy, (size_t)m * n * sizeof(bf16)));
+      CK(cudaMalloc(&dw, hw.size())); CK(cudaMalloc(&ds, hs.size()));
+      CK(cudaMalloc(&wt.w_tc, hw.size())); CK(cudaMalloc(&wt.scale_tc, hs.size()));
+      CK(cudaMalloc(&dcs, 4096 * 64 * sizeof(float)));
+      CK(cudaMalloc(&dp, m * sizeof(int64_t)));
+      CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dp, hp.data(), m * sizeof(int64_t), cudaMemcpyHostToDevice));
+      launch_dsv41_build_rope_table(dcs, 4096, 64, 10000.0f, 0, 1.0f, 0, 0, stream);
+      repack_mxfp8_tc(dw, ds, wt, stream);
+      DenseFp8Workspace ws{}; ws.max_tiles = n / 64; ws.max_sk = 8;
+      CK(cudaMalloc(&ws.part, (size_t)ws.max_tiles * ws.max_sk * 8 * 64 * sizeof(float)));
+      CK(cudaMalloc(&ws.counters, ws.max_tiles * sizeof(int)));
+      CK(cudaMemset(ws.counters, 0, ws.max_tiles * sizeof(int)));
+      launch_dsv41_mxfp8_gemm_q_rope(dx, k, wt, dy, n, m, dp, dcs, nh, ws, stream);
+      CK(cudaStreamSynchronize(stream));
+      std::vector<bf16> hy(m * n);
+      std::vector<float> hcs(4096 * 64);
+      CK(cudaMemcpy(hy.data(), dy, hy.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hcs.data(), dcs, hcs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      std::vector<float> ref((size_t)m * n, 0.f);
+      for (int t = 0; t < m; ++t)
+        for (int col = 0; col < n; ++col) {
+          double acc = 0;
+          for (int kk = 0; kk < k; ++kk) {
+            uint8_t bb = hw[(size_t)col * k + kk];
+            __nv_fp8_e4m3 f8; std::memcpy(&f8, &bb, 1);
+            acc += (double)bf2f(hx[t * k + kk]) * float(f8) *
+                   e8m0_cpu(hs[(col / 32) * (k / 32) + (kk / 32)]);
+          }
+          ref[t * n + col] = (float)acc;
+        }
+      for (int t = 0; t < m; ++t) {
+        const float* cs = hcs.data() + hp[t] * 64;
+        for (int h = 0; h < nh; ++h)
+          for (int i = 0; i < 32; ++i) {
+            float a = ref[t * n + h * 512 + 448 + 2 * i];
+            float b = ref[t * n + h * 512 + 448 + 2 * i + 1];
+            float c = cs[i], sn = cs[32 + i];
+            ref[t * n + h * 512 + 448 + 2 * i] = a * c - b * sn;
+            ref[t * n + h * 512 + 448 + 2 * i + 1] = a * sn + b * c;
+          }
+      }
+      double l2n = 0, l2r = 0, dot = 0, nr = 0, ng = 0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        double g = bf2f(hy[i]), r = ref[i], d = g - r;
+        l2n += d * d; l2r += r * r; dot += g * r; nr += r * r; ng += g * g;
+      }
+      double rel = std::sqrt(l2n / std::max(l2r, 1e-12));
+      double cos = dot / std::max(std::sqrt(nr * ng), 1e-12);
+      const bool pass = rel < 5e-3 && cos > 0.9999;
+      std::printf("[TEST W1b RoPE]     m=%d rel_l2=%.2e cos=%.6f %s\n", m, rel, cos,
+                  pass ? "PASS" : "FAIL");
+      ok &= pass;
+      us_fused = bench_us([&] {
+        launch_dsv41_mxfp8_gemm_q_rope(dx, k, wt, dy, n, m, dp, dcs, nh, ws, stream);
+      }, stream);
+      us_unfused = bench_us([&] { launch_dsv41_mxfp8_gemm(dx, k, wt, dy, n, m, ws, stream); },
+                            stream) +
+                   bench_us([&] { launch_dsv41_q_rope(dy, dy, dp, dcs, m, nh, stream); }, stream);
+      std::printf("[TEST W1b RoPE]     m=%d fused=%.2fus vs gemm+rope=%.2fus (%.0f%%)\n", m,
+                  us_fused, us_unfused, 100.0 * us_fused / us_unfused);
+      CK(cudaFree(dx)); CK(cudaFree(dy)); CK(cudaFree(dw)); CK(cudaFree(ds));
+      CK(cudaFree(wt.w_tc)); CK(cudaFree(wt.scale_tc)); CK(cudaFree(dcs)); CK(cudaFree(dp));
+      CK(cudaFree(ws.part)); CK(cudaFree(ws.counters));
+    }
+  }
+
+  // (b) 32-token prefill MXFP4 MoE parity + timing at m={16,64,256,512}.
+  {
+    constexpr int H = kHidden, E = 8, topk = 1, inter = 128;
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> nib(0, 15), exd(121, 127);
+    for (int m : {16, 64, 256, 512}) {
+      std::vector<bf16> hx((size_t)m * H);
+      for (auto& v : hx) v = f2bf(dist(rng));
+      size_t w1sz = (size_t)E * inter * (H / 2), s1sz = (size_t)E * inter * (H / 32);
+      size_t w2sz = (size_t)E * H * (inter / 2), s2sz = (size_t)E * H * (inter / 32);
+      std::vector<uint8_t> w1(w1sz), w3(w1sz), s1(s1sz), s3(s1sz), w2(w2sz), s2(s2sz);
+      for (auto& b : w1) b = (uint8_t)(nib(rng) | (nib(rng) << 4));
+      for (auto& b : w3) b = (uint8_t)(nib(rng) | (nib(rng) << 4));
+      for (auto& b : w2) b = (uint8_t)(nib(rng) | (nib(rng) << 4));
+      for (auto& b : s1) b = (uint8_t)exd(rng);
+      for (auto& b : s3) b = (uint8_t)exd(rng);
+      for (auto& b : s2) b = (uint8_t)exd(rng);
+      // Pre-dequant expert 0 for the CPU reference.
+      std::vector<float> d1((size_t)inter * H), d3((size_t)inter * H),
+          d2((size_t)H * inter);
+      for (int r = 0; r < inter; ++r)
+        for (int kk = 0; kk < H; ++kk) {
+          auto getn = [&](const std::vector<uint8_t>& w, int rr) {
+            uint8_t by = w[(size_t)rr * (H / 2) + (kk >> 1)];
+            return (kk & 1) ? (by >> 4) : (by & 15);
+          };
+          d1[(size_t)r * H + kk] = fp4_e2m1_cpu(getn(w1, r)) *
+                                   e8m0_cpu(s1[(size_t)r * (H / 32) + (kk >> 5)]);
+          d3[(size_t)r * H + kk] = fp4_e2m1_cpu(getn(w3, r)) *
+                                   e8m0_cpu(s3[(size_t)r * (H / 32) + (kk >> 5)]);
+        }
+      for (int c = 0; c < H; ++c)
+        for (int kk = 0; kk < inter; ++kk) {
+          uint8_t by = w2[(size_t)c * (inter / 2) + (kk >> 1)];
+          int n = (kk & 1) ? (by >> 4) : (by & 15);
+          d2[(size_t)c * inter + kk] = fp4_e2m1_cpu(n) *
+                                       e8m0_cpu(s2[(size_t)c * (inter / 32) + (kk >> 5)]);
+        }
+      std::vector<int> ids(m * topk, 0);
+      std::vector<float> wts(m * topk, 1.0f);
+      bf16 *dx, *dout; uint8_t *dw1, *ds1, *dw3, *ds3, *dw2, *ds2;
+      CK(cudaMalloc(&dx, hx.size() * sizeof(bf16)));
+      CK(cudaMalloc(&dout, (size_t)m * H * sizeof(bf16)));
+      CK(cudaMalloc(&dw1, w1sz)); CK(cudaMalloc(&ds1, s1sz));
+      CK(cudaMalloc(&dw3, w1sz)); CK(cudaMalloc(&ds3, s1sz));
+      CK(cudaMalloc(&dw2, w2sz)); CK(cudaMalloc(&ds2, s2sz));
+      CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dw1, w1.data(), w1sz, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ds1, s1.data(), s1sz, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dw3, w3.data(), w1sz, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ds3, s3.data(), s1sz, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dw2, w2.data(), w2sz, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ds2, s2.data(), s2sz, cudaMemcpyHostToDevice));
+      Mxfp4MoeTcWeight mw{}; mw.num_experts = E; mw.hidden = H; mw.inter_loc = inter;
+      CK(cudaMalloc(&mw.w13_tc, w1sz * 2)); CK(cudaMalloc(&mw.s13_tc, s1sz * 2));
+      CK(cudaMalloc(&mw.w2_tc, w2sz)); CK(cudaMalloc(&mw.s2_tc, s2sz));
+      repack_mxfp4_moe_all_tc(dw1, ds1, dw3, ds3, dw2, ds2, mw, stream);
+      MoeWorkspace ws{}; ws.max_m = 512; ws.max_union = 48; ws.inter_loc = inter;
+      int rb13 = inter / 64, rb2 = H / 256;
+      CK(cudaMalloc(&ws.router_logits, 512 * E * sizeof(float)));
+      CK(cudaMalloc(&ws.topk_ids, 512 * topk * sizeof(int)));
+      CK(cudaMalloc(&ws.topk_weights, 512 * topk * sizeof(float)));
+      CK(cudaMalloc(&ws.part13, (size_t)48 * rb13 * 4 * 8 * 128 * sizeof(float)));
+      CK(cudaMalloc(&ws.h_inter, (size_t)48 * 8 * inter * sizeof(bf16)));
+      CK(cudaMalloc(&ws.y_exp, (size_t)48 * 8 * H * sizeof(bf16)));
+      CK(cudaMalloc(&ws.counters, (48 * rb13 + rb2) * sizeof(int)));
+      CK(cudaMemset(ws.counters, 0, (48 * rb13 + rb2) * sizeof(int)));
+      CK(cudaMalloc(&ws.expert_counts, E * sizeof(int)));
+      CK(cudaMalloc(&ws.expert_offsets, (E + 1) * sizeof(int)));
+      CK(cudaMalloc(&ws.token_map, 512 * topk * sizeof(int)));
+      CK(cudaMalloc(&ws.weight_slot, 512 * topk * sizeof(int)));
+      CK(cudaMalloc(&ws.prefill_x, (size_t)512 * topk * H * sizeof(bf16)));
+      CK(cudaMalloc(&ws.prefill_h, (size_t)512 * topk * inter * sizeof(bf16)));
+      CK(cudaMalloc(&ws.prefill_y, (size_t)512 * topk * H * sizeof(bf16)));
+      CK(cudaMemcpy(ws.topk_ids, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ws.topk_weights, wts.data(), wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+      launch_dsv41_moe_routed(dx, mw, nullptr, dout, m, topk, kSwigluLimit, ws, stream);
+      CK(cudaStreamSynchronize(stream));
+      std::vector<bf16> ho((size_t)m * H);
+      CK(cudaMemcpy(ho.data(), dout, ho.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+      std::vector<float> ref((size_t)m * H, 0.f);
+      for (int t = 0; t < m; ++t) {
+        std::vector<float> act(inter);
+        for (int r = 0; r < inter; ++r) {
+          double dg = 0, du = 0;
+          for (int kk = 0; kk < H; ++kk) {
+            float xv = bf2f(hx[t * H + kk]);
+            dg += xv * d1[(size_t)r * H + kk];
+            du += xv * d3[(size_t)r * H + kk];
+          }
+          float g = std::min(bf2f(f2bf((float)dg)), kSwigluLimit);
+          float u = std::clamp(bf2f(f2bf((float)du)), -kSwigluLimit, kSwigluLimit);
+          act[r] = bf2f(f2bf((g / (1.0f + std::exp(-g))) * u));
+        }
+        for (int c = 0; c < H; ++c) {
+          double v = 0;
+          for (int kk = 0; kk < inter; ++kk) v += act[kk] * d2[(size_t)c * inter + kk];
+          ref[t * H + c] = bf2f(f2bf((float)v));
+        }
+      }
+      const auto stt = compare_bf16(ref, ho);
+      const bool pass = stt.rel_l2 < 1e-2 && stt.cosine > 0.9999;
+      float us = bench_us([&] {
+        launch_dsv41_moe_routed(dx, mw, nullptr, dout, m, topk, kSwigluLimit, ws, stream);
+      }, stream);
+      std::printf("[TEST W1b MoE32]    m=%3d rel_l2=%.2e cos=%.6f routed=%7.1fus %s\n", m,
+                  stt.rel_l2, stt.cosine, us, pass ? "PASS" : "FAIL");
+      ok &= pass;
+      cudaFree(dx); cudaFree(dout); cudaFree(dw1); cudaFree(ds1); cudaFree(dw3);
+      cudaFree(ds3); cudaFree(dw2); cudaFree(ds2); cudaFree(mw.w13_tc);
+      cudaFree(mw.s13_tc); cudaFree(mw.w2_tc); cudaFree(mw.s2_tc);
+      cudaFree(ws.router_logits); cudaFree(ws.topk_ids); cudaFree(ws.topk_weights);
+      cudaFree(ws.part13); cudaFree(ws.h_inter); cudaFree(ws.y_exp); cudaFree(ws.counters);
+      cudaFree(ws.expert_counts); cudaFree(ws.expert_offsets); cudaFree(ws.token_map);
+      cudaFree(ws.weight_slot); cudaFree(ws.prefill_x); cudaFree(ws.prefill_h);
+      cudaFree(ws.prefill_y);
+    }
+  }
+
+  // (c) 1M-context boundary overflow with a 50,000-way exact tie.
+  {
+    constexpr int L = 1048576, topk = 512, NTIE = 50000, tie0 = 100000;
+    std::vector<float> hlog((size_t)L, 0.0f);
+    for (int i = 0; i < 400; ++i) hlog[i] = 1.0f;
+    for (int i = 0; i < NTIE; ++i) hlog[tie0 + i] = 0.5f;
+    float* dlog; int* dcl; int* dout; uint32_t* dbits;
+    CK(cudaMalloc(&dlog, (size_t)L * sizeof(float)));
+    CK(cudaMalloc(&dcl, sizeof(int)));
+    CK(cudaMalloc(&dout, topk * sizeof(int)));
+    CK(cudaMalloc(&dbits, (L / 256 + 1) * sizeof(uint32_t)));
+    CK(cudaMemcpy(dlog, hlog.data(), (size_t)L * sizeof(float), cudaMemcpyHostToDevice));
+    int cl = L;
+    CK(cudaMemcpy(dcl, &cl, sizeof(int), cudaMemcpyHostToDevice));
+    IndexerWorkspace ws{};
+    ws.max_m = 1; ws.logits = dlog; ws.logits_stride = L;
+    ws.cand_bits = dbits; ws.cand_bits_stride = L / 256 + 1;
+    ws.topk_indices = dout;
+    launch_dsv41_indexer_topk512(dcl, 1, topk, ws, stream);
+    CK(cudaStreamSynchronize(stream));
+    cudaError_t err = cudaGetLastError();
+    std::vector<int> ho(topk);
+    CK(cudaMemcpy(ho.data(), dout, topk * sizeof(int), cudaMemcpyDeviceToHost));
+    std::vector<int> idx(L);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(), [&](int a, int b) {
+      if (hlog[a] != hlog[b]) return hlog[a] > hlog[b];
+      return a < b;
+    });
+    std::vector<int> exp(idx.begin(), idx.begin() + topk);
+    std::sort(exp.begin(), exp.end());
+    int match = 0, neg = 0;
+    for (int i = 0; i < topk; ++i) {
+      if (ho[i] == exp[i]) ++match;
+      if (ho[i] < 0) ++neg;
+    }
+    bool pass = (err == cudaSuccess && match == topk && neg == 0);
+    std::printf("[TEST W1b Index1M]  L=%d tie=%d match=%d/%d neg=%d %s\n", L, NTIE, match,
+                topk, neg, pass ? "PASS" : "FAIL");
+    ok &= pass;
+    // Block-mode candidate path at the same 1M positions (must stay in bounds).
+    constexpr int topkb = 2048;
+    int* dcand;
+    CK(cudaMalloc(&dcand, topkb * sizeof(int)));
+    ws.cand_blocks = dcand; ws.topk_indices = nullptr;
+    launch_dsv41_indexer_select_candidates(dcl, 1, topkb, ws, stream);
+    CK(cudaStreamSynchronize(stream));
+    err = cudaGetLastError();
+    std::vector<int> hc(topkb);
+    CK(cudaMemcpy(hc.data(), dcand, topkb * sizeof(int), cudaMemcpyDeviceToHost));
+    int valid = 0;
+    for (int x : hc)
+      if (x >= 0 && x < (L + 7) / 8) ++valid;
+    bool bpass = (err == cudaSuccess && valid == topkb);
+    std::printf("[TEST W1b Index1M]  blocks valid=%d/%d %s\n", valid, topkb,
+                bpass ? "PASS" : "FAIL");
+    ok &= bpass;
+    cudaFree(dlog); cudaFree(dcl); cudaFree(dout); cudaFree(dbits); cudaFree(dcand);
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2183,6 +2458,7 @@ int main() {
   ok &= test_mhc_engram_lamport(stream);
   ok &= test_dspark_markov(stream);
   ok &= test_devpos_and_graph_indexer(stream);
+  ok &= test_w1b_ssd_kernels(stream);
 
   if (!ok) {
     std::fprintf(stderr, "SOME PARITY TESTS FAILED!\n");

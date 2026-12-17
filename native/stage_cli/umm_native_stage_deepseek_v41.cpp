@@ -67,7 +67,7 @@ struct Dsv41StageConfig {
   std::vector<std::pair<std::string, std::string>> peer_stages;
   int gpu = 0;
   int max_new_tokens = 512;
-  int max_seq = 16384;
+  int max_seq = 1048576;
   bool enable_dspark = true;
   bool use_cuda_graph = true;
   std::string reasoning_effort = "low";
@@ -616,7 +616,7 @@ class Dsv41ControlServer {
               const auto sys_ids = build_visual_system_prefix_ids(
                   *tokenizer_, sys_prompt, tools_json, default_rc_);
               dsv::Engine::StreamVisualMemoryConfig cfg;
-              int req_budget = req.value("budget_tokens", 8192);
+              int req_budget = req.value("budget_tokens", 16384);
               cfg.budget_tokens = std::max(2048, req_budget);
               cfg.recent_window = std::clamp(cfg.budget_tokens / 4, 512, 2048);
               cfg.sink_tokens = 8;
@@ -757,7 +757,7 @@ dsv::ReasoningControl resolve_request_reasoning(
 CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
   require_dsv41_paths(cfg.model_dir);
   const int gpu = cfg.gpu;
-  const int max_seq = cfg.max_seq > 0 ? cfg.max_seq : 16384;
+  const int max_seq = cfg.max_seq > 0 ? cfg.max_seq : 1048576;
   const int default_tokens = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 512;
   const bool use_dspark = cfg.enable_dspark;
   const dsv::ReasoningControl default_rc = dsv::resolve_reasoning_control(
@@ -855,7 +855,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       auto make_vs_cfg = [&]() {
         dsv::Engine::StreamVisualMemoryConfig vcfg;
         const int full_default = std::max(1024, max_seq - 4096);
-        int req_budget = param_int("visual_budget_tokens", 8192);
+        int req_budget = param_int("visual_budget_tokens", 16384);
         vcfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
         const int default_recent =
             std::clamp(vcfg.budget_tokens / 4, 512, 2048);
