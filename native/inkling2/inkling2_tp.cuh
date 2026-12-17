@@ -117,18 +117,22 @@ struct TpMailbox {
   uint32_t tag[2][kMarkovSteps][kMaxWorld];
   uint64_t arg_key[2][8][kMaxWorld];         // LM-head argmax [parity][mi][rank]
   uint32_t arg_tag[2][8][kMaxWorld];
+  uint64_t df_topk[2][7][kMaxWorld][16];     // DFlash2 local top-16 [parity][pos][rank][k]
+  uint32_t df_tag[2][kMaxWorld];             // DFlash2 release-acquire epoch tag
 };
 
 struct TpArBuf {
   bf16 bf[2][kArMaxElems];
   float f32[2][kArMaxElems];
-  uint32_t lamport[3][kMaxWorld][kArMaxElems];  // FP32 bit-pattern, sentinel=0x80000000 (-0.0f)
+  uint32_t lamport[3][kMaxWorld][kArMaxElems];     // FP32 bit-pattern, sentinel=0x80000000 (-0.0f)
+  uint32_t df_lamport[5][kMaxWorld][kArMaxElems];  // DFlash2 5-slot Lamport (10 calls/round -> 10 % 5 == 0)
 };
 
 struct TpCtl {
   uint32_t mk_seq;   // Markov launch epoch (advanced once per kernel chain)
   uint32_t ar_seq;   // all-reduce launch epoch (bf16/prefill)
   uint32_t arg_seq;  // LM-head argmax exchange epoch
+  uint32_t df_seq;   // DFlash2 top-16 exchange epoch
   uint32_t ar_tag[2];
   int lam_m[3];      // dirty token count [0..8] per Lamport generation
   int ar_bar[2];     // sense-reversing grid barrier for prefill/bf16 all-reduce
@@ -198,6 +202,10 @@ struct NvSwitchP2pGroup {
           static_cast<size_t>(3) * kMaxWorld * kArMaxElems;
       tp_lamport_init_kernel<<<(kLamElems + 255) / 256, 256>>>(
           &hres[r].ar->lamport[0][0][0], kLamElems);
+      constexpr size_t kDfLamElems =
+          static_cast<size_t>(5) * kMaxWorld * kArMaxElems;
+      tp_lamport_init_kernel<<<(kDfLamElems + 255) / 256, 256>>>(
+          &hres[r].ar->df_lamport[0][0][0], kDfLamElems);
       TP_CK(cudaDeviceSynchronize());
     }
     for (int r = 0; r < w; ++r) {

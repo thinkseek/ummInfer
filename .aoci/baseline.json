@@ -3414,9 +3414,9 @@
     },
     "native/inkling2/engine.cu": {
       "role": "index",
-      "sha256": "84941857a0d6256646888ac531a03eb56fdb18278161cac24155762322438d0e",
-      "size": 252549,
-      "normalized_sha256": "669d8cafa1c478a8151e5dffc933c21d7d85c67112ec4fb369c6a4022869c713"
+      "sha256": "8e4c0f92691856c00056a112404141fc4b72fc4208fb59b79f5d4d6d8b804bd6",
+      "size": 278924,
+      "normalized_sha256": "8e4c0f92691856c00056a112404141fc4b72fc4208fb59b79f5d4d6d8b804bd6"
     },
     "native/inkling2/engine.hpp": {
       "role": "index",
@@ -3504,9 +3504,9 @@
     },
     "native/inkling2/inkling2_tp.cuh": {
       "role": "index",
-      "sha256": "5f05e40a2ddeb47ae9b52417eb8e5bbfab3c0a2c698bc7f5832344fafc1e60c2",
-      "size": 43359,
-      "normalized_sha256": "5f05e40a2ddeb47ae9b52417eb8e5bbfab3c0a2c698bc7f5832344fafc1e60c2"
+      "sha256": "948e23aab9162ba43e930b4f39b0413dbd2e23971d6933fbe8c399194571984a",
+      "size": 43920,
+      "normalized_sha256": "948e23aab9162ba43e930b4f39b0413dbd2e23971d6933fbe8c399194571984a"
     },
     "native/inkling2/inkling2_weights.cpp": {
       "role": "index",
@@ -4200,9 +4200,9 @@
     },
     "native/stage_cli/inkling2_stage.cpp": {
       "role": "index",
-      "sha256": "add3c7ef93ea0db6c618653aaccaa1c1995538a7b47f85c7cea839ea62a92cc4",
-      "size": 64024,
-      "normalized_sha256": "cd7c87e873d295b1bcb834e10ce123a5bce9ca22d62c5bfa30287b11a57b9baa"
+      "sha256": "46b64af7ac1be60ea77f7e078964a1434ce7a47873bfb1e76b490b3ad2ac499a",
+      "size": 69600,
+      "normalized_sha256": "46b64af7ac1be60ea77f7e078964a1434ce7a47873bfb1e76b490b3ad2ac499a"
     },
     "native/stage_cli/inkling2_video_input_test.cpp": {
       "role": "index",
@@ -6966,6 +6966,12 @@
       "sha256": "f9860fcf68939db8531e6c60c610ed42ab882e3ab69e17c0b6021a0df28193c8",
       "size": 23540,
       "normalized_sha256": "f9860fcf68939db8531e6c60c610ed42ab882e3ab69e17c0b6021a0df28193c8"
+    },
+    "native/inkling2/inkling2_dflash2.cuh": {
+      "role": "index",
+      "sha256": "0fa66b70856a66c5c546e49c895196ebb31ce80295d05b66ddf9d0f941499457",
+      "size": 44818,
+      "normalized_sha256": "0fa66b70856a66c5c546e49c895196ebb31ce80295d05b66ddf9d0f941499457"
     }
   },
   "managed_scope": {

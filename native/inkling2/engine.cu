@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "bf16.hpp"
+#include "inkling2_dflash2.cuh"
 #include "inkling2_hotload.hpp"
 #include "inkling2_kv_layout.hpp"
 #include "inkling2_m8_attn_chain.cuh"
@@ -194,6 +195,10 @@ struct PrefixEntry {
   dev_bf16* mtp_ctx_k = nullptr;
   dev_bf16* mtp_ctx_v = nullptr;
   dev_bf16* mtp_f_rnn = nullptr;
+  // Optional DFlash2 5-layer sliding-window (2048) KV snapshot (~40 MiB).
+  bool has_dflash2 = false;
+  dev_bf16* df2_ctx_k = nullptr;
+  dev_bf16* df2_ctx_v = nullptr;
 
   PrefixEntry() = default;
   ~PrefixEntry() { release(); }
@@ -229,6 +234,9 @@ struct PrefixEntry {
       mtp_ctx_k = o.mtp_ctx_k; o.mtp_ctx_k = nullptr;
       mtp_ctx_v = o.mtp_ctx_v; o.mtp_ctx_v = nullptr;
       mtp_f_rnn = o.mtp_f_rnn; o.mtp_f_rnn = nullptr;
+      has_dflash2 = o.has_dflash2; o.has_dflash2 = false;
+      df2_ctx_k = o.df2_ctx_k; o.df2_ctx_k = nullptr;
+      df2_ctx_v = o.df2_ctx_v; o.df2_ctx_v = nullptr;
     }
     return *this;
   }
@@ -258,6 +266,9 @@ struct PrefixEntry {
     cf(mtp_ctx_k);
     cf(mtp_ctx_v);
     cf(mtp_f_rnn);
+    cf(df2_ctx_k);
+    cf(df2_ctx_v);
+    has_dflash2 = false;
     host_pinned = false;
     total_bytes = 0;
   }
@@ -343,6 +354,7 @@ struct Engine::Impl {
   GlobalWeights gw_{};
   LayerWeights lw_[kLayers]{};
   MtpWeights mw_{};
+  dflash2::State dflash2_{};
 
   // Block-Paged PagedAttention L1 KV Pool (kKvBlockSize = 16 tokens/page) +
   // SWA(1024) circular ring block eviction (40/48 slots cap at 64 pages!).
@@ -902,6 +914,7 @@ struct Engine::Impl {
     cf(mtp_state_);
     cf(mtp_latent_);
     cf(mtp_bias_);
+    dflash2_.release();
     cf(w_fold_buf_);
     cf(b_fold_buf_);
     cf(fp8_dequant_scratch_);
@@ -1404,8 +1417,23 @@ struct Engine::Impl {
       }
     }
 
-    // Optional MTP weights + folded Markov output head.
-    if (enable_mtp_) {
+    // Optional DFlash2 block-parallel drafter (`incoai/Inkling-2-Mini-DFlash2`)
+    // supersedes built-in 3-layer Markov MTP when UMM_INKLING2_DFLASH2_DIR is set.
+    const char* df2_env = std::getenv("UMM_INKLING2_DFLASH2_DIR");
+    if (enable_mtp_ && df2_env != nullptr && *df2_env != '\0') {
+      dflash2_.w.load(df2_env, ftp_rank_, ftp_world_, stream_);
+      dflash2_.alloc_fixed();
+      p4_mtp_width_ = dflash2::kBlockSize;
+      p4_draft_steps_ = dflash2::kDraftTokens;
+      mw_.loaded = true;
+      if (ftp_rank_ == 0) {
+        std::fprintf(stderr,
+                     "inkling2 DFlash2 drafter loaded dir=%s layers=%d "
+                     "block_size=%d window=%d\n",
+                     df2_env, dflash2::kLayers, dflash2::kBlockSize,
+                     dflash2::kWindow);
+      }
+    } else if (enable_mtp_) {
       const auto& mtpf = store.mtp();
       const Bf16* fuse_raw = store.bf16_mtp("fuse_weight");
       std::vector<Bf16> fuse_alpha_host(16);
@@ -1587,44 +1615,46 @@ struct Engine::Impl {
         }
       }
 
-      size_t mcur = 0;
-      for (int i = 0; i < kMtpLayers; ++i) {
-        mtp_kv_pos_off_[i] = mcur;
-        mtp_kv_cap_[i] = mtp_slot_capacity(i, max_seq_);
-        mtp_kv_mask_[i] = mtp_slot_ring_mask(i, max_seq_);
-        mcur += static_cast<size_t>(mtp_kv_cap_[i]);
+      if (!dflash2_.w.loaded) {
+        size_t mcur = 0;
+        for (int i = 0; i < kMtpLayers; ++i) {
+          mtp_kv_pos_off_[i] = mcur;
+          mtp_kv_cap_[i] = mtp_slot_capacity(i, max_seq_);
+          mtp_kv_mask_[i] = mtp_slot_ring_mask(i, max_seq_);
+          mcur += static_cast<size_t>(mtp_kv_cap_[i]);
+        }
+        mtp_kv_total_pos_ = mcur;
+        INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_k_,
+                                  mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_v_,
+                                  mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(cudaMalloc(&mtp_f_rnn_, kHidden * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_x_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_h_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_q_, kMtpBlockSize * kQWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_k_, kMtpBlockSize * kKVWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_v_, kMtpBlockSize * kKVWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_a_, kMtpBlockSize * kQWidth * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_o_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_gate_, kMtpBlockSize * kMtpInter * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_up_, kMtpBlockSize * kMtpInter * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_state_, 2 * kMtpMarkovRank * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(
+            cudaMalloc(&mtp_latent_, kMtpMarkovRank * sizeof(dev_bf16)));
+        INK_CUDA_CHECK(cudaMalloc(&mtp_bias_, vocab_S_ * sizeof(dev_bf16)));
       }
-      mtp_kv_total_pos_ = mcur;
-      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_k_,
-                                mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&mtp_ctx_v_,
-                                mtp_kv_total_pos_ * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&mtp_f_rnn_, kHidden * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_x_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_h_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_q_, kMtpBlockSize * kQWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_k_, kMtpBlockSize * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_v_, kMtpBlockSize * kKVWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_a_, kMtpBlockSize * kQWidth * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_o_, kMtpBlockSize * kHidden * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_gate_, kMtpBlockSize * kMtpInter * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_up_, kMtpBlockSize * kMtpInter * sizeof(dev_bf16)));
       INK_CUDA_CHECK(cudaMalloc(
           &mtp_z_base_, kMtpDraftTokens * vocab_S_ * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_state_, 2 * kMtpMarkovRank * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(
-          cudaMalloc(&mtp_latent_, kMtpMarkovRank * sizeof(dev_bf16)));
-      INK_CUDA_CHECK(cudaMalloc(&mtp_bias_, vocab_S_ * sizeof(dev_bf16)));
     }
   }
 
@@ -1774,7 +1804,7 @@ struct Engine::Impl {
         static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK *
             sizeof(float),
         stream_));
-    if (enable_mtp_) {
+    if (enable_mtp_ && mtp_f_rnn_ != nullptr) {
       INK_CUDA_CHECK(
           cudaMemsetAsync(mtp_f_rnn_, 0, kHidden * sizeof(dev_bf16), stream_));
     }
@@ -2927,6 +2957,14 @@ struct Engine::Impl {
   // ---- MTP Helpers --------------------------------------------------------
 
   void mtp_inject_ctx(int start_pos, int n_commit) {
+    if (dflash2_.w.loaded) {
+      dflash2_.inject_ctx_prefill(cublas_, mtp_taps_, start_pos, n_commit,
+                                  stream_);
+      mtp_ctx_len_ = start_pos + n_commit;
+      INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_, sizeof(int),
+                                     cudaMemcpyHostToDevice, stream_));
+      return;
+    }
     for (int i = 0; i < kMtpLayers; ++i) {
       const auto& ml = mw_.layers[i];
       launch_mtp_mix_rmsnorm(mtp_taps_, mw_.fuse_alpha + i * 4, ml.dflare_norm,
@@ -2972,6 +3010,13 @@ struct Engine::Impl {
   // Graph-safe proposal: anchor in d_ids_[0], scalars in d_anchor_pos_ /
   // d_mtp_ctx_len_. with_markov=false stops after unembed for the TP path.
   void mtp_propose_dev(bool with_markov = true) {
+    if (dflash2_.w.loaded) {
+      dflash2_.propose_dev(cublas_, gw_.embed, gw_.embed_norm, gw_.unembed_fp8,
+                           gw_.unembed_scale, mtp_z_base_, vocab_v0_, vocab_S_,
+                           d_ids_, d_anchor_pos_, d_mtp_ctx_len_, ftp_group_,
+                           ftp_rank_, ftp_world_, stream_);
+      return;
+    }
     launch_embed_norm(d_ids_, gw_.embed, gw_.embed_norm, mtp_x_, 1, kHidden,
                       stream_);
     // One fused kernel replicates mask_embed into rows 1..7 (was 7 D2D copies).
@@ -3104,6 +3149,11 @@ struct Engine::Impl {
   // Graph-capturable context injection for one decode round (commit <= 8).
   // Fixed 8-row grids; rows >= *d_commit are masked by the devlen kernels.
   void mtp_inject_round_dev() {
+    if (dflash2_.w.loaded) {
+      dflash2_.inject_round_dev(cublas_, mtp_taps_, d_anchor_pos_,
+                                d_commit_len_, stream_);
+      return;
+    }
     for (int i = 0; i < kMtpLayers; ++i) {
       const auto& ml = mw_.layers[i];
       launch_mtp_mix_rmsnorm_devlen(
@@ -3259,7 +3309,16 @@ struct Engine::Impl {
     INK_CUDA_CHECK(cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes,
                                    cudaMemcpyDeviceToDevice, stream_));
 
-    if (has_mtp) {
+    if (has_mtp && dflash2_.w.loaded) {
+      e.has_dflash2 = true;
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      INK_CUDA_CHECK(cudaMalloc(&e.df2_ctx_k, df_bytes));
+      INK_CUDA_CHECK(cudaMalloc(&e.df2_ctx_v, df_bytes));
+      INK_CUDA_CHECK(cudaMemcpyAsync(e.df2_ctx_k, dflash2_.ctx_k, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(e.df2_ctx_v, dflash2_.ctx_v, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+    } else if (has_mtp) {
       size_t m_tot = 0;
       for (int i = 0; i < kMtpLayers; ++i) {
         e.mtp_saved_pos[i] = std::min(len, mtp_kv_cap_[i]);
@@ -3380,7 +3439,14 @@ struct Engine::Impl {
         cudaMemcpyAsync(conv_mlp_, e.conv_mlp, ca_bytes, copy_kind, stream_));
 
     cur_pos_ = e.len;
-    if (restore_mtp && e.has_mtp) {
+    if (restore_mtp && e.has_dflash2 && dflash2_.w.loaded) {
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      INK_CUDA_CHECK(cudaMemcpyAsync(dflash2_.ctx_k, e.df2_ctx_k, df_bytes,
+                                     copy_kind, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(dflash2_.ctx_v, e.df2_ctx_v, df_bytes,
+                                     copy_kind, stream_));
+      mtp_ctx_len_ = e.len;
+    } else if (restore_mtp && e.has_mtp) {
       size_t src_off = 0;
       for (int i = 0; i < kMtpLayers; ++i) {
         const size_t bytes =
@@ -4168,7 +4234,6 @@ struct Engine::Impl {
   int prefill_for_generate(const std::vector<int>& prompt_ids,
                            int max_new_tokens, bool use_mtp, GenResult& res,
                            const AbortCallback& abort_cb) {
-    live_visual_session_id_.clear();
     // Text prefill (m > 8) uses the device-grouped expert GEMMs by default;
     // UMM_INKLING2_GROUPED_TEXT=0 selects the reference token kernels.
     moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
@@ -4473,7 +4538,16 @@ struct Engine::Impl {
         cudaMemcpyAsync(e.conv_attn, conv_attn_, ca_bytes, copy_kind, stream_));
     INK_CUDA_CHECK(
         cudaMemcpyAsync(e.conv_mlp, conv_mlp_, ca_bytes, copy_kind, stream_));
-    if (e.has_mtp) {
+    if (e.has_mtp && dflash2_.w.loaded) {
+      e.has_dflash2 = true;
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      alloc_buf(&e.df2_ctx_k, df_bytes);
+      alloc_buf(&e.df2_ctx_v, df_bytes);
+      INK_CUDA_CHECK(cudaMemcpyAsync(e.df2_ctx_k, dflash2_.ctx_k, df_bytes,
+                                     copy_kind, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(e.df2_ctx_v, dflash2_.ctx_v, df_bytes,
+                                     copy_kind, stream_));
+    } else if (e.has_mtp) {
       size_t m_tot = 0;
       for (int i = 0; i < kMtpLayers; ++i) {
         e.mtp_saved_pos[i] = std::min(len, mtp_kv_cap_[i]);
@@ -4554,7 +4628,11 @@ struct Engine::Impl {
     wr(e.conv_v, ck_bytes);
     wr(e.conv_attn, ca_bytes);
     wr(e.conv_mlp, ca_bytes);
-    if (e.has_mtp) {
+    if (e.has_dflash2) {
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      wr(e.df2_ctx_k, df_bytes);
+      wr(e.df2_ctx_v, df_bytes);
+    } else if (e.has_mtp) {
       size_t m_tot = 0;
       for (int i = 0; i < kMtpLayers; ++i) m_tot += e.mtp_saved_pos[i];
       const size_t mb = m_tot * kKVWidth * sizeof(dev_bf16);
@@ -4565,7 +4643,9 @@ struct Engine::Impl {
     ofs.flush();
     if (!ofs.good()) return false;
     const size_t saved_bytes = e.total_bytes;
+    const bool saved_df2 = e.has_dflash2;
     e.release();
+    e.has_dflash2 = saved_df2;
     e.total_bytes = saved_bytes;
     e.l3_file = path;
     return true;
@@ -4614,7 +4694,13 @@ struct Engine::Impl {
     rd(e.conv_v, ck_bytes);
     rd(e.conv_attn, ca_bytes);
     rd(e.conv_mlp, ca_bytes);
-    if (e.has_mtp) {
+    if (e.has_dflash2) {
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      alloc_host(&e.df2_ctx_k, df_bytes);
+      alloc_host(&e.df2_ctx_v, df_bytes);
+      rd(e.df2_ctx_k, df_bytes);
+      rd(e.df2_ctx_v, df_bytes);
+    } else if (e.has_mtp) {
       size_t m_tot = 0;
       for (int i = 0; i < kMtpLayers; ++i) m_tot += e.mtp_saved_pos[i];
       const size_t mb = m_tot * kKVWidth * sizeof(dev_bf16);
@@ -4729,7 +4815,7 @@ struct Engine::Impl {
 
     // Wave 134: Compact/realign MTP 3-layer ctx KV so stream_visual_query can
     // run lossless MTP speculative decoding over compacted visual memory!
-    if (compact_mtp && enable_mtp_ && mw_.loaded) {
+    if (compact_mtp && enable_mtp_ && mw_.loaded && !dflash2_.w.loaded) {
       for (int i = 0; i < kMtpLayers; ++i) {
         dev_bf16* ck_base = mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth;
         dev_bf16* cv_base = mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth;
@@ -5646,9 +5732,10 @@ struct Engine::FullTpCluster {
       cur_tok = bonus;
       if (hit_eos) break;
 
-      // Adaptive MTP fallback on TP: only drop to m=1 if 24 consecutive
-      // non-suffix rounds average strictly below 1.65 tok/round (pathological
-      // incompressible noise), never during normal thinking/code/tool turns.
+      // Adaptive MTP fallback on TP: if 10 consecutive non-suffix rounds
+      // average strictly below 2.60 tok/round (e.g. hard prose where m=1 AR
+      // at ~430 tok/s beats m=8 verify), switch cleanly to m=1 AR. Code,
+      // JSON, math, and Skydive tool turns (4.0-6.0+ tok/round) stay in MTP.
       if (use_adaptive) {
         if (use_suf_round) {
           low_accept_rounds = 0;
@@ -5656,10 +5743,10 @@ struct Engine::FullTpCluster {
         } else {
           ++low_accept_rounds;
           low_accept_commits += commit_len;
-          if (low_accept_rounds >= 24) {
+          if (low_accept_rounds >= 10) {
             const double avg_c =
                 static_cast<double>(low_accept_commits) / low_accept_rounds;
-            if (avg_c < 1.65) {
+            if (avg_c < 2.60) {
               fell_back_m1 = true;
               res.mtp_fallback_round = res.mtp_rounds;
             }
