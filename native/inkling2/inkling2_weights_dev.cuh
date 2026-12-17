@@ -31,6 +31,12 @@ struct ExpertWeights {
   // cuBLAS grouped TensorCore prefill path (NVFP4 layers only).
   dev_bf16* w13_bf16_ps = nullptr;  // [128,2304,2304]
   dev_bf16* w2_bf16_ps = nullptr;   // [128,2304,1152]
+  // W135: load-time kInter-sharded m16n8k16 register-direct TensorCore NVFP4
+  // layout (~2.80 GiB/GPU on TP=4, ~11.2 GiB on TP=1, zero weight SMEM).
+  uint4* w13_tc = nullptr;
+  uint2* s13_tc = nullptr;
+  uint4* w2_tc = nullptr;
+  uint2* s2_tc = nullptr;
 };
 
 struct LayerWeights {

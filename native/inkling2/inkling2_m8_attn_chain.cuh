@@ -1203,6 +1203,9 @@ __global__ void wo_fp8_f32_m_kernel(const bf16* x, const uint8_t* w_u8,
       }
     }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
 }
 
 inline void launch_wo_fp8_tp_partial_m8(
