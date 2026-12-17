@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "serve/computer_dsl.hpp"
@@ -20,6 +22,7 @@ struct ScreenContext {
   std::string window_title;
   std::string focused_role;
   std::string ax_elements;  // compact clickable Accessibility UI tree summary
+  std::unordered_map<int, std::pair<double, double>> ax_id_coords;  // SoM [id] -> (x,y)
   bool secure_input = false;
   int64_t frame_seq = 0;
 };

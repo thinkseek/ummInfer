@@ -999,12 +999,28 @@ final class SkyLiveController: ObservableObject {
             // - Desktop actions use adaptive early-settle sensing (~100 ms for
             //   click/drag/type; ~220-380 ms early return for open_app/open_url)
             //   + ground-truth before-vs-after pixel diff verification!
+            let lastClickPoint: CGPoint? = {
+                guard let screen = NSScreen.screens.first else { return nil }
+                let sw = Double(screen.frame.width)
+                let sh = Double(screen.frame.height)
+                for cmd in commands.reversed() {
+                    if (cmd.kind == "click" || cmd.kind == "double_click" || cmd.kind == "right_click"),
+                       let x = cmd.x, let y = cmd.y {
+                        return SkyDesktopExecutor.resolveLogicalPoint(
+                            x: x, y: y, screenWidth: sw, screenHeight: sh
+                        )
+                    }
+                }
+                return nil
+            }()
+
             let postFrame: SkyScreenFrame?
             let visualDiff: SkyActionVisualDiff?
             if touchesDesktop && self.hasScreenPermission {
                 let res = await self.screenCapture.captureSettledFrameAfterAction(
                     launchedAppOrURL: launchedAppOrURL,
-                    baseline: preBaseline
+                    baseline: preBaseline,
+                    lastClickPoint: lastClickPoint
                 )
                 postFrame = res.frame
                 visualDiff = res.diff

@@ -9,6 +9,16 @@ import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 
+struct SkyAxElement: Equatable, Sendable {
+    let id: Int
+    let role: String
+    let label: String
+    let rect: CGRect
+
+    var centerX: Int { Int((rect.origin.x + rect.size.width * 0.5).rounded()) }
+    var centerY: Int { Int((rect.origin.y + rect.size.height * 0.5).rounded()) }
+}
+
 struct SkyScreenFrame: Sendable {
     let jpegData: Data
     let logicalWidth: Int
@@ -19,8 +29,37 @@ struct SkyScreenFrame: Sendable {
     let windowTitle: String
     let focusedRole: String
     let axElements: String
+    let axBoxes: [SkyAxElement]
     let secureInput: Bool
     let frameSeq: Int
+
+    init(
+        jpegData: Data,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        cursorX: Double,
+        cursorY: Double,
+        frontApp: String,
+        windowTitle: String,
+        focusedRole: String,
+        axElements: String,
+        axBoxes: [SkyAxElement] = [],
+        secureInput: Bool,
+        frameSeq: Int
+    ) {
+        self.jpegData = jpegData
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.cursorX = cursorX
+        self.cursorY = cursorY
+        self.frontApp = frontApp
+        self.windowTitle = windowTitle
+        self.focusedRole = focusedRole
+        self.axElements = axElements
+        self.axBoxes = axBoxes
+        self.secureInput = secureInput
+        self.frameSeq = frameSeq
+    }
 }
 
 enum SkyScreenCaptureError: LocalizedError {
@@ -83,7 +122,7 @@ final class SkyScreenCapture {
 
     func start(
         intervalSeconds: Double = 1.0,
-        maxWidth: Int = 1024,
+        maxWidth: Int = 1280,
         jpegQuality: CGFloat = 0.78,
         onFrame: @escaping @MainActor (SkyScreenFrame) -> Void,
         onError: @escaping @MainActor (String) -> Void
@@ -135,9 +174,10 @@ final class SkyScreenCapture {
     /// Captures one fresh screen frame immediately (used both by the continuous
     /// watcher loop and after executing a `computer.commands` batch).
     func captureSingleFrame(
-        maxWidth: Int = 1024,
+        maxWidth: Int = 1280,
         jpegQuality: CGFloat = 0.78,
-        skipIfUnchanged: Bool = false
+        skipIfUnchanged: Bool = false,
+        lastClickPoint: CGPoint? = nil
     ) async throws -> SkyScreenFrame? {
         let content: SCShareableContent
         do {
@@ -183,7 +223,7 @@ final class SkyScreenCapture {
 
         let luma = Self.computePerceptualLumaGrid(cgImage, width: 64, height: 36)
         let fineLuma = Self.computePerceptualLumaGrid(cgImage, width: 128, height: 72)
-        let meta = Self.readSystemContext()
+        let meta = Self.readSystemContext(screenWidth: logicalW, screenHeight: logicalH)
         let now = Date()
         if skipIfUnchanged && !lastLumaGrid.isEmpty && lastLumaGrid.count == luma.count {
             let diff = Self.lumaChangeStats(lastLumaGrid, luma)
@@ -203,13 +243,16 @@ final class SkyScreenCapture {
             }
         }
 
-        // Stamp ultra-lightweight top/left logical coordinate ruler ticks onto
-        // the VLM JPEG copy (< 0.5 ms) so Inkling-2-Mini grounds canvas/web
-        // click & drag coordinates to exact logical screen points.
-        let vlmImage = Self.overlayCoordinateRuler(
+        // Stamp grounding HUD onto the VLM JPEG copy ONLY (never shown on the
+        // user's real display): 200px interior cyan coordinate grid + Set-of-Mark
+        // `[1]..[N]` badges for visible web/native AX controls + optional magenta
+        // `LAST(x,y)` visual-servoing crosshair for post-action click feedback.
+        let vlmImage = Self.overlayGroundingHUD(
             cgImage,
             logicalWidth: logicalW,
-            logicalHeight: logicalH
+            logicalHeight: logicalH,
+            axBoxes: meta.axBoxes,
+            lastClickPoint: lastClickPoint
         ) ?? cgImage
         let bitmap = NSBitmapImageRep(cgImage: vlmImage)
         guard let jpeg = bitmap.representation(
@@ -236,6 +279,7 @@ final class SkyScreenCapture {
             windowTitle: meta.windowTitle,
             focusedRole: meta.focusedRole,
             axElements: meta.axElements,
+            axBoxes: meta.axBoxes,
             secureInput: meta.secureInput,
             frameSeq: frameSeq
         )
@@ -314,7 +358,8 @@ final class SkyScreenCapture {
     func captureSettledFrameAfterAction(
         launchedAppOrURL: Bool,
         baseline: SkyActionBaseline? = nil,
-        maxWidth: Int = 1024,
+        lastClickPoint: CGPoint? = nil,
+        maxWidth: Int = 1280,
         jpegQuality: CGFloat = 0.78
     ) async -> (frame: SkyScreenFrame?, diff: SkyActionVisualDiff?) {
         guard Self.hasScreenRecordingPermission() else { return (nil, nil) }
@@ -343,7 +388,8 @@ final class SkyScreenCapture {
             let frame = try? await captureSingleFrame(
                 maxWidth: maxWidth,
                 jpegQuality: jpegQuality,
-                skipIfUnchanged: false
+                skipIfUnchanged: false,
+                lastClickPoint: lastClickPoint
             )
             return wrap(frame)
         }
@@ -354,7 +400,8 @@ final class SkyScreenCapture {
             guard let frame = try? await captureSingleFrame(
                 maxWidth: maxWidth,
                 jpegQuality: jpegQuality,
-                skipIfUnchanged: false
+                skipIfUnchanged: false,
+                lastClickPoint: lastClickPoint
             ) else {
                 continue
             }
@@ -375,7 +422,8 @@ final class SkyScreenCapture {
                 let settled = (try? await captureSingleFrame(
                     maxWidth: maxWidth,
                     jpegQuality: jpegQuality,
-                    skipIfUnchanged: false
+                    skipIfUnchanged: false,
+                    lastClickPoint: lastClickPoint
                 )) ?? frame
                 return wrap(settled)
             }
@@ -383,19 +431,42 @@ final class SkyScreenCapture {
         let finalFrame = try? await captureSingleFrame(
             maxWidth: maxWidth,
             jpegQuality: jpegQuality,
-            skipIfUnchanged: false
+            skipIfUnchanged: false,
+            lastClickPoint: lastClickPoint
         )
         return wrap(finalFrame)
     }
 
-    /// Renders compact semi-transparent logical coordinate ticks along the top
-    /// and left borders of the screenshot copy sent to the VLM (never shown on
-    /// the user's real display). Enables accurate click/drag grounding on
-    /// HTML5 canvases and web apps where AX DOM coordinates are sparse.
+    /// Backward-compatible wrapper stamping the coordinate grid & ruler without SoM boxes.
     nonisolated static func overlayCoordinateRuler(
         _ image: CGImage,
         logicalWidth: Int,
         logicalHeight: Int
+    ) -> CGImage? {
+        overlayGroundingHUD(
+            image,
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight,
+            axBoxes: [],
+            lastClickPoint: nil
+        )
+    }
+
+    /// Renders a high-precision visual grounding HUD onto the VLM JPEG copy ONLY
+    /// (never shown on the user's real display):
+    /// 1. Faint 200px interior cyan dashed coordinate grid + 400x200 `(x,y)`
+    ///    intersection anchors + top/left 200px logical coordinate rulers.
+    /// 2. Set-of-Mark (`[1]..[N]`) numbered badges + amber hitboxes for extracted
+    ///    webpage (`AXWebArea`) / native UI controls, with automatic above/below
+    ///    alternation so tight horizontal toolbars never have overlapping numbers.
+    /// 3. Bright magenta `LAST(x,y)` visual-servoing crosshair showing where the
+    ///    most recent click actually landed so Sky can self-correct instantly.
+    nonisolated static func overlayGroundingHUD(
+        _ image: CGImage,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        axBoxes: [SkyAxElement] = [],
+        lastClickPoint: CGPoint? = nil
     ) -> CGImage? {
         let w = image.width
         let h = image.height
@@ -418,47 +489,187 @@ final class SkyScreenCapture {
 
         let scaleX = CGFloat(w) / CGFloat(logicalWidth)
         let scaleY = CGFloat(h) / CGFloat(logicalHeight)
-        let stepX = logicalWidth >= 2000 ? 400 : 200
-        let stepY = logicalHeight >= 1200 ? 200 : 150
+        let gridStepX = 200
+        let gridStepY = 200
 
         let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
-            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.92),
-        ]
 
-        // Top X-axis ticks (AppKit y=h is top of CGContext).
-        var xVal = stepX
-        while xVal < logicalWidth - 40 {
-            let px = CGFloat(xVal) * scaleX
-            ctx.setFillColor(CGColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 0.68))
-            ctx.fill(CGRect(x: px - 14, y: CGFloat(h) - 14, width: 30, height: 13))
-            ctx.setStrokeColor(CGColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 0.72))
-            ctx.setLineWidth(1.0)
-            ctx.move(to: CGPoint(x: px, y: CGFloat(h)))
-            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h) - 16))
-            ctx.strokePath()
-            let label = NSString(string: "\(xVal)")
-            label.draw(at: NSPoint(x: px - 12, y: CGFloat(h) - 13), withAttributes: attrs)
-            xVal += stepX
+        // 1. Faint interior 200px dashed cyan coordinate grid so canvas / unlabeled
+        //    regions always have an anchor within <= 100 logical px!
+        ctx.saveGState()
+        ctx.setStrokeColor(CGColor(red: 0.15, green: 0.82, blue: 1.0, alpha: 0.22))
+        ctx.setLineWidth(0.75)
+        ctx.setLineDash(phase: 0, lengths: [4.0, 4.0])
+        var gx = gridStepX
+        while gx < logicalWidth - 20 {
+            let px = CGFloat(gx) * scaleX
+            ctx.move(to: CGPoint(x: px, y: 0))
+            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h)))
+            gx += gridStepX
+        }
+        var gy = gridStepY
+        while gy < logicalHeight - 20 {
+            let py = CGFloat(h) - CGFloat(gy) * scaleY
+            ctx.move(to: CGPoint(x: 0, y: py))
+            ctx.addLine(to: CGPoint(x: CGFloat(w), y: py))
+            gy += gridStepY
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Interior `(x,y)` intersection pills every 400x200 px (subtle, compact).
+        let gridAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 8.0, weight: .semibold),
+            .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.96, blue: 1.0, alpha: 0.82),
+        ]
+        var ix = 400
+        while ix < logicalWidth - 80 {
+            var iy = 200
+            while iy < logicalHeight - 60 {
+                let px = CGFloat(ix) * scaleX
+                let py = CGFloat(h) - CGFloat(iy) * scaleY
+                let text = NSString(string: "\(ix),\(iy)")
+                let tsz = text.size(withAttributes: gridAttrs)
+                let pillRect = CGRect(x: px + 2, y: py - tsz.height - 1, width: tsz.width + 4, height: tsz.height + 1)
+                ctx.setFillColor(CGColor(red: 0.04, green: 0.08, blue: 0.14, alpha: 0.44))
+                ctx.fill(pillRect)
+                text.draw(at: NSPoint(x: pillRect.minX + 2, y: pillRect.minY + 0.5), withAttributes: gridAttrs)
+                iy += 200
+            }
+            ix += 400
         }
 
-        // Left Y-axis ticks (logical Y=0 is top -> CGContext y = h - yVal*scaleY).
-        var yVal = stepY
-        while yVal < logicalHeight - 30 {
+        // Top X-axis & Left Y-axis crisp ruler ticks every 200 logical px.
+        let rulerAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .bold),
+            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.95),
+        ]
+        var xVal = gridStepX
+        while xVal < logicalWidth - 30 {
+            let px = CGFloat(xVal) * scaleX
+            let label = NSString(string: "\(xVal)")
+            let lsz = label.size(withAttributes: rulerAttrs)
+            let boxW = lsz.width + 4
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.74))
+            ctx.fill(CGRect(x: px - boxW * 0.5, y: CGFloat(h) - 13, width: boxW, height: 12))
+            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.82))
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: px, y: CGFloat(h)))
+            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h) - 15))
+            ctx.strokePath()
+            label.draw(at: NSPoint(x: px - lsz.width * 0.5, y: CGFloat(h) - 12.5), withAttributes: rulerAttrs)
+            xVal += gridStepX
+        }
+        var yVal = gridStepY
+        while yVal < logicalHeight - 25 {
             let py = CGFloat(h) - CGFloat(yVal) * scaleY
-            ctx.setFillColor(CGColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 0.68))
-            ctx.fill(CGRect(x: 1, y: py - 6, width: 30, height: 12))
-            ctx.setStrokeColor(CGColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 0.72))
+            let label = NSString(string: "\(yVal)")
+            let lsz = label.size(withAttributes: rulerAttrs)
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.74))
+            ctx.fill(CGRect(x: 1, y: py - 6, width: lsz.width + 5, height: 12))
+            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.82))
             ctx.setLineWidth(1.0)
             ctx.move(to: CGPoint(x: 0, y: py))
-            ctx.addLine(to: CGPoint(x: 10, y: py))
+            ctx.addLine(to: CGPoint(x: 8, y: py))
             ctx.strokePath()
-            let label = NSString(string: "\(yVal)")
-            label.draw(at: NSPoint(x: 3, y: py - 6), withAttributes: attrs)
-            yVal += stepY
+            label.draw(at: NSPoint(x: 3, y: py - 5.5), withAttributes: rulerAttrs)
+            yVal += gridStepY
+        }
+
+        // 2. Set-of-Mark (`1..N`) numbered hitboxes for extracted web/native controls.
+        if !axBoxes.isEmpty {
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .heavy),
+                .foregroundColor: NSColor.white,
+            ]
+            var placedBadges: [CGRect] = []
+            for box in axBoxes {
+                let bx = box.rect.origin.x * scaleX
+                let bw = max(6.0, box.rect.size.width * scaleX)
+                let bh = max(6.0, box.rect.size.height * scaleY)
+                // Logical top-left -> CGContext bottom-left Y.
+                let byBottom = CGFloat(h) - (box.rect.origin.y + box.rect.size.height) * scaleY
+                let cgRect = CGRect(x: bx, y: byBottom, width: bw, height: bh)
+
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.72, blue: 0.05, alpha: 0.80))
+                ctx.setLineWidth(1.1)
+                ctx.stroke(cgRect)
+
+                let numStr = NSString(string: "\(box.id)")
+                let nsz = numStr.size(withAttributes: badgeAttrs)
+                let padW = max(13.0, nsz.width + 5.0)
+                let padH = nsz.height + 1.5
+                let midX = bx + bw * 0.5 - padW * 0.5
+
+                // Candidate badge positions: above-center, below-center, top-left,
+                // bottom-right — pick the first non-overlapping spot inside canvas so
+                // dense toolbars (like Excalidraw's 42px icon strip) stay 100% crisp!
+                let candidates: [CGRect] = [
+                    CGRect(x: midX, y: cgRect.maxY + 1.5, width: padW, height: padH),
+                    CGRect(x: midX, y: cgRect.minY - padH - 1.5, width: padW, height: padH),
+                    CGRect(x: bx - 1.0, y: cgRect.maxY - padH + 2.0, width: padW, height: padH),
+                    CGRect(x: cgRect.maxX - padW + 1.0, y: cgRect.minY - 2.0, width: padW, height: padH),
+                ]
+                var chosen = candidates[0]
+                for cand in candidates {
+                    let clamped = CGRect(
+                        x: max(1.0, min(CGFloat(w) - cand.width - 1.0, cand.minX)),
+                        y: max(1.0, min(CGFloat(h) - cand.height - 1.0, cand.minY)),
+                        width: cand.width,
+                        height: cand.height
+                    )
+                    if !placedBadges.contains(where: { $0.intersects(clamped.insetBy(dx: -1.0, dy: -1.0)) }) {
+                        chosen = clamped
+                        break
+                    }
+                    chosen = clamped
+                }
+                placedBadges.append(chosen)
+
+                ctx.setFillColor(CGColor(red: 0.88, green: 0.16, blue: 0.14, alpha: 0.94))
+                ctx.fill(chosen)
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.92))
+                ctx.setLineWidth(0.85)
+                ctx.stroke(chosen)
+                numStr.draw(
+                    at: NSPoint(x: chosen.minX + (chosen.width - nsz.width) * 0.5, y: chosen.minY + 0.5),
+                    withAttributes: badgeAttrs
+                )
+            }
+        }
+
+        // 3. Visual-servoing last-click crosshair (`LAST(x,y)`) on post-action frames.
+        if let clickPt = lastClickPoint,
+           clickPt.x >= 0, clickPt.y >= 0,
+           clickPt.x <= Double(logicalWidth), clickPt.y <= Double(logicalHeight) {
+            let cx = CGFloat(clickPt.x) * scaleX
+            let cy = CGFloat(h) - CGFloat(clickPt.y) * scaleY
+            let r: CGFloat = 10.0
+            let arm: CGFloat = 16.0
+            ctx.saveGState()
+            ctx.setStrokeColor(CGColor(red: 1.0, green: 0.05, blue: 0.90, alpha: 0.95))
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+            ctx.move(to: CGPoint(x: cx - arm, y: cy))
+            ctx.addLine(to: CGPoint(x: cx + arm, y: cy))
+            ctx.move(to: CGPoint(x: cx, y: cy - arm))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + arm))
+            ctx.strokePath()
+            let tag = NSString(string: "LAST(\(Int(clickPt.x.rounded())),\(Int(clickPt.y.rounded())))")
+            let tagAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            let tsz = tag.size(withAttributes: tagAttrs)
+            let tx = max(2.0, min(CGFloat(w) - tsz.width - 8.0, cx + 13.0))
+            let ty = max(2.0, min(CGFloat(h) - tsz.height - 4.0, cy - tsz.height * 0.5))
+            let tagRect = CGRect(x: tx, y: ty, width: tsz.width + 6.0, height: tsz.height + 2.0)
+            ctx.setFillColor(CGColor(red: 0.78, green: 0.04, blue: 0.68, alpha: 0.90))
+            ctx.fill(tagRect)
+            tag.draw(at: NSPoint(x: tagRect.minX + 3.0, y: tagRect.minY + 1.0), withAttributes: tagAttrs)
+            ctx.restoreGState()
         }
 
         NSGraphicsContext.restoreGraphicsState()
@@ -472,32 +683,189 @@ final class SkyScreenCapture {
         let windowTitle: String
         let focusedRole: String
         let axElements: String
+        let axBoxes: [SkyAxElement]
         let secureInput: Bool
     }
 
     private static let interactiveAxRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXLink",
         "AXTab", "AXCheckBox", "AXPopUpButton", "AXMenuItem",
-        "AXRadioButton", "AXSearchField", "AXComboBox", "AXWebArea"
+        "AXRadioButton", "AXSearchField", "AXComboBox", "AXMenuButton",
+        "AXSlider"
     ]
 
-    /// Bounded BFS over the frontmost window's Accessibility tree (< 3 ms):
-    /// walks up to depth 9 so Chromium/Safari/Electron web DOM buttons & inputs
-    /// inside AXWebArea are extracted with exact logical (x,y) coordinates,
-    /// deduplicated and capped to ~360 chars to keep 8K visual prefill ultra-fast!
+    nonisolated static func shortAxRole(_ role: String) -> String {
+        switch role {
+        case "AXButton": return "Btn"
+        case "AXCheckBox": return "Chk"
+        case "AXRadioButton": return "Rad"
+        case "AXPopUpButton", "AXMenuButton": return "Pop"
+        case "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox": return "Txt"
+        case "AXLink": return "Link"
+        case "AXTab": return "Tab"
+        case "AXMenuItem": return "Menu"
+        case "AXSlider": return "Sld"
+        default:
+            return role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        }
+    }
+
+    /// Formats numbered Set-of-Mark AX boxes cleanly within `maxBytes` UTF-8 bytes
+    /// (whole-entry boundary truncation — never cuts mid-entry or mid-UTF-8!).
+    nonisolated static func formatAxElements(
+        _ boxes: [SkyAxElement],
+        maxBytes: Int = 900
+    ) -> String {
+        var parts: [String] = []
+        var usedBytes = 0
+        for b in boxes {
+            let entry: String
+            if !b.label.isEmpty {
+                entry = "[\(b.id)] \(b.role) \"\(b.label)\" (\(b.centerX),\(b.centerY))"
+            } else {
+                entry = "[\(b.id)] \(b.role) (\(b.centerX),\(b.centerY))"
+            }
+            let sep = parts.isEmpty ? 0 : 2
+            let need = sep + entry.utf8.count
+            if usedBytes + need > maxBytes {
+                break
+            }
+            parts.append(entry)
+            usedBytes += need
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    private static func readAxFrame(_ elem: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        var pos = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
+              let pVal = posRef,
+              AXValueGetValue(pVal as! AXValue, .cgPoint, &pos),
+              AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let sVal = sizeRef,
+              AXValueGetValue(sVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pos, size: sz)
+    }
+
+    private static func readAxLabel(_ elem: AXUIElement, role: String) -> String {
+        let attrs: [String] = [
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXHelpAttribute,
+            kAXPlaceholderValueAttribute,
+        ]
+        for attr in attrs {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
+               let s = ref as? String {
+                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return String(clean.prefix(20))
+                        .replacingOccurrences(of: "\"", with: "'")
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: " ")
+                }
+            }
+        }
+        if role == "AXButton" || role == "AXPopUpButton" || role == "AXCheckBox" {
+            var valRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valRef) == .success,
+               let s = valRef as? String {
+                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && clean.count <= 20 {
+                    return clean.replacingOccurrences(of: "\"", with: "'")
+                        .replacingOccurrences(of: "\n", with: " ")
+                }
+            }
+        }
+        return ""
+    }
+
+    /// Web-Content-First Accessibility extractor (< 6 ms):
+    /// 1. Locates the primary `AXWebArea` inside browser/Electron windows FIRST
+    ///    (BFS depth <= 16) so Chrome's Bookmarks Bar NEVER starves webpage buttons!
+    /// 2. Extracts up to `maxItems` visible interactive DOM/native controls with
+    ///    exact logical screen bounding boxes, sorted in clean reading order and
+    ///    assigned 1-based Set-of-Mark IDs `[1]..[N]`.
     private static func collectVisibleAxElements(
         window: AXUIElement,
-        maxItems: Int = 18,
-        maxVisited: Int = 360
-    ) -> String {
-        var queue: [(AXUIElement, Int)] = [(window, 0)]
-        var qIdx = 0
-        var items: [String] = []
-        var seenKeys = Set<String>()
-        var totalChars = 0
-        var visited = 0
+        screenWidth: Int,
+        screenHeight: Int,
+        maxItems: Int = 28
+    ) -> [SkyAxElement] {
+        // Phase A: Find the largest visible AXWebArea (and optional browser URL bar).
+        var searchQueue: [(AXUIElement, Int)] = [(window, 0)]
+        var sqIdx = 0
+        var bestWebArea: AXUIElement?
+        var bestWebAreaSize: CGFloat = 0
+        var addressBarCandidate: (role: String, label: String, rect: CGRect)?
 
-        while qIdx < queue.count && items.count < maxItems && totalChars < 360 && visited < maxVisited {
+        while sqIdx < searchQueue.count && sqIdx < 480 {
+            let (elem, depth) = searchQueue[sqIdx]
+            sqIdx += 1
+
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "")
+                : ""
+
+            if role == "AXWebArea" {
+                if let rect = readAxFrame(elem), rect.width >= 200, rect.height >= 150 {
+                    let area = rect.width * rect.height
+                    if area > bestWebAreaSize {
+                        bestWebAreaSize = area
+                        bestWebArea = elem
+                    }
+                }
+                continue
+            }
+
+            if addressBarCandidate == nil && (role == "AXTextField" || role == "AXComboBox"),
+               let rect = readAxFrame(elem),
+               rect.width >= 200, rect.height >= 16, rect.height <= 48,
+               rect.midY >= 24, rect.midY <= 130 {
+                let lbl = readAxLabel(elem, role: role)
+                if lbl.localizedCaseInsensitiveContains("address") ||
+                    lbl.localizedCaseInsensitiveContains("search") ||
+                    lbl.contains("地址") || lbl.contains("搜索") || rect.width >= 360 {
+                    addressBarCandidate = ("Txt", lbl.isEmpty ? "AddressBar" : lbl, rect)
+                }
+            }
+
+            if depth < 16 {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children.prefix(44) {
+                        if searchQueue.count >= 900 { break }
+                        searchQueue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+
+        // Phase B: Extract interactive controls from AXWebArea (browsers/Electron)
+        // or from the window root (native macOS apps like Finder/Notes/TextEdit).
+        // Modern React/SPA web apps routinely nest interactive controls 16-30
+        // AXGroup divs deep inside AXWebArea (~14 ms for 900 nodes).
+        let startRoot = bestWebArea ?? window
+        let maxDepth = bestWebArea != nil ? 32 : 16
+        let maxVisited = bestWebArea != nil ? 900 : 500
+        let reserveAddressSlot = (bestWebArea != nil && addressBarCandidate != nil) ? 1 : 0
+        let targetLimit = max(1, maxItems - reserveAddressSlot)
+
+        var queue: [(AXUIElement, Int)] = [(startRoot, 0)]
+        var qIdx = 0
+        var visited = 0
+        var rawItems: [(role: String, label: String, rect: CGRect)] = []
+        var seenKeys = Set<String>()
+
+        while qIdx < queue.count && rawItems.count < targetLimit && visited < maxVisited {
             let (elem, depth) = queue[qIdx]
             qIdx += 1
             visited += 1
@@ -511,70 +879,63 @@ final class SkyScreenCapture {
                 continue
             }
 
-            if interactiveAxRoles.contains(role) && role != "AXWebArea" {
-                var posRef: CFTypeRef?
-                var sizeRef: CFTypeRef?
-                var pos = CGPoint.zero
-                var sz = CGSize.zero
-                let hasPos = AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success
-                    && posRef != nil
-                    && AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
-                let hasSz = AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success
-                    && sizeRef != nil
-                    && AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz)
-                if hasPos && hasSz && sz.width >= 6 && sz.height >= 6 {
-                    let cx = Int((pos.x + sz.width * 0.5).rounded())
-                    let cy = Int((pos.y + sz.height * 0.5).rounded())
-                    // Skip tiny macOS window traffic-light close/minimize buttons
-                    // near top-left so models never accidentally close windows.
-                    let isTrafficLight = (cx < 95 && cy < 95 && sz.width <= 26 && sz.height <= 26)
-                    if !isTrafficLight {
-                        var label = ""
-                        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
-                            var ref: CFTypeRef?
-                            if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
-                               let s = ref as? String {
-                                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !clean.isEmpty {
-                                    label = String(clean.prefix(24))
-                                        .replacingOccurrences(of: "\"", with: "'")
-                                        .replacingOccurrences(of: "\n", with: " ")
-                                    break
-                                }
-                            }
-                        }
-                        let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
-                        let entry: String?
-                        if !label.isEmpty {
-                            entry = "\(shortRole) \"\(label)\" (\(cx),\(cy))"
-                        } else if role == "AXTextField" || role == "AXSearchField" || role == "AXTextArea" {
-                            entry = "\(shortRole) (\(cx),\(cy))"
-                        } else {
-                            entry = nil
-                        }
-                        if let e = entry {
-                            let dedupKey = "\(shortRole)|\(label)|\(cx / 20)|\(cy / 20)"
-                            if seenKeys.insert(dedupKey).inserted {
-                                items.append(e)
-                                totalChars += e.count + 2
-                            }
+            if interactiveAxRoles.contains(role),
+               let rect = readAxFrame(elem),
+               rect.width >= 8, rect.height >= 8,
+               rect.width <= CGFloat(screenWidth) * 0.92,
+               rect.height <= CGFloat(screenHeight) * 0.85 {
+                let cx = Int(rect.midX.rounded())
+                let cy = Int(rect.midY.rounded())
+                let inBounds = cx >= 4 && cx < screenWidth - 4 && cy >= 4 && cy < screenHeight - 4
+                let isTrafficLight = (cx < 95 && cy < 95 && rect.width <= 26 && rect.height <= 26)
+                if inBounds && !isTrafficLight {
+                    let label = readAxLabel(elem, role: role)
+                    let shortRole = shortAxRole(role)
+                    let keep = !label.isEmpty ||
+                        role == "AXTextField" || role == "AXSearchField" ||
+                        role == "AXTextArea" || role == "AXComboBox"
+                    if keep {
+                        let dedupKey = "\(shortRole)|\(label)|\(cx / 14)|\(cy / 14)"
+                        if seenKeys.insert(dedupKey).inserted {
+                            rawItems.append((shortRole, label, rect))
                         }
                     }
                 }
             }
 
-            if depth < 9 {
+            if depth < maxDepth {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    for child in children.prefix(36) {
+                    for child in children.prefix(56) {
                         if queue.count >= maxVisited * 2 { break }
                         queue.append((child, depth + 1))
                     }
                 }
             }
         }
-        return items.joined(separator: "; ")
+
+        if bestWebArea != nil, let addr = addressBarCandidate, rawItems.count < maxItems {
+            rawItems.append(addr)
+        }
+
+        // Sort into clean visual reading order (28px vertical bands, left-to-right)
+        // so `[1] [2] [3] ...` increment naturally across toolbars and menus!
+        rawItems.sort { a, b in
+            let bandA = Int(a.rect.midY) / 28
+            let bandB = Int(b.rect.midY) / 28
+            if bandA != bandB { return bandA < bandB }
+            return a.rect.midX < b.rect.midX
+        }
+
+        return rawItems.enumerated().map { idx, item in
+            SkyAxElement(
+                id: idx + 1,
+                role: item.role,
+                label: item.label,
+                rect: item.rect
+            )
+        }
     }
 
     /// Finds the topmost visible non-`ummmlx` normal application window on screen
@@ -615,7 +976,10 @@ final class SkyScreenCapture {
         return nil
     }
 
-    private static func readSystemContext() -> SystemContext {
+    private static func readSystemContext(
+        screenWidth: Int,
+        screenHeight: Int
+    ) -> SystemContext {
         let loc = CGEvent(source: nil)?.location ?? .zero
         let myPID = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication
@@ -625,7 +989,7 @@ final class SkyScreenCapture {
 
         var focusedRole = ""
         var windowTitle = ""
-        var axElements = ""
+        var axBoxes: [SkyAxElement] = []
         if AXIsProcessTrusted() {
             if front?.processIdentifier != myPID {
                 let sysWide = AXUIElementCreateSystemWide()
@@ -685,7 +1049,11 @@ final class SkyScreenCapture {
                     ) == .success, let t = titleVal as? String {
                         windowTitle = t
                     }
-                    axElements = collectVisibleAxElements(window: winElem)
+                    axBoxes = collectVisibleAxElements(
+                        window: winElem,
+                        screenWidth: screenWidth,
+                        screenHeight: screenHeight
+                    )
                 }
             }
         }
@@ -696,13 +1064,20 @@ final class SkyScreenCapture {
             appName.localizedCaseInsensitiveContains("Passwords") ||
             appName.localizedCaseInsensitiveContains("Keychain")
 
+        let safeBoxes = secure ? [] : axBoxes
+        let formattedAx = secure ? "" : formatAxElements(safeBoxes, maxBytes: 900)
+        // Ensure visual Set-of-Mark badges match the EXACT entries serialized in AX=[...]!
+        let emittedCount = formattedAx.isEmpty ? 0 : formattedAx.components(separatedBy: "; ").count
+        let visibleBoxes = emittedCount > 0 ? Array(safeBoxes.prefix(emittedCount)) : []
+
         return SystemContext(
             cursorX: Double(loc.x),
             cursorY: Double(loc.y),
             frontApp: appName,
             windowTitle: windowTitle,
             focusedRole: focusedRole,
-            axElements: secure ? "" : axElements,
+            axElements: formattedAx,
+            axBoxes: visibleBoxes,
             secureInput: secure
         )
     }

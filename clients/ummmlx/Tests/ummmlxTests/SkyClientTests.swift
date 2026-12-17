@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for ummInfer Sky native macOS computer-use wire & executor helpers.
 
+import CoreGraphics
 import Foundation
 import Testing
 @testable import ummmlx
@@ -340,5 +341,56 @@ struct SkyLiveTests {
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "del") != nil)
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "bksp") != nil)
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "nonexistent_key_xyz") == nil)
+    }
+
+    @Test("Set-of-Mark AX formatting cap and Grounding HUD renders grid, badges, and crosshair")
+    func somAxFormattingAndGroundingHUD() throws {
+        // 1. Format 30 Chinese AX elements under a tight 260-byte cap: must never
+        //    slice mid-entry or mid-UTF-8 and must preserve `[id]` ordering.
+        let boxes = (1...30).map { i in
+            SkyAxElement(
+                id: i,
+                role: "Chk",
+                label: "工具按钮\(i)",
+                rect: CGRect(x: 1100 + i * 42, y: 132, width: 36, height: 36)
+            )
+        }
+        let formatted = SkyScreenCapture.formatAxElements(boxes, maxBytes: 260)
+        #expect(formatted.utf8.count <= 260)
+        #expect(formatted.hasPrefix("[1] Chk \"工具按钮1\" (1160,150)"))
+        #expect(formatted.hasSuffix(")"))
+
+        // 2. Render 1280x720 Grounding HUD with dense horizontal SoM badges +
+        //    magenta last-click crosshair on a white synthetic canvas.
+        let w = 1280
+        let h = 720
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let blank = try #require(ctx.makeImage())
+
+        let hud = try #require(SkyScreenCapture.overlayGroundingHUD(
+            blank,
+            logicalWidth: 2560,
+            logicalHeight: 1440,
+            axBoxes: Array(boxes.prefix(8)),
+            lastClickPoint: CGPoint(x: 1358, y: 150)
+        ))
+        #expect(hud.width == 1280)
+        #expect(hud.height == 720)
+        // Verify non-white overlay pixels were drawn (grid + badges + crosshair).
+        let dp = try #require(hud.dataProvider?.data)
+        let bytes = CFDataGetBytePtr(dp)
+        var nonWhite = 0
+        for idx in stride(from: 0, to: w * h * 4, by: 4) {
+            if bytes?[idx] != 255 || bytes?[idx + 1] != 255 || bytes?[idx + 2] != 255 {
+                nonWhite += 1
+            }
+        }
+        #expect(nonWhite > 4000)
     }
 }

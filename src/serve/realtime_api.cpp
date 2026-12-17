@@ -2213,7 +2213,8 @@ class RealtimeApi::Impl {
     }
     if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
       std::string ax = event["ax_elements"].get<std::string>();
-      utf8_truncate_safe(ax, 420);
+      utf8_truncate_safe(ax, 950);
+      ctx.ax_id_coords = serve_detail::parse_ax_element_coords(ax);
       ctx.ax_elements = std::move(ax);
     }
     if (event.contains("secure_input") && event["secure_input"].is_boolean()) {
@@ -3262,8 +3263,10 @@ class RealtimeApi::Impl {
               std::string auto_nudge_prompt;
               std::string auto_nudge_tool;
               if (session->computer_use) {
-                const auto& cmds = session->sky_filter.commands();
-                const auto& perrs = session->sky_filter.parse_errors();
+                auto cmds = session->sky_filter.commands();
+                auto perrs = session->sky_filter.parse_errors();
+                serve_detail::resolve_sky_command_element_ids(
+                    cmds, session->screen_ctx.ax_id_coords, &perrs);
                 std::string prev = session->response_text;
                 std::replace(prev.begin(), prev.end(), '\n', ' ');
                 utf8_truncate_safe(prev, 72);
