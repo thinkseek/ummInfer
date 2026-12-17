@@ -18,6 +18,10 @@ if [ -z "$SIGN_ID" ]; then
   SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
     | awk -F'"' '/ummmlx Dev|Apple Development|Developer ID Application/{print $2; exit}')
 fi
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID=$(security find-identity -p codesigning 2>/dev/null \
+    | awk -F'"' '/ummmlx Dev/{print $2; exit}')
+fi
 if [ -n "$SIGN_ID" ]; then
   codesign --force --sign "$SIGN_ID" --identifier dev.umminfer.ummmlx "$APP" >/dev/null
 else

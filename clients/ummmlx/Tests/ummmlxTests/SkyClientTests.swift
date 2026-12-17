@@ -167,4 +167,23 @@ struct SkyLiveTests {
         let modelsURL = try #require(SkyRealtimeWire.buildModelsURL(baseEndpoint: "http://127.0.0.1:30000/v1"))
         #expect(modelsURL.absoluteString == "http://127.0.0.1:30000/v1/models")
     }
+
+    @Test("Speaker enrollment wire payload encodes PCM16 base64 and null clear cleanly")
+    func encodeSpeakerEnrollPayload() throws {
+        let pcm = Data([0x01, 0x02, 0x03, 0x04])
+        let enrollRaw = try SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: pcm, threshold: 0.52)
+        let enrollObj = try #require(
+            JSONSerialization.jsonObject(with: Data(enrollRaw.utf8)) as? [String: Any]
+        )
+        #expect(enrollObj["type"] as? String == "input_audio_buffer.enroll_speaker")
+        #expect(enrollObj["audio"] as? String == pcm.base64EncodedString())
+        #expect((enrollObj["threshold"] as? NSNumber)?.doubleValue == 0.52)
+
+        let clearRaw = try SkyRealtimeWire.encodeSpeakerEnroll(pcm16Data: nil)
+        let clearObj = try #require(
+            JSONSerialization.jsonObject(with: Data(clearRaw.utf8)) as? [String: Any]
+        )
+        #expect(clearObj["type"] as? String == "input_audio_buffer.enroll_speaker")
+        #expect(clearObj["audio"] is NSNull)
+    }
 }

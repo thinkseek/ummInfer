@@ -239,7 +239,11 @@ class Engine {
     size_t offload_bytes = 0;
     double last_offload_ms = 0.0;
     double last_reload_ms = 0.0;
+    // Wave 140: Full-duplex interruptible mid-decode live video frame appends.
+    int live_frames_injected = 0;
   };
+
+  using LiveFrameCallback = std::function<void(const StreamVisualMemoryStats&)>;
 
   StreamVisualMemoryStats stream_visual_reset(
       const std::string& session_id, const std::vector<int>& system_prefix_ids,
@@ -248,6 +252,13 @@ class Engine {
   StreamVisualMemoryStats stream_visual_append_frame(
       const std::string& session_id, const std::vector<int>& frame_token_ids,
       const ImageInput& frame_image);
+
+  // Thread-safe non-blocking mailbox for full-duplex mid-decode video append.
+  // Never acquires the engine execution mutex; coalesces to the latest frame
+  // and is consumed at the very next ~8 ms decode block boundary.
+  uint64_t enqueue_live_visual_frame(const std::string& session_id,
+                                     std::vector<int> frame_token_ids,
+                                     ImageInput frame_image);
 
   // Append non-visual tokens (text, voice transcripts, tool results, docs)
   // directly into the unified streaming KV session (zero image required).
@@ -264,7 +275,8 @@ class Engine {
                                 int max_new_tokens, bool use_mtp = false,
                                 TokenCallback on_token = nullptr,
                                 AbortCallback abort_cb = nullptr,
-                                bool commit_to_stream = false);
+                                bool commit_to_stream = false,
+                                LiveFrameCallback on_live_frame = nullptr);
 
   StreamVisualMemoryStats stream_visual_stats(
       const std::string& session_id) const;

@@ -12,10 +12,10 @@ struct UmmMLXApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup("ummmlx") {
+        WindowGroup("ummmlx Sky") {
             RootView(model: model)
         }
-        .defaultSize(width: 900, height: 680)
+        .defaultSize(width: 980, height: 680)
         .windowResizability(.contentMinSize)
         .commands {
             SessionCommands(model: model)
@@ -119,6 +119,7 @@ struct RootView: View {
     @State private var automation: Automation?
     @State private var preview: GeneratedArtifact?
     @State private var showAdvanced = false
+    @State private var showServerPopover = false
     @StateObject private var sky = SkyLiveController()
     @FocusState private var promptFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -147,19 +148,30 @@ struct RootView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            settings
-            if sky.isActive {
-                SkyLivePanelView(sky: sky)
+        Group {
+            if isAutomation {
+                VStack(spacing: 0) {
+                    header
+                    settings
+                    if sky.isActive {
+                        SkyLivePanelView(sky: sky)
+                    }
+                    Divider().overlay(theme.line)
+                    transcript
+                    if let error = model.error { errorBanner(error) }
+                    Divider().overlay(theme.line)
+                    composer
+                }
+            } else {
+                VStack(spacing: 0) {
+                    skyHeader
+                    Divider().overlay(theme.line)
+                    SkyLivePanelView(sky: sky)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
-            Divider().overlay(theme.line)
-            transcript
-            if let error = model.error { errorBanner(error) }
-            Divider().overlay(theme.line)
-            composer
         }
-        .frame(minWidth: 660, minHeight: 500)
+        .frame(minWidth: 740, minHeight: 540)
         .background(theme.background)
         .foregroundStyle(theme.text)
         .tint(theme.accent)
@@ -177,13 +189,111 @@ struct RootView: View {
             }
             if !isAutomation {
                 model.autoDiscoverServedModel()
-            }
-            if args.contains("--auto-sky") && !sky.isActive {
+                if !sky.isActive {
+                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
+                        model.model = resolved
+                    }
+                }
+            } else if args.contains("--auto-sky") && !sky.isActive {
                 sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
                     model.model = resolved
                 }
             }
         }
+    }
+
+    private var skyHeader: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 7) {
+                Image(systemName: "eye.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.cyan)
+                Text("ummmlx Sky")
+                    .font(.system(size: 16, weight: .semibold))
+            }
+            Circle()
+                .fill(sky.isActive ? (sky.isExecutingActions ? Color.orange : Color.green) : theme.tertiary)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            Text(sky.isActive ? sky.status : "Disconnected")
+                .font(.system(size: theme.captionSize))
+                .foregroundStyle(theme.secondary)
+                .lineLimit(1)
+                .accessibilityIdentifier("status")
+            Spacer()
+            Button {
+                if sky.isActive {
+                    sky.stop()
+                } else {
+                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
+                        model.model = resolved
+                    }
+                }
+            } label: {
+                Label(sky.isActive ? "断开" : "连接 Sky",
+                      systemImage: sky.isActive ? "pause.circle" : "play.circle.fill")
+                    .font(.system(size: theme.captionSize, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(sky.isActive ? .secondary : .cyan)
+            .controlSize(.small)
+            .accessibilityIdentifier("sky-live")
+            Button {
+                showServerPopover.toggle()
+            } label: {
+                Label("服务", systemImage: "server.rack")
+                    .font(.system(size: theme.captionSize, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .popover(isPresented: $showServerPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("ummInfer 实时服务")
+                        .font(.system(size: 13, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Base URL")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        TextField("http://127.0.0.1:30000/v1", text: $model.endpoint)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Model")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        TextField("inkling2-native", text: $model.model)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                    }
+                    HStack {
+                        Spacer()
+                        Button("应用并重连") {
+                            showServerPopover = false
+                            sky.stop()
+                            sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
+                                model.model = resolved
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(14)
+                .frame(width: 320)
+            }
+            Picker("Theme", selection: appearanceBinding) {
+                Text("System").tag("system")
+                Text("Light").tag("light")
+                Text("Dark").tag("dark")
+            }
+            .pickerStyle(.menu)
+            .fixedSize()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(theme.surface)
     }
 
     private var header: some View {

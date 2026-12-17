@@ -546,10 +546,10 @@
             Click Share Screen or Camera to stream continuous visual frames into PR #1 visual_shared KV.
           </div>
         </div>
-        <div class="field" style="margin-bottom:8px;">
+        <div class="field" style="display:none;margin-bottom:8px;">
           <div class="switch-row">
             <span class="switch-text">Voice reply (TTS)
-              <span class="switch-hint">OFF = fast text + tools on screen (default); ON = also speak aloud.</span>
+              <span class="switch-hint">Disabled in fast text+tools mode.</span>
             </span>
             <label class="switch">
               <input type="checkbox" id="skyVoiceReplyToggle">
@@ -559,7 +559,7 @@
         </div>
         <div class="sky-hud-bar"><div id="skyBudgetFill"></div></div>
         <div class="sky-hud-text" id="skyMemoryHud">
-          visual_shared: idle (0f · 0/4096 tok · over=0)
+          visual_shared: idle (0f · 0/1M tok · over=0)
         </div>
         <div class="sky-guardian-card" id="skyGuardianCard" hidden>
           <div id="skyGuardianReason" style="font-weight:600;"></div>

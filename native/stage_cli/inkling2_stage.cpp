@@ -858,8 +858,92 @@ class InklingControlServer {
               {"offload_bytes", st.offload_bytes},
               {"last_offload_ms", st.last_offload_ms},
               {"last_reload_ms", st.last_reload_ms},
+              {"live_frames_injected", st.live_frames_injected},
               {"stage", "inkling2"},
           };
+        } else if (op == "visual_live_append") {
+          // Wave 140: Full-duplex non-blocking live video append!
+          // Decodes the incoming frame on the control thread (never stalling
+          // GPU decode). If the engine is idle, appends directly into
+          // visual_shared KV (~11.4 ms). If the engine is actively decoding,
+          // queues into the lock-free mailbox in <1 ms for mid-decode
+          // injection at the very next ~8 ms decode block boundary!
+          const std::string sid = req.value("session_id", "");
+          const std::string image_url = req.value("image_url", "");
+          const std::string meta = req.value("meta", "[Live video frame]");
+          const std::string sys_prompt = req.value(
+              "system_prompt",
+              "You are a real-time multimodal assistant watching the user's live screen.");
+          if (sid.empty() || image_url.empty()) {
+            throw std::runtime_error(
+                "visual_live_append requires non-empty session_id and image_url");
+          }
+          const inkling2::ImageInput frame_img = decode_inkling_image(image_url);
+          std::string idle_s =
+              "<|message_user|><|content_image|><|unused_200054|><|end_message|>";
+          if (!meta.empty()) {
+            idle_s += "<|message_user|><|content_text|>" + meta + "<|end_message|>";
+          }
+          std::string live_s =
+              "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+              "<|message_user|><|content_text|>[Live video frame updated";
+          if (!meta.empty()) live_s += ": " + meta;
+          live_s +=
+              "] Seamlessly continue responding incorporating this new visual frame."
+              "<|end_message|><|message_model|><|content_text|>";
+
+          std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
+          if (lk.owns_lock()) {
+            if (engine_->stream_visual_stats(sid).session_id.empty()) {
+              inkling2::ChatMessage cm;
+              cm.role = "system";
+              cm.parts.push_back(inkling2::ChatPart{"text", sys_prompt});
+              const auto sys_ids = tokenizer_->render_chat({cm}, effort_);
+              inkling2::Engine::StreamVisualMemoryConfig cfg;
+              int req_budget = req.value("budget_tokens", 1044480);
+              if (req_budget <= 4096) req_budget = 1044480;
+              cfg.budget_tokens = req_budget;
+              cfg.nonvis_scale = (cfg.budget_tokens >= 65536) ? 1.0f : 0.0f;
+              cfg.shared_all = true;
+              engine_->stream_visual_reset(sid, sys_ids, cfg);
+            }
+            const auto st = engine_->stream_visual_append_frame(
+                sid, tokenizer_->encode(idle_s), frame_img);
+            std::cerr << "inkling2 visual_live_append mode=idle_direct sid=" << sid
+                      << " frames=" << st.frames_ingested
+                      << " cur_tokens=" << st.cur_tokens << "/" << st.budget_tokens
+                      << " vision_ms=" << std::fixed << std::setprecision(2)
+                      << st.last_vision_ms << " prefill_ms=" << st.last_prefill_ms
+                      << "\n";
+            reply = {
+                {"status", "ok"},
+                {"mode", "idle_direct"},
+                {"session_id", st.session_id},
+                {"frames_ingested", st.frames_ingested},
+                {"live_frames_injected", st.live_frames_injected},
+                {"cur_tokens", st.cur_tokens},
+                {"budget_tokens", st.budget_tokens},
+                {"compactions", st.compactions},
+                {"evicted_tokens", st.evicted_tokens},
+                {"over_base_max", st.over_base_max},
+                {"last_vision_ms", st.last_vision_ms},
+                {"last_prefill_ms", st.last_prefill_ms},
+                {"last_compact_ms", st.last_compact_ms},
+                {"stage", "inkling2"},
+            };
+          } else {
+            const uint64_t seq = engine_->enqueue_live_visual_frame(
+                sid, tokenizer_->encode(live_s), frame_img);
+            std::cerr << "inkling2 visual_live_append mode=live_mid_decode_queued sid="
+                      << sid << " seq=" << seq << "\n";
+            reply = {
+                {"status", "ok"},
+                {"mode", "live_mid_decode_queued"},
+                {"session_id", sid},
+                {"seq", seq},
+                {"stage", "inkling2"},
+            };
+          }
         } else if (op == "visual_session_offload") {
           const std::string sid = req.value("session_id", "");
           const bool spill_l3 = req.value("spill_to_l3", false);
@@ -1031,10 +1115,12 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int full_default = std::max(1024, max_seq - 4096);
         int req_budget = param_int("visual_budget_tokens", full_default);
         const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
-        if (full_ctx_env && std::string_view(full_ctx_env) == "1" &&
-            max_seq >= 65536 && req_budget == 4096) {
+        const bool promote_full_ctx =
+            (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
+        if (promote_full_ctx && max_seq >= 65536 && req_budget <= 4096) {
           // Promote legacy 4K client default to full engine context (up to 1M)
-          // without requiring any macOS client rebuild.
+          // by default so continuous screen streaming avoids destructive 4K
+          // evictions (opt out with UMM_STREAM_FULL_CTX=0).
           req_budget = full_default;
         }
         cfg.budget_tokens = std::min(req_budget, full_default);
@@ -1067,6 +1153,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             {"offload_bytes", st.offload_bytes},
             {"last_offload_ms", st.last_offload_ms},
             {"last_reload_ms", st.last_reload_ms},
+            {"live_frames_injected", st.live_frames_injected},
         }.dump();
       };
       auto build_sys_ids = [&]() {
@@ -1392,9 +1479,35 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             engine->stream_visual_append_frame(sid, build_frame_ids(meta), attached_img);
           }
           auto abort_cb = [&tracker]() { return tracker(); };
+          auto on_live_frame = [stream, req_id, &pending_utf8](
+                                   const inkling2::Engine::StreamVisualMemoryStats& lst) {
+            std::cerr << "inkling2 visual_shared live_inject sid=" << lst.session_id
+                      << " frames=" << lst.frames_ingested
+                      << " live_injected=" << lst.live_frames_injected
+                      << " cur_tokens=" << lst.cur_tokens << "/" << lst.budget_tokens
+                      << " vision_ms=" << std::fixed << std::setprecision(2)
+                      << lst.last_vision_ms << " prefill_ms=" << lst.last_prefill_ms
+                      << "\n";
+            pending_utf8.clear();
+            Value::Map chunk;
+            chunk["text"] = Value("\n");
+            chunk["live_frame_injected"] = Value(true);
+            chunk["frames_ingested"] = Value(static_cast<int64_t>(lst.frames_ingested));
+            chunk["live_frames_injected"] =
+                Value(static_cast<int64_t>(lst.live_frames_injected));
+            chunk["cur_tokens"] = Value(static_cast<int64_t>(lst.cur_tokens));
+            chunk["budget_tokens"] = Value(static_cast<int64_t>(lst.budget_tokens));
+            Value value(std::move(chunk));
+            if (stream) {
+              stream(req_id, std::move(value));
+            } else {
+              emit_stage_stream(std::move(value));
+            }
+          };
           gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
                                             /*use_mtp=*/use_mtp, emit_token,
-                                            abort_cb, stream_commit);
+                                            abort_cb, stream_commit,
+                                            on_live_frame);
           after_st = engine->stream_visual_stats(sid);
         } catch (const inkling2::GenerationAborted& err) {
           if (!visible_cap_reached || tracker()) {
