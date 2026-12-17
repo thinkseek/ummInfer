@@ -59,9 +59,14 @@ enum SkyRealtimeWire {
 
     static func discoverServedModel(baseEndpoint: String) async -> String? {
         guard let url = buildModelsURL(baseEndpoint: baseEndpoint) else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.connectionProxyDictionary = [:]
+        let sess = URLSession(configuration: cfg)
+        defer { sess.finishTasksAndInvalidate() }
         var req = URLRequest(url: url, timeoutInterval: 2.5)
         req.httpMethod = "GET"
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await sess.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -277,8 +282,13 @@ final class SkyLiveController: ObservableObject {
                 return
             }
 
-            let session = URLSession(configuration: .default)
+            let wsConfig = URLSessionConfiguration.ephemeral
+            wsConfig.timeoutIntervalForRequest = 60
+            wsConfig.timeoutIntervalForResource = 0
+            wsConfig.connectionProxyDictionary = [:]
+            let session = URLSession(configuration: wsConfig)
             let task = session.webSocketTask(with: wsURL)
+            task.maximumMessageSize = 8 * 1024 * 1024
             self.urlSession = session
             self.wsTask = task
             self.status = "Connecting (\(effectiveModel))…"
