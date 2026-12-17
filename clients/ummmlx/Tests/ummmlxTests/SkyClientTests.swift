@@ -186,4 +186,36 @@ struct SkyLiveTests {
         #expect(clearObj["type"] as? String == "input_audio_buffer.enroll_speaker")
         #expect(clearObj["audio"] is NSNull)
     }
+
+    @Test("Default visual window is 8K and localized tile diff detects subtle screen edits")
+    func eightKWindowAndTileDiffAndAppAliases() throws {
+        let raw = try SkyRealtimeWire.encodeSessionUpdate(screenWidth: 2560, screenHeight: 1440)
+        let obj = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        let sess = try #require(obj["session"] as? [String: Any])
+        let cu = try #require(sess["computer_use"] as? [String: Any])
+        #expect(cu["visual_budget_tokens"] as? Int == 8192)
+
+        let hud = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 7850, budgetTokens: 8192, compactions: 4, overBaseMax: 0)
+        #expect(hud.compactSummary.contains("7850/8K tok"))
+
+        // Modify only ONE 8x9 tile out of 32 tiles by +30 luma -> globalMAD = 0.94 (< 1.4)
+        // but maxTileMAD = 30.0 (>= 5.0), proving local UI changes are sensed immediately!
+        let a = [UInt8](repeating: 40, count: 64 * 36)
+        var b = a
+        for y in 0..<9 {
+            for x in 0..<8 {
+                b[y * 64 + x] = 70
+            }
+        }
+        let stats = SkyScreenCapture.lumaChangeStats(a, b)
+        #expect(stats.globalMAD < 1.4)
+        #expect(stats.maxTileMAD >= 29.9)
+
+        #expect(SkyDesktopExecutor.resolveAppName("文本编辑") == "TextEdit")
+        #expect(SkyDesktopExecutor.resolveAppName("备忘录") == "Notes")
+        #expect(SkyDesktopExecutor.resolveAppName("终端") == "Terminal")
+        #expect(SkyDesktopExecutor.resolveAppName("Chrome") == "Google Chrome")
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "f5") != nil)
+        #expect(SkyDesktopExecutor.virtualKeyCode(for: "home") != nil)
+    }
 }

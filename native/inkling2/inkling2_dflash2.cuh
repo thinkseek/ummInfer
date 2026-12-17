@@ -909,8 +909,10 @@ struct State {
   dev_bf16* gate = nullptr;      // [8, inter_loc]
   dev_bf16* h_proj = nullptr;    // [7, 256]
   uint64_t* local_topk = nullptr;  // [7, 16]
-  dev_bf16* ctx_proj = nullptr;  // [ctx_cap, 2304]
-  dev_bf16* ctx_kv = nullptr;    // [ctx_cap, 2*kv_width_loc]
+  dev_bf16* ctx_proj = nullptr;  // [ctx_cap, 2304] (prefill-only growable)
+  dev_bf16* ctx_kv = nullptr;    // [ctx_cap, 2*kv_width_loc] (prefill-only growable)
+  dev_bf16* round_ctx_proj = nullptr;  // [8, 2304] fixed CUDA-graph-safe decode buffer
+  dev_bf16* round_ctx_kv = nullptr;    // [8, 2*kv_width_loc] fixed CUDA-graph-safe decode buffer
   int ctx_cap = 0;
 
   size_t kv_ring_bytes() const noexcept {
@@ -928,6 +930,7 @@ struct State {
     cf(ctx_k); cf(ctx_v); cf(x); cf(h); cf(h_conv); cf(dyn);
     cf(qkv); cf(q); cf(k); cf(v); cf(attn); cf(o); cf(gateup); cf(gate);
     cf(h_proj); cf(local_topk); cf(ctx_proj); cf(ctx_kv);
+    cf(round_ctx_proj); cf(round_ctx_kv);
     ctx_cap = 0;
     w.release();
   }
@@ -955,6 +958,8 @@ struct State {
     ca(&gate, kBlockSize * w.inter_loc * sizeof(dev_bf16));
     ca(&h_proj, kDraftTokens * kSelRank * sizeof(dev_bf16));
     ca(&local_topk, kDraftTokens * kSelTopK * sizeof(uint64_t));
+    ca(&round_ctx_proj, kBlockSize * kHidden * sizeof(dev_bf16));
+    ca(&round_ctx_kv, kBlockSize * (2 * w.kv_width_loc) * sizeof(dev_bf16));
   }
 
   void ensure_ctx_cap(int m) {
@@ -999,10 +1004,12 @@ struct State {
   void inject_round_dev(cublasHandle_t cublas, const dev_bf16* taps,
                         const int* d_anchor_pos, const int* d_commit_len,
                         cudaStream_t st) {
-    ensure_ctx_cap(kBlockSize);
-    launch_linear_bf16(cublas, taps, w.fc, ctx_proj, kBlockSize, kTapConcat,
+    // Use fixed graph-safe round_ctx_proj/round_ctx_kv so prefill's growable
+    // ensure_ctx_cap() can never free buffers referenced by captured CUDA graphs.
+    launch_linear_bf16(cublas, taps, w.fc, round_ctx_proj, kBlockSize, kTapConcat,
                        kHidden, st);
-    launch_rmsnorm(ctx_proj, w.hidden_norm, ctx_proj, kBlockSize, kHidden, st);
+    launch_rmsnorm(round_ctx_proj, w.hidden_norm, round_ctx_proj, kBlockSize,
+                   kHidden, st);
 
     for (int i = 0; i < kLayers; ++i) {
       const auto& lw = w.layers[i];
@@ -1010,12 +1017,12 @@ struct State {
           ctx_k + static_cast<size_t>(i) * kWindow * w.kv_width_loc;
       dev_bf16* cv_ring =
           ctx_v + static_cast<size_t>(i) * kWindow * w.kv_width_loc;
-      launch_linear_bf16(cublas, ctx_proj, lw.wkv, ctx_kv, kBlockSize, kHidden,
-                         2 * w.kv_width_loc, st);
+      launch_linear_bf16(cublas, round_ctx_proj, lw.wkv, round_ctx_kv,
+                         kBlockSize, kHidden, 2 * w.kv_width_loc, st);
       fused_kv_norm_rope_ring_devlen_kernel<<<dim3(2 * w.kv_heads_loc,
                                                    kBlockSize),
                                               64, 0, st>>>(
-          ctx_kv, lw.k_norm, ck_ring, cv_ring, d_anchor_pos, d_commit_len,
+          round_ctx_kv, lw.k_norm, ck_ring, cv_ring, d_anchor_pos, d_commit_len,
           w.kv_heads_loc);
     }
   }

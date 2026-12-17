@@ -886,11 +886,13 @@ class InklingControlServer {
           }
           std::string live_s =
               "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
-              "<|message_user|><|content_text|>[Live video frame updated";
+              "<|message_user|><|content_text|>[CURRENT SCREEN UPDATED LIVE";
           if (!meta.empty()) live_s += ": " + meta;
           live_s +=
-              "] Seamlessly continue responding incorporating this new visual frame."
+              "] The screen just changed! Immediately acknowledge this new frame's content "
+              "(any new alert/text/color/UI) and continue responding based on the new frame."
               "<|end_message|><|message_model|><|content_text|>";
+          const int64_t frame_seq = req.value("frame_seq", int64_t{0});
 
           std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
           if (lk.owns_lock()) {
@@ -900,25 +902,38 @@ class InklingControlServer {
               cm.parts.push_back(inkling2::ChatPart{"text", sys_prompt});
               const auto sys_ids = tokenizer_->render_chat({cm}, effort_);
               inkling2::Engine::StreamVisualMemoryConfig cfg;
-              int req_budget = req.value("budget_tokens", 1044480);
-              if (req_budget <= 4096) req_budget = 1044480;
-              cfg.budget_tokens = req_budget;
-              cfg.nonvis_scale = (cfg.budget_tokens >= 65536) ? 1.0f : 0.0f;
+              int req_budget = req.value("budget_tokens", 8192);
+              const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
+              const bool promote_legacy =
+                  (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
+              if (promote_legacy && req_budget <= 4096) req_budget = 8192;
+              cfg.budget_tokens = std::max(2048, req_budget);
+              cfg.recent_window = std::clamp(cfg.budget_tokens / 4, 512, 2048);
+              cfg.sink_tokens = 8;
+              cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
+              cfg.vnorm_pow = 1.0f;
+              cfg.gate_pow = 1.0f;
+              cfg.snorm_pow = 0.5f;
               cfg.shared_all = true;
               engine_->stream_visual_reset(sid, sys_ids, cfg);
             }
             const auto st = engine_->stream_visual_append_frame(
                 sid, tokenizer_->encode(idle_s), frame_img);
             std::cerr << "inkling2 visual_live_append mode=idle_direct sid=" << sid
+                      << " seq=" << frame_seq
                       << " frames=" << st.frames_ingested
                       << " cur_tokens=" << st.cur_tokens << "/" << st.budget_tokens
+                      << " compactions=" << st.compactions
+                      << " evicted=" << st.evicted_tokens
+                      << " over_base_max=" << st.over_base_max
                       << " vision_ms=" << std::fixed << std::setprecision(2)
                       << st.last_vision_ms << " prefill_ms=" << st.last_prefill_ms
-                      << "\n";
+                      << " compact_ms=" << st.last_compact_ms << "\n";
             reply = {
                 {"status", "ok"},
                 {"mode", "idle_direct"},
                 {"session_id", st.session_id},
+                {"frame_seq", frame_seq},
                 {"frames_ingested", st.frames_ingested},
                 {"live_frames_injected", st.live_frames_injected},
                 {"cur_tokens", st.cur_tokens},
@@ -935,11 +950,12 @@ class InklingControlServer {
             const uint64_t seq = engine_->enqueue_live_visual_frame(
                 sid, tokenizer_->encode(live_s), frame_img);
             std::cerr << "inkling2 visual_live_append mode=live_mid_decode_queued sid="
-                      << sid << " seq=" << seq << "\n";
+                      << sid << " frame_seq=" << frame_seq << " seq=" << seq << "\n";
             reply = {
                 {"status", "ok"},
                 {"mode", "live_mid_decode_queued"},
                 {"session_id", sid},
+                {"frame_seq", frame_seq},
                 {"seq", seq},
                 {"stage", "inkling2"},
             };
@@ -1113,21 +1129,22 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       auto make_vs_cfg = [&]() {
         inkling2::Engine::StreamVisualMemoryConfig cfg;
         const int full_default = std::max(1024, max_seq - 4096);
-        int req_budget = param_int("visual_budget_tokens", full_default);
+        int req_budget = param_int("visual_budget_tokens", 8192);
         const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
-        const bool promote_full_ctx =
+        const bool promote_legacy =
             (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
-        if (promote_full_ctx && max_seq >= 65536 && req_budget <= 4096) {
-          // Promote legacy 4K client default to full engine context (up to 1M)
-          // by default so continuous screen streaming avoids destructive 4K
-          // evictions (opt out with UMM_STREAM_FULL_CTX=0).
-          req_budget = full_default;
+        if (promote_legacy && req_budget <= 4096) {
+          // Promote legacy 4K default to 8K rolling window so recent frames +
+          // active conversation stay sharp without unbounded 50K+ frame pileup.
+          req_budget = 8192;
         }
-        cfg.budget_tokens = std::min(req_budget, full_default);
-        cfg.recent_window = param_int("visual_recent_window", 512);
+        cfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
+        const int default_recent =
+            std::clamp(cfg.budget_tokens / 4, 512, 2048);
+        cfg.recent_window = param_int("visual_recent_window", default_recent);
         cfg.sink_tokens = param_int("visual_sink_tokens", 8);
         cfg.nonvis_scale = param_float("visual_nonvis_scale",
-                                       cfg.budget_tokens >= 32768 ? 1.0f : 0.0f);
+                                       cfg.budget_tokens >= 8192 ? 1.0f : 0.0f);
         cfg.vnorm_pow = param_float("visual_vnorm_pow", 1.0f);
         cfg.gate_pow = param_float("visual_gate_pow", 1.0f);
         cfg.snorm_pow = param_float("visual_snorm_pow", 0.5f);
@@ -1325,7 +1342,9 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             // compactions at cur_tokens=4096!
             if (is_sky_mode && i + 1 == turns.size()) {
               std::string anchor =
-                  "[Sky: reply 1 short sentence + <sky_cmd>...</sky_cmd> "
+                  "[Sky: base your observation and coordinates strictly on the LATEST screen frame below, "
+                  "verify previous action results, never repeat the exact same failed action, "
+                  "and reply 1 short sentence + <sky_cmd>...</sky_cmd> "
                   "(open_app/open_url/click X,Y/type/hotkey/press/scroll/web_search/done)]";
               if (!vs_meta.empty()) {
                 anchor += "\n" + vs_meta;
@@ -1341,14 +1360,22 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int tok_text = tokenizer->id_of("<|content_text|>");
         const int tok_thinking = tokenizer->id_of("<|content_thinking|>");
         const int tok_end_msg = tokenizer->id_of("<|end_message|>");
-        // Real-time streaming sessions use direct-answer prefill
-        // (<|message_model|><|content_text|>) unless UMM_SKY_DIRECT_ANSWER=0
-        // so neither Sky nor voice/text streaming ever stalls in thinking loops.
+        // Enable Inkling-2-Mini's native bounded thinking whenever effort > 0
+        // (unless UMM_SKY_DIRECT_ANSWER=1 forces instant zero-thinking replies).
         const char* direct_env = std::getenv("UMM_SKY_DIRECT_ANSWER");
         const bool direct_sky =
-            (direct_env == nullptr || std::string_view(direct_env) != "0");
+            (effort <= 0.0f) ||
+            (direct_env != nullptr && std::string_view(direct_env) == "1");
+        int max_thinking_tokens = 256;
+        if (const char* tcap_env = std::getenv("UMM_SKY_MAX_THINKING_TOKENS");
+            tcap_env != nullptr && *tcap_env != '\0') {
+          try {
+            max_thinking_tokens = std::clamp(std::stoi(tcap_env), 32, 1024);
+          } catch (...) {
+          }
+        }
         std::vector<int> q_ids = tokenizer->encode(qrendered);
-        if ((effort == 0.0f || direct_sky) && tok_model >= 0 && tok_text >= 0) {
+        if (direct_sky && tok_model >= 0 && tok_text >= 0) {
           q_ids.push_back(tok_model);
           q_ids.push_back(tok_text);
         }
@@ -1359,11 +1386,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         int thinking_tokens = 0;
         bool in_thinking = false;
         bool visible_cap_reached = false;
+        bool thinking_capped = false;
         const StreamFn stream = bound_stream_fn();
         auto emit_token = [&tokenizer, &pending_utf8, &sky_tail, &visible_ids,
                            &thinking_tokens, &in_thinking, &visible_cap_reached,
-                           &tracker, stream, req_id, tok_model, tok_thinking,
-                           tok_text, tok_end_msg, max_new_tokens, effort,
+                           &thinking_capped, &tracker, stream, req_id, tok_model,
+                           tok_thinking, tok_text, tok_end_msg, max_new_tokens,
+                           max_thinking_tokens, effort,
                            is_sky_mode](int id) -> bool {
           if (tracker()) return false;
           if (id == tok_end_msg && !visible_ids.empty()) {
@@ -1379,7 +1408,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               id == tok_end_msg || in_thinking) {
             if (in_thinking && id != tok_thinking) {
               ++thinking_tokens;
-              if (thinking_tokens >= 256) {
+              if (thinking_tokens >= max_thinking_tokens) {
+                thinking_capped = true;
                 visible_cap_reached = true;
                 return false;
               }
@@ -1465,8 +1495,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         };
 
         const int gen_max_tokens =
-            (effort > 0.0f && !direct_sky) ? (max_new_tokens + 256)
-                                           : max_new_tokens;
+            (!direct_sky) ? (max_new_tokens + max_thinking_tokens + 16)
+                          : max_new_tokens;
         inkling2::GenResult gen;
         inkling2::Engine::StreamVisualMemoryStats after_st;
         try {
@@ -1475,11 +1505,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
           }
           if (has_attached) {
-            const std::string meta = param_str("visual_frame_meta", "[Latest screen frame]");
+            const std::string meta = param_str("visual_frame_meta", "[CURRENT SCREEN]");
             engine->stream_visual_append_frame(sid, build_frame_ids(meta), attached_img);
           }
           auto abort_cb = [&tracker]() { return tracker(); };
-          auto on_live_frame = [stream, req_id, &pending_utf8](
+          auto on_live_frame = [stream, req_id, &pending_utf8, &in_thinking](
                                    const inkling2::Engine::StreamVisualMemoryStats& lst) {
             std::cerr << "inkling2 visual_shared live_inject sid=" << lst.session_id
                       << " frames=" << lst.frames_ingested
@@ -1488,6 +1518,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                       << " vision_ms=" << std::fixed << std::setprecision(2)
                       << lst.last_vision_ms << " prefill_ms=" << lst.last_prefill_ms
                       << "\n";
+            // live_s ends with <|message_model|><|content_text|>, so exit thinking.
+            in_thinking = false;
             pending_utf8.clear();
             Value::Map chunk;
             chunk["text"] = Value("\n");
@@ -1504,10 +1536,41 @@ CancellableComputeFn make_compute(const StageOptions& options) {
               emit_stage_stream(std::move(value));
             }
           };
-          gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
-                                            /*use_mtp=*/use_mtp, emit_token,
-                                            abort_cb, stream_commit,
-                                            on_live_frame);
+          try {
+            gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
+                                              /*use_mtp=*/use_mtp, emit_token,
+                                              abort_cb, stream_commit,
+                                              on_live_frame);
+          } catch (const inkling2::GenerationAborted&) {
+            if (!visible_cap_reached || tracker()) throw;
+          }
+          // Zero-empty-reply thinking-cap recovery: if bounded thinking filled
+          // max_thinking_tokens before emitting <|content_text|>, force-open
+          // the visible answer channel right on top of the committed thoughts!
+          if (thinking_capped && visible_ids.empty() && !tracker() &&
+              tok_model >= 0 && tok_text >= 0) {
+            in_thinking = false;
+            thinking_capped = false;
+            visible_cap_reached = false;
+            std::vector<int> ans_bridge;
+            if (!stream_commit && tok_end_msg >= 0) {
+              ans_bridge.push_back(tok_end_msg);
+            }
+            ans_bridge.push_back(tok_model);
+            ans_bridge.push_back(tok_text);
+            try {
+              auto gen2 = engine->stream_visual_query(
+                  sid, ans_bridge, max_new_tokens, /*use_mtp=*/use_mtp,
+                  emit_token, abort_cb, stream_commit, on_live_frame);
+              gen.decode_ms += gen2.decode_ms;
+              gen.decode_steps += gen2.decode_steps;
+              gen.mtp_rounds += gen2.mtp_rounds;
+              gen.mtp_accepted += gen2.mtp_accepted;
+              gen.ids.insert(gen.ids.end(), gen2.ids.begin(), gen2.ids.end());
+            } catch (const inkling2::GenerationAborted&) {
+              if (!visible_cap_reached || tracker()) throw;
+            }
+          }
           after_st = engine->stream_visual_stats(sid);
         } catch (const inkling2::GenerationAborted& err) {
           if (!visible_cap_reached || tracker()) {
@@ -1610,17 +1673,29 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     // mutex, so a retired vtable cannot be dlclosed mid-callback.
     std::string pending_utf8;
     std::vector<int> visible_ids;
+    std::vector<int> all_gen_ids;
     int thinking_tokens = 0;
     bool in_thinking = false;
     bool visible_cap_reached = false;
+    bool thinking_capped = false;
+    int max_chat_thinking = (effort <= 0.35f) ? 512 : 1024;
+    if (const char* tcap = std::getenv("UMM_CHAT_MAX_THINKING_TOKENS");
+        tcap != nullptr && *tcap != '\0') {
+      try {
+        max_chat_thinking = std::clamp(std::stoi(tcap), 32, 4096);
+      } catch (...) {
+      }
+    }
     const inkling2::InklingLogicPluginV1* active_plugin = nullptr;
     uint32_t plugin_stop_reason = 0;
     const StreamFn stream = bound_stream_fn();
-    auto emit_token = [&tokenizer, &pending_utf8, &visible_ids,
+    auto emit_token = [&tokenizer, &pending_utf8, &visible_ids, &all_gen_ids,
                        &thinking_tokens, &in_thinking, &visible_cap_reached,
-                       &active_plugin, &tracker, stream, req_id, tok_thinking,
-                       tok_text, tok_end_msg, max_new_tokens, effort](int id) -> bool {
+                       &thinking_capped, &active_plugin, &tracker, stream,
+                       req_id, tok_model, tok_thinking, tok_text, tok_end_msg,
+                       max_new_tokens, max_chat_thinking, effort](int id) -> bool {
       if (tracker()) return false;
+      all_gen_ids.push_back(id);
       // Host-owned channel state transitions.
       if (id == tok_thinking) {
         in_thinking = true;
@@ -1642,10 +1717,18 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         logic_in.in_thinking = in_thinking ? 1u : 0u;
         plugin_filtered = active_plugin->thinking_filter(&logic_in) != 0;
       }
-      const bool host_filtered = id == tok_thinking || id == tok_text ||
-                                 id == tok_end_msg || in_thinking;
+      const bool host_filtered = id == tok_model || id == tok_thinking ||
+                                 id == tok_text || id == tok_end_msg ||
+                                 in_thinking;
       if (host_filtered || plugin_filtered) {
-        if (in_thinking && id != tok_thinking) ++thinking_tokens;
+        if (in_thinking && id != tok_thinking) {
+          ++thinking_tokens;
+          if (effort > 0.0f && thinking_tokens >= max_chat_thinking) {
+            thinking_capped = true;
+            visible_cap_reached = true;
+            return false;
+          }
+        }
         return true;
       }
       visible_ids.push_back(id);
@@ -1672,14 +1755,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
     };
 
     // When thinking is enabled (effort > 0), grant internal reasoning headroom
-    // so short interactive max_new_tokens (e.g. 220..256) never exhaust inside
-    // <|content_thinking|> before emitting visible speech tokens.
-    constexpr int kThinkingTokenHeadroom = 384;
+    // equal to max_chat_thinking + 16 so thinking never starves visible tokens.
+    const int thinking_headroom = effort > 0.0f ? (max_chat_thinking + 16) : 0;
     const int avail_seq =
         std::max(1, max_seq - static_cast<int>(prompt_ids.size()) - 1);
     const int gen_max_tokens =
         effort > 0.0f
-            ? std::min(avail_seq, max_new_tokens + kThinkingTokenHeadroom)
+            ? std::min(avail_seq, max_new_tokens + thinking_headroom)
             : max_new_tokens;
 
     inkling2::GenResult gen;
@@ -1688,15 +1770,54 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       std::lock_guard<std::mutex> lock(*engine_mu);
       active_plugin = logic ? logic->active() : nullptr;
       auto abort_cb = [&tracker]() { return tracker(); };
-      if (has_image) {
-        gen = engine->generate_with_images(prompt_ids, images, gen_max_tokens,
-                                           use_mtp, emit_token, abort_cb);
-      } else {
-        gen = engine->generate(prompt_ids, gen_max_tokens, use_mtp, emit_token,
-                               abort_cb);
-        if (tiered_kv) {
-          tiered_exported_pages =
-              export_prefix_pages_to_tiered_kv(*engine, *tiered_kv, prompt_ids);
+      try {
+        if (has_image) {
+          gen = engine->generate_with_images(prompt_ids, images, gen_max_tokens,
+                                             use_mtp, emit_token, abort_cb);
+        } else {
+          gen = engine->generate(prompt_ids, gen_max_tokens, use_mtp, emit_token,
+                                 abort_cb);
+          if (tiered_kv) {
+            tiered_exported_pages =
+                export_prefix_pages_to_tiered_kv(*engine, *tiered_kv, prompt_ids);
+          }
+        }
+      } catch (const inkling2::GenerationAborted&) {
+        if (!visible_cap_reached || tracker()) throw;
+      }
+      // Zero-empty-reply thinking-cap recovery on chat path: if bounded thinking
+      // filled max_chat_thinking before emitting <|content_text|>, close the
+      // thinking block and continue directly into visible prose via prefix cache!
+      if (thinking_capped && visible_ids.empty() && !tracker() &&
+          tok_model >= 0 && tok_text >= 0) {
+        in_thinking = false;
+        thinking_capped = false;
+        visible_cap_reached = false;
+        std::vector<int> cont_ids = prompt_ids;
+        cont_ids.insert(cont_ids.end(), all_gen_ids.begin(), all_gen_ids.end());
+        if (tok_end_msg >= 0) cont_ids.push_back(tok_end_msg);
+        cont_ids.push_back(tok_model);
+        cont_ids.push_back(tok_text);
+        if (static_cast<int>(cont_ids.size()) + 16 < max_seq) {
+          const int cont_lim = std::min(
+              max_new_tokens, max_seq - static_cast<int>(cont_ids.size()) - 1);
+          try {
+            inkling2::GenResult gen2 =
+                has_image
+                    ? engine->generate_with_images(cont_ids, images, cont_lim,
+                                                   use_mtp, emit_token, abort_cb)
+                    : engine->generate(cont_ids, cont_lim, use_mtp, emit_token,
+                                       abort_cb);
+            gen.prefill_tokens = static_cast<int>(prompt_ids.size());
+            gen.decode_ms += gen2.decode_ms;
+            gen.decode_steps += gen2.decode_steps;
+            gen.mtp_rounds += gen2.mtp_rounds;
+            gen.mtp_accepted += gen2.mtp_accepted;
+            gen.ids = all_gen_ids;
+          } catch (const inkling2::GenerationAborted&) {
+            if (!visible_cap_reached || tracker()) throw;
+            gen.ids = all_gen_ids;
+          }
         }
       }
       // Stop decision through the live vtable while the plugin pointer and its

@@ -48,6 +48,9 @@ final class SkyScreenCapture {
     private var timerTask: Task<Void, Never>?
     private var frameSeq: Int = 0
     private var lastLumaGrid: [UInt8] = []
+    private var lastFrontApp: String = ""
+    private var lastWindowTitle: String = ""
+    private var lastFocusedRole: String = ""
     private var lastSentAt: Date = .distantPast
 
     var isRunning: Bool { timerTask != nil }
@@ -61,15 +64,18 @@ final class SkyScreenCapture {
     }
 
     func start(
-        intervalSeconds: Double = 1.0,
-        maxWidth: Int = 800,
-        jpegQuality: CGFloat = 0.72,
+        intervalSeconds: Double = 0.7,
+        maxWidth: Int = 1024,
+        jpegQuality: CGFloat = 0.78,
         onFrame: @escaping @MainActor (SkyScreenFrame) -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) {
         stop()
         frameSeq = 0
         lastLumaGrid = []
+        lastFrontApp = ""
+        lastWindowTitle = ""
+        lastFocusedRole = ""
         lastSentAt = .distantPast
 
         timerTask = Task { [weak self] in
@@ -111,8 +117,8 @@ final class SkyScreenCapture {
     /// Captures one fresh screen frame immediately (used both by the continuous
     /// watcher loop and after executing a `computer.commands` batch).
     func captureSingleFrame(
-        maxWidth: Int = 800,
-        jpegQuality: CGFloat = 0.72,
+        maxWidth: Int = 1024,
+        jpegQuality: CGFloat = 0.78,
         skipIfUnchanged: Bool = false
     ) async throws -> SkyScreenFrame? {
         let content: SCShareableContent
@@ -158,10 +164,18 @@ final class SkyScreenCapture {
         )
 
         let luma = Self.computePerceptualLumaGrid(cgImage)
+        let meta = Self.readSystemContext()
         let now = Date()
         if skipIfUnchanged && !lastLumaGrid.isEmpty && lastLumaGrid.count == luma.count {
-            let mad = Self.lumaMAD(lastLumaGrid, luma)
-            if mad < 4.5 && now.timeIntervalSince(lastSentAt) < 15.0 {
+            let diff = Self.lumaChangeStats(lastLumaGrid, luma)
+            let contextChanged =
+                meta.frontApp != lastFrontApp ||
+                meta.windowTitle != lastWindowTitle ||
+                meta.focusedRole != lastFocusedRole
+            // Emit immediately on ANY real visual change (broad global diff OR
+            // localized tile change like typing/dialog/tab switch) or active
+            // app/window/focus change. Never spam identical idle frames into 8K KV!
+            if !contextChanged && diff.globalMAD < 1.4 && diff.maxTileMAD < 5.0 {
                 return nil
             }
         }
@@ -175,10 +189,12 @@ final class SkyScreenCapture {
         }
 
         lastLumaGrid = luma
+        lastFrontApp = meta.frontApp
+        lastWindowTitle = meta.windowTitle
+        lastFocusedRole = meta.focusedRole
         lastSentAt = now
         frameSeq += 1
 
-        let meta = Self.readSystemContext()
         return SkyScreenFrame(
             jpegData: jpeg,
             logicalWidth: logicalW,
@@ -287,40 +303,95 @@ final class SkyScreenCapture {
         return items.joined(separator: "; ")
     }
 
+    /// Finds the topmost visible non-`ummmlx` normal application window on screen
+    /// so metadata & AX coordinates match the actual desktop shown in screenshots
+    /// (since `ummmlx`'s own windows are excluded from ScreenCaptureKit).
+    static func resolveTopmostExternalApp() -> (pid: pid_t, name: String)? {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != myPID {
+            return (front.processIdentifier, front.localizedName ?? "")
+        }
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        let skipNames: Set<String> = [
+            "Window Server", "Dock", "Control Center", "Notification Center",
+            "SystemUIServer", "Spotlight", "Wallpaper"
+        ]
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            if layer != 0 { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let pid = pid_t(pidNum.int32Value)
+            if pid == myPID || pid <= 0 { continue }
+            let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            if skipNames.contains(owner) { continue }
+            if let bounds = info[kCGWindowBounds as String] as? [String: Any],
+               let w = (bounds["Width"] as? NSNumber)?.doubleValue,
+               let h = (bounds["Height"] as? NSNumber)?.doubleValue,
+               w >= 80, h >= 60 {
+                let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? owner
+                return (pid, appName)
+            }
+        }
+        return nil
+    }
+
     private static func readSystemContext() -> SystemContext {
         let loc = CGEvent(source: nil)?.location ?? .zero
+        let myPID = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication
-        let appName = front?.localizedName ?? ""
+        let resolvedTarget = Self.resolveTopmostExternalApp()
+        let targetPID: pid_t? = resolvedTarget?.pid ?? front?.processIdentifier
+        let appName = resolvedTarget?.name ?? front?.localizedName ?? ""
 
         var focusedRole = ""
         var windowTitle = ""
         var axElements = ""
         if AXIsProcessTrusted() {
-            let sysWide = AXUIElementCreateSystemWide()
-            var focusedObj: CFTypeRef?
-            if AXUIElementCopyAttributeValue(
-                sysWide,
-                kAXFocusedUIElementAttribute as CFString,
-                &focusedObj
-            ) == .success, let focused = focusedObj {
-                let axElem = focused as! AXUIElement
-                var roleVal: CFTypeRef?
+            if front?.processIdentifier != myPID {
+                let sysWide = AXUIElementCreateSystemWide()
+                var focusedObj: CFTypeRef?
                 if AXUIElementCopyAttributeValue(
-                    axElem,
-                    kAXRoleAttribute as CFString,
-                    &roleVal
-                ) == .success, let roleStr = roleVal as? String {
-                    focusedRole = roleStr
+                    sysWide,
+                    kAXFocusedUIElementAttribute as CFString,
+                    &focusedObj
+                ) == .success, let focused = focusedObj {
+                    let axElem = focused as! AXUIElement
+                    var roleVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(
+                        axElem,
+                        kAXRoleAttribute as CFString,
+                        &roleVal
+                    ) == .success, let roleStr = roleVal as? String {
+                        focusedRole = roleStr
+                    }
                 }
             }
-            if let pid = front?.processIdentifier {
+            if let pid = targetPID, pid != myPID {
                 let appElem = AXUIElementCreateApplication(pid)
                 var winObj: CFTypeRef?
-                if AXUIElementCopyAttributeValue(
+                var winFound = AXUIElementCopyAttributeValue(
                     appElem,
                     kAXFocusedWindowAttribute as CFString,
                     &winObj
-                ) == .success, let win = winObj {
+                ) == .success && winObj != nil
+                if !winFound {
+                    var winsObj: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(
+                        appElem,
+                        kAXWindowsAttribute as CFString,
+                        &winsObj
+                    ) == .success, let wins = winsObj as? [AXUIElement], let first = wins.first {
+                        winObj = first
+                        winFound = true
+                    }
+                }
+                if winFound, let win = winObj {
                     let winElem = win as! AXUIElement
                     var titleVal: CFTypeRef?
                     if AXUIElementCopyAttributeValue(
@@ -375,13 +446,40 @@ final class SkyScreenCapture {
         return buf
     }
 
-    private static func lumaMAD(_ a: [UInt8], _ b: [UInt8]) -> Double {
+    nonisolated static func lumaChangeStats(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        width: Int = 64,
+        height: Int = 36
+    ) -> (globalMAD: Double, maxTileMAD: Double) {
         let n = min(a.count, b.count)
-        guard n > 0 else { return 255.0 }
-        var sum = 0
+        guard n > 0 else { return (255.0, 255.0) }
+        var totalSum = 0
         for i in 0..<n {
-            sum += abs(Int(a[i]) - Int(b[i]))
+            totalSum += abs(Int(a[i]) - Int(b[i]))
         }
-        return Double(sum) / Double(n)
+        let globalMAD = Double(totalSum) / Double(n)
+        guard n == width * height else { return (globalMAD, globalMAD) }
+        // 8x4 = 32 spatial tiles (8x9 pixels each) so local edits (typing, popups,
+        // tab switches) trigger immediately without global blur masking them.
+        let tileW = 8
+        let tileH = 9
+        var maxTile = 0.0
+        for ty in 0..<(height / tileH) {
+            for tx in 0..<(width / tileW) {
+                var tSum = 0
+                let y0 = ty * tileH
+                let x0 = tx * tileW
+                for y in y0..<(y0 + tileH) {
+                    let row = y * width
+                    for x in x0..<(x0 + tileW) {
+                        tSum += abs(Int(a[row + x]) - Int(b[row + x]))
+                    }
+                }
+                let tMAD = Double(tSum) / Double(tileW * tileH)
+                if tMAD > maxTile { maxTile = tMAD }
+            }
+        }
+        return (globalMAD, maxTile)
     }
 }

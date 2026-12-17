@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-17 17:48:44",
+  "timestamp": "2026-12-17 18:54:22",
   "passed_tasks": 6,
   "total_tasks": 6,
   "all_passed": true,
@@ -7,33 +7,33 @@
     {
       "task": "autonomous_drawing_and_self_audit",
       "passed": true,
-      "ttft_ms": 735.5,
-      "gen_ms": 5926.3,
-      "gen_tok_s": 472.4,
-      "audit_ms": 1804.0,
-      "wall_ms": 7962.7,
+      "ttft_ms": 2904.6,
+      "gen_ms": 8719.7,
+      "gen_tok_s": 394.3,
+      "audit_ms": 1933.0,
+      "wall_ms": 10790.0,
       "rendered_ok": true,
       "image_stats": {
         "size": [
           960,
           540
         ],
-        "std": 47.37,
-        "bytes": 45287
+        "std": 42.86,
+        "bytes": 42847
       },
       "artifact_path": "docs/media/bench_artifacts/task1_lighthouse_painting.png",
-      "vlm_audit": "包含星空、月亮、山脉、灯塔与光束、海面倒影、帆船。总体评分：9/10。画面元素齐全且氛围统一，细节略显简化。",
+      "vlm_audit": "星空、月亮、山脉、灯塔与光束、海面倒影、帆船均包含。总体评分：10/10。",
       "stderr": ""
     },
     {
       "task": "ecommerce_multi_product_price_comparison",
       "passed": true,
-      "plan_ms": 693.1,
-      "live_search_ms": 9752.3,
-      "summary_ttft_ms": 2036.2,
-      "summary_ms": 3227.5,
-      "summary_tok_s": 254.4,
-      "wall_ms": 13673.6,
+      "plan_ms": 1534.9,
+      "live_search_ms": 4197.7,
+      "summary_ttft_ms": 4744.2,
+      "summary_ms": 5763.6,
+      "summary_tok_s": 253.1,
+      "wall_ms": 11496.7,
       "queries_emitted": [
         "MacBook Air M4 13英寸 中国大陆官网售价 元",
         "iPad Pro 11英寸 中国大陆官网售价 元",
@@ -41,54 +41,55 @@
       ],
       "has_table": true,
       "has_all3_products": true,
-      "summary_preview": "根据检索结果，三款商品的明确起售价如下：\n\n| 商品 | 参考价格(元) | 核心卖点 | 推荐人群 |\n|---|---|---|---|\n| MacBook Air M4 13寸 | 7999 | 16GB内存、M4芯片、轻薄便携 | 学生、轻度办公/创作用户 |\n| iPad Pro 11寸 | 10799 | M4芯片、高性能、大屏触控 | 设计师、专业创作者、多任务用户 |\n| AirPods Pro 2 USB-C | 1899 | 主动降噪、空间音频、USB-C充电 | 音频爱好者、通勤/办公人群 |\n\n三件套总价：7999 + 10799 + 1899 = 20697 元\n\n购买建议：\n1. 若预算有限，可先选 MacBook Air 或 iPad Pro 中的一款，再补充 AirPods Pro 2，避免一次性投入过高。\n2. 关注官网或国补活动，部分地区可享受政府补贴，实际到手价可能更低。\n\n注：以上价格为检索摘要中的参考起售价，实际以官网实时页面为准。"
+      "summary_preview": "| 商品 | 参考价格(元) | 核心卖点 | 推荐人群 |\n|---|---|---|---|\n| MacBook Air M4 13寸 | 7999 | M4 芯片、轻薄便携、16GB 内存起 | 学生/轻度办公/移动办公用户 |\n| iPad Pro 11寸 | 10799 | M 芯片、高性能、大屏适配 | 创作/设计/多任务用户 |\n| AirPods Pro 2 USB-C | 1899 | 主动降噪、空间音频、USB-C 充电 | 通勤/音乐/通话用户 |\n\n三件套总价算式：7999 + 10799 + 1899 = 20697 元\n\n购买建议：\n1. 优先确认官网/京东等渠道是否有国补或限时优惠，叠加后可进一步降低总价。\n2. 按实际需求选配置（如存储/内存），避免为用不到的高配多花钱。"
     },
     {
       "task": "complex_multifield_form_vision_and_action",
       "passed": true,
-      "asr_ms": 692.5,
+      "asr_ms": 695.7,
       "asr_text": "帮我把表单填完姓名张明北京飞三亚日期二月一日备注研发部先别提交",
       "visual_budget_tokens": 131072,
-      "vision_ms": 193.65,
-      "action_plan_ms": 723.0,
-      "wall_ms": 4399.9,
+      "vision_ms": 189.66,
+      "action_plan_ms": 1704.1,
+      "wall_ms": 4802.2,
       "commands_count": 10,
       "fields_filled": 4,
       "respected_no_submit_guard": true,
       "commands": [
-        "click 400,153",
+        "click 390,154",
         "type 张明",
-        "click 400,238",
+        "click 390,238",
         "type 北京",
-        "click 875,238",
+        "click 870,238",
         "type 三亚",
-        "click 400,323",
+        "click 390,323",
         "type 2025-02-01",
-        "click 640,408",
+        "click 630,408",
         "type 研发部"
       ],
-      "reply": "我先把表单里的姓名、出发地、目的地、日期和备注逐项填好，不会点击提交按钮。\n"
+      "reply": "我先按你的要求填写姓名、出发地、目的地、日期和备注，不会点击提交按钮。\n"
     },
     {
       "task": "long_25frame_12turn_visual_shared_stability",
       "passed": true,
-      "frames_ingested": 25,
+      "frames_ingested": 35,
       "turns_completed": 12,
-      "budget_tokens": 1044480,
-      "cur_tokens": 6419,
-      "compactions": 0,
+      "budget_tokens": 8192,
+      "cur_tokens": 8192,
+      "compactions": 27,
+      "fresh_hits": 12,
       "over_base_max": 0,
       "degenerate_turns": 0,
-      "wall_ms": 12969.7,
-      "sample_last_reply": "屏幕显示是 Long Session Frame #23，Counter = 2300。"
+      "wall_ms": 24364.8,
+      "sample_last_reply": "现在是第 34 帧，Counter = 3400。"
     },
     {
       "task": "campplus_neural_voiceprint_lock",
       "passed": true,
-      "enroll_ms": 304.8,
+      "enroll_ms": 284.5,
       "backend": "campplus",
       "threshold": 0.5,
-      "wall_ms": 1829.6
+      "wall_ms": 1852.7
     },
     {
       "task": "full_duplex_interruptible_streaming_video",
@@ -96,11 +97,11 @@
       "mid_decode_inject_mode": "live_mid_decode_queued",
       "saw_live_red_9942_mid_stream": true,
       "visual_barge_in_cancelled": true,
-      "barge_in_prefix_chars": 75,
+      "barge_in_prefix_chars": 78,
       "saw_blue_7718_after_barge_in": true,
-      "wall_ms": 3633.5,
-      "part_a_tail": "。\n\n1. 画面整体是一个深绿色的矩形卡片，边缘有一圈细白色边框，像是一张正式的场景\n我先把新画面也纳入解说，继续不调用工具。\n\n2. 新的一帧已经切换成红色背景，白色边框仍然保留，整体视觉从“正常运营”变成了“紧急警报”，情绪明显更强烈。\n3. 红色画面上方的白色大字写着“ALERT: RED-9942”，这说明当前不是普通状态，而是一个编号为 RED-9942 的警报场景。\n4. 红色画面下方的黄色小字写着“EMERGENCY LIVE UPDATE · RED SCREEN”，明确表示这是一条紧急实时更新，并",
-      "part_b_reply": "我\n最新画面是编号 BLUE-7718，背景是蓝色。"
+      "wall_ms": 4712.5,
+      "part_a_tail": "1. 画面主体是一个深绿色的幻灯片式背景，整体呈现出正式、安静的演示风格。画面四周有一圈细白边框，像是一张被裁切后的场景卡片\n我注意到画面已经切换到红色警报场景。\n",
+      "part_b_reply": "最新画面是蓝色背景，编号为 BLUE-7718。"
     }
   ]
 }
