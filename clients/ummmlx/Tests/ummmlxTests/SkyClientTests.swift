@@ -198,18 +198,60 @@ struct SkyLiveTests {
         let hud = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 7850, budgetTokens: 8192, compactions: 4, overBaseMax: 0)
         #expect(hud.compactSummary.contains("7850/8K tok"))
 
-        // Modify only ONE 8x9 tile out of 32 tiles by +30 luma -> globalMAD = 0.94 (< 1.4)
-        // but maxTileMAD = 30.0 (>= 5.0), proving local UI changes are sensed immediately!
+        // Modify only ONE 8x9 tile out of 32 tiles (simulates a blinking cursor
+        // or loading spinner) -> changedTiles == 1 (< 3), so passive watcher
+        // does NOT flood frames!
         let a = [UInt8](repeating: 40, count: 64 * 36)
-        var b = a
+        var bSingle = a
         for y in 0..<9 {
             for x in 0..<8 {
-                b[y * 64 + x] = 70
+                bSingle[y * 64 + x] = 70
             }
         }
-        let stats = SkyScreenCapture.lumaChangeStats(a, b)
-        #expect(stats.globalMAD < 1.4)
-        #expect(stats.maxTileMAD >= 29.9)
+        let s1 = SkyScreenCapture.lumaChangeStats(a, bSingle)
+        #expect(s1.globalMAD < 1.4)
+        #expect(s1.maxTileMAD >= 29.9)
+        #expect(s1.changedTiles == 1)
+
+        // Modify THREE 8x9 tiles (simulates a real dialog, form edit, or canvas stroke)
+        // -> changedTiles == 3 (>= 3) & maxTileMAD >= 10.0, triggering immediately!
+        var bMulti = bSingle
+        for tile in 1..<3 {
+            let x0 = tile * 8
+            for y in 0..<9 {
+                for x in x0..<(x0 + 8) {
+                    bMulti[y * 64 + x] = 85
+                }
+            }
+        }
+        let s3 = SkyScreenCapture.lumaChangeStats(a, bMulti)
+        #expect(s3.changedTiles == 3)
+        #expect(s3.maxTileMAD >= 44.9)
+
+        // Verify passive watcher flag wire encoding & normalized/clamped coords!
+        let dummyFrame = SkyScreenFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF]),
+            logicalWidth: 2560,
+            logicalHeight: 1440,
+            cursorX: 100,
+            cursorY: 100,
+            frontApp: "Google Chrome",
+            windowTitle: "Excalidraw",
+            focusedRole: "",
+            axElements: "",
+            secureInput: false,
+            frameSeq: 12
+        )
+        let passiveRaw = try SkyRealtimeWire.encodeScreenFrame(dummyFrame, passive: true)
+        let passiveObj = try #require(JSONSerialization.jsonObject(with: Data(passiveRaw.utf8)) as? [String: Any])
+        #expect(passiveObj["passive"] as? Bool == true)
+
+        let pNorm = SkyDesktopExecutor.resolveLogicalPoint(x: 0.5, y: 0.5, screenWidth: 2560, screenHeight: 1440)
+        #expect(abs(pNorm.x - 1280.0) < 0.5)
+        #expect(abs(pNorm.y - 720.0) < 0.5)
+        let pClamp = SkyDesktopExecutor.resolveLogicalPoint(x: 9999, y: -20, screenWidth: 2560, screenHeight: 1440)
+        #expect(pClamp.x == 2559.0)
+        #expect(pClamp.y == 0.0)
 
         #expect(SkyDesktopExecutor.resolveAppName("文本编辑") == "TextEdit")
         #expect(SkyDesktopExecutor.resolveAppName("备忘录") == "Notes")

@@ -188,7 +188,7 @@ enum SkyRealtimeWire {
         ])
     }
 
-    static func encodeScreenFrame(_ frame: SkyScreenFrame) throws -> String {
+    static func encodeScreenFrame(_ frame: SkyScreenFrame, passive: Bool = false) throws -> String {
         let dataURL = "data:image/jpeg;base64," + frame.jpegData.base64EncodedString()
         var obj: [String: Any] = [
             "type": "input_screen_frame",
@@ -203,6 +203,9 @@ enum SkyRealtimeWire {
             "secure_input": frame.secureInput,
             "frame_seq": frame.frameSeq,
         ]
+        if passive {
+            obj["passive"] = true
+        }
         if !frame.axElements.isEmpty {
             obj["ax_elements"] = frame.axElements
         }
@@ -328,11 +331,21 @@ final class SkyLiveController: ObservableObject {
 
     private func startScreenWatcher() {
         screenCapture.start(
-            intervalSeconds: 0.7,
+            intervalSeconds: 1.0,
             maxWidth: 1024,
             jpegQuality: 0.78,
             onFrame: { [weak self] frame in
-                self?.sendScreenFrame(frame)
+                guard let self else { return }
+                // Pause passive background polling while Sky is actively
+                // thinking or executing a batch — typed prompts, speech_started,
+                // and post-action settle already sync the exact freshest frame.
+                if self.isExecutingActions ||
+                    self.status == "Thinking…" ||
+                    self.status.hasPrefix("Executing") ||
+                    self.status == "Live · Observing result…" {
+                    return
+                }
+                self.sendScreenFrame(frame, passive: true)
             },
             onError: { [weak self] err in
                 self?.lastError = err
@@ -570,23 +583,23 @@ final class SkyLiveController: ObservableObject {
         startMicrophone()
     }
 
-    private func sendScreenFrame(_ frame: SkyScreenFrame) {
+    private func sendScreenFrame(_ frame: SkyScreenFrame, passive: Bool = false) {
         guard isActive else { return }
         if let img = NSImage(data: frame.jpegData) {
             self.latestPreviewImage = img
         }
         Task { [weak self] in
             guard let self else { return }
-            await self.sendScreenFrameNow(frame)
+            await self.sendScreenFrameNow(frame, passive: passive)
         }
     }
 
-    private func sendScreenFrameNow(_ frame: SkyScreenFrame) async {
+    private func sendScreenFrameNow(_ frame: SkyScreenFrame, passive: Bool = false) async {
         guard isActive else { return }
         if let img = NSImage(data: frame.jpegData) {
             self.latestPreviewImage = img
         }
-        if let json = try? SkyRealtimeWire.encodeScreenFrame(frame) {
+        if let json = try? SkyRealtimeWire.encodeScreenFrame(frame, passive: passive) {
             try? await self.sendText(json)
         }
     }
@@ -854,6 +867,16 @@ final class SkyLiveController: ObservableObject {
             pendingGuardian = nil
             status = "Live · Interrupted"
 
+        case "computer.step_limit_reached":
+            let reason = (root["reason"] as? String) ?? "step_limit"
+            let steps = (root["steps"] as? NSNumber)?.intValue ?? 0
+            status = "Live · Watching screen"
+            if reason == "duplicate_action_loop_guard" {
+                appendLog(.system, "已停止重复动作循环（第 \(steps) 步），你可以直接告诉我下一步怎么操作。")
+            } else {
+                appendLog(.system, "已达本轮最大操作步数（\(steps) 步），说「继续」可接着执行。")
+            }
+
         case "error", "response.failed":
             let msg = (root["error"] as? String) ?? (root["message"] as? String) ?? "Unknown server error"
             lastError = msg
@@ -876,7 +899,9 @@ final class SkyLiveController: ObservableObject {
             self.isExecutingActions = false
 
             for r in outcome.results {
-                if let out = r.output, !out.isEmpty, r.kind != "done" {
+                if r.kind == "done", let summary = r.output, !summary.isEmpty {
+                    self.appendLog(.assistant, summary)
+                } else if let out = r.output, !out.isEmpty, r.kind != "done" {
                     let preview = String(out.prefix(240))
                     self.appendLog(.action, "[\(r.kind) ✓] \(preview)")
                 } else if let err = r.error, !err.isEmpty {
@@ -889,14 +914,25 @@ final class SkyLiveController: ObservableObject {
                 return
             }
 
-            // Allow browser/app launches enough time to render before capturing the
-            // updated screen for the next autonomous computer-use step.
+            // Full-duplex fast pipelined post-action observation:
+            // - Read-only info tools (`web_search`, `fetch_url`, `shell`) don't
+            //   change desktop pixels -> return immediately (< 5 ms)!
+            // - Desktop actions use adaptive early-settle sensing (~95 ms for
+            //   click/drag/type; ~220-380 ms early return for open_app/open_url
+            //   instead of a fixed 1100 ms sleep!).
+            let touchesDesktop = commands.contains {
+                $0.kind != "web_search" && $0.kind != "fetch_url" &&
+                $0.kind != "shell" && $0.kind != "done"
+            }
             let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
-            let settleNs: UInt64 = launchedAppOrURL ? 1_100_000_000 : 280_000_000
-            try? await Task.sleep(nanoseconds: settleNs)
-            let postFrame = self.hasScreenPermission
-                ? (try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false))
-                : nil
+            let postFrame: SkyScreenFrame?
+            if touchesDesktop && self.hasScreenPermission {
+                postFrame = await self.screenCapture.captureSettledFrameAfterAction(
+                    launchedAppOrURL: launchedAppOrURL
+                )
+            } else {
+                postFrame = nil
+            }
 
             var payload: [String: Any] = [
                 "type": "computer.command.results",

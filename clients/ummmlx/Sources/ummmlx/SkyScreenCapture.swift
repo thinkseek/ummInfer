@@ -50,8 +50,8 @@ final class SkyScreenCapture {
     private var lastLumaGrid: [UInt8] = []
     private var lastFrontApp: String = ""
     private var lastWindowTitle: String = ""
-    private var lastFocusedRole: String = ""
     private var lastSentAt: Date = .distantPast
+    private static var enhancedAxPIDs: Set<pid_t> = []
 
     var isRunning: Bool { timerTask != nil }
 
@@ -64,7 +64,7 @@ final class SkyScreenCapture {
     }
 
     func start(
-        intervalSeconds: Double = 0.7,
+        intervalSeconds: Double = 1.0,
         maxWidth: Int = 1024,
         jpegQuality: CGFloat = 0.78,
         onFrame: @escaping @MainActor (SkyScreenFrame) -> Void,
@@ -75,7 +75,6 @@ final class SkyScreenCapture {
         lastLumaGrid = []
         lastFrontApp = ""
         lastWindowTitle = ""
-        lastFocusedRole = ""
         lastSentAt = .distantPast
 
         timerTask = Task { [weak self] in
@@ -170,17 +169,29 @@ final class SkyScreenCapture {
             let diff = Self.lumaChangeStats(lastLumaGrid, luma)
             let contextChanged =
                 meta.frontApp != lastFrontApp ||
-                meta.windowTitle != lastWindowTitle ||
-                meta.focusedRole != lastFocusedRole
-            // Emit immediately on ANY real visual change (broad global diff OR
-            // localized tile change like typing/dialog/tab switch) or active
-            // app/window/focus change. Never spam identical idle frames into 8K KV!
-            if !contextChanged && diff.globalMAD < 1.4 && diff.maxTileMAD < 5.0 {
+                meta.windowTitle != lastWindowTitle
+            let minCooldown: TimeInterval = contextChanged ? 0.8 : 2.0
+            if now.timeIntervalSince(lastSentAt) < minCooldown {
+                return nil
+            }
+            // Ignore single-tile cursor blinks / spinners / clock ticks (1-2 tiles);
+            // emit immediately on app/window switch, broad visual change, or >= 3
+            // changed tiles (dialog, canvas stroke, form edit, page navigation).
+            if !contextChanged && diff.globalMAD < 2.8 &&
+                !(diff.changedTiles >= 3 && diff.maxTileMAD >= 10.0) {
                 return nil
             }
         }
 
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
+        // Stamp ultra-lightweight top/left logical coordinate ruler ticks onto
+        // the VLM JPEG copy (< 0.5 ms) so Inkling-2-Mini grounds canvas/web
+        // click & drag coordinates to exact logical screen points.
+        let vlmImage = Self.overlayCoordinateRuler(
+            cgImage,
+            logicalWidth: logicalW,
+            logicalHeight: logicalH
+        ) ?? cgImage
+        let bitmap = NSBitmapImageRep(cgImage: vlmImage)
         guard let jpeg = bitmap.representation(
             using: .jpeg,
             properties: [.compressionFactor: jpegQuality]
@@ -191,7 +202,6 @@ final class SkyScreenCapture {
         lastLumaGrid = luma
         lastFrontApp = meta.frontApp
         lastWindowTitle = meta.windowTitle
-        lastFocusedRole = meta.focusedRole
         lastSentAt = now
         frameSeq += 1
 
@@ -210,6 +220,142 @@ final class SkyScreenCapture {
         )
     }
 
+    /// Adaptive fast post-action capture: instead of a fixed 1.1 s blind sleep
+    /// after `open_app`/`open_url`, polls every 120 ms up to `maxWaitMs` and
+    /// returns immediately as soon as the app/window or visual pixels settle!
+    func captureSettledFrameAfterAction(
+        launchedAppOrURL: Bool,
+        maxWidth: Int = 1024,
+        jpegQuality: CGFloat = 0.78
+    ) async -> SkyScreenFrame? {
+        guard Self.hasScreenRecordingPermission() else { return nil }
+        if !launchedAppOrURL {
+            try? await Task.sleep(nanoseconds: 95_000_000)
+            return try? await captureSingleFrame(
+                maxWidth: maxWidth,
+                jpegQuality: jpegQuality,
+                skipIfUnchanged: false
+            )
+        }
+        let baselineLuma = lastLumaGrid
+        let baselineApp = lastFrontApp
+        let baselineTitle = lastWindowTitle
+        // Poll up to 7 times (~840 ms max), returning immediately once the new
+        // window/page visibly renders!
+        for attempt in 0..<7 {
+            try? await Task.sleep(nanoseconds: attempt == 0 ? 180_000_000 : 110_000_000)
+            guard let frame = try? await captureSingleFrame(
+                maxWidth: maxWidth,
+                jpegQuality: jpegQuality,
+                skipIfUnchanged: false
+            ) else {
+                continue
+            }
+            if attempt >= 6 {
+                return frame
+            }
+            let ctxChanged = frame.frontApp != baselineApp || frame.windowTitle != baselineTitle
+            let pxChanged: Bool
+            if !baselineLuma.isEmpty && baselineLuma.count == lastLumaGrid.count {
+                let d = Self.lumaChangeStats(baselineLuma, lastLumaGrid)
+                pxChanged = d.globalMAD >= 2.2 || (d.changedTiles >= 3 && d.maxTileMAD >= 10.0)
+            } else {
+                pxChanged = true
+            }
+            if ctxChanged || pxChanged {
+                // Brief 90 ms settle after first paint so web fonts/toolbars appear.
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                return (try? await captureSingleFrame(
+                    maxWidth: maxWidth,
+                    jpegQuality: jpegQuality,
+                    skipIfUnchanged: false
+                )) ?? frame
+            }
+        }
+        return try? await captureSingleFrame(
+            maxWidth: maxWidth,
+            jpegQuality: jpegQuality,
+            skipIfUnchanged: false
+        )
+    }
+
+    /// Renders compact semi-transparent logical coordinate ticks along the top
+    /// and left borders of the screenshot copy sent to the VLM (never shown on
+    /// the user's real display). Enables accurate click/drag grounding on
+    /// HTML5 canvases and web apps where AX DOM coordinates are sparse.
+    nonisolated static func overlayCoordinateRuler(
+        _ image: CGImage,
+        logicalWidth: Int,
+        logicalHeight: Int
+    ) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w >= 320, h >= 180, logicalWidth > 0, logicalHeight > 0 else {
+            return nil
+        }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let scaleX = CGFloat(w) / CGFloat(logicalWidth)
+        let scaleY = CGFloat(h) / CGFloat(logicalHeight)
+        let stepX = logicalWidth >= 2000 ? 400 : 200
+        let stepY = logicalHeight >= 1200 ? 200 : 150
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
+            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.92),
+        ]
+
+        // Top X-axis ticks (AppKit y=h is top of CGContext).
+        var xVal = stepX
+        while xVal < logicalWidth - 40 {
+            let px = CGFloat(xVal) * scaleX
+            ctx.setFillColor(CGColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 0.68))
+            ctx.fill(CGRect(x: px - 14, y: CGFloat(h) - 14, width: 30, height: 13))
+            ctx.setStrokeColor(CGColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 0.72))
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: px, y: CGFloat(h)))
+            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h) - 16))
+            ctx.strokePath()
+            let label = NSString(string: "\(xVal)")
+            label.draw(at: NSPoint(x: px - 12, y: CGFloat(h) - 13), withAttributes: attrs)
+            xVal += stepX
+        }
+
+        // Left Y-axis ticks (logical Y=0 is top -> CGContext y = h - yVal*scaleY).
+        var yVal = stepY
+        while yVal < logicalHeight - 30 {
+            let py = CGFloat(h) - CGFloat(yVal) * scaleY
+            ctx.setFillColor(CGColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 0.68))
+            ctx.fill(CGRect(x: 1, y: py - 6, width: 30, height: 12))
+            ctx.setStrokeColor(CGColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 0.72))
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: 0, y: py))
+            ctx.addLine(to: CGPoint(x: 10, y: py))
+            ctx.strokePath()
+            let label = NSString(string: "\(yVal)")
+            label.draw(at: NSPoint(x: 3, y: py - 6), withAttributes: attrs)
+            yVal += stepY
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
     private struct SystemContext {
         let cursorX: Double
         let cursorY: Double
@@ -223,15 +369,16 @@ final class SkyScreenCapture {
     private static let interactiveAxRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXLink",
         "AXTab", "AXCheckBox", "AXPopUpButton", "AXMenuItem",
-        "AXRadioButton", "AXSearchField", "AXComboBox"
+        "AXRadioButton", "AXSearchField", "AXComboBox", "AXWebArea"
     ]
 
-    /// Bounded BFS over the frontmost window's Accessibility tree (< 2 ms):
-    /// extracts up to `maxItems` interactive UI elements with logical center (x,y).
+    /// Bounded BFS over the frontmost window's Accessibility tree (< 4 ms):
+    /// walks up to depth 9 so Chromium/Safari/Electron web DOM buttons & inputs
+    /// inside AXWebArea are extracted with exact logical (x,y) coordinates.
     private static func collectVisibleAxElements(
         window: AXUIElement,
-        maxItems: Int = 24,
-        maxVisited: Int = 160
+        maxItems: Int = 32,
+        maxVisited: Int = 420
     ) -> String {
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var qIdx = 0
@@ -252,7 +399,7 @@ final class SkyScreenCapture {
                 continue
             }
 
-            if interactiveAxRoles.contains(role) {
+            if interactiveAxRoles.contains(role) && role != "AXWebArea" {
                 var posRef: CFTypeRef?
                 var sizeRef: CFTypeRef?
                 var pos = CGPoint.zero
@@ -263,37 +410,42 @@ final class SkyScreenCapture {
                 let hasSz = AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success
                     && sizeRef != nil
                     && AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz)
-                if hasPos && hasSz && sz.width >= 4 && sz.height >= 4 {
-                    var label = ""
-                    for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
-                        var ref: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
-                           let s = ref as? String {
-                            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty {
-                                label = String(clean.prefix(32))
-                                    .replacingOccurrences(of: "\"", with: "'")
-                                    .replacingOccurrences(of: "\n", with: " ")
-                                break
-                            }
-                        }
-                    }
+                if hasPos && hasSz && sz.width >= 6 && sz.height >= 6 {
                     let cx = Int((pos.x + sz.width * 0.5).rounded())
                     let cy = Int((pos.y + sz.height * 0.5).rounded())
-                    let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
-                    if !label.isEmpty {
-                        items.append("\(shortRole) \"\(label)\" (\(cx),\(cy))")
-                    } else if role == "AXTextField" || role == "AXSearchField" || role == "AXTextArea" {
-                        items.append("\(shortRole) (\(cx),\(cy))")
+                    // Skip tiny macOS window traffic-light close/minimize buttons
+                    // near top-left so models never accidentally close windows.
+                    let isTrafficLight = (cx < 95 && cy < 95 && sz.width <= 26 && sz.height <= 26)
+                    if !isTrafficLight {
+                        var label = ""
+                        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
+                            var ref: CFTypeRef?
+                            if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
+                               let s = ref as? String {
+                                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty {
+                                    label = String(clean.prefix(32))
+                                        .replacingOccurrences(of: "\"", with: "'")
+                                        .replacingOccurrences(of: "\n", with: " ")
+                                    break
+                                }
+                            }
+                        }
+                        let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                        if !label.isEmpty {
+                            items.append("\(shortRole) \"\(label)\" (\(cx),\(cy))")
+                        } else if role == "AXTextField" || role == "AXSearchField" || role == "AXTextArea" {
+                            items.append("\(shortRole) (\(cx),\(cy))")
+                        }
                     }
                 }
             }
 
-            if depth < 4 {
+            if depth < 9 {
                 var childrenRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                    let children = childrenRef as? [AXUIElement] {
-                    for child in children.prefix(32) {
+                    for child in children.prefix(40) {
                         if queue.count >= maxVisited * 2 { break }
                         queue.append((child, depth + 1))
                     }
@@ -374,6 +526,16 @@ final class SkyScreenCapture {
             }
             if let pid = targetPID, pid != myPID {
                 let appElem = AXUIElementCreateApplication(pid)
+                // Enable Chromium/Electron web-DOM Accessibility once per PID so
+                // webpage buttons, toolbars, and inputs expose exact (x,y) coords!
+                if !enhancedAxPIDs.contains(pid) {
+                    enhancedAxPIDs.insert(pid)
+                    _ = AXUIElementSetAttributeValue(
+                        appElem,
+                        "AXEnhancedUserInterface" as CFString,
+                        kCFBooleanTrue
+                    )
+                }
                 var winObj: CFTypeRef?
                 var winFound = AXUIElementCopyAttributeValue(
                     appElem,
@@ -451,20 +613,22 @@ final class SkyScreenCapture {
         _ b: [UInt8],
         width: Int = 64,
         height: Int = 36
-    ) -> (globalMAD: Double, maxTileMAD: Double) {
+    ) -> (globalMAD: Double, maxTileMAD: Double, changedTiles: Int) {
         let n = min(a.count, b.count)
-        guard n > 0 else { return (255.0, 255.0) }
+        guard n > 0 else { return (255.0, 255.0, 32) }
         var totalSum = 0
         for i in 0..<n {
             totalSum += abs(Int(a[i]) - Int(b[i]))
         }
         let globalMAD = Double(totalSum) / Double(n)
-        guard n == width * height else { return (globalMAD, globalMAD) }
-        // 8x4 = 32 spatial tiles (8x9 pixels each) so local edits (typing, popups,
-        // tab switches) trigger immediately without global blur masking them.
+        guard n == width * height else { return (globalMAD, globalMAD, globalMAD >= 10.0 ? 32 : 0) }
+        // 8x4 = 32 spatial tiles (8x9 pixels each): count how many tiles changed
+        // significantly (>= 10.0 MAD) so single-tile cursors/spinners never spam
+        // while real dialogs, page updates, and drawing strokes trigger cleanly.
         let tileW = 8
         let tileH = 9
         var maxTile = 0.0
+        var changedTiles = 0
         for ty in 0..<(height / tileH) {
             for tx in 0..<(width / tileW) {
                 var tSum = 0
@@ -478,8 +642,9 @@ final class SkyScreenCapture {
                 }
                 let tMAD = Double(tSum) / Double(tileW * tileH)
                 if tMAD > maxTile { maxTile = tMAD }
+                if tMAD >= 10.0 { changedTiles += 1 }
             }
         }
-        return (globalMAD, maxTile)
+        return (globalMAD, maxTile, changedTiles)
     }
 }
