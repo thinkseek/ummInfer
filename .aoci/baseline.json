@@ -1415,8 +1415,8 @@
     "clients/ummmlx/Sources/ummmlx/SkyLiveController.swift": {
       "normalized_sha256": "f9c45ce5e728b8bf0699392088143ef2514d09d5794b4ef66afecb5fd570fcae",
       "role": "index",
-      "sha256": "db3e95c39d600d5ff10993ae144d475b08e6c2a956fb27cf881fa51ef51f6050",
-      "size": 62764
+      "sha256": "c7ae95bd4a7e69b137019d59412ab04382e0b87b4a1db8affa46dc7c081d2b24",
+      "size": 74193
     },
     "clients/ummmlx/Sources/ummmlx/SkyOverlayWindow.swift": {
       "normalized_sha256": "1e59c2c110e023ed3606822a67906a301f64a35e8f791fcc5210ade0be9df503",
@@ -5696,8 +5696,8 @@
     "src/serve/realtime_api.cpp": {
       "normalized_sha256": "df47edf3fc5f19c3e1ef0b7a9015270a1feb151aae5979318d1a93e2d89591f6",
       "role": "index",
-      "sha256": "f915c20e35489a462e4301691e21ce18b1ed7d6efae99ed8a1ab8c0f48876334",
-      "size": 131534
+      "sha256": "f7105e6c18fc72cb811b5679a52b44962c7a5fff9d37220c7346e7019c4d5b1e",
+      "size": 132615
     },
     "src/serve/upstream_proxy.cpp": {
       "normalized_sha256": "5f6bd01b5e78881f7f2709e6b5d7d64b89c6d8546afabb29e4601432acffbd24",
