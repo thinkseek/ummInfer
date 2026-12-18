@@ -755,27 +755,37 @@ size_t detect_repeat_tail(const std::vector<int>& ids) {
   return 0;
 }
 
-// Conservative runaway-loop detector for inside open structured tool tags
-// (`<｜DSML｜ calls>` / `<tool_call>`): only fires when an identical >=12-token
-// span repeats 6 consecutive times, so legitimate multi-curve drawing payloads
-// are never truncated while degenerate infinite JSON loops stop immediately.
+// Runaway-loop detector for inside open structured tool tags
+// (`<｜DSML｜ calls>` / `<tool_call>` / `<sky_cmd>`):
+//   - k in [24, 180]: 3 consecutive identical spans (catches multi-stroke
+//     rectangle/box loops of 50-160 tokens immediately at ~180 tokens instead
+//     of running away to 1536 tokens and poisoning visual_shared KV)
+//   - k in [8, 23]:   4 consecutive identical spans (catches 1-2 stroke loops)
+//   - k in [3, 7]:    6 consecutive identical spans (catches tiny `[0,0,...]` loops)
 size_t detect_repeat_tail_in_tag(const std::vector<int>& ids) {
   const size_t n = ids.size();
-  const size_t max_k = std::min<size_t>(48, n / 6);
-  for (size_t k = 12; k <= max_k; ++k) {
-    bool match = true;
-    for (size_t j = 0; j < k; ++j) {
-      const int a = ids[n - k + j];
-      for (size_t rep = 2; rep <= 6; ++rep) {
-        if (ids[n - rep * k + j] != a) {
-          match = false;
-          break;
+  auto check_range = [&](size_t min_k, size_t max_k_cap,
+                         size_t reps) -> size_t {
+    const size_t max_k = std::min<size_t>(max_k_cap, n / reps);
+    for (size_t k = min_k; k <= max_k; ++k) {
+      bool match = true;
+      for (size_t j = 0; j < k; ++j) {
+        const int a = ids[n - k + j];
+        for (size_t rep = 2; rep <= reps; ++rep) {
+          if (ids[n - rep * k + j] != a) {
+            match = false;
+            break;
+          }
         }
+        if (!match) break;
       }
-      if (!match) break;
+      if (match) return k;
     }
-    if (match) return k;
-  }
+    return 0;
+  };
+  if (size_t k = check_range(24, 180, 3); k > 0) return k;
+  if (size_t k = check_range(8, 23, 4); k > 0) return k;
+  if (size_t k = check_range(3, 7, 6); k > 0) return k;
   return 0;
 }
 
@@ -1077,6 +1087,9 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         int thinking_tokens = 0;
         bool thinking_capped = false;
         bool visible_cap_reached = false;
+        bool degenerate_tool_loop = false;
+        bool degenerate_loop_failed = false;
+        bool suppress_think_stream = false;
         std::string pending_utf8;
         std::string pending_think_utf8;
         std::string visible_accum;
@@ -1089,7 +1102,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         const auto ttft_start = started;
 
         auto flush_think_utf8 = [&](bool flush_all) {
-          if (!stream_thinking || pending_think_utf8.empty()) {
+          if (!stream_thinking || suppress_think_stream ||
+              pending_think_utf8.empty()) {
             if (flush_all) pending_think_utf8.clear();
             return;
           }
@@ -1119,7 +1133,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           }
           if (in_thinking) {
             ++thinking_tokens;
-            if (stream_thinking) {
+            if (stream_thinking && !suppress_think_stream) {
               pending_think_utf8 +=
                   tokenizer->decode_one(id, /*skip_special=*/true);
               flush_think_utf8(/*flush_all=*/false);
@@ -1168,27 +1182,34 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             }
           }
           // Normal prose runs tight repeat cutoff; inside open structured tool
-          // tags, run a conservative 6x runaway brake so valid drawing payloads
-          // are untouched while broken infinite JSON loops stop early.
-          const size_t rep_k = sky_filter.in_structured_tag()
+          // tags, run the multi-range runaway brake AND roll back GPU KV so
+          // degenerate repetitive JSON loops NEVER poison visual_shared KV.
+          const bool in_tag = sky_filter.in_structured_tag();
+          const size_t rep_k = in_tag
                                    ? detect_repeat_tail_in_tag(visible_ids)
                                    : detect_repeat_tail(visible_ids);
           if (rep_k > 0) {
             visible_ids.resize(visible_ids.size() - rep_k);
             visible_cap_reached = true;
+            if (in_tag) {
+              degenerate_tool_loop = true;
+            }
             return false;
           }
           // Bounded completion headroom while inside an open structured tool
           // tag (`<｜DSML｜ calls>`, `<tool_call>`, `<sky_cmd>`) so complex
           // tool payloads (e.g. multi-stroke `draw_strokes`) are NEVER chopped
-          // mid-JSON by a small prose `max_new_tokens` (e.g. 256). Normal prose
-          // stops at `max_new_tokens`, and stops right after the tag closes.
+          // mid-JSON by a small prose `max_new_tokens` (e.g. 256). If we still
+          // hit the hard cap mid-tag, roll back KV instead of committing broken
+          // truncated JSON into visual_shared!
           const int tool_tag_cap = std::max(
               max_new_tokens, std::min(max_new_tokens + 1024, 1536));
-          const int active_cap =
-              sky_filter.in_structured_tag() ? tool_tag_cap : max_new_tokens;
+          const int active_cap = in_tag ? tool_tag_cap : max_new_tokens;
           if (static_cast<int>(visible_ids.size()) >= active_cap) {
             visible_cap_reached = true;
+            if (in_tag) {
+              degenerate_tool_loop = true;
+            }
             return false;
           }
           return true;
@@ -1315,10 +1336,36 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           q_ids.push_back(rc.thinking_enabled ? dsv::kThinkStartId
                                               : dsv::kThinkEndId);
 
-          auto abort_cb = [&tracker]() { return tracker(); };
+          auto abort_cb = [&tracker, &degenerate_tool_loop]() {
+            return tracker() || degenerate_tool_loop;
+          };
+          auto make_warm_retry_sampling = [&](const dsv::SamplingOptions& base,
+                                              int bump) {
+            dsv::SamplingOptions rs = base;
+            rs.temperature = std::max(base.temperature, 0.35f);
+            rs.top_p = (base.top_p > 0.0f && base.top_p < 0.95f) ? base.top_p : 0.92f;
+            rs.min_p = std::max(base.min_p, 0.05f);
+            rs.has_seed = true;
+            rs.seed = (base.has_seed ? base.seed : 42) + bump;
+            return rs;
+          };
+          auto reset_for_clean_retry = [&](bool initial_think) {
+            sky_filter = serve_detail::SkyTagStreamFilter();
+            sky_filter.set_initial_in_thinking(initial_think);
+            in_thinking = initial_think;
+            pending_utf8.clear();
+            pending_think_utf8.clear();
+            visible_ids.clear();
+            raw_visible_dbg.clear();
+            visible_cap_reached = false;
+            degenerate_tool_loop = false;
+          };
+          bool live_frame_injected_in_attempt = false;
           auto on_live_frame = [stream, req_id, &in_thinking, &pending_utf8,
-                                &pending_think_utf8, &sky_filter, &visible_ids](
+                                &pending_think_utf8, &sky_filter, &visible_ids,
+                                &live_frame_injected_in_attempt](
                                    const dsv::Engine::StreamVisualMemoryStats& lst) {
+            live_frame_injected_in_attempt = true;
             in_thinking = false;
             pending_utf8.clear();
             pending_think_utf8.clear();
@@ -1337,53 +1384,130 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             if (stream) stream(req_id, std::move(val));
             else emit_stage_stream(std::move(val));
           };
-          try {
-            gen = engine->stream_visual_query(sid, q_ids, gen_max, use_dspark,
-                                              emit_token, abort_cb,
-                                              stream_commit, on_live_frame,
-                                              sampling);
-          } catch (const dsv::GenerationAborted&) {
-            if (!visible_cap_reached || tracker()) {
-              // GPU KV rolled back to pre-query base_len; preserve EOS flag if
-              // no frame was appended ahead of this aborted query.
-              if (!has_attached && prepend_eos) session_needs_eos->insert(sid);
-              throw;
+          bool closed_kv_explicitly = false;
+          for (int attempt = 0; attempt < 2; ++attempt) {
+            const dsv::SamplingOptions run_sampling =
+                (attempt == 0) ? sampling
+                               : make_warm_retry_sampling(sampling, 7919);
+            try {
+              gen = engine->stream_visual_query(sid, q_ids, gen_max, use_dspark,
+                                                emit_token, abort_cb,
+                                                stream_commit, on_live_frame,
+                                                run_sampling);
+              break;
+            } catch (const dsv::GenerationAborted&) {
+              if (tracker()) {
+                if (!has_attached && prepend_eos) session_needs_eos->insert(sid);
+                throw;
+              }
+              if (degenerate_tool_loop) {
+                std::cerr << "deepseek-v41 degenerate_tool_loop sid=" << sid
+                          << " pass=1 attempt=" << (attempt + 1)
+                          << " visible_ids=" << visible_ids.size()
+                          << " kv_rolled_back=1\n";
+                if (attempt == 0 && !live_frame_injected_in_attempt) {
+                  suppress_think_stream = true;
+                  thinking_capped = false;
+                  thinking_tokens = 0;
+                  reset_for_clean_retry(rc.thinking_enabled);
+                  continue;
+                }
+                degenerate_loop_failed = true;
+                reset_for_clean_retry(false);
+                if (stream_commit) {
+                  if (has_attached) {
+                    std::vector<int> close_ids;
+                    close_ids.push_back(dsv::kAssistantTokenId);
+                    close_ids.push_back(dsv::kThinkEndId);
+                    append_encoded(close_ids, *tokenizer, "已拦截重复输出。", false);
+                    close_ids.push_back(dsv::kEosTokenId);
+                    engine->stream_visual_append_text(sid, close_ids);
+                  } else if (prepend_eos) {
+                    session_needs_eos->insert(sid);
+                  }
+                  closed_kv_explicitly = true;
+                }
+                break;
+              }
+              if (!visible_cap_reached) {
+                if (!has_attached && prepend_eos) session_needs_eos->insert(sid);
+                throw;
+              }
+              break;
             }
           }
           // Zero-empty-reply thinking-cap recovery: close </think> gracefully and emit answer!
-          if (thinking_capped && visible_ids.empty() && !tracker()) {
+          if (!degenerate_loop_failed && thinking_capped &&
+              visible_ids.empty() && !tracker()) {
             flush_think_utf8(/*flush_all=*/true);
             in_thinking = false;
             thinking_capped = false;
             visible_cap_reached = false;
             (void)sky_filter.feed("</think>");
-            std::vector<int> close_think;
-            append_encoded(close_think, *tokenizer,
-                           "\nNow I will act or answer concisely.\n", false);
-            close_think.push_back(dsv::kThinkEndId);
-            try {
-              auto gen2 = engine->stream_visual_query(
-                  sid, close_think, tool_tag_cap + 128, use_dspark, emit_token,
-                  abort_cb, stream_commit, on_live_frame, sampling);
-              gen.decode_ms += gen2.decode_ms;
-              gen.decode_steps += gen2.decode_steps;
-              gen.mtp_rounds += gen2.mtp_rounds;
-              gen.mtp_accepted += gen2.mtp_accepted;
-              gen.ids.insert(gen.ids.end(), gen2.ids.begin(), gen2.ids.end());
-            } catch (const dsv::GenerationAborted&) {
-              if (!visible_cap_reached || tracker()) {
-                // Pass 1 already committed partial assistant tokens; mark EOS needed.
-                if (stream_commit) session_needs_eos->insert(sid);
-                throw;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+              std::vector<int> close_think;
+              append_encoded(
+                  close_think, *tokenizer,
+                  attempt == 0
+                      ? "\nNow I will act or answer concisely.\n"
+                      : "\nNow I will act concisely with distinct non-repeating "
+                        "coordinates or tools (never repeat identical strokes).\n",
+                  false);
+              close_think.push_back(dsv::kThinkEndId);
+              const dsv::SamplingOptions run_sampling =
+                  (attempt == 0) ? sampling
+                                 : make_warm_retry_sampling(sampling, 15823);
+              try {
+                auto gen2 = engine->stream_visual_query(
+                    sid, close_think, tool_tag_cap + 128, use_dspark, emit_token,
+                    abort_cb, stream_commit, on_live_frame, run_sampling);
+                gen.decode_ms += gen2.decode_ms;
+                gen.decode_steps += gen2.decode_steps;
+                gen.mtp_rounds += gen2.mtp_rounds;
+                gen.mtp_accepted += gen2.mtp_accepted;
+                gen.ids.insert(gen.ids.end(), gen2.ids.begin(), gen2.ids.end());
+                break;
+              } catch (const dsv::GenerationAborted&) {
+                if (tracker()) {
+                  // Pass 1 already committed partial assistant tokens; mark EOS needed.
+                  if (stream_commit) session_needs_eos->insert(sid);
+                  throw;
+                }
+                if (degenerate_tool_loop) {
+                  std::cerr << "deepseek-v41 degenerate_tool_loop sid=" << sid
+                            << " pass=2 attempt=" << (attempt + 1)
+                            << " visible_ids=" << visible_ids.size()
+                            << " kv_rolled_back=1\n";
+                  if (attempt == 0 && !live_frame_injected_in_attempt) {
+                    reset_for_clean_retry(false);
+                    continue;
+                  }
+                  degenerate_loop_failed = true;
+                  reset_for_clean_retry(false);
+                  if (stream_commit) {
+                    std::vector<int> close_ids;
+                    close_ids.push_back(dsv::kThinkEndId);
+                    append_encoded(close_ids, *tokenizer, "已拦截重复输出。", false);
+                    close_ids.push_back(dsv::kEosTokenId);
+                    engine->stream_visual_append_text(sid, close_ids);
+                    closed_kv_explicitly = true;
+                  }
+                  break;
+                }
+                if (!visible_cap_reached) {
+                  if (stream_commit) session_needs_eos->insert(sid);
+                  throw;
+                }
+                break;
               }
             }
           }
-          if (stream_commit) {
+          if (stream_commit && !closed_kv_explicitly) {
             session_needs_eos->insert(sid);
           }
           after_st = engine->stream_visual_stats(sid);
         } catch (const dsv::GenerationAborted& err) {
-          if (!visible_cap_reached || tracker()) {
+          if ((!visible_cap_reached && !degenerate_loop_failed) || tracker()) {
             throw RequestAborted(err.what());
           }
         }
@@ -1426,7 +1550,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         // Emit parsed parallel DSML / tool commands in canonical `<sky_cmd>` wire
         // form so realtime_api + unified.hpp TTS stripper work with ZERO hacks!
         std::string cmd_blocks;
-        if (!sky_filter.commands().empty()) {
+        if (degenerate_loop_failed) {
+          const std::string eb =
+              "\n<sky_cmd_error>degenerate_repeat_loop: blocked runaway "
+              "repetitive tool call (KV rolled back cleanly); emit concise "
+              "non-repeating elements (e.g. Excalidraw press_key('2')+diagonal "
+              "drag for boxes, press_key('8')+click+type_text for labels, or "
+              "distinct draw_fourier/draw_strokes).</sky_cmd_error>\n";
+          cmd_blocks += eb;
+          emit_stream_text(eb);
+        } else if (!sky_filter.commands().empty()) {
           cmd_blocks += "\n<sky_cmd>\n";
           for (const auto& c : sky_filter.commands()) {
             cmd_blocks += c.raw + "\n";
@@ -1434,10 +1567,12 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           cmd_blocks += "</sky_cmd>\n";
           emit_stream_text(cmd_blocks);
         }
-        for (const auto& err : sky_filter.parse_errors()) {
-          const std::string eb = "\n<sky_cmd_error>" + err + "</sky_cmd_error>\n";
-          cmd_blocks += eb;
-          emit_stream_text(eb);
+        if (!degenerate_loop_failed) {
+          for (const auto& err : sky_filter.parse_errors()) {
+            const std::string eb = "\n<sky_cmd_error>" + err + "</sky_cmd_error>\n";
+            cmd_blocks += eb;
+            emit_stream_text(eb);
+          }
         }
         if (visible_ids.size() > 0 && sky_filter.commands().empty() &&
             sky_filter.parse_errors().empty() &&

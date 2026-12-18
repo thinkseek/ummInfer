@@ -418,7 +418,8 @@ final class SkyDesktopExecutor {
             }
             do {
                 let output = try await executeOne(cmd, overlay: overlay)
-                if cmd.kind == "press", let k = cmd.key?.lowercased(), k == "7" {
+                if cmd.kind == "press", let k = cmd.key?.lowercased(),
+                   ["2", "3", "4", "5", "6", "7"].contains(k) {
                     justPressedToolKey = true
                 } else {
                     justPressedToolKey = false
@@ -695,9 +696,9 @@ final class SkyDesktopExecutor {
             }
             let frontName = await ensureExternalAppFocused().name
             let lowKey = key.lowercased()
-            if lowKey == "7" {
-                activeCanvasToolKey = "7"
-            } else if ["1", "2", "3", "4", "5", "6", "8", "9", "escape", "esc"].contains(lowKey) {
+            if ["2", "3", "4", "5", "6", "7"].contains(lowKey) {
+                activeCanvasToolKey = lowKey
+            } else if ["1", "8", "9", "escape", "esc"].contains(lowKey) {
                 activeCanvasToolKey = nil
             }
             try await postKeyPress(key, flags: [])

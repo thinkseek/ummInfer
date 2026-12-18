@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1049,12 +1050,46 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       has_focus_pt = true;
     }
     constexpr int kMaxStrokeSegments = 96;
+    constexpr int kMaxDistinctStrokes = 24;
+    const bool allow_coalesce =
+        (reselect_key.empty() || reselect_key == "7");
+    auto pack_seg_pt = [](double x, double y) -> uint32_t {
+      const uint32_t qx = static_cast<uint32_t>(
+          std::clamp<long long>(std::llround(x / 4.0) + 16384, 0, 65535));
+      const uint32_t qy = static_cast<uint32_t>(
+          std::clamp<long long>(std::llround(y / 4.0) + 16384, 0, 65535));
+      return (qx << 16) | qy;
+    };
+    auto seg_key = [&](double x1, double y1, double x2, double y2) -> uint64_t {
+      const uint32_t a = pack_seg_pt(x1, y1);
+      const uint32_t b = pack_seg_pt(x2, y2);
+      return (a <= b) ? ((static_cast<uint64_t>(a) << 32) | b)
+                      : ((static_cast<uint64_t>(b) << 32) | a);
+    };
+    std::unordered_set<uint64_t> seen_segs;
     std::vector<std::vector<SkyCommand>> parsed_strokes;
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
+    int total_input_segs = 0;
+    int dup_segs = 0;
+    auto push_stroke_group = [&](std::vector<SkyCommand>&& grp) {
+      if (grp.empty()) return;
+      if (allow_coalesce && !parsed_strokes.empty() &&
+          !parsed_strokes.back().empty()) {
+        const auto& prev = parsed_strokes.back().back();
+        const auto& first = grp.front();
+        if (std::hypot(prev.x2 - first.x, prev.y2 - first.y) <= 4.0) {
+          for (auto& sc : grp) parsed_strokes.back().push_back(std::move(sc));
+          return;
+        }
+      }
+      if (static_cast<int>(parsed_strokes.size()) < kMaxDistinctStrokes) {
+        parsed_strokes.push_back(std::move(grp));
+      }
+    };
     for (const auto& stroke_item : strokes_arr) {
-      if (emitted >= kMaxStrokeSegments) break;
+      if (total_input_segs >= 256) break;
       // Allow segment object `{"x1":..,"y1":..,"x2":..,"y2":..}`.
       if (stroke_item.is_object() && stroke_item.contains("x1") &&
           stroke_item.contains("y1") && stroke_item.contains("x2") &&
@@ -1064,15 +1099,23 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
             json_to_double(stroke_item["y1"], y1) &&
             json_to_double(stroke_item["x2"], x2) &&
             json_to_double(stroke_item["y2"], y2)) {
-          SkyCommand c;
-          c.kind = SkyCommandKind::kDrag;
-          c.x = x1; c.y = y1; c.x2 = x2; c.y2 = y2;
-          c.has_coords = true;
-          sum_x += x1 + x2;
-          sum_y += y1 + y2;
-          pt_cnt += 2;
-          parsed_strokes.push_back({std::move(c)});
-          ++emitted;
+          if (std::hypot(x2 - x1, y2 - y1) < 2.0) continue;
+          ++total_input_segs;
+          if (!seen_segs.insert(seg_key(x1, y1, x2, y2)).second) {
+            ++dup_segs;
+            continue;
+          }
+          if (emitted < kMaxStrokeSegments) {
+            SkyCommand c;
+            c.kind = SkyCommandKind::kDrag;
+            c.x = x1; c.y = y1; c.x2 = x2; c.y2 = y2;
+            c.has_coords = true;
+            sum_x += x1 + x2;
+            sum_y += y1 + y2;
+            pt_cnt += 2;
+            push_stroke_group({std::move(c)});
+            ++emitted;
+          }
         }
         continue;
       }
@@ -1092,28 +1135,50 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       }
       if (!pts_arr.is_array() || pts_arr.size() < 2) continue;
       std::vector<SkyCommand> stroke_cmds;
-      for (size_t i = 0; i + 1 < pts_arr.size() && emitted < kMaxStrokeSegments; ++i) {
+      for (size_t i = 0; i + 1 < pts_arr.size() && total_input_segs < 256; ++i) {
         double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         if (parse_pt(pts_arr[i], x1, y1) && parse_pt(pts_arr[i + 1], x2, y2)) {
-          SkyCommand c;
-          c.kind = SkyCommandKind::kDrag;
-          c.x = x1;
-          c.y = y1;
-          c.x2 = x2;
-          c.y2 = y2;
-          c.has_coords = true;
-          sum_x += x1 + x2;
-          sum_y += y1 + y2;
-          pt_cnt += 2;
-          stroke_cmds.push_back(std::move(c));
-          ++emitted;
+          if (std::hypot(x2 - x1, y2 - y1) < 2.0) continue;
+          ++total_input_segs;
+          if (!seen_segs.insert(seg_key(x1, y1, x2, y2)).second) {
+            ++dup_segs;
+            if (!stroke_cmds.empty()) {
+              push_stroke_group(std::move(stroke_cmds));
+              stroke_cmds.clear();
+            }
+            continue;
+          }
+          if (emitted < kMaxStrokeSegments) {
+            SkyCommand c;
+            c.kind = SkyCommandKind::kDrag;
+            c.x = x1;
+            c.y = y1;
+            c.x2 = x2;
+            c.y2 = y2;
+            c.has_coords = true;
+            sum_x += x1 + x2;
+            sum_y += y1 + y2;
+            pt_cnt += 2;
+            stroke_cmds.push_back(std::move(c));
+            ++emitted;
+          }
         }
       }
       if (!stroke_cmds.empty()) {
-        parsed_strokes.push_back(std::move(stroke_cmds));
+        push_stroke_group(std::move(stroke_cmds));
       }
     }
-    if (emitted == 0) {
+    if (dup_segs >= 6 && dup_segs * 2 >= total_input_segs) {
+      out_err = "draw_strokes rejected: degenerate intra-call repetition (" +
+                std::to_string(dup_segs) + "/" +
+                std::to_string(total_input_segs) +
+                " duplicate segments). NEVER repeat the same rectangle/lines! "
+                "On Excalidraw use reselect_key='2' (Rectangle: ONE diagonal "
+                "[[x1,y1],[x2,y2]] per box) + press_key('8') for text labels, "
+                "or distinct non-repeating strokes.";
+      return false;
+    }
+    if (parsed_strokes.empty() || emitted == 0) {
       out_err = "draw_strokes contained no valid [x,y] point segments";
       return false;
     }
@@ -2000,10 +2065,10 @@ inline std::string sky_native_tool_specs_json() {
             {"y1", {{"type", "number"}}},
             {"y2", {{"type", "number"}}}},
            {"x1", "y1", "x2", "y2"}),
-        fn("draw_strokes", "Draw one or more smooth polyline strokes (freehand curves, boxes, arrows, diagrams) in ONE atomic call (up to 64 segments; keep each call <=40 points and split detailed drawings across 2-3 passes: outline first, then details). Set reselect_key='7' on Excalidraw so pencil stays active for every stroke, and clear_first=true to focus+clear canvas in the SAME call!",
-           {{"clear_first", {{"description", "If true, clicks canvas center + cmd+a + delete before drawing"}, {"type", "boolean"}}},
+        fn("draw_strokes", "Draw one or more distinct shapes/polylines in ONE atomic call (up to 24 distinct strokes / 96 segments; NEVER repeat identical coordinates or draw 4 separate pencil edges for a box!). On Excalidraw: use reselect_key='2' (Rectangle: ONE diagonal [[x1,y1],[x2,y2]] per box) for crisp UI/webpage/flowchart boxes, reselect_key='5'/'6' for arrows/lines, or reselect_key='7' for freehand details; clear_first=true focuses+clears ONCE.",
+           {{"clear_first", {{"description", "If true, clicks canvas center + cmd+a + delete before drawing (use at most ONCE per task)"}, {"type", "boolean"}}},
             {"focus_point", {{"description", "Optional [x,y] to click first to focus canvas"}, {"items", {{"type", "number"}}}, {"type", "array"}}},
-            {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
+            {"reselect_key", {{"description", "Single Excalidraw tool key pressed before EACH stroke: '2'=Rectangle (1 diagonal drag), '4'=Ellipse, '5'=Arrow, '6'=Line, '7'=Pencil"}, {"type", "string"}}},
             {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
         fn("draw_fourier", "Draw ultra-smooth curves, characters, hearts, peaches, flowers, or epicycles via Fourier Transform! Three compact ways per curve (NEVER emit [0,0,0,...] zero arrays!): (1) Auto-DFT from contour waypoints `{\"points\":[[x1,y1],...],\"harmonics\":6,\"closed\":true,\"samples\":24}` (C++ computes exact complex DFT & smooth Fourier reconstruction!), (2) Short 1-4 non-zero harmonics `{\"cx\":1280,\"cy\":500,\"x_cos\":[140],\"y_sin\":[120],\"samples\":24}` or ellipse `{\"cx\":1280,\"cy\":500,\"rx\":140,\"ry\":120}`, (3) Complex `epicycles:[[freq,radius,phase_deg],...]`. Always omit zero arrays!",
@@ -2990,8 +3055,20 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
       << "Task Skills Playbook:\n"
       << "- [Drawing / Excalidraw & Fourier Skill]: Call `open_url(\"https://excalidraw.com\")` ONCE "
          "in 1 single step (never open Chrome + Cmd+T + type across 3 turns, and never re-open if "
-         "title already contains 'Excalidraw'). For smooth organic shapes, curves, hearts, peaches, "
-         "flowers, stars, or cartoon characters (e.g. Donald Duck), prefer `draw_fourier(focus_point=["
+         "title already contains 'Excalidraw'). Choose the RIGHT Excalidraw mode for the subject:\n"
+         "  * UI Mockups / Webpages / Wireframes / Flowcharts / Boxes (e.g. Taobao homepage, app UI, "
+         "architecture diagram): NEVER trace boxes with 4 separate pencil drags! Use Excalidraw's "
+         "native Rectangle tool via `draw_strokes(focus_point=["
+      << cx << "," << cy
+      << "], reselect_key='2', strokes=[[[x1,y1],[x2,y2]], ...])` where EACH 2-point diagonal "
+         "draws one crisp rectangle (4-10 distinct non-overlapping boxes per pass: Pass 1 = outer "
+         "frame, header, search bar, button; Pass 2 = sidebar/categories, hero banner, product cards; "
+         "Pass 3 = batch ALL readable titles/labels/prices in ONE parallel tool turn by emitting "
+         "multiple `press_key('8')` + `click(x,y)` + `type_text(...)` + `press_key('escape')` "
+         "sequences together — NEVER split `press_key('8')`, `click`, `type_text`, and `escape` "
+         "into separate 1-key turns!).\n"
+         "  * Organic Art / Characters / Curves (e.g. Donald Duck, heart, peach, flowers, stars): "
+         "prefer `draw_fourier(focus_point=["
       << cx << "," << cy
       << "], reselect_key='7', curves=[...])` with `samples=16..20` (fast & smooth!) — NEVER emit "
          "all-zero arrays like `[0,0,0,...]`! Use short non-zero harmonics (oval: `{\"cx\":" << cx
@@ -3001,13 +3078,11 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "OR pass rough contour `{\"points\":[[x1,y1],[x2,y2],...],\"harmonics\":6,\"closed\":true,\"samples\":18}` "
          "and C++ computes the exact complex DFT automatically! Combine with "
          "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines, beaks, hats, collars, "
-         "boxes, and arrows. Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets "
-         "after each stroke. NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task and "
-         "NEVER draw generic 3 stacked snowman ovals! Design recognizable anatomy in 2-3 DISTINCT non-overlapping "
-         "passes: Pass 1 = head contour + iconic silhouette/hat/ears; Pass 2 = expressive eyes, pupils, "
-         "and wide beak/mouth/nose; Pass 3 = bow tie/collar, body, wings/arms, and finishing accents — "
-         "NEVER repeat coordinates already drawn in earlier passes! Visually verify the real screenshot "
-         "AND `screen_changed` before calling `finish_task`.\n"
+         "and accents. Setting `reselect_key='7'` is CRITICAL on Excalidraw for Pencil because tools "
+         "reset after each stroke. NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task, "
+         "NEVER repeat identical strokes/boxes, and NEVER draw generic 3 stacked snowman ovals! Design "
+         "recognizable anatomy/layout in 2-3 DISTINCT non-overlapping passes and visually verify the "
+         "real screenshot AND `screen_changed` before calling `finish_task`.\n"
       << "- [Scrolling Skill]: Pass target pane coordinates `(x, y)` directly to `scroll(dy=-500, x=..., y=...)` "
          "so the wheel event lands inside the right scrollable region in ONE turn without a wasted focus click.\n"
       << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "

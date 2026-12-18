@@ -463,6 +463,7 @@ struct RealtimeSession {
     int retry_count = 0;
     std::vector<std::string> executed_steps;
     std::vector<std::string> pending_live_utterances;
+    std::string last_live_user_message;
 
     static void extract_stroke_fingerprints(
         const std::vector<serve_detail::SkyCommand>& cmds,
@@ -499,7 +500,9 @@ struct RealtimeSession {
           strokes.back().emplace_back(c.x2, c.y2);
         }
       }
-      auto q = [](double v) { return static_cast<int>(std::llround(v / 12.0)); };
+      auto q_step = [](double v, double step) {
+        return static_cast<int>(std::llround(v / step));
+      };
       int non_empty = 0;
       for (const auto& st : strokes) {
         if (st.size() < 2) continue;
@@ -507,10 +510,23 @@ struct RealtimeSession {
         const auto& p0 = st.front();
         const auto& pm = st[st.size() / 2];
         const auto& p1 = st.back();
+        const double span = std::hypot(p1.first - p0.first, p1.second - p0.second);
+        // Use 64px coarse quantization for long single-span box edges (>=400px)
+        // so 40px-shifted giant rectangle redraws cannot evade loop detection,
+        // while keeping crisp 12px resolution for normal strokes/details.
+        const double step = (st.size() == 2 && span >= 400.0) ? 64.0 : 12.0;
+        int x0 = q_step(p0.first, step), y0 = q_step(p0.second, step);
+        int xm = q_step(pm.first, step), ym = q_step(pm.second, step);
+        int x1 = q_step(p1.first, step), y1 = q_step(p1.second, step);
+        if (st.size() == 2 && (x1 < x0 || (x1 == x0 && y1 < y0))) {
+          std::swap(x0, x1);
+          std::swap(y0, y1);
+          xm = x1;
+          ym = y1;
+        }
         std::ostringstream oss;
-        oss << q(p0.first) << "," << q(p0.second) << ":"
-            << q(pm.first) << "," << q(pm.second) << ":"
-            << q(p1.first) << "," << q(p1.second);
+        oss << (step > 20.0 ? "L:" : "S:") << x0 << "," << y0 << ":"
+            << xm << "," << ym << ":" << x1 << "," << y1;
         out_fps.push_back(oss.str());
       }
       if (non_empty > 0 && min_x <= max_x && min_y <= max_y) {
@@ -564,6 +580,7 @@ struct RealtimeSession {
       ++run_epoch;
       reset_batch_guards();
       pending_live_utterances.clear();
+      last_live_user_message.clear();
       stale_batch_discard = false;
       phase = Phase::kThinking;
       if (is_continuation) {
@@ -583,6 +600,7 @@ struct RealtimeSession {
       task_active = false;
       reset_batch_guards();
       pending_live_utterances.clear();
+      last_live_user_message.clear();
       stale_batch_discard = true;
       // Keep `has_unclosed_tool_call` intact so the next user turn closes KV.
     }
@@ -593,6 +611,7 @@ struct RealtimeSession {
       nudge_count = 0;
       retry_count = 0;
       pending_live_utterances.clear();
+      last_live_user_message.clear();
     }
 
     void push_executed_step(std::string summary) {
@@ -620,6 +639,19 @@ struct RealtimeSession {
           if (drawn_stroke_sigs.count(fp) > 0) ++dup_strokes;
         }
       }
+      // Catch intra-batch stroke loops (e.g. repeating the same 2-4 box edges
+      // 6x inside ONE turn even from raw `drag` commands or shifted coords!).
+      size_t intra_dup_strokes = 0;
+      if (!has_done && stroke_fps.size() >= 6) {
+        std::unordered_set<std::string> seen_in_batch;
+        seen_in_batch.reserve(stroke_fps.size());
+        for (const auto& fp : stroke_fps) {
+          if (!seen_in_batch.insert(fp).second) ++intra_dup_strokes;
+        }
+      }
+      const bool intra_batch_stroke_loop =
+          !has_done && stroke_fps.size() >= 6 &&
+          (intra_dup_strokes * 2 >= stroke_fps.size());
       // Catch signature-evasion redraws (e.g. omitting `cmd+a; delete` or
       // wrapping identical strokes with `click; press 7`) when >=65% of strokes
       // match geometry already drawn on the current canvas!
@@ -634,7 +666,8 @@ struct RealtimeSession {
       const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
       const bool is_repeat = !has_done &&
                              (same_as_prev || seen_in_recent_cycle ||
-                              canonical_stroke_repeat || second_clear_attempt);
+                              canonical_stroke_repeat ||
+                              intra_batch_stroke_loop || second_clear_attempt);
       last_batch_was_alternating_cycle =
           !has_done && is_alternating && !batch_is_scroll;
       if (is_repeat) {
@@ -677,6 +710,7 @@ struct RealtimeSession {
       // breakout counter and record executed strokes/clear on canvas.
       if (!is_repeat) {
         repeat_breakout_count = 0;
+        last_live_user_message.clear();
       }
       if (batch_is_clear) {
         canvas_clear_count += 1;
@@ -745,8 +779,9 @@ inline bool sky_is_explicit_stop_command(std::string_view raw) {
     }
   }
   static const char* kZhStops[] = {
-      "停", "停下", "停一下", "停止", "先停", "别画了",
-      "别动", "不要动", "暂停", "取消", "不要操作"};
+      "停", "停下", "停一下", "停一停", "停止", "先停", "打住",
+      "别画了", "不要画了", "别乱画", "别动", "不要动", "暂停",
+      "取消", "不要操作"};
   for (const char* kw : kZhStops) {
     if (s == kw || (s.size() <= 30 && s.find(kw) != std::string::npos)) {
       return true;
@@ -3112,13 +3147,18 @@ class RealtimeApi::Impl {
         {"goal", session->sky.goal},
         {"screen", format_screen_meta(session->screen_ctx, /*include_ax=*/false)},
         {"warning",
-         "INTERCEPTED: You attempted to repeat strokes already on canvas (or "
-         "clear the canvas again), so it was NOT executed. NEVER clear or "
-         "redraw those same ovals/contours! Add NEW distinct details at "
-         "DIFFERENT coordinates (e.g. hat, eyes, beak/mouth, bow tie, wings) "
-         "with reselect_key='7', or call finish_task(summary) if complete."}};
+         "INTERCEPTED: You attempted to repeat strokes/boxes already on canvas "
+         "(or clear the canvas again), so it was NOT executed. NEVER clear or "
+         "redraw the same box/contours! Advance the goal with NEW distinct "
+         "elements at DIFFERENT coordinates (on Excalidraw: use "
+         "draw_strokes(reselect_key='2') single-diagonal drags for crisp UI/webpage "
+         "boxes + press_key('8')+click+type_text for labels, or draw_fourier/"
+         "draw_strokes for organic details), or call finish_task(summary) if complete."}};
     if (!session->sky.last_draw_region_summary.empty()) {
       body["already_drawn"] = session->sky.last_draw_region_summary;
+    }
+    if (!session->sky.last_live_user_message.empty()) {
+      body["live_user_message"] = session->sky.last_live_user_message;
     }
     return json_dump_safe(body);
   }
@@ -3520,6 +3560,7 @@ class RealtimeApi::Impl {
       }
       obs["goal"] = session->sky.goal;
       obs["live_user_message"] = live_msg;
+      session->sky.last_live_user_message = live_msg;
       obs["next_instruction"] =
           "The user just spoke/sent live input while you were executing: '" +
           live_msg +
