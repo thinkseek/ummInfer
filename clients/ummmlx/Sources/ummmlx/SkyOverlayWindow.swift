@@ -22,7 +22,11 @@ enum SkyAnnotation: Identifiable {
 @MainActor
 final class SkyOverlayState: ObservableObject {
     @Published var cursorPosition: CGPoint?
+    @Published var cursorTrail: [CGPoint] = []
     @Published var cursorPulse: Bool = false
+    @Published var clickRipplePoint: CGPoint?
+    @Published var clickRippleActive: Bool = false
+    @Published var lastStepLatencyMs: Int?
     @Published var annotations: [SkyAnnotation] = []
     @Published var statusBadge: String = ""
     @Published var isExecuting: Bool = false
@@ -140,20 +144,93 @@ private struct SkyOverlayCanvasView: View {
                 }
             }
 
-            // Virtual AI Blossom cursor ring (distinct from physical macOS cursor).
+            // Luminous Skydive-style comet trail behind the AI virtual cursor.
+            if state.cursorTrail.count >= 2 {
+                ForEach(Array(state.cursorTrail.enumerated()), id: \.offset) { idx, pt in
+                    let frac = Double(idx + 1) / Double(max(1, state.cursorTrail.count))
+                    let d = CGFloat(4.0 + frac * 10.0)
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    Color(red: 0.22, green: 0.85, blue: 0.98).opacity(0.42 * frac),
+                                    Color(red: 0.42, green: 0.46, blue: 1.0).opacity(0.08 * frac)
+                                ],
+                                center: .center,
+                                startRadius: 0,
+                                endRadius: d * 0.6
+                            )
+                        )
+                        .frame(width: d, height: d)
+                        .position(x: pt.x, y: pt.y)
+                }
+            }
+
+            // Pre-click precision corner-bracket reticle + expanding ripple.
+            if let rpt = state.clickRipplePoint {
+                ZStack {
+                    Circle()
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color(red: 0.22, green: 0.88, blue: 0.98), Color(red: 0.96, green: 0.35, blue: 0.56)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: state.clickRippleActive ? 2.0 : 3.5
+                        )
+                        .frame(
+                            width: state.clickRippleActive ? 56 : 18,
+                            height: state.clickRippleActive ? 56 : 18
+                        )
+                        .opacity(state.clickRippleActive ? 0.0 : 0.92)
+                        .animation(.easeOut(duration: 0.32), value: state.clickRippleActive)
+
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color(red: 0.22, green: 0.88, blue: 0.98).opacity(0.75), style: StrokeStyle(lineWidth: 2, dash: [6, 6]))
+                        .frame(width: 34, height: 34)
+                        .scaleEffect(state.clickRippleActive ? 1.15 : 0.82)
+                        .opacity(state.clickRippleActive ? 0.0 : 0.85)
+                        .animation(.easeOut(duration: 0.26), value: state.clickRippleActive)
+                }
+                .position(x: rpt.x, y: rpt.y)
+            }
+
+            // Virtual AI luminous halo cursor (distinct from physical macOS cursor).
             if let pt = state.cursorPosition {
                 ZStack {
                     Circle()
-                        .stroke(Color.cyan, lineWidth: state.cursorPulse ? 4 : 2.5)
-                        .background(Circle().fill(Color.cyan.opacity(state.cursorPulse ? 0.35 : 0.16)))
-                        .frame(
-                            width: state.cursorPulse ? 34 : 22,
-                            height: state.cursorPulse ? 34 : 22
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    Color(red: 0.22, green: 0.88, blue: 0.98).opacity(state.cursorPulse ? 0.42 : 0.24),
+                                    Color(red: 0.42, green: 0.46, blue: 1.0).opacity(0.0)
+                                ],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: state.cursorPulse ? 24 : 18
+                            )
                         )
-                        .animation(.easeOut(duration: 0.14), value: state.cursorPulse)
+                        .frame(width: state.cursorPulse ? 48 : 36, height: state.cursorPulse ? 48 : 36)
+                    Circle()
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color(red: 0.22, green: 0.92, blue: 0.98), Color(red: 0.48, green: 0.52, blue: 1.0)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: state.cursorPulse ? 3.5 : 2.2
+                        )
+                        .background(Circle().fill(Color(red: 0.22, green: 0.88, blue: 0.98).opacity(state.cursorPulse ? 0.28 : 0.14)))
+                        .frame(
+                            width: state.cursorPulse ? 32 : 22,
+                            height: state.cursorPulse ? 32 : 22
+                        )
+                        .shadow(color: Color(red: 0.22, green: 0.88, blue: 0.98).opacity(0.70), radius: 8)
+                        .animation(.spring(response: 0.16, dampingFraction: 0.65), value: state.cursorPulse)
                     Circle()
                         .fill(Color.white)
                         .frame(width: 6, height: 6)
+                        .shadow(color: .white.opacity(0.9), radius: 3)
                 }
                 .position(x: pt.x, y: pt.y)
             }
@@ -218,6 +295,18 @@ private struct SkyOverlayCanvasView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.90))
                 .lineLimit(1)
+                if let ms = state.lastStepLatencyMs, ms > 0 {
+                    Text("\(ms) ms")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(
+                            ms <= 450
+                                ? Color(red: 0.25, green: 0.90, blue: 0.65)
+                                : Color(red: 0.68, green: 0.85, blue: 1.0)
+                        )
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                }
             }
         }
         .padding(.horizontal, 11)
@@ -455,6 +544,10 @@ final class SkyOverlayController {
         pulseNoticeTask = nil
         lastContentSignature = ""
         state.cursorPosition = nil
+        state.cursorTrail.removeAll()
+        state.clickRipplePoint = nil
+        state.clickRippleActive = false
+        state.lastStepLatencyMs = nil
         state.annotations.removeAll()
         state.statusBadge = ""
         state.isExecuting = false
@@ -575,23 +668,50 @@ final class SkyOverlayController {
         }
     }
 
+    func updateStepLatency(ms: Int?) {
+        state.lastStepLatencyMs = ms
+    }
+
     func moveCursor(to point: CGPoint) {
         if window == nil { show() }
-        state.cursorPosition = displayGeometry.globalToOverlayLocal(point)
+        let local = displayGeometry.globalToOverlayLocal(point)
+        state.cursorPosition = local
+        if let last = state.cursorTrail.last {
+            let dist = hypot(local.x - last.x, local.y - last.y)
+            if dist >= 6.0 {
+                state.cursorTrail.append(local)
+                if state.cursorTrail.count > 10 {
+                    state.cursorTrail.removeFirst(state.cursorTrail.count - 10)
+                }
+            }
+        } else {
+            state.cursorTrail = [local]
+        }
         clearCursorTask?.cancel()
         clearCursorTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             self?.state.cursorPosition = nil
+            self?.state.cursorTrail.removeAll()
         }
     }
 
     func pulseCursor(at point: CGPoint) {
         moveCursor(to: point)
+        let local = displayGeometry.globalToOverlayLocal(point)
         state.cursorPulse = true
+        state.clickRipplePoint = local
+        state.clickRippleActive = false
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            self?.state.clickRippleActive = true
+            try? await Task.sleep(nanoseconds: 165_000_000)
             self?.state.cursorPulse = false
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if self?.state.clickRipplePoint == local {
+                self?.state.clickRipplePoint = nil
+                self?.state.clickRippleActive = false
+            }
         }
     }
 
