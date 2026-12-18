@@ -3001,6 +3001,8 @@ struct Engine::Impl {
         ++res.decode_steps;
         if (cur_tok == kEosId) break;
         if (on_token && !on_token(cur_tok)) {
+          res.decode_ms = ms_since(t_dec);
+          res.peak_bytes = peak_bytes_;
           throw GenerationAborted("aborted by stream callback during m=1 decode");
         }
       } else {
@@ -3040,27 +3042,18 @@ struct Engine::Impl {
         const int n_acc =
             std::clamp(h_pinned_out_[kDsparkVerifyWidth], 0, kDsparkBlockSize);
         const int commit_len = n_acc + 1;
-        // Record only the committed tokens in Engram history.
-        if (engram_session_) {
-          engram_hist_ids_.resize(static_cast<size_t>(anchor_pos + commit_len),
-                                  kPadId);
-          engram_hist_mask_.resize(static_cast<size_t>(anchor_pos + commit_len), 1);
-          for (int k = 0; k < commit_len; ++k) {
-            engram_hist_ids_[static_cast<size_t>(anchor_pos + k)] =
-                h_pinned_draft_[k];
-            engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
-          }
-        }
         ++res.mtp_rounds;
         res.mtp_accepted += n_acc;
 
         bool hit_eos = false;
         bool cb_abort = false;
+        int emitted_in_step = 0;
         for (int k = 0; k < commit_len; ++k) {
           if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
           const int tok = h_pinned_out_[k];
           res.ids.push_back(tok);
           ++res.decode_steps;
+          ++emitted_in_step;
           if (tok == kEosId) {
             hit_eos = true;
             break;
@@ -3070,24 +3063,45 @@ struct Engine::Impl {
             break;
           }
         }
-        cur_tok = h_pinned_out_[commit_len - 1];
-        const int next_pos = anchor_pos + commit_len;
-        const bool continue_decode =
-            !hit_eos && !cb_abort &&
-            static_cast<int>(res.ids.size()) < max_new_tokens &&
-            (next_pos + kDsparkVerifyWidth < max_seq_) &&
-            !(abort_cb && abort_cb());
+        const int actual_commit = std::min(commit_len, emitted_in_step);
+        if (actual_commit > 0) {
+          // Record ONLY the actually committed tokens in Engram history & GPU KV
+          // so early stops (e.g. thinking_capped / hit_eos mid-draft) keep GPU
+          // cur_pos_ in bit-exact lockstep with visual_shared ctrl!
+          if (engram_session_) {
+            engram_hist_ids_.resize(
+                static_cast<size_t>(anchor_pos + actual_commit), kPadId);
+            engram_hist_mask_.resize(
+                static_cast<size_t>(anchor_pos + actual_commit), 1);
+            for (int k = 0; k < actual_commit; ++k) {
+              engram_hist_ids_[static_cast<size_t>(anchor_pos + k)] =
+                  h_pinned_draft_[k];
+              engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
+            }
+          }
+          cur_tok = h_pinned_out_[actual_commit - 1];
+          const int next_pos = anchor_pos + actual_commit;
+          const bool continue_decode =
+              !hit_eos && !cb_abort &&
+              static_cast<int>(res.ids.size()) < max_new_tokens &&
+              (next_pos + kDsparkVerifyWidth < max_seq_) &&
+              !(abort_cb && abort_cb());
 
-        // Fused finalize + next draft on the same stream (zero idle gap!).
-        finalize_verify_state(anchor_pos, commit_len);
-        if (continue_decode) {
-          run_dspark_draft(cur_tok, next_pos, sampling, true, true);
-          draft_ready = true;
+          // Fused finalize + next draft on the same stream (zero idle gap!).
+          finalize_verify_state(anchor_pos, actual_commit);
+          if (continue_decode) {
+            run_dspark_draft(cur_tok, next_pos, sampling, true, true);
+            draft_ready = true;
+          } else {
+            draft_ready = false;
+            DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+          }
         } else {
           draft_ready = false;
-          DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
         if (cb_abort) {
+          res.decode_ms = ms_since(t_dec);
+          res.peak_bytes = peak_bytes_;
           throw GenerationAborted("aborted by stream callback during DSpark");
         }
         if (hit_eos) break;
@@ -4461,6 +4475,8 @@ struct Engine::FullTpCluster {
             DSV41_CUDA_CHECK(cudaStreamSynchronize(
                 ranks[static_cast<size_t>(r)]->stream_));
           });
+          res.decode_ms = ms_since(t_dec);
+          res.peak_bytes = ranks[0]->peak_bytes_;
           throw GenerationAborted("aborted by stream callback during TP m=1");
         }
       } else {
@@ -4566,11 +4582,13 @@ struct Engine::FullTpCluster {
 
         bool hit_eos = false;
         bool cb_abort = false;
+        int emitted_in_step = 0;
         for (int k = 0; k < commit_len; ++k) {
           if (static_cast<int>(res.ids.size()) >= max_new_tokens) break;
           const int tok = ranks[0]->h_pinned_out_[k];
           res.ids.push_back(tok);
           ++res.decode_steps;
+          ++emitted_in_step;
           if (tok == kEosId) {
             hit_eos = true;
             break;
@@ -4580,61 +4598,70 @@ struct Engine::FullTpCluster {
             break;
           }
         }
-        cur_tok = ranks[0]->h_pinned_out_[commit_len - 1];
-        const int next_pos = anchor_pos + commit_len;
-        const bool continue_decode =
-            !hit_eos && !cb_abort &&
-            static_cast<int>(res.ids.size()) < max_new_tokens &&
-            (next_pos + kDsparkVerifyWidth < ranks[0]->max_seq_) &&
-            !(abort_cb && abort_cb());
+        const int actual_commit = std::min(commit_len, emitted_in_step);
+        if (actual_commit > 0) {
+          cur_tok = ranks[0]->h_pinned_out_[actual_commit - 1];
+          const int next_pos = anchor_pos + actual_commit;
+          const bool continue_decode =
+              !hit_eos && !cb_abort &&
+              static_cast<int>(res.ids.size()) < max_new_tokens &&
+              (next_pos + kDsparkVerifyWidth < ranks[0]->max_seq_) &&
+              !(abort_cb && abort_cb());
 
-        // 3. Fused Finalize (O(1) comp carry + graphed dspark_inject_context) +
-        //    Next Round's DSpark k=5 Draft in ONE `run_parallel` with ZERO gap!
-        run_parallel([&](int r) {
-          auto* impl = ranks[static_cast<size_t>(r)];
-          if (impl->engram_session_) {
-            impl->engram_hist_ids_.resize(
-                static_cast<size_t>(anchor_pos + commit_len), kPadId);
-            impl->engram_hist_mask_.resize(
-                static_cast<size_t>(anchor_pos + commit_len), 1);
-            for (int k = 0; k < commit_len; ++k) {
-              impl->engram_hist_ids_[static_cast<size_t>(anchor_pos + k)] =
-                  ranks[0]->h_pinned_draft_[k];
-              impl->engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
+          // 3. Fused Finalize (O(1) comp carry + graphed dspark_inject_context) +
+          //    Next Round's DSpark k=5 Draft in ONE `run_parallel` with ZERO gap!
+          //    Commit ONLY `actual_commit` tokens so mid-batch stops (thinking cap
+          //    or EOS) keep GPU `cur_pos_` in exact lockstep with `sess.ctrl`!
+          run_parallel([&](int r) {
+            auto* impl = ranks[static_cast<size_t>(r)];
+            if (impl->engram_session_) {
+              impl->engram_hist_ids_.resize(
+                  static_cast<size_t>(anchor_pos + actual_commit), kPadId);
+              impl->engram_hist_mask_.resize(
+                  static_cast<size_t>(anchor_pos + actual_commit), 1);
+              for (int k = 0; k < actual_commit; ++k) {
+                impl->engram_hist_ids_[static_cast<size_t>(anchor_pos + k)] =
+                    ranks[0]->h_pinned_draft_[k];
+                impl->engram_hist_mask_[static_cast<size_t>(anchor_pos + k)] = 1;
+              }
             }
-          }
-          if (prof_steps && r == 0) {
-            DSV41_CUDA_CHECK(cudaEventRecord(ev_f0, impl->stream_));
-          }
-          impl->finalize_verify_state(anchor_pos, commit_len);
-          if (prof_steps && r == 0) {
-            DSV41_CUDA_CHECK(cudaEventRecord(ev_f1, impl->stream_));
-          }
-          if (continue_decode) {
-            impl->run_dspark_draft(cur_tok, next_pos, sampling,
-                                   /*copy_to_host=*/(r == 0),
-                                   /*sync_host=*/false);
             if (prof_steps && r == 0) {
-              DSV41_CUDA_CHECK(cudaEventRecord(ev_f2, impl->stream_));
+              DSV41_CUDA_CHECK(cudaEventRecord(ev_f0, impl->stream_));
             }
-            if (r == 0) {
+            impl->finalize_verify_state(anchor_pos, actual_commit);
+            if (prof_steps && r == 0) {
+              DSV41_CUDA_CHECK(cudaEventRecord(ev_f1, impl->stream_));
+            }
+            if (continue_decode) {
+              impl->run_dspark_draft(cur_tok, next_pos, sampling,
+                                     /*copy_to_host=*/(r == 0),
+                                     /*sync_host=*/false);
+              if (prof_steps && r == 0) {
+                DSV41_CUDA_CHECK(cudaEventRecord(ev_f2, impl->stream_));
+              }
+              if (r == 0) {
+                DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+              }
+            } else {
               DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
             }
-          } else {
-            DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+          });
+          if (prof_steps && continue_decode) {
+            float msi = 0.0f, msd = 0.0f;
+            DSV41_CUDA_CHECK(cudaEventElapsedTime(&msi, ev_f0, ev_f1));
+            DSV41_CUDA_CHECK(cudaEventElapsedTime(&msd, ev_f1, ev_f2));
+            prof_inject_ms += msi;
+            prof_draft_ms += msd;
+            ++prof_draft_n;
           }
-        });
-        if (prof_steps && continue_decode) {
-          float msi = 0.0f, msd = 0.0f;
-          DSV41_CUDA_CHECK(cudaEventElapsedTime(&msi, ev_f0, ev_f1));
-          DSV41_CUDA_CHECK(cudaEventElapsedTime(&msd, ev_f1, ev_f2));
-          prof_inject_ms += msi;
-          prof_draft_ms += msd;
-          ++prof_draft_n;
+          draft_ready = continue_decode;
+        } else {
+          draft_ready = false;
         }
-        draft_ready = continue_decode;
 
         if (cb_abort) {
+          res.decode_ms = ms_since(t_dec);
+          res.peak_bytes = ranks[0]->peak_bytes_;
           throw GenerationAborted("aborted by stream callback during TP DSpark");
         }
         if (hit_eos) break;

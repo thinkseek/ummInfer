@@ -341,6 +341,7 @@ struct RealtimeSession {
   std::string clean_audio;
   size_t clean_audio_base_offset = 0;
   std::string atd_pending_pcm;
+  bool atd_started = false;
   bool atd_need_first_chunk = true;
   uint64_t atd_generation = 0;
   int64_t segment_id = 0;      // increments per turn under server VAD
@@ -951,9 +952,12 @@ class RealtimeApi::Impl {
     session->unified_session = "realtime-" + std::to_string(boot_nonce_) + "-" +
                                std::to_string(++next_session_no_);
     if (atd_enabled_) {
-      session->atd_generation = 1;
+      // Lazily start/reset Fish ATD on the first actual audio append so
+      // non-audio / text / benchmark connections never wipe an active voice
+      // session's ATD state!
+      session->atd_started = false;
+      session->atd_generation = 0;
       session->atd_need_first_chunk = true;
-      atd_client_.enqueue_reset(session->unified_session, session->atd_generation);
     }
     sessions_.insert(wsi);
     active_session_count_.store(sessions_.size(), std::memory_order_relaxed);
@@ -1463,6 +1467,13 @@ class RealtimeApi::Impl {
     session->audio.append(pcm);
     if (session->vad) {
       if (atd_enabled_) {
+        if (!session->atd_started) {
+          session->atd_started = true;
+          session->atd_generation = std::max<uint64_t>(1, session->atd_generation + 1);
+          session->atd_need_first_chunk = true;
+          atd_client_.enqueue_reset(session->unified_session,
+                                    session->atd_generation);
+        }
         // Trim idle history while no turn or ASR is active so an always-on
         // duplex session stays O(1) memory while retaining 2 s of pre-roll.
         if (!session->speech_open && session->request_id.empty() &&
@@ -2078,7 +2089,8 @@ class RealtimeApi::Impl {
                     << " step_ms=" << res.step_ms << "\n";
         }
         const bool ai_active =
-            !session->response_request_id.empty() && !session->warmup_held;
+            (!session->response_request_id.empty() && !session->warmup_held) ||
+            session->agent_waiting_tools;
         const size_t chunk_end_rel =
             res.chunk_end_abs > session->audio_base_offset
                 ? std::min(session->audio.size(),
@@ -2625,7 +2637,19 @@ class RealtimeApi::Impl {
       session->latest_screen_image_url = fresh_img;
       session->latest_screen_dirty = true;
     }
-    if (event.value("aborted", false) || event.value("has_done", false)) {
+    const bool res_aborted = event.value("aborted", false);
+    const bool res_has_done = event.value("has_done", false);
+    const size_t res_count =
+        (event.contains("results") && event["results"].is_array())
+            ? event["results"].size()
+            : 0;
+    std::cerr << "realtime sky_results sid=" << session->unified_session
+              << " batch=" << event.value("batch_id", std::string(""))
+              << " aborted=" << (res_aborted ? 1 : 0)
+              << " done=" << (res_has_done ? 1 : 0)
+              << " changed=" << (event.value("screen_changed", true) ? 1 : 0)
+              << " count=" << res_count << "\n";
+    if (res_aborted || res_has_done) {
       session->agent_waiting_tools = false;
       session->agent_task_active = false;
       session->agent_nudge_count = 0;
@@ -2818,6 +2842,8 @@ class RealtimeApi::Impl {
                                  const json& event) {
     const std::string reason =
         event.value("reason", std::string("user_physical_input"));
+    std::cerr << "realtime sky_interrupt sid=" << session->unified_session
+              << " reason=\"" << reason << "\"\n";
     barge_in_response(wsi, session);
     if (!session->pending_safety_check_id.empty()) {
       const std::string cid = session->pending_safety_check_id;
@@ -3446,7 +3472,17 @@ class RealtimeApi::Impl {
                           << " cmds=" << cmds.size()
                           << " parse_errs=" << perrs.size()
                           << " nudge=" << session->agent_nudge_count
-                          << " text=\"" << prev << "\"\n";
+                          << " text=\"" << prev << "\"";
+                if (!perrs.empty()) {
+                  std::string pe_log;
+                  for (const auto& pe : perrs) {
+                    if (!pe_log.empty()) pe_log += "; ";
+                    pe_log += pe;
+                  }
+                  utf8_truncate_safe(pe_log, 300);
+                  std::cerr << " errs=\"" << pe_log << "\"";
+                }
+                std::cerr << "\n";
                 if (!cmds.empty()) {
                   session->agent_nudge_count = 0;
                   session->agent_retry_count = 0;
@@ -3521,9 +3557,10 @@ class RealtimeApi::Impl {
                                {"screen", format_screen_meta(session->screen_ctx)},
                                {"next_instruction",
                                 "Invoke a valid declared tool now (e.g. open_app, "
-                                "open_url, click, drag, draw_strokes, fill_fields, "
-                                "type_text, hotkey, press_key, web_search, finish_task). "
-                                "Keep JSON compact (for draw_strokes, <=35 points per call; "
+                                "open_url, click, drag, draw_fourier, draw_strokes, "
+                                "fill_fields, type_text, hotkey, press_key, web_search, "
+                                "finish_task). Keep JSON compact (prefer draw_fourier "
+                                "for smooth curves, or draw_strokes <=35 points per call; "
                                 "split detailed drawings across turns)."}});
                     } else if (mid_task_stall || action_prose_stall) {
                       auto_nudge_tool = "agent_loop";

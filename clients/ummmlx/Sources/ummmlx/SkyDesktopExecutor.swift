@@ -438,6 +438,7 @@ final class SkyDesktopExecutor {
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1, dx: 0, dy: 0)
         try? await Task.sleep(nanoseconds: 16_000_000)
         var prev = start
+        var lastOverlayUpdate = ProcessInfo.processInfo.systemUptime
         for seg in 0..<(points.count - 1) {
             if isAborted { break }
             let p0 = points[seg]
@@ -448,12 +449,17 @@ final class SkyDesktopExecutor {
                 let t = Double(i) / Double(subSteps)
                 let pt = CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t)
                 postMouse(.leftMouseDragged, at: pt, button: .left, clickState: 1, dx: pt.x - prev.x, dy: pt.y - prev.y)
-                overlay?.moveCursor(to: pt)
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastOverlayUpdate >= 0.033 {
+                    overlay?.moveCursor(to: pt)
+                    lastOverlayUpdate = now
+                }
                 prev = pt
                 try? await Task.sleep(nanoseconds: 3_500_000)
             }
         }
         let end = points.last!
+        overlay?.moveCursor(to: end)
         postMouse(.leftMouseUp, at: end, button: .left, clickState: 1, dx: end.x - prev.x, dy: end.y - prev.y)
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
@@ -661,6 +667,9 @@ final class SkyDesktopExecutor {
                 activeCanvasToolKey = nil
             }
             try await postKeyPress(key, flags: [])
+            if lowKey == "delete" || lowKey == "backspace" {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
             return "Pressed \(key) in \(frontName)"
 
         case "wait":

@@ -333,6 +333,7 @@ int main(int argc, char** argv) {
                 const umminfer::Value* play_v = req.find("playing");
                 const bool playing =
                     play_v != nullptr && play_v->is_bool() && play_v->as_bool();
+                bool session_just_reset = false;
                 if (session_id != active_session) {
                   engine.reset(preroll);
                   if (denoiser.loaded()) denoiser.reset();
@@ -342,8 +343,16 @@ int main(int argc, char** argv) {
                     speaker_session = session_id;
                   }
                   active_session = session_id;
+                  session_just_reset = true;
                 }
                 decode_pcm16_to_f32(bytes, pcm_f32);
+                // If an active voice stream resumes right after an implicit
+                // session reset with a steady-state 5120-sample (320 ms) chunk,
+                // prepend 240 silent overhang samples so Fish ATD's 5360-sample
+                // first-chunk contract succeeds cleanly without dropping audio.
+                if (session_just_reset && pcm_f32.size() == 5120) {
+                  pcm_f32.insert(pcm_f32.begin(), 240, 0.0f);
+                }
                 // Keep rolling 1.28 s raw audio for CAM++ pre-barge-in gate.
                 raw_ring.insert(raw_ring.end(), pcm_f32.begin(), pcm_f32.end());
                 if (raw_ring.size() > kPreBargeWindowSamples) {

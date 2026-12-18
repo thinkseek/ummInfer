@@ -2568,6 +2568,31 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                   g_cmd_f.commands()[1].x == 200.0 && g_cmd_f.commands()[1].y == 300.0 &&
                   g_cmd_f.parse_errors().size() >= 2,
               "DSV41 DSML grounding coord extraction or error capture mismatch");
+
+        // W149.1: Stringified JSON arrays (`string="true"`), mid-array truncated
+        // JSON salvage, 2D single-stroke auto-wrap, and Fourier alias tolerance.
+        serve_detail::SkyTagStreamFilter salvage_f;
+        (void)salvage_f.feed(
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"draw_fourier\">\n"
+            "<｜DSML｜ parameter name=\"reselect_key\" string=\"true\">7</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"curves\" string=\"true\">"
+            "[{\"center\":[640,360],\"ax\":[80],\"by\":[60],\"samples\":10},"
+            "{\"cx\":800,\"cy\":360,\"epicycles\":[{\"f\":1,\"r\":40,\"phase\":0}],\"samples\":8},"
+            "{\"cx\":900,\"cy\":360,\"x_cos\":[30,TRUNCATED</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"draw_strokes\">\n"
+            "<｜DSML｜ parameter name=\"strokes\" string=\"false\">"
+            "[[100,100],[200,150],[250,200]]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>");
+        (void)salvage_f.finish();
+        int salvaged_drags = 0;
+        for (const auto& c : salvage_f.commands()) {
+          if (c.kind == serve_detail::SkyCommandKind::kDrag) ++salvaged_drags;
+        }
+        check(salvage_f.parse_errors().empty() && salvaged_drags == 20,
+              "W149.1 DSML stringified/truncated array salvage & 2D stroke wrap failed");
       }
     }
 

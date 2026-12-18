@@ -612,6 +612,92 @@ inline bool parse_dsv41_grounding_tag(SkyGroundingKind kind,
   return true;
 }
 
+// Salvages every complete top-level element from a valid or mid-stream truncated
+// JSON array (e.g. `draw_strokes` / `draw_fourier` payloads) so partial truncation
+// or minor trailing syntax jitter never discards already-complete strokes/curves.
+inline bool salvage_json_array(std::string_view raw, nlohmann::json& out_arr) {
+  const std::string trimmed = trim_ascii(raw);
+  if (trimmed.empty()) return false;
+  nlohmann::json direct = nlohmann::json::parse(trimmed, nullptr, false);
+  if (!direct.is_discarded() && direct.is_array()) {
+    out_arr = std::move(direct);
+    return true;
+  }
+  const size_t lb = trimmed.find('[');
+  if (lb == std::string::npos) return false;
+  nlohmann::json salvaged = nlohmann::json::array();
+  bool in_str = false;
+  bool esc = false;
+  int depth = 0;
+  size_t elem_start = std::string::npos;
+  for (size_t i = lb + 1; i < trimmed.size(); ++i) {
+    const char ch = trimmed[i];
+    if (in_str) {
+      if (esc) {
+        esc = false;
+      } else if (ch == '\\') {
+        esc = true;
+      } else if (ch == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      if (depth == 0 && elem_start == std::string::npos) elem_start = i;
+      in_str = true;
+      continue;
+    }
+    if (ch == '{' || ch == '[') {
+      if (depth == 0 && elem_start == std::string::npos) elem_start = i;
+      ++depth;
+      continue;
+    }
+    if (ch == '}' || ch == ']') {
+      if (depth == 0) {
+        // Closing outer `]`: flush any trailing primitive element.
+        if (elem_start != std::string::npos) {
+          const std::string slice = trim_ascii(
+              std::string_view(trimmed).substr(elem_start, i - elem_start));
+          if (!slice.empty()) {
+            nlohmann::json el = nlohmann::json::parse(slice, nullptr, false);
+            if (!el.is_discarded()) salvaged.push_back(std::move(el));
+          }
+          elem_start = std::string::npos;
+        }
+        break;
+      }
+      --depth;
+      if (depth == 0 && elem_start != std::string::npos) {
+        const std::string slice = trim_ascii(
+            std::string_view(trimmed).substr(elem_start, i - elem_start + 1));
+        nlohmann::json el = nlohmann::json::parse(slice, nullptr, false);
+        if (!el.is_discarded()) salvaged.push_back(std::move(el));
+        elem_start = std::string::npos;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      if (ch == ',') {
+        if (elem_start != std::string::npos) {
+          const std::string slice = trim_ascii(
+              std::string_view(trimmed).substr(elem_start, i - elem_start));
+          if (!slice.empty()) {
+            nlohmann::json el = nlohmann::json::parse(slice, nullptr, false);
+            if (!el.is_discarded()) salvaged.push_back(std::move(el));
+          }
+          elem_start = std::string::npos;
+        }
+      } else if (!std::isspace(static_cast<unsigned char>(ch)) &&
+                 elem_start == std::string::npos) {
+        elem_start = i;
+      }
+    }
+  }
+  if (salvaged.empty()) return false;
+  out_arr = std::move(salvaged);
+  return true;
+}
+
 // Shared strongly-typed tool dispatch used by BOTH JSON (`<tool_call>`,
 // Inkling-2-Mini) and DeepSeek-V4.1-Flash-1214 parallel DSML (`<｜DSML｜ calls>`).
 inline bool parse_sky_tool_call_args(std::string_view name_in,
@@ -634,6 +720,30 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
   auto push_cmd = [&](SkyCommand c) {
     c.raw = sky_command_to_canonical_dsl(c);
     out_cmds.push_back(std::move(c));
+  };
+  auto get_bool = [](const nlohmann::json& obj, const char* k) -> bool {
+    if (!obj.is_object() || !obj.contains(k)) return false;
+    const auto& v = obj[k];
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number_integer()) return v.get<int64_t>() != 0;
+    if (v.is_string()) {
+      const std::string s = lower_ascii(trim_ascii(v.get_ref<const std::string&>()));
+      return s == "true" || s == "1" || s == "yes";
+    }
+    return false;
+  };
+  auto get_array = [](const nlohmann::json& obj, const char* k,
+                      nlohmann::json& out_arr) -> bool {
+    if (!obj.is_object() || !obj.contains(k)) return false;
+    const auto& v = obj[k];
+    if (v.is_array()) {
+      out_arr = v;
+      return true;
+    }
+    if (v.is_string()) {
+      return salvage_json_array(v.get_ref<const std::string&>(), out_arr);
+    }
+    return false;
   };
   auto get_str = [&](std::initializer_list<const char*> keys) -> std::string {
     for (const char* k : keys) {
@@ -769,27 +879,36 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     return true;
   }
   if (name == "draw_strokes" || name == "draw_path") {
-    if (!args.contains("strokes") || !args["strokes"].is_array()) {
+    nlohmann::json strokes_arr;
+    if (!get_array(args, "strokes", strokes_arr) &&
+        !get_array(args, "points", strokes_arr) &&
+        !get_array(args, "paths", strokes_arr)) {
       out_err = "draw_strokes requires array `strokes` of point lists [[x,y],...]";
       return false;
     }
+    // Auto-wrap a 2D single-stroke polyline `[[x1,y1],[x2,y2],...]` into 3D.
+    if (!strokes_arr.empty() && strokes_arr[0].is_array() &&
+        strokes_arr[0].size() >= 2 &&
+        (strokes_arr[0][0].is_number() || strokes_arr[0][0].is_string())) {
+      nlohmann::json wrapped = nlohmann::json::array();
+      wrapped.push_back(std::move(strokes_arr));
+      strokes_arr = std::move(wrapped);
+    }
     const std::string reselect_key = lower_ascii(get_str({"reselect_key", "tool_key"}));
-    const bool clear_first =
-        args.contains("clear_first") && args["clear_first"].is_boolean() &&
-        args["clear_first"].get<bool>();
+    const bool clear_first = get_bool(args, "clear_first");
     bool has_focus_pt = false;
     double focus_x = 0.0, focus_y = 0.0;
-    if (args.contains("focus_point") && args["focus_point"].is_array() &&
-        args["focus_point"].size() >= 2 &&
-        json_to_double(args["focus_point"][0], focus_x) &&
-        json_to_double(args["focus_point"][1], focus_y)) {
+    nlohmann::json focus_arr;
+    if (get_array(args, "focus_point", focus_arr) && focus_arr.size() >= 2 &&
+        json_to_double(focus_arr[0], focus_x) &&
+        json_to_double(focus_arr[1], focus_y)) {
       has_focus_pt = true;
     }
     std::vector<std::vector<SkyCommand>> parsed_strokes;
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
-    for (const auto& stroke : args["strokes"]) {
+    for (const auto& stroke : strokes_arr) {
       if (!stroke.is_array() || stroke.size() < 2) continue;
       if (emitted >= 64) break;
       std::vector<SkyCommand> stroke_cmds;
@@ -855,26 +974,40 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
   }
   if (name == "draw_fourier" || name == "fourier_draw" ||
       name == "draw_parametric") {
-    if (!args.contains("curves") || !args["curves"].is_array()) {
-      out_err = "draw_fourier requires array `curves` of {cx, cy, x_cos/x_sin/y_cos/y_sin or epicycles}";
-      return false;
+    nlohmann::json curves_arr;
+    if (!get_array(args, "curves", curves_arr) &&
+        !get_array(args, "shapes", curves_arr)) {
+      // Also allow a single top-level curve object `{cx, cy, x_cos/epicycles...}`.
+      if (args.contains("cx") || args.contains("x0") || args.contains("center")) {
+        curves_arr = nlohmann::json::array({args});
+      } else {
+        out_err = "draw_fourier requires array `curves` of {cx, cy, x_cos/x_sin/y_cos/y_sin or epicycles}";
+        return false;
+      }
     }
     const std::string reselect_key = lower_ascii(get_str({"reselect_key", "tool_key"}));
-    const bool clear_first =
-        args.contains("clear_first") && args["clear_first"].is_boolean() &&
-        args["clear_first"].get<bool>();
+    const bool clear_first = get_bool(args, "clear_first");
     bool has_focus_pt = false;
     double focus_x = 0.0, focus_y = 0.0;
-    if (args.contains("focus_point") && args["focus_point"].is_array() &&
-        args["focus_point"].size() >= 2 &&
-        json_to_double(args["focus_point"][0], focus_x) &&
-        json_to_double(args["focus_point"][1], focus_y)) {
+    nlohmann::json focus_arr;
+    if (get_array(args, "focus_point", focus_arr) && focus_arr.size() >= 2 &&
+        json_to_double(focus_arr[0], focus_x) &&
+        json_to_double(focus_arr[1], focus_y)) {
       has_focus_pt = true;
     }
-    auto read_coeff_vec = [](const nlohmann::json& obj, const char* key) {
+    auto read_coeff_vec = [&](const nlohmann::json& obj,
+                              std::initializer_list<const char*> keys) {
       std::vector<double> v;
-      if (!obj.contains(key) || !obj[key].is_array()) return v;
-      for (const auto& el : obj[key]) {
+      nlohmann::json arr;
+      bool found = false;
+      for (const char* k : keys) {
+        if (get_array(obj, k, arr)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) return v;
+      for (const auto& el : arr) {
         double d = 0.0;
         if (json_to_double(el, d)) v.push_back(d);
         if (v.size() >= 16) break;
@@ -888,21 +1021,33 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
-    for (const auto& curve : args["curves"]) {
+    for (const auto& curve : curves_arr) {
       if (!curve.is_object() || emitted >= kMaxFourierSegments) continue;
       double cx = 0.0, cy = 0.0;
-      if (!curve.contains("cx") || !curve.contains("cy") ||
-          !json_to_double(curve["cx"], cx) || !json_to_double(curve["cy"], cy)) {
-        continue;
+      bool has_center = false;
+      if (curve.contains("cx") && curve.contains("cy") &&
+          json_to_double(curve["cx"], cx) && json_to_double(curve["cy"], cy)) {
+        has_center = true;
+      } else if (curve.contains("x0") && curve.contains("y0") &&
+                 json_to_double(curve["x0"], cx) && json_to_double(curve["y0"], cy)) {
+        has_center = true;
+      } else {
+        nlohmann::json ctr;
+        if (get_array(curve, "center", ctr) && ctr.size() >= 2 &&
+            json_to_double(ctr[0], cx) && json_to_double(ctr[1], cy)) {
+          has_center = true;
+        }
       }
-      const auto x_cos = read_coeff_vec(curve, "x_cos");
-      const auto x_sin = read_coeff_vec(curve, "x_sin");
-      const auto y_cos = read_coeff_vec(curve, "y_cos");
-      const auto y_sin = read_coeff_vec(curve, "y_sin");
+      if (!has_center) continue;
+      const auto x_cos = read_coeff_vec(curve, {"x_cos", "cos_x", "ax", "a_x"});
+      const auto x_sin = read_coeff_vec(curve, {"x_sin", "sin_x", "bx", "b_x"});
+      const auto y_cos = read_coeff_vec(curve, {"y_cos", "cos_y", "ay", "a_y"});
+      const auto y_sin = read_coeff_vec(curve, {"y_sin", "sin_y", "by", "b_y"});
       struct Epicycle { double freq, radius, phase_rad; };
       std::vector<Epicycle> epis;
-      if (curve.contains("epicycles") && curve["epicycles"].is_array()) {
-        for (const auto& ep : curve["epicycles"]) {
+      nlohmann::json ep_arr;
+      if (get_array(curve, "epicycles", ep_arr)) {
+        for (const auto& ep : ep_arr) {
           if (ep.is_array() && ep.size() >= 2) {
             double f = 0.0, r = 0.0, pdeg = 0.0;
             if (json_to_double(ep[0], f) && json_to_double(ep[1], r)) {
@@ -911,9 +1056,17 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
             }
           } else if (ep.is_object()) {
             double f = 0.0, r = 0.0, pdeg = 0.0;
-            if (ep.contains("freq") && ep.contains("radius") &&
-                json_to_double(ep["freq"], f) && json_to_double(ep["radius"], r)) {
+            bool ok_f = (ep.contains("freq") && json_to_double(ep["freq"], f)) ||
+                        (ep.contains("f") && json_to_double(ep["f"], f)) ||
+                        (ep.contains("k") && json_to_double(ep["k"], f));
+            bool ok_r = (ep.contains("radius") && json_to_double(ep["radius"], r)) ||
+                        (ep.contains("r") && json_to_double(ep["r"], r)) ||
+                        (ep.contains("amp") && json_to_double(ep["amp"], r)) ||
+                        (ep.contains("amplitude") && json_to_double(ep["amplitude"], r));
+            if (ok_f && ok_r) {
               if (ep.contains("phase_deg")) (void)json_to_double(ep["phase_deg"], pdeg);
+              else if (ep.contains("phase")) (void)json_to_double(ep["phase"], pdeg);
+              else if (ep.contains("phi")) (void)json_to_double(ep["phi"], pdeg);
               epis.push_back({f, r, pdeg * kPi / 180.0});
             }
           }
@@ -1004,12 +1157,13 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     return true;
   }
   if (name == "fill_fields" || name == "fill_form") {
-    if (!args.contains("fields") || !args["fields"].is_array()) {
+    nlohmann::json fields_arr;
+    if (!get_array(args, "fields", fields_arr)) {
       out_err = "fill_fields requires array `fields` of {x, y, text}";
       return false;
     }
     int emitted = 0;
-    for (const auto& item : args["fields"]) {
+    for (const auto& item : fields_arr) {
       if (!item.is_object() || emitted >= 12) continue;
       double fx = 0, fy = 0;
       int elem_id = 0;
@@ -1418,11 +1572,16 @@ inline bool parse_dsv41_dsml_calls(
         try {
           args[pname] = nlohmann::json::parse(trimmed_v);
         } catch (const std::exception& e) {
-          if (parse_errors) {
-            parse_errors->push_back("DSML non-string parameter '" + pname +
-                                    "' invalid JSON: " + e.what());
+          nlohmann::json salvaged;
+          if (salvage_json_array(trimmed_v, salvaged)) {
+            args[pname] = std::move(salvaged);
+          } else {
+            if (parse_errors) {
+              parse_errors->push_back("DSML non-string parameter '" + pname +
+                                      "' invalid JSON: " + e.what());
+            }
+            param_err = true;
           }
-          param_err = true;
         }
       } else {
         // No `string="..."` attribute: parse JSON if structured/primitive, else string.
