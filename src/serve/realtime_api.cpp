@@ -3493,7 +3493,9 @@ class RealtimeApi::Impl {
                                {"next_instruction",
                                 "Invoke a valid declared tool now (e.g. open_app, "
                                 "open_url, click, drag, draw_strokes, fill_fields, "
-                                "type_text, hotkey, press_key, web_search, finish_task)."}});
+                                "type_text, hotkey, press_key, web_search, finish_task). "
+                                "Keep JSON compact (for draw_strokes, <=35 points per call; "
+                                "split detailed drawings across turns)."}});
                     } else if (mid_task_stall || action_prose_stall) {
                       auto_nudge_tool = "agent_loop";
                       auto_nudge_prompt = json_dump_safe(

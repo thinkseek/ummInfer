@@ -178,7 +178,7 @@ enum SkyRealtimeWire {
                     "silence_ms": silenceMs,
                 ],
                 "audio_output": audioOutput,
-                "max_new_tokens": 256,
+                "max_new_tokens": 1024,
                 "computer_use": [
                     "enabled": true,
                     "visual_budget_tokens": visualBudgetTokens,

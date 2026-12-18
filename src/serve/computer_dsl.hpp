@@ -1343,7 +1343,7 @@ inline std::string sky_native_tool_specs_json() {
             {"y1", {{"type", "number"}}},
             {"y2", {{"type", "number"}}}},
            {"x1", "y1", "x2", "y2"}),
-        fn("draw_strokes", "Draw one or more smooth polyline strokes (freehand curves, boxes, arrows, diagrams) in ONE atomic call (up to 64 segments). Set reselect_key='7' on Excalidraw so pencil stays active for every stroke, and clear_first=true to focus+clear canvas in the SAME call!",
+        fn("draw_strokes", "Draw one or more smooth polyline strokes (freehand curves, boxes, arrows, diagrams) in ONE atomic call (up to 64 segments; keep each call <=40 points and split detailed drawings across 2-3 passes: outline first, then details). Set reselect_key='7' on Excalidraw so pencil stays active for every stroke, and clear_first=true to focus+clear canvas in the SAME call!",
            {{"clear_first", {{"description", "If true, clicks canvas center + cmd+a + delete before drawing"}, {"type", "boolean"}}},
             {"focus_point", {{"description", "Optional [x,y] to click first to focus canvas"}, {"items", {{"type", "number"}}}, {"type", "array"}}},
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
@@ -1864,9 +1864,10 @@ class SkyTagStreamFilter {
   }
 
   // True while inside an unclosed structured tag (DSML/tool_call/sky_cmd/etc.)
-  // so repeat-loop guards never truncate valid multi-call tool batches mid-tag.
+  // or holding a partial opening-tag prefix so repeat-loop guards and prose
+  // max_new_tokens caps never chop a valid tool batch mid-JSON.
   bool in_structured_tag() const noexcept {
-    return in_tag_ != TagKind::kNone;
+    return in_tag_ != TagKind::kNone || !pending_.empty();
   }
 
   // Feed next streamed text chunk; returns clean visible prose safe to emit

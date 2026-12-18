@@ -1106,14 +1106,25 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               return false;
             }
           }
-          if (static_cast<int>(visible_ids.size()) >= max_new_tokens) {
+          // Bounded completion headroom while inside an open structured tool
+          // tag (`<｜DSML｜ calls>`, `<tool_call>`, `<sky_cmd>`) so complex
+          // tool payloads (e.g. multi-stroke `draw_strokes`) are NEVER chopped
+          // mid-JSON by a small prose `max_new_tokens` (e.g. 256). Normal prose
+          // stops at `max_new_tokens`, and stops right after the tag closes.
+          const int tool_tag_cap = std::max(
+              max_new_tokens, std::min(max_new_tokens + 1024, 1536));
+          const int active_cap =
+              sky_filter.in_structured_tag() ? tool_tag_cap : max_new_tokens;
+          if (static_cast<int>(visible_ids.size()) >= active_cap) {
             visible_cap_reached = true;
             return false;
           }
           return true;
         };
 
-        const int gen_max = max_new_tokens + rc.max_thinking_tokens + 256;
+        const int tool_tag_cap =
+            std::max(max_new_tokens, std::min(max_new_tokens + 1024, 1536));
+        const int gen_max = tool_tag_cap + rc.max_thinking_tokens + 256;
         dsv::GenResult gen;
         dsv::Engine::StreamVisualMemoryStats after_st;
         try {
@@ -1169,7 +1180,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             std::vector<int> close_think = {dsv::kThinkEndId};
             try {
               auto gen2 = engine->stream_visual_query(
-                  sid, close_think, max_new_tokens + 128, use_dspark, emit_token,
+                  sid, close_think, tool_tag_cap + 128, use_dspark, emit_token,
                   abort_cb, stream_commit, on_live_frame, sampling);
               gen.decode_ms += gen2.decode_ms;
               gen.decode_steps += gen2.decode_steps;
