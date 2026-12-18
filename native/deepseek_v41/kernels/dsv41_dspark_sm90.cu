@@ -30,6 +30,13 @@ __device__ __forceinline__ int decode_cand_id(uint64_t key) {
   return static_cast<int>(kIdMask - static_cast<uint32_t>(key & kIdMask));
 }
 
+__device__ __forceinline__ float decode_cand_score(uint64_t key) {
+  const uint32_t ord = static_cast<uint32_t>(key >> kIdBits);
+  const uint32_t b =
+      (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (ord ^ 0xFFFFFFFFu);
+  return __uint_as_float(b);
+}
+
 __device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int off) {
   uint32_t lo = static_cast<uint32_t>(v);
   uint32_t hi = static_cast<uint32_t>(v >> 32);
@@ -162,11 +169,12 @@ __global__ void dspark_prep_inputs_kernel(
 
 // ---- Cross-Rank NVSwitch 64-bit Argmax Exchange -----------------------------
 
-__device__ __forceinline__ int tp_exchange_winner(
+__device__ __forceinline__ uint64_t tp_exchange_max_key(
     uint64_t local_best, int slot_idx, const LamportRankMailbox& mbox) {
-  if (mbox.tp_world <= 1) return decode_cand_id(local_best);
+  if (mbox.tp_world <= 1) return local_best;
   // Per-slot epoch counter (8 independent uint32s) eliminates any race when
-  // multiple token CTAs (t = 0..7) exchange argmax winners concurrently!
+  // multiple token CTAs (t = 0..7) exchange argmax winners concurrently, and
+  // ping-pong parity allows back-to-back exchanges (e.g. max-logit then sample).
   const uint32_t epoch = mbox.arg_epoch[slot_idx] + 1u;
   const uint32_t parity = epoch & 1u;
   const int slot_off = (static_cast<int>(parity) * 8 + slot_idx) * kMaxTpWorld;
@@ -184,7 +192,12 @@ __device__ __forceinline__ int tp_exchange_winner(
     if (k > best) best = k;
   }
   mbox.arg_epoch[slot_idx] = epoch;
-  return decode_cand_id(best);
+  return best;
+}
+
+__device__ __forceinline__ int tp_exchange_winner(
+    uint64_t local_best, int slot_idx, const LamportRankMailbox& mbox) {
+  return decode_cand_id(tp_exchange_max_key(local_best, slot_idx, mbox));
 }
 
 // ---- DSpark Markov Single-Step Vocab-Sharded GEMV + Argmax/Gumbel -----------
@@ -387,8 +400,8 @@ __global__ void dspark_confidence_kernel(const bf16* __restrict__ x_prenorm,
 
 __global__ void tp_sample_logits_kernel(
     const float* __restrict__ logits_shard, int* __restrict__ sampled_out,
-    int m, int vocab_start, int shard_vocab, float temperature, uint64_t seed,
-    int step_pos, LamportRankMailbox mbox) {
+    int m, int vocab_start, int shard_vocab, float temperature, float min_p,
+    uint64_t seed, int step_pos, LamportRankMailbox mbox) {
   const int t = blockIdx.x;
   if (t >= m) return;
   const int tid = threadIdx.x;  // 0..255
@@ -397,17 +410,48 @@ __global__ void tp_sample_logits_kernel(
   const float* row = logits_shard + static_cast<size_t>(t) * shard_vocab;
   const bool greedy = (temperature <= 0.0f);
   const float inv_temp = greedy ? 1.0f : (1.0f / fmaxf(temperature, 1e-5f));
+  const bool use_min_p = (!greedy && min_p > 0.0f && min_p < 1.0f);
 
+  __shared__ uint64_t sm_w[8];
+  __shared__ float sm_cutoff;
+
+  // Pass 1 (stochastic min-p only): find exact cross-rank global max logit and
+  // set logit cutoff = global_max + log(min_p) so 129K vocab tail noise cannot
+  // win Gumbel-max draws and corrupt JSON/DSML/UTF-8 tokens.
+  if (use_min_p) {
+    uint64_t local_max_k = 0ull;
+    for (int v = tid; v < shard_vocab; v += blockDim.x) {
+      const uint64_t k = encode_cand_key(row[v], 0);
+      if (k > local_max_k) local_max_k = k;
+    }
+    local_max_k = warp_max_u64(local_max_k);
+    if (lane == 0) sm_w[warp] = local_max_k;
+    __syncthreads();
+    if (warp == 0) {
+      uint64_t k = (lane < 8) ? sm_w[lane] : 0ull;
+      k = warp_max_u64(k);
+      if (lane == 0) {
+        const uint64_t global_max_k = tp_exchange_max_key(k, t, mbox);
+        const float global_max = decode_cand_score(global_max_k);
+        // Scale margin by temperature so min_p retains exact relative-probability
+        // meaning p(v) >= min_p * p_max under softmax(logit / temperature).
+        sm_cutoff = global_max + temperature * logf(min_p);
+      }
+    }
+    __syncthreads();
+  }
+
+  const float cutoff = use_min_p ? sm_cutoff : -FLT_MAX;
   uint64_t best = 0ull;
   for (int v = tid; v < shard_vocab; v += blockDim.x) {
     const float logit = row[v];
+    if (use_min_p && logit < cutoff) continue;
     const int gid = vocab_start + v;
     const float sc =
         greedy ? logit : (logit * inv_temp + gumbel_noise(seed, step_pos + t, gid));
     const uint64_t k = encode_cand_key(sc, gid);
     if (k > best) best = k;
   }
-  __shared__ uint64_t sm_w[8];
   best = warp_max_u64(best);
   if (lane == 0) sm_w[warp] = best;
   __syncthreads();
@@ -643,14 +687,15 @@ void launch_dsv41_dspark_confidence_f32(const bf16* x_prenorm,
 void launch_dsv41_tp_sample_logits(const float* logits_shard,
                                    int* sampled_tokens_out, int m,
                                    int vocab_start, int shard_vocab,
-                                   float temperature, uint64_t seed,
-                                   int step_pos, const LamportRankMailbox& mbox,
+                                   float temperature, float min_p,
+                                   uint64_t seed, int step_pos,
+                                   const LamportRankMailbox& mbox,
                                    DsparkScratch scratch, cudaStream_t stream) {
   if (m <= 0) return;
   (void)scratch;
   tp_sample_logits_kernel<<<m, 256, 0, stream>>>(
       logits_shard, sampled_tokens_out, m, vocab_start, shard_vocab,
-      temperature, seed, step_pos, mbox);
+      temperature, min_p, seed, step_pos, mbox);
 }
 
 void launch_dsv41_spec_verify_greedy(const int* draft_tokens,

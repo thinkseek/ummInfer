@@ -885,4 +885,31 @@ struct SkyLiveTests {
         #expect(overlay.state.bubbles.isEmpty)
         #expect(overlay.state.isOverlayActive == false)
     }
+
+    @Test func scrollCommandParsesOptionalTargetCoords() {
+        let targeted = SkyParsedCommand.parse(from: [
+            "kind": "scroll",
+            "raw": "scroll -500,0 @800,350",
+            "dy": -500,
+            "dx": 0,
+            "x": 800,
+            "y": 350,
+        ])
+        #expect(targeted != nil)
+        #expect(targeted?.kind == "scroll")
+        #expect(targeted?.dy == -500)
+        #expect(targeted?.dx == 0)
+        #expect(targeted?.x == 800)
+        #expect(targeted?.y == 350)
+
+        let plain = SkyParsedCommand.parse(from: [
+            "kind": "scroll",
+            "raw": "scroll -400,0",
+            "dy": -400,
+            "dx": 0,
+        ])
+        #expect(plain != nil)
+        #expect(plain?.x == nil)
+        #expect(plain?.y == nil)
+    }
 }

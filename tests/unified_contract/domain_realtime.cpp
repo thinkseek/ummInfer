@@ -3563,12 +3563,149 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
       }
       check(client.wait_for("response.completed").has_value(),
             "W150.2 tail-attached user turn did not complete");
+
+      // 5) Wave 150.3: Forgiving draw_strokes ({points}/{x,y}/{x1,y1,x2,y2}),
+      //    scroll(x,y) targeting, malformed DSML / trailing `</ന്ത` anti-leak,
+      //    canonical stroke-level signature-evasion repeat_breakout + min_p=0.05
+      //    + adaptive minimal thinking + compact retry AX stripping!
+      {
+        serve_detail::SkyTagStreamFilter f3;
+        const std::string vis1 = f3.feed(
+            "<｜DSML｜function_calls>"
+            "<｜DSML｜invoke name=\"draw_strokes\">"
+            "<｜DSML｜parameter name=\"strokes\" string=\"false\">"
+            "[{\"points\":[{\"x\":100,\"y\":200},{\"x\":250,\"y\":200}]},"
+            "{\"x1\":300,\"y1\":300,\"x2\":400,\"y2\":350}]"
+            "</｜DSML｜parameter>"
+            "</｜DSML｜invoke>"
+            "<｜DSML｜invoke name=\"scroll\">"
+            "<｜DSML｜parameter name=\"dy\" string=\"false\">-500</｜DSML｜parameter>"
+            "<｜DSML｜parameter name=\"x\" string=\"false\">800</｜DSML｜parameter>"
+            "<｜DSML｜parameter name=\"y\" string=\"false\">350</｜DSML｜parameter>"
+            "</｜DSML｜invoke>"
+            "<｜DSML｜invoke name=\"finish_task\">"
+            "<｜DSML｜parameter name=\"summary\" string=\"true\">完成啦。</ന്ത</｜DSML｜parameter>"
+            "</｜DSML｜invoke>"
+            "</｜DSML｜function_calls>");
+        const std::string vis2 = f3.finish();
+        check(vis1.empty() && vis2.empty() && f3.parse_errors().empty() &&
+                  f3.commands().size() == 4 &&
+                  f3.commands()[0].kind == serve_detail::SkyCommandKind::kDrag &&
+                  f3.commands()[1].kind == serve_detail::SkyCommandKind::kDrag &&
+                  f3.commands()[2].kind == serve_detail::SkyCommandKind::kScroll &&
+                  f3.commands()[2].has_coords &&
+                  f3.commands()[2].x == 800.0 && f3.commands()[2].y == 350.0 &&
+                  f3.commands()[3].kind == serve_detail::SkyCommandKind::kDone &&
+                  f3.commands()[3].text == "完成啦。",
+              "W150.3 forgiving draw_strokes / scroll(x,y) / done tail sanitize failed");
+
+        // Malformed `<｜DSML｜ calls也有着  ` MUST NOT leak into visible text!
+        serve_detail::SkyTagStreamFilter f_bad;
+        const std::string b1 = f_bad.feed("<｜DSML｜ calls也有着  ");
+        const std::string b2 = f_bad.finish();
+        check(b1.empty() && b2.empty() && !f_bad.parse_errors().empty(),
+              "W150.3 malformed DSML prefix leaked into visible output");
+      }
+
+      // Signature-evasion test: clear_first+draw followed by identical draw
+      // WITHOUT clear_first MUST trigger repeat_breakout immediately (zero 2nd draw),
+      // with min_p=0.05, adaptive minimal thinking, and compact retry screen meta!
+      client.send(json{
+          {"type", "session.update"},
+          {"session",
+           {{"input_audio_format", "pcm16"},
+            {"turn_detection", {{"type", "server_vad"}, {"silence_ms", 400}}},
+            {"audio_output", nullptr},
+            {"reasoning_effort", "none"},
+            {"computer_use",
+             {{"enabled", true},
+              {"visual_budget_tokens", 2048},
+              {"max_steps", 8},
+              {"screen_width", 2560},
+              {"screen_height", 1440},
+              {"reasoning_effort", "none"}}}}}});
+      check(client.wait_for("transcription_session.updated").has_value(),
+            "W150.3 session.update reasoning_effort=none failed");
+      client.send(json{{"type", "input_text"}, {"text", "帮我画一个唐老鸭"}});
+      if (auto q_d1 = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload spd1 = StagePayload::from_value(q_d1->data);
+        // Drawing goal auto-upgrades none -> minimal (192 think tokens)!
+        const auto eff_it = spd1.request.params.find("reasoning_effort");
+        const auto cap_it = spd1.request.params.find("max_thinking_tokens");
+        check(eff_it != spd1.request.params.end() &&
+                  eff_it->second.as_str() == "minimal" &&
+                  cap_it != spd1.request.params.end() &&
+                  cap_it->second.as_int() == 192,
+              "W150.3 drawing goal did not auto-enable compact 192-tok thinking");
+        h4.complete(q_d1->request_id, "vlm", true,
+                    text_result("<sky_cmd>\nclick 1280,720\nhotkey cmd+a\npress delete\n"
+                                "press 7\ndrag 1200,300->1100,400\ndrag 1100,400->1200,500\n"
+                                "</sky_cmd>"));
+      }
+      auto dcmd1 = client.wait_for("computer.commands");
+      check(dcmd1.has_value(), "W150.3 draw 1 did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150.3 draw 1 did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", dcmd1 ? dcmd1->value("batch_id", "d1") : "d1"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      if (auto q_d2 = h4.next_submit(h4.vlm_recv)) {
+        // Same strokes WITHOUT `hotkey cmd+a; press delete` -> MUST trigger repeat_breakout!
+        h4.complete(q_d2->request_id, "vlm", true,
+                    text_result("<sky_cmd>\nclick 1280,720\npress 7\n"
+                                "drag 1200,300->1100,400\ndrag 1100,400->1200,500\n"
+                                "</sky_cmd>"));
+      }
+      auto br_evasion = client.wait_for("computer.status", [](const json& e) {
+        return e.value("phase", "") == "repeat_breakout";
+      });
+      check(br_evasion.has_value(),
+            "W150.3 signature-evasion redraw (omitting cmd+a/delete) was not intercepted");
+      if (auto q_br = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload spbr = StagePayload::from_value(q_br->data);
+        const auto mp_it = spbr.request.params.find("min_p");
+        check(mp_it != spbr.request.params.end() && mp_it->second.is_float() &&
+                  mp_it->second.as_double() > 0.01,
+              "W150.3 warm breakout retry missing min_p tail protection");
+        // Verify compact retry screen meta stripped redundant AX=[...] bloat!
+        const auto& bmsgs = spbr.request.inputs.as_map().at("messages").as_array();
+        const auto& bcontent = bmsgs.back().as_map().at("content");
+        std::string br_txt;
+        if (bcontent.is_str()) br_txt = bcontent.as_str();
+        else if (bcontent.is_array()) {
+          for (const auto& p : bcontent.as_array()) {
+            if (p.is_map() && p.as_map().count("text")) {
+              br_txt += p.as_map().at("text").as_str();
+            }
+          }
+        }
+        check(br_txt.find("AX=[") == std::string::npos &&
+                  br_txt.find("already_drawn") != std::string::npos,
+              "W150.3 repeat_breakout retry leaked AX bloat or missed already_drawn hint");
+        // Emit genuinely NEW strokes -> must dispatch AND reset repeat_breakout_count!
+        h4.complete(q_br->request_id, "vlm", true,
+                    text_result("<sky_cmd>\npress 7\ndrag 1220,380->1260,380\n</sky_cmd>"));
+      }
+      auto dcmd2 = client.wait_for("computer.commands");
+      check(dcmd2.has_value(), "W150.3 new detail stroke after breakout did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150.3 new detail stroke did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", dcmd2 ? dcmd2->value("batch_id", "d2") : "d2"},
+                       {"aborted", false},
+                       {"has_done", true},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
                  "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS "
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
-                 "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS\n";
+                 "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
+                 "w150_3_stroke_fp_minp_think=PASS\n";
   }
 }
 
