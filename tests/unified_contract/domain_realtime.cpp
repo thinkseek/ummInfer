@@ -2026,9 +2026,15 @@ void test_realtime_spoken_audio_format_and_leg_error() {
                  "system_prompt=PASS\n";
   }
 
-  // W149.2: Text-only Sky full-duplex voice barge-in during active tool batch
-  // (playing=false to ATD, 2x <|background_user_speak|> triggers computer.interrupted
-  // + speech_started, and stale in-flight computer.command.results is dropped).
+  // W149.2: TRUE Full-Duplex Text-Only Sky ("完全不停、边做边听、无缝融入执行"):
+  //   1. Non-destructive live steering during active Mac batch (speech_started
+  //      with non_interrupting=true, NO computer.interrupted, live_input_queued,
+  //      results accepted while listening, live_user_message injected into next VLM).
+  //   2. Explicit voice stop ("停下来别画了") -> immediate computer.interrupted
+  //      (reason="user_voice_stop") + "好的，已停下。", stale results dropped,
+  //      and next fresh turn closes aborted tool call + preserves thinking channel.
+  //   3. Stop button (computer.interrupt reason="stop_button") cancels BOTH VLM
+  //      AND open voice turn/ASR so zero delayed turns launch on late turn_end.
   {
     const std::string ep =
         "ipc:///tmp/umminfer-w149-sky-barge-" + std::to_string(::getpid());
@@ -2036,6 +2042,15 @@ void test_realtime_spoken_audio_format_and_leg_error() {
     std::atomic<int> step_idx{0};
     std::atomic<bool> saw_playing_true{false};
     const std::vector<std::string> script = {
+        // Scenario 1: live steering while executing ("顺便把帽子画大一点")
+        "<|background_user_speak|>",
+        "<|background_user_speak|>",
+        "<|user_turn_end|>",
+        // Scenario 2: explicit voice stop ("停下来别画了")
+        "<|background_user_speak|>",
+        "<|background_user_speak|>",
+        "<|user_turn_end|>",
+        // Scenario 3: stop_button while VLM + open voice/ASR are both active
         "<|background_user_speak|>",
         "<|background_user_speak|>",
         "<|user_turn_end|>",
@@ -2096,13 +2111,29 @@ void test_realtime_spoken_audio_format_and_leg_error() {
     rts.attach_unified(engs);
     engs.on_event = [&](const UnifiedEvent& ev) { rts.forward_event(ev); };
     rts.install_stream_sink();
-    check(rts.bind(), "W149.2 Sky barge-in server did not bind");
+    check(rts.bind(), "W149.2 Sky full-duplex server did not bind");
     hs.start_pump();
     std::thread rts_thread([&] { rts.listen(); });
 
     const std::string ws_url_s =
         "ws://127.0.0.1:" + std::to_string(rts.bound_port()) +
         "/v1/realtime?intent=transcription&model=omni";
+    auto extract_last_user_text = [](const StagePayload& sp) -> std::string {
+      const auto& msgs = sp.request.inputs.as_map().at("messages").as_array();
+      const Value& last_c = msgs.back().as_map().at("content");
+      std::string out;
+      if (last_c.is_str()) {
+        out = last_c.as_str();
+      } else if (last_c.is_array()) {
+        for (const auto& part : last_c.as_array()) {
+          if (part.is_map() && part.find("text") != nullptr &&
+              part.find("text")->is_str()) {
+            out += part.find("text")->as_str();
+          }
+        }
+      }
+      return out;
+    };
     {
       W130WsClient client(ws_url_s);
       client.send(json{
@@ -2111,6 +2142,7 @@ void test_realtime_spoken_audio_format_and_leg_error() {
            {{"input_audio_format", "pcm16"},
             {"turn_detection", {{"type", "server_vad"}, {"silence_ms", 600}}},
             {"audio_output", nullptr},
+            {"reasoning_effort", "low"},
             {"computer_use",
              {{"enabled", true},
               {"screen_width", 2560},
@@ -2120,7 +2152,8 @@ void test_realtime_spoken_audio_format_and_leg_error() {
             "W149.2 Sky session.update failed");
 
       // Trigger Sky drawing batch so server enters SkyAgentLoop::Phase::kWaitingTool
-      // and sets has_unclosed_tool_call=true.
+      // and sets has_unclosed_tool_call=true. Also verify reasoning_effort="low"
+      // passes max_thinking_tokens=512 for Sky!
       client.send(json{{"type", "input_text"}, {"text", "画一只唐老鸭"}});
       auto vlm0 = hs.next_submit(hs.vlm_recv);
       check(vlm0.has_value(), "W149.2 Sky did not submit VLM");
@@ -2130,21 +2163,25 @@ void test_realtime_spoken_audio_format_and_leg_error() {
         check(st_it != sp0.request.params.end() && st_it->second.is_int() &&
                   st_it->second.as_int() == 1,
               "W149.2 Sky turn did not set stream_thinking=1");
+        const auto mt_it = sp0.request.params.find("max_thinking_tokens");
+        check(mt_it != sp0.request.params.end() && mt_it->second.is_int() &&
+                  mt_it->second.as_int() == 512,
+              "W149.2 Sky reasoning_effort=low did not set max_thinking_tokens=512");
         check(sp0.request.params.find("visual_close_aborted_tool") ==
                   sp0.request.params.end(),
               "W149.2 initial Sky turn unexpectedly set visual_close_aborted_tool");
         hs.complete(vlm0->request_id, "vlm", true,
                     text_result("<sky_cmd>drag 100,100 -> 200,200</sky_cmd>"));
       }
-      auto cmds_ev = client.wait_for("computer.commands");
-      check(cmds_ev.has_value(), "W149.2 Sky did not emit computer.commands");
-      const std::string batch_id =
-          cmds_ev ? cmds_ev->value("batch_id", std::string("sky-1")) : "sky-1";
+      auto cmds_ev1 = client.wait_for("computer.commands");
+      check(cmds_ev1.has_value(), "W149.2 Sky did not emit computer.commands");
+      const std::string batch_id1 =
+          cmds_ev1 ? cmds_ev1->value("batch_id", std::string("sky-1")) : "sky-1";
       check(client.wait_for("response.completed").has_value(),
             "W149.2 initial Sky draw turn did not emit response.completed");
 
-      // Stream 2 consecutive <|background_user_speak|> chunks while Sky waits
-      // on Mac drawing — chunk 1 alone must not barge in, chunk 2 must!
+      // --- Scenario 1: Non-destructive full-duplex live steering ---
+      // Chunk 0 (1x <|background_user_speak|>) must NOT open speech or interrupt.
       const std::string c0(10720, '\x10');
       const std::string c1(10240, '\x10');
       client.send(json{{"type", "input_audio_buffer.append"},
@@ -2152,90 +2189,221 @@ void test_realtime_spoken_audio_format_and_leg_error() {
       wait_until([&] { return step_idx.load() >= 1; },
                  "W149.2 mock ATD did not process chunk 0");
       check(!client.wait_for("computer.interrupted",
-                             [](const json&) { return true; }, 0.2)
+                             [](const json&) { return true; }, 0.15)
                  .has_value(),
             "W149.2 single 320ms noise chunk falsely interrupted Sky");
 
+      // Chunk 1 (2nd <|background_user_speak|>) opens NON-INTERRUPTING speech!
       client.send(json{{"type", "input_audio_buffer.append"},
                        {"audio", util::base64_encode(c1)}});
-      auto interrupted = client.wait_for("computer.interrupted");
-      check(interrupted.has_value() &&
-                (*interrupted).value("reason", "") == "user_voice_barge_in",
-            "W149.2 2x <|background_user_speak|> did not trigger Sky voice barge-in");
-      check(client.wait_for("input_audio_buffer.speech_started").has_value(),
-            "W149.2 Sky voice barge-in missing speech_started");
+      auto sp_started1 = client.wait_for("input_audio_buffer.speech_started");
+      check(sp_started1.has_value() &&
+                sp_started1->value("non_interrupting", false),
+            "W149.2 full-duplex listen did not emit speech_started(non_interrupting=true)");
+      check(!client.wait_for("computer.interrupted",
+                             [](const json&) { return true; }, 0.15)
+                 .has_value(),
+            "W149.2 non-destructive live steering falsely emitted computer.interrupted");
       check(!saw_playing_true.load(),
             "W149.2 text-only Sky falsely reported playing=true to ATD");
 
-      // Inject stale in-flight computer.command.results while user is speaking:
-      // must be dropped without launching a ghost VLM step!
+      // Chunk 2 (<|user_turn_end|>) -> ASR returns "顺便把帽子画大一点" -> queued!
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      std::optional<SubmitMessage> asr1;
+      while (auto req = hs.next_submit(hs.asr_recv)) {
+        if (req->request_id.rfind("realtime-preview-", 0) == 0) {
+          hs.complete(req->request_id, "asr", true, text_result("顺便把帽子"));
+          continue;
+        }
+        asr1 = *req;
+        break;
+      }
+      check(asr1.has_value(), "W149.2 live steering turn did not submit final ASR");
+      if (asr1) {
+        hs.complete(asr1->request_id, "asr", true,
+                    text_result("顺便把帽子画大一点"));
+      }
+      auto queued_ev = client.wait_for("computer.live_input_queued");
+      check(queued_ev.has_value() &&
+                queued_ev->value("text", "") == "顺便把帽子画大一点" &&
+                queued_ev->value("queued", 0) == 1,
+            "W149.2 live steering did not emit computer.live_input_queued");
+      check(hs.no_submit(hs.vlm_recv),
+            "W149.2 live steering interrupted waiting Mac batch prematurely");
+
+      // Mac completes batch 1 -> handle_computer_results accepts cleanly and
+      // injects "顺便把帽子画大一点" (`live_user_message`) into VERY NEXT VLM!
       client.send(json{{"type", "computer.command.results"},
-                       {"batch_id", batch_id},
+                       {"batch_id", batch_id1},
                        {"aborted", false},
                        {"has_done", false},
                        {"screen_changed", true},
                        {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
-      check(hs.no_submit(hs.vlm_recv),
-            "W149.2 stale computer.command.results launched a ghost step during voice barge-in");
+      auto vlm1 = hs.next_submit(hs.vlm_recv);
+      check(vlm1.has_value(),
+            "W149.2 handle_computer_results after live steering did not launch VLM");
+      if (vlm1) {
+        const StagePayload sp1 = StagePayload::from_value(vlm1->data);
+        const std::string obs1 = extract_last_user_text(sp1);
+        check(obs1.find("live_user_message") != std::string::npos &&
+                  obs1.find("顺便把帽子画大一点") != std::string::npos &&
+                  obs1.find("Seamlessly incorporate") != std::string::npos,
+              "W149.2 live_user_message was not injected into next VLM turn");
+        hs.complete(vlm1->request_id, "vlm", true,
+                    text_result("<sky_cmd>drag 200,200 -> 300,300</sky_cmd>"));
+      }
+      auto cmds_ev2 = client.wait_for("computer.commands");
+      check(cmds_ev2.has_value(), "W149.2 steered VLM turn did not emit computer.commands");
+      const std::string batch_id2 =
+          cmds_ev2 ? cmds_ev2->value("batch_id", std::string("sky-2")) : "sky-2";
+      check(client.wait_for("response.completed").has_value(),
+            "W149.2 steered VLM turn did not complete");
 
-      // Chunk 2: <|user_turn_end|> -> commits barging-in voice turn to ASR.
+      // --- Scenario 2: Explicit voice stop ("停下来别画了") while executing ---
       client.send(json{{"type", "input_audio_buffer.append"},
                        {"audio", util::base64_encode(c1)}});
-      std::optional<SubmitMessage> asr0;
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      auto sp_started2 = client.wait_for("input_audio_buffer.speech_started");
+      check(sp_started2.has_value() &&
+                sp_started2->value("non_interrupting", false),
+            "W149.2 Scenario 2 did not emit non-interrupting speech_started");
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      std::optional<SubmitMessage> asr2;
       while (auto req = hs.next_submit(hs.asr_recv)) {
         if (req->request_id.rfind("realtime-preview-", 0) == 0) {
           hs.complete(req->request_id, "asr", true, text_result("停下"));
           continue;
         }
-        asr0 = *req;
+        asr2 = *req;
         break;
       }
-      check(asr0.has_value(), "W149.2 barging-in voice turn did not submit ASR");
-      if (asr0) {
-        hs.complete(asr0->request_id, "asr", true, text_result("停下来别画了"));
+      check(asr2.has_value(), "W149.2 explicit voice stop did not submit ASR");
+      if (asr2) {
+        hs.complete(asr2->request_id, "asr", true, text_result("停下来别画了"));
       }
-      auto vlm1 = hs.next_submit(hs.vlm_recv);
-      check(vlm1.has_value(), "W149.2 barging-in voice turn did not reach VLM");
-      if (vlm1) {
-        const StagePayload sp1 = StagePayload::from_value(vlm1->data);
-        const auto cat_it = sp1.request.params.find("visual_close_aborted_tool");
-        check(cat_it != sp1.request.params.end() && cat_it->second.is_bool() &&
+      auto stop_intr = client.wait_for("computer.interrupted");
+      check(stop_intr.has_value() &&
+                stop_intr->value("reason", "") == "user_voice_stop",
+            "W149.2 explicit voice stop did not emit computer.interrupted(user_voice_stop)");
+      auto stop_ack = client.wait_for("response.text.delta");
+      check(stop_ack.has_value() &&
+                stop_ack->value("text", "") == "好的，已停下。",
+            "W149.2 explicit voice stop missing clean confirmation text");
+      check(client.wait_for("response.completed").has_value(),
+            "W149.2 explicit voice stop missing response.completed");
+      check(hs.no_submit(hs.vlm_recv),
+            "W149.2 explicit voice stop unexpectedly launched a new VLM task");
+
+      // Stale in-flight computer.command.results from aborted batch_id2 must be dropped!
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", batch_id2},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      check(hs.no_submit(hs.vlm_recv),
+            "W149.2 stale computer.command.results launched a ghost step after voice stop");
+
+      // Next fresh user turn closes aborted tool call cleanly + exercises thinking channel!
+      client.send(json{{"type", "input_text"}, {"text", "现在画一只小猫"}});
+      auto vlm2 = hs.next_submit(hs.vlm_recv);
+      check(vlm2.has_value(), "W149.2 fresh turn after voice stop did not reach VLM");
+      if (vlm2) {
+        const StagePayload sp2 = StagePayload::from_value(vlm2->data);
+        const auto cat_it = sp2.request.params.find("visual_close_aborted_tool");
+        check(cat_it != sp2.request.params.end() && cat_it->second.is_bool() &&
                   cat_it->second.as_bool(),
-              "W149.2 barging-in turn did not set visual_close_aborted_tool=true");
-        // Stream dedicated kVlmThinkingDelta (`thinking`) + visible prose (`text`):
-        // thinking must arrive ONLY on `response.thinking.delta`, never `response.text.delta`!
+              "W149.2 fresh turn after voice stop did not set visual_close_aborted_tool=true");
         Value::Map think_chunk;
-        think_chunk["thinking"] = Value("用户让我停下，立即确认停止。");
-        hs.stream(vlm1->request_id, "vlm", Value(std::move(think_chunk)));
-        hs.stream(vlm1->request_id, "vlm", text_chunk("好的，已经停下。", false));
-        hs.complete(vlm1->request_id, "vlm", true, text_result("好的，已经停下。"));
+        think_chunk["thinking"] = Value("先画小猫头部轮廓。");
+        hs.stream(vlm2->request_id, "vlm", Value(std::move(think_chunk)));
+        hs.stream(vlm2->request_id, "vlm", text_chunk("好的，开始画小猫。", false));
+        hs.stream(vlm2->request_id, "vlm",
+                  text_chunk("<sky_cmd>drag 10,10 -> 20,20</sky_cmd>", false));
+        hs.complete(vlm2->request_id, "vlm", true,
+                    text_result("好的，开始画小猫。<sky_cmd>drag 10,10 -> 20,20</sky_cmd>"));
       }
       auto think_ev = client.wait_for("response.thinking.delta");
       check(think_ev.has_value() &&
-                think_ev->value("delta", "") == "用户让我停下，立即确认停止。" &&
-                think_ev->value("text", "") == "用户让我停下，立即确认停止。",
+                think_ev->value("delta", "") == "先画小猫头部轮廓。" &&
+                think_ev->value("text", "") == "先画小猫头部轮廓。",
             "W149.2 dedicated kVlmThinkingDelta did not stream response.thinking.delta");
       auto text_ev = client.wait_for("response.text.delta");
       check(text_ev.has_value() &&
-                text_ev->value("text", "") == "好的，已经停下。" &&
-                text_ev->value("text", "").find("用户让我停下") == std::string::npos,
+                text_ev->value("text", "") == "好的，开始画小猫。" &&
+                text_ev->value("text", "").find("先画小猫头部轮廓") == std::string::npos,
             "W149.2 response.text.delta missing prose or leaked thinking bytes");
+      auto cmds_ev3 = client.wait_for("computer.commands");
+      check(cmds_ev3.has_value(), "W149.2 fresh turn did not emit computer.commands");
+      const std::string batch_id3 =
+          cmds_ev3 ? cmds_ev3->value("batch_id", std::string("sky-3")) : "sky-3";
       check(client.wait_for("response.completed").has_value(),
-            "W149.2 barging-in voice turn did not complete");
+            "W149.2 fresh turn after voice stop did not complete");
+
+      // --- Scenario 3: Stop button cancels BOTH active VLM AND open voice/ASR ---
+      // Trigger active VLM turn (`vlm3`) and leave it running.
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", batch_id3},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      auto vlm3 = hs.next_submit(hs.vlm_recv);
+      check(vlm3.has_value(), "W149.2 Scenario 3 did not start active VLM");
+
+      // While VLM is actively running, open a voice turn so speech_open=true + preview ASR runs.
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      auto sp_started3 = client.wait_for("input_audio_buffer.speech_started");
+      check(sp_started3.has_value() &&
+                sp_started3->value("non_interrupting", false),
+            "W149.2 Scenario 3 did not open voice turn while VLM active");
+      auto asr_prev = hs.next_submit(hs.asr_recv);
+      check(asr_prev.has_value(),
+            "W149.2 Scenario 3 did not have in-flight preview ASR");
+
+      // Click Stop button -> MUST cancel BOTH VLM AND ASR + reset speech_open!
+      client.send(json{{"type", "computer.interrupt"},
+                       {"reason", "stop_button"}});
+      auto vlm3_cancelled = client.wait_for("response.cancelled");
+      check(vlm3_cancelled.has_value(),
+            "W149.2 stop_button did not cancel active VLM");
+      auto btn_intr = client.wait_for("computer.interrupted");
+      check(btn_intr.has_value() &&
+                btn_intr->value("reason", "") == "stop_button",
+            "W149.2 stop_button did not emit computer.interrupted(stop_button)");
+
+      // Late <|user_turn_end|> arriving 100ms after Stop MUST NOT launch ASR or VLM!
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      wait_until([&] { return step_idx.load() >= 9; },
+                 "W149.2 mock ATD did not process post-stop turn_end chunk");
+      check(hs.no_submit(hs.asr_recv),
+            "W149.2 post-stop <|user_turn_end|> falsely submitted delayed ASR");
+      check(hs.no_submit(hs.vlm_recv),
+            "W149.2 post-stop <|user_turn_end|> falsely launched delayed VLM turn");
+
+      if (vlm3) hs.complete(vlm3->request_id, "vlm", false, Value{}, "aborted");
     }
 
     rts.stop();
     rts_thread.join();
     wait_until([&] { return engs.in_flight() == 0; },
-               "W149.2 Sky barge-in test ended with requests in flight");
+               "W149.2 Sky full-duplex test ended with requests in flight");
     stop_flag.store(true, std::memory_order_release);
     mock_atd.join();
     zmq_close(zrep);
     zmq_ctx_term(zctx);
     std::cout << "W149_2_SKY_VOICE_BARGEIN_WIRE playing_honest=PASS "
-                 "noise_1chunk_no_barge=PASS voice_2chunk_barge=PASS "
-                 "stale_results_dropped=PASS aborted_tool_closed=PASS "
-                 "thinking_delta_channel=PASS\n";
+                 "low_think_512=PASS full_duplex_live_steer=PASS "
+                 "explicit_voice_stop=PASS stale_results_dropped=PASS "
+                 "aborted_tool_closed=PASS thinking_delta_channel=PASS "
+                 "stop_button_cancels_vlm_and_asr=PASS\n";
   }
 
   // W132: Audio Front-End wire contract (GTCRN clean_audio -> ASR, CAM++
@@ -3299,12 +3467,108 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             "W150 repeated draw after breakout did not trip duplicate_action_loop_guard");
       check(client.wait_for("response.completed").has_value(),
             "W150 loop-guard turn did not emit response.completed");
+
+      // 3) Zoom hotkey repeat cap (`hotkey cmd+=` with screen_changed=true must
+      //    NOT reset repeat count; 3rd identical zoom batch trips loop_limit=2)
+      //    AND empty-response stall raises retry temperature to 0.35!
+      client.send(json{{"type", "input_text"}, {"text", "帮我放大网页看看"}});
+      if (auto q_z1 = h4.next_submit(h4.vlm_recv)) {
+        // First emit whitespace-only response -> agent_loop stall nudge MUST use temp=0.35!
+        h4.complete(q_z1->request_id, "vlm", true, text_result("   \n\n  "));
+      }
+      auto q_z1_retry = h4.next_submit(h4.vlm_recv);
+      check(q_z1_retry.has_value(),
+            "W150 whitespace-only Sky turn did not trigger agent_loop nudge");
+      if (q_z1_retry) {
+        const StagePayload spz = StagePayload::from_value(q_z1_retry->data);
+        const auto t_it = spz.request.params.find("temperature");
+        check(t_it != spz.request.params.end() && t_it->second.is_float() &&
+                  t_it->second.as_double() >= 0.3,
+              "W150 empty-response agent_loop nudge did not raise temperature to 0.35");
+        h4.complete(q_z1_retry->request_id, "vlm", true,
+                    text_result("<sky_cmd>hotkey cmd+=</sky_cmd>"));
+      }
+      auto zcmd1 = client.wait_for("computer.commands");
+      check(zcmd1.has_value(), "W150 zoom hotkey 1 did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 zoom hotkey 1 did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", zcmd1 ? zcmd1->value("batch_id", "z1") : "z1"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "hotkey"}, {"ok", true}}})}});
+      if (auto q_z2 = h4.next_submit(h4.vlm_recv)) {
+        h4.complete(q_z2->request_id, "vlm", true,
+                    text_result("<sky_cmd>hotkey cmd+=</sky_cmd>"));
+      }
+      auto zcmd2 = client.wait_for("computer.commands");
+      check(zcmd2.has_value(), "W150 zoom hotkey 2 did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 zoom hotkey 2 did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", zcmd2 ? zcmd2->value("batch_id", "z2") : "z2"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "hotkey"}, {"ok", true}}})}});
+      if (auto q_z3 = h4.next_submit(h4.vlm_recv)) {
+        h4.complete(q_z3->request_id, "vlm", true,
+                    text_result("<sky_cmd>hotkey cmd+=</sky_cmd>"));
+      }
+      auto zguard = client.wait_for("computer.step_limit_reached");
+      check(zguard.has_value() &&
+                zguard->value("reason", "") == "duplicate_action_loop_guard",
+            "W150 3rd zoom hotkey cmd+= did not trip loop_limit=2 guard");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 zoom loop-guard turn did not complete");
+
+      // 4) Wave 150.2: draw_fourier aliases (contours, 2-pt segment, {x,y} objs),
+      //    trailing truncated DSML parameter tolerance, AND fresh image tail-attach
+      //    on user turns even when latest_screen_dirty was already cleared!
+      {
+        serve_detail::SkyTagStreamFilter ff;
+        (void)ff.feed(
+            "<｜DSML｜function_calls>"
+            "<｜DSML｜invoke name=\"draw_fourier\">"
+            "<｜DSML｜parameter name=\"contours\" string=\"false\">"
+            "[{\"points\":[{\"x\":100,\"y\":200},{\"x\":300,\"y\":200}]}]"
+            "</｜DSML｜parameter>"
+            "<｜DSML｜parameter broken_trunc>ignored</｜DSML｜parameter>"
+            "</｜DSML｜invoke>"
+            "</｜DSML｜function_calls>");
+        (void)ff.finish();
+        check(ff.commands().size() == 1 &&
+                  ff.commands()[0].kind == serve_detail::SkyCommandKind::kDrag &&
+                  ff.parse_errors().empty(),
+              "W150.2 draw_fourier contours/2-pt/{x,y} + trailing truncated DSML tag failed");
+      }
+      client.send(json{{"type", "input_text"}, {"text", "现在图上画了什么"}});
+      if (auto q_tail = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload spt = StagePayload::from_value(q_tail->data);
+        const auto& tmsgs = spt.request.inputs.as_map().at("messages").as_array();
+        const auto& last_c = tmsgs.back().as_map().at("content");
+        bool has_tail_img = false;
+        if (last_c.is_array()) {
+          for (const auto& p : last_c.as_array()) {
+            if (p.is_map() && p.as_map().count("type") &&
+                p.as_map().at("type").as_str() == "image_url") {
+              has_tail_img = true;
+            }
+          }
+        }
+        check(has_tail_img,
+              "W150.2 user turn did not attach latest screenshot at prompt tail");
+        h4.complete(q_tail->request_id, "vlm", true, text_result("图上是一条线段。"));
+      }
+      check(client.wait_for("response.completed").has_value(),
+            "W150.2 tail-attached user turn did not complete");
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
                  "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS "
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
-                 "w150_monotonic_frame_seq=PASS\n";
+                 "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS\n";
   }
 }
 

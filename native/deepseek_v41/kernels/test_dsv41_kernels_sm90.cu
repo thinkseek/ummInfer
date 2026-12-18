@@ -1413,6 +1413,7 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
     uint8_t *d_kfp8_e, *d_kfp8_g;
     float *d_ksc_e, *d_ksc_g;
     int* d_start_pos;
+    int64_t* d_rope_offset;
 
     CK(cudaMalloc(&d_kv_raw, 8 * kHeadDim * sizeof(float)));
     CK(cudaMalloc(&d_sc_raw, 8 * kHeadDim * sizeof(float)));
@@ -1434,6 +1435,7 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
     CK(cudaMalloc(&d_ksc_e, kMaxCap * sizeof(float)));
     CK(cudaMalloc(&d_ksc_g, kMaxCap * sizeof(float)));
     CK(cudaMalloc(&d_start_pos, sizeof(int)));
+    CK(cudaMalloc(&d_rope_offset, sizeof(int64_t)));
 
     launch_dsv41_build_rope_table(d_cs, 512, 64, 160000.0f, 65536, 16.0f, 32.0f,
                                   1.0f, stream);
@@ -1483,9 +1485,10 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
                                       kHeadDim, stream);
         launch_dsv41_indexer_k_insert_devpos(d_kraw_g, d_knw, kRmsNormEps,
                                              ikc_g, d_start_pos, m, ratio, d_cs,
-                                             true, stream);
+                                             true, stream, d_rope_offset);
         launch_dsv41_comp_kv_rope_insert_devpos(d_lat_g, d_comp_g, d_start_pos,
-                                                m, ratio, d_cs, stream);
+                                                m, ratio, d_cs, stream,
+                                                d_rope_offset);
         CK(cudaStreamEndCapture(stream, &graph));
         CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
@@ -1493,7 +1496,9 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
         std::vector<int> start_positions =
             (m == 1) ? std::vector<int>{0, 1, 2, 3, 4, 5, 10, 11}
                      : std::vector<int>{0, 6, 11, 17, 22, 29};
-        for (int sp : start_positions) {
+        for (size_t si = 0; si < start_positions.size(); ++si) {
+          const int sp = start_positions[si];
+          const int64_t roff = (si % 2 == 0) ? 0 : 128;
           std::vector<float> h_kv(m * kHeadDim), h_sc(m * kHeadDim);
           for (auto& v : h_kv) v = dist(rng);
           for (auto& v : h_sc) v = dist(rng) * 2.0f;
@@ -1502,6 +1507,8 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
           CK(cudaMemcpy(d_sc_raw, h_sc.data(), h_sc.size() * sizeof(float),
                         cudaMemcpyHostToDevice));
           CK(cudaMemcpy(d_start_pos, &sp, sizeof(int), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_rope_offset, &roff, sizeof(int64_t),
+                        cudaMemcpyHostToDevice));
 
           // Eager reference path
           const int n_emit = launch_dsv41_compressor_pool_norm(
@@ -1513,9 +1520,9 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
                                           kHeadDim, stream);
             launch_dsv41_indexer_k_insert(d_kraw_e, d_knw, kRmsNormEps, ikc_e,
                                           sp / ratio, n_emit, ratio, d_cs, true,
-                                          stream);
+                                          stream, roff);
             launch_dsv41_comp_kv_rope_insert(d_lat_e, d_comp_e, sp / ratio,
-                                             n_emit, ratio, d_cs, stream);
+                                             n_emit, ratio, d_cs, stream, roff);
           }
 
           // Replayed CUDA Graph devpos path
@@ -1561,7 +1568,7 @@ bool test_devpos_and_graph_indexer(cudaStream_t stream) {
     CK(cudaFree(d_comp_e)); CK(cudaFree(d_comp_g));
     CK(cudaFree(d_kfp8_e)); CK(cudaFree(d_kfp8_g));
     CK(cudaFree(d_ksc_e)); CK(cudaFree(d_ksc_g));
-    CK(cudaFree(d_start_pos)); CK(cudaFree(d_wk));
+    CK(cudaFree(d_start_pos)); CK(cudaFree(d_rope_offset)); CK(cudaFree(d_wk));
   }
 
   // 6b. Bit-exact equivalence between eager indexer_logits + select and

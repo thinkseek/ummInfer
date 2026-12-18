@@ -406,6 +406,8 @@ struct RealtimeSession {
   bool visual_clock_started = false;
   std::string latest_screen_image_url;
   bool latest_screen_dirty = false;
+  int64_t last_query_attached_frame_seq = 0;
+  int sky_turns_since_attached_img = 0;
   std::string visual_ingest_request_id;
   bool visual_memory_active = false;
   serve_detail::SkyTagStreamFilter sky_filter;
@@ -447,6 +449,7 @@ struct RealtimeSession {
     std::deque<std::string> recent_sigs;
     bool last_batch_draw_or_clear = false;
     bool last_batch_was_alternating_cycle = false;
+    bool last_batch_is_zoom_hotkey = false;
     int canvas_clear_count = 0;
     int consecutive_repeat_batches = 0;
     int repeat_breakout_count = 0;
@@ -455,6 +458,18 @@ struct RealtimeSession {
     int nudge_count = 0;
     int retry_count = 0;
     std::vector<std::string> executed_steps;
+    std::vector<std::string> pending_live_utterances;
+
+    static bool sig_is_zoom_hotkey(const std::string& sig) {
+      if (sig.empty()) return false;
+      const std::string low = serve_detail::lower_ascii(sig);
+      return low.find("hotkey cmd+=") != std::string::npos ||
+             low.find("hotkey cmd+-") != std::string::npos ||
+             low.find("hotkey cmd++") != std::string::npos ||
+             low.find("hotkey ctrl+=") != std::string::npos ||
+             low.find("hotkey ctrl+-") != std::string::npos ||
+             low.find("hotkey ctrl++") != std::string::npos;
+    }
 
     bool is_busy() const noexcept {
       return phase != Phase::kIdle || task_active;
@@ -469,6 +484,7 @@ struct RealtimeSession {
       recent_sigs.clear();
       last_batch_draw_or_clear = false;
       last_batch_was_alternating_cycle = false;
+      last_batch_is_zoom_hotkey = false;
       canvas_clear_count = 0;
       consecutive_repeat_batches = 0;
       repeat_breakout_count = 0;
@@ -481,6 +497,7 @@ struct RealtimeSession {
     void begin_user_turn(const std::string& new_goal, bool is_continuation) {
       ++run_epoch;
       reset_batch_guards();
+      pending_live_utterances.clear();
       stale_batch_discard = false;
       phase = Phase::kThinking;
       if (is_continuation) {
@@ -499,6 +516,7 @@ struct RealtimeSession {
       phase = Phase::kIdle;
       task_active = false;
       reset_batch_guards();
+      pending_live_utterances.clear();
       stale_batch_discard = true;
       // Keep `has_unclosed_tool_call` intact so the next user turn closes KV.
     }
@@ -508,6 +526,7 @@ struct RealtimeSession {
       task_active = false;
       nudge_count = 0;
       retry_count = 0;
+      pending_live_utterances.clear();
     }
 
     void push_executed_step(std::string summary) {
@@ -523,6 +542,7 @@ struct RealtimeSession {
                                            bool batch_draw_or_clear,
                                            bool batch_is_clear) {
       last_batch_draw_or_clear = batch_draw_or_clear;
+      last_batch_is_zoom_hotkey = sig_is_zoom_hotkey(sig);
       if (batch_is_clear) {
         canvas_clear_count += 1;
       }
@@ -560,7 +580,8 @@ struct RealtimeSession {
         has_unclosed_tool_call = true;
         return DispatchAction::kStopLoopGuard;
       }
-      if (consecutive_repeat_batches >= 4) {
+      const int loop_limit = last_batch_is_zoom_hotkey ? 2 : 4;
+      if (consecutive_repeat_batches >= loop_limit) {
         phase = Phase::kIdle;
         task_active = false;
         if (!has_done) has_unclosed_tool_call = true;
@@ -608,6 +629,61 @@ inline bool sky_is_continuation_utterance(std::string_view raw) {
     }
   }
   return false;
+}
+
+inline bool sky_is_explicit_stop_command(std::string_view raw) {
+  const std::string s = serve_detail::trim_ascii(raw);
+  if (s.empty()) return false;
+  const std::string low = serve_detail::lower_ascii(s);
+  static const char* kNegations[] = {
+      "不要停", "别停", "不停", "don't stop", "don’t stop",
+      "dont stop", "do not stop", "keep going"};
+  for (const char* neg : kNegations) {
+    if (s.find(neg) != std::string::npos ||
+        low.find(neg) != std::string::npos) {
+      return false;
+    }
+  }
+  static const char* kZhStops[] = {
+      "停", "停下", "停一下", "停止", "先停", "别画了",
+      "别动", "不要动", "暂停", "取消", "不要操作"};
+  for (const char* kw : kZhStops) {
+    if (s == kw || (s.size() <= 30 && s.find(kw) != std::string::npos)) {
+      return true;
+    }
+  }
+  static const char* kEnStops[] = {
+      "stop", "pause", "cancel", "halt", "abort", "freeze"};
+  for (const char* kw : kEnStops) {
+    const std::string_view k(kw);
+    if (low == k) return true;
+    if (low.size() <= 30) {
+      size_t pos = 0;
+      while ((pos = low.find(k, pos)) != std::string::npos) {
+        const bool left_ok =
+            (pos == 0 ||
+             !std::isalnum(static_cast<unsigned char>(low[pos - 1])));
+        const size_t end = pos + k.size();
+        const bool right_ok =
+            (end == low.size() ||
+             !std::isalnum(static_cast<unsigned char>(low[end])));
+        if (left_ok && right_ok) return true;
+        pos += 1;
+      }
+    }
+  }
+  return false;
+}
+
+inline std::string sky_join_live_utterances(
+    const std::vector<std::string>& items) {
+  std::string out;
+  for (const std::string& u : items) {
+    if (u.empty()) continue;
+    if (!out.empty()) out += "；";
+    out += u;
+  }
+  return out;
 }
 
 inline bool sky_wants_no_tools(std::string_view text) {
@@ -1486,38 +1562,49 @@ class RealtimeApi::Impl {
     if (session->warmup_held) {
       abort_warmup(session, "new_onset_before_confirm");
     }
-    // ASR final has already cleared request_id while VLM/TTS is active, so
-    // response cancellation must not be gated on an ASR request being present.
-    const std::string interrupted_response_id = session->response_request_id;
-    barge_in_response(wsi, session);
-    if (session->computer_use &&
-        (session->computer_step_count > 0 ||
-         session->sky.is_busy() ||
-         !session->pending_safety_check_id.empty() ||
-         !interrupted_response_id.empty())) {
-      std::cerr << "realtime sky_voice_barge_in sid=" << session->unified_session
+    const bool sky_running_non_destructive =
+        session->computer_use && !session->audio_output &&
+        (session->sky.is_busy() || !session->response_request_id.empty());
+    std::string interrupted_response_id;
+    if (!sky_running_non_destructive) {
+      // ASR final has already cleared request_id while VLM/TTS is active, so
+      // response cancellation must not be gated on an ASR request being present.
+      interrupted_response_id = session->response_request_id;
+      barge_in_response(wsi, session);
+      if (session->computer_use &&
+          (session->sky.is_busy() ||
+           !session->pending_safety_check_id.empty() ||
+           !interrupted_response_id.empty())) {
+        std::cerr << "realtime sky_voice_barge_in sid=" << session->unified_session
+                  << " step=" << session->computer_step_count
+                  << " waiting_tools=" << (session->sky.waiting_tool() ? 1 : 0)
+                  << " epoch=" << session->sky.run_epoch
+                  << " resp=" << interrupted_response_id << "\n";
+        if (!session->pending_safety_check_id.empty()) {
+          const std::string cid = session->pending_safety_check_id;
+          const std::string rid = session->pending_safety_response_id;
+          session->pending_safety_check_id.clear();
+          session->pending_safety_response_id.clear();
+          session->pending_safety_commands.clear();
+          send(wsi, session,
+               {{"type", "computer.safety.finished"},
+                {"check_id", cid},
+                {"response_id", rid},
+                {"outcome", "cancelled"}});
+        }
+        session->computer_step_count = 0;
+        session->sky.interrupt();
+        send(wsi, session,
+             {{"type", "computer.interrupted"},
+              {"reason", "user_voice_barge_in"},
+              {"segment_id", session->segment_id}});
+      }
+    } else {
+      std::cerr << "realtime sky_full_duplex_listen sid="
+                << session->unified_session
                 << " step=" << session->computer_step_count
                 << " waiting_tools=" << (session->sky.waiting_tool() ? 1 : 0)
-                << " epoch=" << session->sky.run_epoch
-                << " resp=" << interrupted_response_id << "\n";
-      if (!session->pending_safety_check_id.empty()) {
-        const std::string cid = session->pending_safety_check_id;
-        const std::string rid = session->pending_safety_response_id;
-        session->pending_safety_check_id.clear();
-        session->pending_safety_response_id.clear();
-        session->pending_safety_commands.clear();
-        send(wsi, session,
-             {{"type", "computer.safety.finished"},
-              {"check_id", cid},
-              {"response_id", rid},
-              {"outcome", "cancelled"}});
-      }
-      session->computer_step_count = 0;
-      session->sky.interrupt();
-      send(wsi, session,
-           {{"type", "computer.interrupted"},
-            {"reason", "user_voice_barge_in"},
-            {"segment_id", session->segment_id}});
+                << " resp=" << session->response_request_id << "\n";
     }
     if (session->vad) session->vad->reset_reference();
     // Barge-in: a new utterance while the previous turn still computes.
@@ -1546,6 +1633,9 @@ class RealtimeApi::Impl {
     session->speech_open = true;
     json started = {{"type", "input_audio_buffer.speech_started"},
                     {"segment_id", session->segment_id}};
+    if (sky_running_non_destructive) {
+      started["non_interrupting"] = true;
+    }
     if (!interrupted_response_id.empty()) {
       started["interrupted_response_id"] = interrupted_response_id;
     }
@@ -2520,10 +2610,14 @@ class RealtimeApi::Impl {
                       << " eligible=" << session->warmup_eligible_text.size()
                       << " final_chars=" << text.size() << "\n";
             abort_warmup(session, "warmup_final_mismatch");
-            start_response(wsi, session, text);
+            if (!handle_sky_live_user_input(wsi, session, text)) {
+              start_response(wsi, session, text);
+            }
           }
         } else {
-          start_response(wsi, session, text);
+          if (!handle_sky_live_user_input(wsi, session, text)) {
+            start_response(wsi, session, text);
+          }
         }
         std::cerr << "realtime turn_done segment=" << session->segment_id
                   << " previews=" << session->partial_count
@@ -2792,10 +2886,12 @@ class RealtimeApi::Impl {
     if (want_interrupt && !session->response_request_id.empty()) {
       barge_in_response(wsi, session);
     }
-    // Passive desktop watcher polls must NEVER hijack an active generation
-    // mid-decode: buffer the freshest frame in latest_screen_image_url so the
-    // very next step or idle flush picks it up with zero latency penalty.
-    if (is_passive && !session->response_request_id.empty()) {
+    // Passive desktop watcher polls must NEVER hijack an active generation or
+    // burn KV compaction churn while a tool batch is running (computer.command.results
+    // will deliver the exact settled post-action screenshot right at the tail!).
+    if (is_passive &&
+        (!session->response_request_id.empty() || session->sky.waiting_tool() ||
+         session->sky.waiting_safety())) {
       return;
     }
     if (live_visual_ctrl_.enabled()) {
@@ -2819,6 +2915,71 @@ class RealtimeApi::Impl {
     submit_background_visual_ingest(session);
   }
 
+  // True Full-Duplex Sky live input router: while text-only Sky is actively
+  // thinking or executing a Mac batch, explicit stop commands halt immediately
+  // without launching a new tool task, while all other spoken/typed utterances
+  // queue non-destructively into `pending_live_utterances` for seamless folding
+  // into the very next step!
+  bool handle_sky_live_user_input(lws* wsi, RealtimeSession* session,
+                                  const std::string& text) {
+    if (!(session->computer_use && !session->audio_output &&
+          (session->sky.is_busy() || !session->response_request_id.empty()))) {
+      return false;
+    }
+    const std::string trimmed = serve_detail::trim_ascii(text);
+    if (trimmed.empty()) {
+      return true;
+    }
+    if (sky_is_explicit_stop_command(trimmed)) {
+      std::cerr << "realtime sky_voice_stop sid=" << session->unified_session
+                << " text=\"" << trimmed << "\"\n";
+      barge_in_response(wsi, session);
+      if (!session->pending_safety_check_id.empty()) {
+        const std::string cid = session->pending_safety_check_id;
+        const std::string rid = session->pending_safety_response_id;
+        session->pending_safety_check_id.clear();
+        session->pending_safety_response_id.clear();
+        session->pending_safety_commands.clear();
+        send(wsi, session,
+             {{"type", "computer.safety.finished"},
+              {"check_id", cid},
+              {"response_id", rid},
+              {"outcome", "cancelled"}});
+      }
+      session->computer_step_count = 0;
+      session->sky.interrupt();
+      session->sky.pending_live_utterances.clear();
+      send(wsi, session,
+           {{"type", "computer.interrupted"},
+            {"reason", "user_voice_stop"},
+            {"segment_id", session->segment_id}});
+      const std::string stop_resp_id =
+          "sky-stop-" + std::to_string(++next_request_id_);
+      send(wsi, session,
+           {{"type", "response.text.delta"},
+            {"response_id", stop_resp_id},
+            {"segment_id", session->segment_id},
+            {"text", "好的，已停下。"}});
+      send(wsi, session,
+           {{"type", "response.completed"},
+            {"response_id", stop_resp_id},
+            {"segment_id", session->segment_id}});
+      return true;
+    }
+    std::cerr << "realtime sky_live_input_queued sid="
+              << session->unified_session << " text=\"" << trimmed << "\"\n";
+    session->sky.pending_live_utterances.push_back(trimmed);
+    while (session->sky.pending_live_utterances.size() > 6) {
+      session->sky.pending_live_utterances.erase(
+          session->sky.pending_live_utterances.begin());
+    }
+    send(wsi, session,
+         {{"type", "computer.live_input_queued"},
+          {"text", trimmed},
+          {"queued", session->sky.pending_live_utterances.size()}});
+    return true;
+  }
+
   void handle_input_text(lws* wsi, RealtimeSession* session,
                          const json& event) {
     if (!session->ready) {
@@ -2829,10 +2990,13 @@ class RealtimeApi::Impl {
       throw ProtocolError("input_text requires a non-empty text string");
     }
     const std::string text = event["text"].get<std::string>();
+    session->segment_id += 1;
+    if (handle_sky_live_user_input(wsi, session, text)) {
+      return;
+    }
     session->pending_safety_check_id.clear();
     session->pending_safety_response_id.clear();
     session->pending_safety_commands.clear();
-    session->segment_id += 1;
     start_response(wsi, session, text);
   }
 
@@ -2946,14 +3110,25 @@ class RealtimeApi::Impl {
               << " changed=" << (event.value("screen_changed", true) ? 1 : 0)
               << " count=" << res_count << "\n";
     if (res_aborted || res_has_done) {
+      std::string deferred_live;
+      if (res_has_done && !session->sky.pending_live_utterances.empty()) {
+        deferred_live =
+            sky_join_live_utterances(session->sky.pending_live_utterances);
+      }
       session->sky.stop_task();
       if (res_has_done) {
         session->sky.has_unclosed_tool_call = false;
         session->sky.stale_batch_discard = false;
       }
+      if (!deferred_live.empty()) {
+        start_response(wsi, session, deferred_live);
+      }
       return;
     }
-    if (session->speech_open || session->sky.stale_batch_discard ||
+    // Only drop stale results when an explicit stop / physical interrupt /
+    // voice stop (or TTS barge-in) set `stale_batch_discard` — NEVER simply
+    // because `session->speech_open == true` during non-destructive full-duplex!
+    if (session->sky.stale_batch_discard ||
         session->sky.phase == RealtimeSession::SkyAgentLoop::Phase::kThinking ||
         session->sky.phase ==
             RealtimeSession::SkyAgentLoop::Phase::kWaitingSafety) {
@@ -3098,10 +3273,12 @@ class RealtimeApi::Impl {
       session->sky.consecutive_no_change_batches = 0;
       // Genuine visual progress on Period-1 non-drawing navigation (e.g.
       // scrolling a long page or clicking Next 35x) is NOT a stuck loop;
-      // identical draw/clear batches and A->B->A->B alternating cycles MUST
-      // NOT reset the repeat counter even when pixels change!
+      // identical draw/clear batches, A->B->A->B alternating cycles, and
+      // repeated zoom hotkeys MUST NOT reset the repeat counter even when
+      // pixels change!
       if (!session->sky.last_batch_draw_or_clear &&
-          !session->sky.last_batch_was_alternating_cycle) {
+          !session->sky.last_batch_was_alternating_cycle &&
+          !session->sky.last_batch_is_zoom_hotkey) {
         session->sky.consecutive_repeat_batches = 0;
         session->sky.repeat_batch_warning_pending = false;
       }
@@ -3161,13 +3338,36 @@ class RealtimeApi::Impl {
                 "Check the updated screenshot/ruler/AX and try a different tool or "
                 "coordinates, or call finish_task if complete/blocked.";
     }
-    obs["next_instruction"] =
-        (has_visual_diff && ran_desktop_mutating && !screen_changed)
-            ? "Screen pixels did NOT change! Do NOT call finish_task claiming success; "
-              "diagnose why the action had no effect and invoke corrective tool(s) now."
-            : "Observe the updated screenshot and tool outputs above. Invoke the next "
-              "tool(s) immediately to advance the goal, or call finish_task(summary) "
-              "only when the goal is visibly complete.";
+    std::string live_msg;
+    if (!session->sky.pending_live_utterances.empty()) {
+      live_msg = sky_join_live_utterances(session->sky.pending_live_utterances);
+      session->sky.pending_live_utterances.clear();
+    }
+    if (!live_msg.empty()) {
+      if (session->sky.goal.empty()) {
+        session->sky.goal = live_msg;
+      } else if (session->sky.goal.find(live_msg) == std::string::npos) {
+        std::string merged_goal = session->sky.goal + "；" + live_msg;
+        utf8_truncate_safe(merged_goal, 400);
+        session->sky.goal = std::move(merged_goal);
+      }
+      obs["goal"] = session->sky.goal;
+      obs["live_user_message"] = live_msg;
+      obs["next_instruction"] =
+          "The user just spoke/sent live input while you were executing: '" +
+          live_msg +
+          "'. Seamlessly incorporate their request (or answer them while "
+          "continuing) in your VERY NEXT tool call or reply — do NOT restart "
+          "from scratch!";
+    } else {
+      obs["next_instruction"] =
+          (has_visual_diff && ran_desktop_mutating && !screen_changed)
+              ? "Screen pixels did NOT change! Do NOT call finish_task claiming success; "
+                "diagnose why the action had no effect and invoke corrective tool(s) now."
+              : "Observe the updated screenshot and tool outputs above. Invoke the next "
+                "tool(s) immediately to advance the goal, or call finish_task(summary) "
+                "only when the goal is visibly complete.";
+    }
     start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
                    primary_tool,
                    /*temperature_override=*/need_temp_breakout ? 0.45 : 0.0);
@@ -3221,8 +3421,20 @@ class RealtimeApi::Impl {
         event.value("reason", std::string("user_physical_input"));
     std::cerr << "realtime sky_interrupt sid=" << session->unified_session
               << " reason=\"" << reason << "\"\n";
-    session->sky.interrupt();
+    if (session->warmup_held) {
+      abort_warmup(session, "computer_interrupt");
+    }
     barge_in_response(wsi, session);
+    if (!session->request_id.empty()) {
+      interrupt_request(session, "computer_interrupt");
+    }
+    session->speech_open = false;
+    session->atd_active_speak_chunks = 0;
+    clear_preview(wsi, session);
+    session->final_committed = session->audio.size();
+    reset_turn(session);
+    session->sky.interrupt();
+    session->sky.pending_live_utterances.clear();
     if (!session->pending_safety_check_id.empty()) {
       const std::string cid = session->pending_safety_check_id;
       const std::string rid = session->pending_safety_response_id;
@@ -3322,6 +3534,22 @@ class RealtimeApi::Impl {
         session->latest_screen_dirty = false;
       }
     }
+    // Always place the freshest full screenshot right at the tail of user turns
+    // and repeat-breakout/multi-turn retries (whenever it wasn't just attached
+    // on the immediately preceding turn) so the model ALWAYS sees the exact
+    // current canvas uncompressed right before <|Assistant|>!
+    if (!attach_screen && session->computer_use &&
+        !session->latest_screen_image_url.empty() &&
+        (role_override == "user" || tool_name == "repeat_breakout" ||
+         session->sky_turns_since_attached_img >= 2) &&
+        (session->last_query_attached_frame_seq != session->screen_ctx.frame_seq ||
+         session->sky_turns_since_attached_img >= 1)) {
+      if (live_visual_ctrl_.enabled()) {
+        (void)live_visual_ctrl_.prepare_for_query(
+            session->unified_session, session->screen_ctx.frame_seq);
+      }
+      attach_screen = true;
+    }
     if (attach_screen) {
       Value::Array parts;
       Value::Map img_part;
@@ -3336,12 +3564,17 @@ class RealtimeApi::Impl {
       parts.push_back(Value(std::move(txt_part)));
       message["content"] = Value(std::move(parts));
       session->latest_screen_dirty = false;
+      session->last_query_attached_frame_seq = session->screen_ctx.frame_seq;
+      session->sky_turns_since_attached_img = 0;
       if (live_visual_ctrl_.enabled() && session->screen_ctx.frame_seq > 0) {
         live_visual_ctrl_.mark_ingested(session->unified_session,
                                         session->screen_ctx.frame_seq);
       }
     } else {
       message["content"] = Value(effective_text);
+      if (session->computer_use) {
+        session->sky_turns_since_attached_img += 1;
+      }
     }
     messages.push_back(Value(std::move(message)));
     inputs["messages"] = Value(std::move(messages));
@@ -3379,6 +3612,10 @@ class RealtimeApi::Impl {
     if (!session->reasoning_effort.empty()) {
       payload.request.params["reasoning_effort"] =
           Value(session->reasoning_effort);
+    }
+    if (session->computer_use &&
+        serve_detail::lower_ascii(session->reasoning_effort) == "low") {
+      payload.request.params["max_thinking_tokens"] = Value(int64_t{512});
     }
     if (session->computer_use) {
       payload.request.params["visual_session_op"] = Value("query");
@@ -3891,6 +4128,8 @@ class RealtimeApi::Impl {
               // Wave 133/141: Mature Agent Loop dispatch + self-healing recovery.
               std::string auto_nudge_prompt;
               std::string auto_nudge_tool;
+              bool auto_nudge_empty_think_stall = false;
+              std::string deferred_live_input;
               if (session->computer_use) {
                 auto cmds = session->sky_filter.commands();
                 auto perrs = session->sky_filter.parse_errors();
@@ -3969,10 +4208,18 @@ class RealtimeApi::Impl {
                                       DispatchAction::kRepeatBreakout) {
                       auto_nudge_tool = "repeat_breakout";
                       auto_nudge_prompt = build_repeat_breakout_prompt(session);
+                    } else if (action == RealtimeSession::SkyAgentLoop::
+                                             DispatchAction::kStopLoopGuard &&
+                               !session->sky.pending_live_utterances.empty()) {
+                      deferred_live_input = sky_join_live_utterances(
+                          session->sky.pending_live_utterances);
+                      session->sky.pending_live_utterances.clear();
                     }
                   }
                 } else {
                   const bool has_parse_err = !perrs.empty();
+                  const bool has_live_input =
+                      !session->sky.pending_live_utterances.empty();
                   const bool mid_task_stall =
                       (session->computer_step_count > 0 &&
                        session->sky.task_active);
@@ -3980,10 +4227,14 @@ class RealtimeApi::Impl {
                       (session->sky.task_active &&
                        session->computer_step_count == 0 &&
                        !sky_wants_no_tools(session->sky.goal) &&
-                       (session->response_text.empty() ||
+                       (serve_detail::trim_ascii(session->response_text).empty() ||
                         sky_looks_like_unexecuted_action_promise(
                             session->response_text)));
-                  if (session->sky.nudge_count < 2 &&
+                  if (has_live_input && !has_parse_err) {
+                    deferred_live_input = sky_join_live_utterances(
+                        session->sky.pending_live_utterances);
+                    session->sky.stop_task();
+                  } else if (session->sky.nudge_count < 2 &&
                       session->computer_step_count <
                           session->max_computer_steps) {
                     if (has_parse_err) {
@@ -3991,6 +4242,10 @@ class RealtimeApi::Impl {
                       for (const auto& pe : perrs) {
                         if (!err_summary.empty()) err_summary += "; ";
                         err_summary += pe;
+                        if (pe.find("empty_visible_after_think") !=
+                            std::string::npos) {
+                          auto_nudge_empty_think_stall = true;
+                        }
                       }
                       auto_nudge_tool = "tool_error";
                       auto_nudge_prompt = json_dump_safe(
@@ -4023,6 +4278,10 @@ class RealtimeApi::Impl {
                   } else if (has_parse_err || mid_task_stall || action_prose_stall) {
                     // Retries exhausted: NEVER die silently — report exact failure
                     // reason both as structured computer.status and visible prose!
+                    if (has_live_input) {
+                      deferred_live_input = sky_join_live_utterances(
+                          session->sky.pending_live_utterances);
+                    }
                     session->sky.stop_task();
                     std::string reason = has_parse_err
                         ? ("工具调用格式连续重试失败：" + perrs.front())
@@ -4031,7 +4290,7 @@ class RealtimeApi::Impl {
                          {{"type", "computer.status"},
                           {"phase", "stopped_after_retries"},
                           {"detail", reason}});
-                    if (session->response_text.empty()) {
+                    if (serve_detail::trim_ascii(session->response_text).empty()) {
                       const std::string fallback = "⚠️ " + reason;
                       session->response_text = fallback;
                       send(wsi, session,
@@ -4041,6 +4300,10 @@ class RealtimeApi::Impl {
                             {"text", fallback}});
                     }
                   } else {
+                    if (has_live_input) {
+                      deferred_live_input = sky_join_live_utterances(
+                          session->sky.pending_live_utterances);
+                    }
                     session->sky.stop_task();
                   }
                 }
@@ -4061,6 +4324,8 @@ class RealtimeApi::Impl {
                 send(wsi, session, audio_done);
               }
               send(wsi, session, completed);
+              const bool empty_response_text =
+                  serve_detail::trim_ascii(session->response_text).empty();
               if (!auto_nudge_prompt.empty() && !session->playback_ack) {
                 if (unified_ != nullptr) unified_->release(event.request_id);
                 disown_unified_response(event.request_id);
@@ -4092,12 +4357,28 @@ class RealtimeApi::Impl {
                                            std::to_string(session->sky.nudge_count) + ")…"
                                      : "任务尚未完成，正在自动推进下一步工具调用 (#" +
                                            std::to_string(session->sky.nudge_count) + ")…"}});
-                // Break deterministic greedy T=0 repeat loops on tool_error retries.
-                const double retry_temp =
-                    (auto_nudge_tool == "tool_error") ? 0.35 : 0.0;
+                // Break deterministic greedy T=0 repeat loops on empty-response
+                // / empty-think stalls and 2nd parse-error retry; keep greedy
+                // T=0 on 1st normal tool_error retry (prompt already changed
+                // with error details, preserving DSpark 550+ tok/s and exact
+                // ASCII tool names).
+                const bool need_temp_nudge =
+                    auto_nudge_empty_think_stall ||
+                    (auto_nudge_tool == "agent_loop" && empty_response_text) ||
+                    (auto_nudge_tool == "tool_error" &&
+                     session->sky.nudge_count >= 2);
+                const double retry_temp = need_temp_nudge ? 0.35 : 0.0;
                 start_response(wsi, session, auto_nudge_prompt,
                                /*role_override=*/"tool", auto_nudge_tool,
                                retry_temp);
+                break;
+              }
+              if (!deferred_live_input.empty() && !session->playback_ack) {
+                if (unified_ != nullptr) unified_->release(event.request_id);
+                disown_unified_response(event.request_id);
+                session->response_request_id.clear();
+                reset_response_tracking(session);
+                start_response(wsi, session, deferred_live_input);
                 break;
               }
             }

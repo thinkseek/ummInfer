@@ -262,10 +262,10 @@ __global__ void dsv41_lamport_collect_plain_bf16_kernel(
 // compressed lengths [M] for ratio 2 & 1, and scalar `*step_start_pos` for
 // graph-capturable devpos compressor/indexer kernels.
 __global__ void dsv41_build_step_meta_kernel(
-    int start_pos, int m, int64_t* __restrict__ positions,
+    int start_pos, int64_t rope_offset, int m, int64_t* __restrict__ positions,
     int* __restrict__ swa_slots, int* __restrict__ swa_indices,
     int* __restrict__ comp_lens_r2, int* __restrict__ comp_lens_r1,
-    int* __restrict__ step_start_pos) {
+    int* __restrict__ step_start_pos, int64_t* __restrict__ step_rope_offset) {
   const int t = blockIdx.x;
   const int tid = threadIdx.x;  // 0..127
   if (t >= m) return;
@@ -274,7 +274,10 @@ __global__ void dsv41_build_step_meta_kernel(
     if (t == 0 && step_start_pos != nullptr) {
       *step_start_pos = start_pos;
     }
-    positions[t] = static_cast<int64_t>(pos);
+    if (t == 0 && step_rope_offset != nullptr) {
+      *step_rope_offset = rope_offset;
+    }
+    positions[t] = static_cast<int64_t>(pos) + rope_offset;
     swa_slots[t] = pos & kSwaRingMask;
     comp_lens_r2[t] = (pos + 1) / 2;
     comp_lens_r1[t] = pos + 1;
@@ -289,32 +292,31 @@ __global__ void dsv41_build_step_meta_kernel(
 }
 
 // Single-block DSpark context metadata for `dspark_swa_` (128-slot context ring).
-__global__ void dsv41_dspark_ctx_meta_kernel(int start_pos, int count,
+__global__ void dsv41_dspark_ctx_meta_kernel(int start_pos, int64_t rope_offset,
+                                             int count,
                                              int64_t* __restrict__ positions,
                                              int* __restrict__ swa_slots) {
   const int t = threadIdx.x;
   if (t >= count) return;
   const int pos = start_pos + t;
-  positions[t] = static_cast<int64_t>(pos);
+  positions[t] = static_cast<int64_t>(pos) + rope_offset;
   swa_slots[t] = pos & (kSwaWindow - 1);
 }
 
 // Fixed-stride-133 DSpark k=5 input preparation (CUDA-graph invariant stride!).
 // `anchor_tok` is passed directly as a scalar (eliminating a host->dev memcpy!);
-// `anchor_pos` (= cur_pos_) is the position of `anchor_tok`; `dspark_swa_`
-// holds context positions [0 .. anchor_pos - 1], so:
-//   - draft tokens [anchor, NOISE, NOISE, NOISE, NOISE] live at [anchor_pos .. anchor_pos+4]
-//   - valid SWA context slots = min(anchor_pos, 128) (matching model.py:1027,1057!).
+// `anchor_pos` (= cur_pos_) is the physical slot of `anchor_tok`, while
+// `anchor_pos + rope_offset` is its monotonic logical RoPE position.
 __global__ void dsv41_dspark_prep_fixed133_kernel(
     int anchor_tok, int* __restrict__ anchor_token_dev, int anchor_pos,
-    int block_size, int noise_token_id, int* __restrict__ draft_ids,
-    int64_t* __restrict__ positions, int* __restrict__ draft_swa_slots,
-    int* __restrict__ swa_indices_133) {
+    int64_t rope_offset, int block_size, int noise_token_id,
+    int* __restrict__ draft_ids, int64_t* __restrict__ positions,
+    int* __restrict__ draft_swa_slots, int* __restrict__ swa_indices_133) {
   const int tid = threadIdx.x;  // 0..255
   if (tid == 0) anchor_token_dev[0] = anchor_tok;
   if (tid < block_size) {
     draft_ids[tid] = (tid == 0) ? anchor_tok : noise_token_id;
-    positions[tid] = static_cast<int64_t>(anchor_pos + tid);
+    positions[tid] = static_cast<int64_t>(anchor_pos + tid) + rope_offset;
     draft_swa_slots[tid] = kSwaWindow + tid;
   }
   const int ctx_len = (anchor_pos < kSwaWindow) ? anchor_pos : kSwaWindow;
@@ -533,6 +535,7 @@ struct Dsv41TpGroup {
 struct Dsv41KvSnapshot {
   std::vector<int> token_ids;
   int len = 0;
+  int64_t rope_offset = 0;
   bool has_dspark = false;
   bool host_pinned = false;
   size_t total_bytes = 0;
@@ -566,6 +569,7 @@ struct Dsv41KvSnapshot {
       release();
       token_ids = std::move(o.token_ids);
       len = o.len;
+      rope_offset = o.rope_offset;
       has_dspark = o.has_dspark;
       host_pinned = o.host_pinned;
       total_bytes = o.total_bytes;
@@ -731,6 +735,7 @@ struct Engine::Impl {
   int* d_ids_ = nullptr;
   int64_t* d_positions_ = nullptr;
   int* d_step_start_pos_ = nullptr;
+  int64_t* d_step_rope_offset_ = nullptr;
   int* d_swa_slots_ = nullptr;
   int* d_swa_indices_ = nullptr;
   int* d_comp_lens_r2_ = nullptr;
@@ -841,6 +846,13 @@ struct Engine::Impl {
   }
 
   int cur_pos_ = 0;
+  // Strictly monotonic non-negative EVEN RoPE offset accumulated across
+  // `visual_shared` KV compactions so every compacted/newly-ingested frame
+  // retains strictly causal, non-colliding logical RoPE positions
+  // (`rope_pos = cur_pos_ + rope_offset_`) across all 40 layers, all 8 sparse
+  // indexers, and all 3 DSpark layers!
+  int64_t rope_offset_ = 0;
+  int64_t rollback_rope_offset_ = 0;
 
   // Cross-request PrefixCache + PR #1 visual_shared streaming sessions.
   std::vector<Dsv41KvSnapshot> prefix_cache_;
@@ -851,6 +863,7 @@ struct Engine::Impl {
     std::unique_ptr<kv_cache::VisualSharedKvController> ctrl;
     Dsv41KvSnapshot snapshot;
     int live_len = 0;
+    int64_t live_rope_offset = 0;
     bool track_dspark = false;
   };
   std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
@@ -1254,6 +1267,7 @@ struct Engine::Impl {
     cf(d_ids_);
     cf(d_positions_);
     cf(d_step_start_pos_);
+    cf(d_step_rope_offset_);
     cf(d_swa_slots_);
     cf(d_swa_indices_);
     cf(d_comp_lens_r2_);
@@ -1411,6 +1425,8 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaMalloc(&d_positions_, M * sizeof(int64_t)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_step_start_pos_, sizeof(int)));
     DSV41_CUDA_CHECK(cudaMemset(d_step_start_pos_, 0, sizeof(int)));
+    DSV41_CUDA_CHECK(cudaMalloc(&d_step_rope_offset_, sizeof(int64_t)));
+    DSV41_CUDA_CHECK(cudaMemset(d_step_rope_offset_, 0, sizeof(int64_t)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_swa_slots_, M * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_swa_indices_, M * kSwaWindow * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_comp_lens_r2_, M * sizeof(int)));
@@ -1494,6 +1510,8 @@ struct Engine::Impl {
 
   void reset_cache() {
     cur_pos_ = 0;
+    rope_offset_ = 0;
+    rollback_rope_offset_ = 0;
     engram_hist_ids_.clear();
     engram_hist_mask_.clear();
     if (engram_session_) engram_session_->reset();
@@ -1916,10 +1934,10 @@ struct Engine::Impl {
         K::launch_dsv41_indexer_k_insert(
             d_idx_k_raw_, reinterpret_cast<const bf16*>(lw.idx_k_norm),
             kRmsNormEps, idx_k_cache_[slot], start_comp_idx, n_emitted, ratio,
-            cos_sin_yarn_, /*simulate_fp4=*/true, stream_);
+            cos_sin_yarn_, /*simulate_fp4=*/true, stream_, rope_offset_);
         K::launch_dsv41_comp_kv_rope_insert(
             d_comp_latent_, comp_kv_[slot], start_comp_idx, n_emitted, ratio,
-            cos_sin_yarn_, stream_);
+            cos_sin_yarn_, stream_, rope_offset_);
       }
     }
 
@@ -1970,10 +1988,10 @@ struct Engine::Impl {
       K::launch_dsv41_indexer_k_insert_devpos(
           d_idx_k_raw_, reinterpret_cast<const bf16*>(lw.idx_k_norm),
           kRmsNormEps, idx_k_cache_[slot], d_step_start_pos_, m, ratio,
-          cos_sin_yarn_, /*simulate_fp4=*/true, stream_);
+          cos_sin_yarn_, /*simulate_fp4=*/true, stream_, d_step_rope_offset_);
       K::launch_dsv41_comp_kv_rope_insert_devpos(
           d_comp_latent_, comp_kv_[slot], d_step_start_pos_, m, ratio,
-          cos_sin_yarn_, stream_);
+          cos_sin_yarn_, stream_, d_step_rope_offset_);
     }
 
     // Persistent fixed-grid FP8 indexer logits + candidate/topk selection at
@@ -2295,8 +2313,9 @@ struct Engine::Impl {
   // monolithic `cudaGraphLaunch(gs.execs[1])` covering ALL of L1..L39 + tail!
   void launch_decode_seg0(int m, int start_pos, bool capture_greedy_tail) {
     dsv41_build_step_meta_kernel<<<m, 128, 0, stream_>>>(
-        start_pos, m, d_positions_, d_swa_slots_, d_swa_indices_,
-        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
+        start_pos, rope_offset_, m, d_positions_, d_swa_slots_, d_swa_indices_,
+        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_,
+        d_step_rope_offset_);
     SegmentedGraphSet& gs = (m == 1) ? graph_m1_ : graph_m6_;
     ensure_segmented_graph(gs, m, capture_greedy_tail);
     DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[0], stream_));
@@ -2350,8 +2369,9 @@ struct Engine::Impl {
     }
 
     dsv41_build_step_meta_kernel<<<m, 128, 0, stream_>>>(
-        start_pos, m, d_positions_, d_swa_slots_, d_swa_indices_,
-        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
+        start_pos, rope_offset_, m, d_positions_, d_swa_slots_, d_swa_indices_,
+        d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_,
+        d_step_rope_offset_);
     const bool fast_lam = (tp_world_ > 1 && m <= K::kDecodeMaxM);
     bf16* h_cur = d_h_a_;
     bf16* h_alt = d_h_b_;
@@ -2474,8 +2494,9 @@ struct Engine::Impl {
       }
 
       dsv41_build_step_meta_kernel<<<chunk, 128, 0, stream_>>>(
-          pos_cursor, chunk, d_positions_, d_swa_slots_, d_swa_indices_,
-          d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_);
+          pos_cursor, rope_offset_, chunk, d_positions_, d_swa_slots_,
+          d_swa_indices_, d_comp_lens_r2_, d_comp_lens_r1_, d_step_start_pos_,
+          d_step_rope_offset_);
 
       // Extract vision positions belonging to this chunk [offset .. offset + chunk).
       const bf16* chunk_vis_emb = nullptr;
@@ -2592,7 +2613,7 @@ struct Engine::Impl {
         d_main_hidden_ + static_cast<size_t>(skip) * (3 * kHidden);
 
     dsv41_dspark_ctx_meta_kernel<<<1, eff_count, 0, stream_>>>(
-        eff_start, eff_count, d_positions_, d_swa_slots_);
+        eff_start, rope_offset_, eff_count, d_positions_, d_swa_slots_);
 
     if (use_cuda_graph_ && skip == 0 && eff_count >= 1 &&
         eff_count <= kDsparkVerifyWidth) {
@@ -2847,7 +2868,7 @@ struct Engine::Impl {
     const auto& ds = weights_->dspark;
     const bool greedy = (sampling.temperature <= 0.0f);
     dsv41_dspark_prep_fixed133_kernel<<<1, 256, 0, stream_>>>(
-        anchor_tok, d_dspark_anchor_, anchor_pos, kDsparkBlockSize,
+        anchor_tok, d_dspark_anchor_, anchor_pos, rope_offset_, kDsparkBlockSize,
         kDsparkNoiseTokenId, d_dspark_ids_, d_dspark_pos_, d_dspark_swa_slots_,
         d_dspark_swa_idx_);
 
@@ -2941,7 +2962,7 @@ struct Engine::Impl {
 
     const auto t_dec = std::chrono::steady_clock::now();
     bool draft_ready = false;
-    if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_) {
+    if (can_dspark && cur_pos_ + rope_offset_ + kDsparkVerifyWidth < max_seq_) {
       run_dspark_draft(cur_tok, cur_pos_, sampling, /*copy_to_host=*/true,
                        /*sync_host=*/true);
       draft_ready = true;
@@ -2951,7 +2972,7 @@ struct Engine::Impl {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during decode");
       }
-      if (cur_pos_ + kDsparkVerifyWidth >= max_seq_) break;
+      if (cur_pos_ + rope_offset_ + kDsparkVerifyWidth >= max_seq_) break;
 
       // Full-duplex mid-decode live video frame injection!
       if (live_sid != nullptr && res.decode_steps >= 1 &&
@@ -2974,7 +2995,8 @@ struct Engine::Impl {
             if (on_token && !on_token(cur_tok)) {
               throw GenerationAborted("aborted by callback after live frame");
             }
-            if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_) {
+            if (can_dspark &&
+                cur_pos_ + rope_offset_ + kDsparkVerifyWidth < max_seq_) {
               run_dspark_draft(cur_tok, cur_pos_, sampling, true, true);
               draft_ready = true;
             }
@@ -3127,6 +3149,7 @@ struct Engine::Impl {
                              bool to_host) {
     snap.release();
     snap.len = len;
+    snap.rope_offset = rope_offset_;
     snap.has_dspark = save_dspark && enable_dspark_ && weights_->dspark.loaded;
     snap.host_pinned = to_host;
     snap.engram_history_ids = engram_hist_ids_;
@@ -3224,6 +3247,7 @@ struct Engine::Impl {
     }
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     cur_pos_ = snap.len;
+    rope_offset_ = snap.rope_offset;
 
     // Replay compacted Engram history into EngramHashSession cleanly.
     engram_hist_ids_ = snap.engram_history_ids;
@@ -3247,6 +3271,7 @@ struct Engine::Impl {
   // so an external abort (voice barge-in / client disconnect) rolls GPU KV and
   // Engram history back to exact `base_len` even when no host snapshot exists.
   void save_rollback_tail(bool save_dspark) {
+    rollback_rope_offset_ = rope_offset_;
     const size_t swa_bytes =
         static_cast<size_t>(kLayers) * kSwaRingSlots * sizeof(K::SwaKvRecord);
     const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
@@ -3295,6 +3320,7 @@ struct Engine::Impl {
       DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     cur_pos_ = base_len;
+    rope_offset_ = rollback_rope_offset_;
     if (static_cast<int>(engram_hist_ids_.size()) > base_len) {
       engram_hist_ids_.resize(static_cast<size_t>(base_len));
     }
@@ -3438,6 +3464,15 @@ struct Engine::Impl {
     }
 
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    // Advance monotonic RoPE offset by evicted token count (rounded up to EVEN
+    // so ratio=2 compressor pair parity `(pos + rope_offset_) % 2 == pos % 2`
+    // holds strictly across all 4 KV source layers!) — prevents newly compacted
+    // frames from having future/colliding RoPE positions relative to queries!
+    const int64_t evicted = static_cast<int64_t>(old_len - keep_count);
+    if (evicted > 0) {
+      rope_offset_ += evicted;
+      if ((rope_offset_ & 1) != 0) rope_offset_ += 1;
+    }
     cur_pos_ = keep_count;
   }
 
@@ -3548,6 +3583,7 @@ struct Engine::Impl {
     vcfg.budget_tokens = budget;
     vcfg.recent_window =
         std::min(cfg.recent_window, std::max(64, (budget - p_len) / 2));
+    vcfg.min_recent_visual_chunks = std::max(0, cfg.min_recent_visual_chunks);
     vcfg.prefix_tokens = p_len;
     vcfg.nonvis_scale = cfg.nonvis_scale;
     vcfg.sink_tokens = cfg.sink_tokens;
@@ -3573,10 +3609,12 @@ struct Engine::Impl {
 
     live_visual_session_id_ = session_id;
     sess.live_len = p_len;
+    sess.live_rope_offset = rope_offset_;
     sess.track_dspark = track_ds;
     sess.stats.session_id = session_id;
     sess.stats.frames_ingested = 0;
     sess.stats.cur_tokens = p_len;
+    sess.stats.rope_offset = rope_offset_;
     sess.stats.prefix_tokens = p_len;
     sess.stats.budget_tokens = budget;
     sess.stats.last_prefill_ms = pre_ms;
@@ -3647,7 +3685,7 @@ struct Engine::Impl {
     const std::vector<ImageInput> imgs{frame_image};
     const PreparedVision pv = prepare_vision_inputs(frame_token_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (cur_pos_ + m + 32 > max_seq_) {
+    if (cur_pos_ + rope_offset_ + m + 32 > max_seq_) {
       throw std::runtime_error(
           "stream_visual_append_frame: frame exceeds max_seq headroom");
     }
@@ -3678,9 +3716,11 @@ struct Engine::Impl {
     const double compact_ms = ms_since(t_cmp0);
 
     sess.live_len = cur_pos_;
+    sess.live_rope_offset = rope_offset_;
     live_visual_session_id_ = session_id;
     sess.stats.frames_ingested += 1;
     sess.stats.cur_tokens = cur_pos_;
+    sess.stats.rope_offset = rope_offset_;
     sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
     sess.stats.last_vision_ms = pv.vision_ms;
     sess.stats.last_prefill_ms = prefill_ms;
@@ -3702,7 +3742,7 @@ struct Engine::Impl {
     ensure_visual_session_resident(session_id);
 
     const int m = static_cast<int>(text_token_ids.size());
-    if (cur_pos_ + m + 64 > max_seq_) {
+    if (cur_pos_ + rope_offset_ + m + 64 > max_seq_) {
       throw std::runtime_error(
           "stream_visual_append_text: tokens exceed max_seq headroom");
     }
@@ -3724,8 +3764,10 @@ struct Engine::Impl {
           std::max(0, old_len - static_cast<int>(keep_cols.size()));
     }
     sess.live_len = cur_pos_;
+    sess.live_rope_offset = rope_offset_;
     live_visual_session_id_ = session_id;
     sess.stats.cur_tokens = cur_pos_;
+    sess.stats.rope_offset = rope_offset_;
     sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
     sess.stats.last_prefill_ms = prefill_ms;
     sess.stats.resident_tier = "L1_HBM3";
@@ -3749,7 +3791,7 @@ struct Engine::Impl {
     const std::vector<ImageInput> imgs{live_f.image};
     const PreparedVision pv = prepare_vision_inputs(bridge_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (cur_pos_ + m + 32 > max_seq_) return false;
+    if (cur_pos_ + rope_offset_ + m + 32 > max_seq_) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
     prefill_slice(pv.expanded_ids.data(), pv.is_image_mask.data(),
@@ -3775,10 +3817,12 @@ struct Engine::Impl {
       }
     }
     sess.live_len = cur_pos_;
+    sess.live_rope_offset = rope_offset_;
     save_rollback_tail(track_dspark);
     sess.stats.frames_ingested += 1;
     sess.stats.live_frames_injected += 1;
     sess.stats.cur_tokens = cur_pos_;
+    sess.stats.rope_offset = rope_offset_;
     sess.stats.last_vision_ms = pv.vision_ms;
     sess.stats.last_prefill_ms = prefill_ms;
     sess.stats.over_base_max = sess.ctrl ? sess.ctrl->stats().over_base_max : 0;
@@ -4048,7 +4092,9 @@ struct Engine::Impl {
         use_dspark && enable_dspark_ && weights_->dspark.loaded && sess.track_dspark;
     ensure_visual_session_resident(session_id);
 
-    if (!commit_to_stream && sess.snapshot.len != sess.live_len) {
+    if (!commit_to_stream &&
+        (sess.snapshot.len != sess.live_len ||
+         sess.snapshot.rope_offset != sess.live_rope_offset)) {
       snapshot_live_kv_into(sess.snapshot, cur_pos_, sess.track_dspark,
                             /*to_host=*/true);
       sess.stats.offload_bytes = sess.snapshot.total_bytes;
@@ -4061,9 +4107,11 @@ struct Engine::Impl {
       save_rollback_tail(run_ds);
     }
     const int q_len = static_cast<int>(query_token_ids.size());
-    if (base_len + q_len + max_new_tokens + kDsparkVerifyWidth > max_seq_) {
-      const int avail =
-          std::max(1, max_seq_ - base_len - q_len - kDsparkVerifyWidth);
+    if (base_len + rope_offset_ + q_len + max_new_tokens + kDsparkVerifyWidth >
+        max_seq_) {
+      const int avail = static_cast<int>(
+          std::max<int64_t>(1, max_seq_ - base_len - rope_offset_ - q_len -
+                                   kDsparkVerifyWidth));
       max_new_tokens = std::min(max_new_tokens, avail);
     }
 
@@ -4101,13 +4149,16 @@ struct Engine::Impl {
         const bool live_injected =
             (sess.stats.live_frames_injected != initial_live_frames);
         const int target_len = live_injected ? sess.live_len : base_len;
-        if (!live_injected && sess.snapshot.len == base_len) {
+        if (!live_injected && sess.snapshot.len == base_len &&
+            sess.snapshot.rope_offset == rollback_rope_offset_) {
           restore_live_kv_from(sess.snapshot);
         } else {
           rollback_live_kv_to(target_len, run_ds);
         }
         sess.live_len = cur_pos_;
+        sess.live_rope_offset = rope_offset_;
         sess.stats.cur_tokens = cur_pos_;
+        sess.stats.rope_offset = rope_offset_;
         throw GenerationAborted("aborted during stream_visual_query");
       }
       if (sess.ctrl) {
@@ -4130,7 +4181,9 @@ struct Engine::Impl {
         sess.stats.over_base_max = sess.ctrl->stats().over_base_max;
       }
       sess.live_len = cur_pos_;
+      sess.live_rope_offset = rope_offset_;
       sess.stats.cur_tokens = cur_pos_;
+      sess.stats.rope_offset = rope_offset_;
       sess.stats.committed_turns += 1;
       sess.stats.resident_tier = "L1_HBM3";
       live_visual_session_id_ = session_id;
@@ -4441,7 +4494,9 @@ struct Engine::FullTpCluster {
 
     const auto t_dec = std::chrono::steady_clock::now();
     bool draft_ready = false;
-    if (can_dspark && ranks[0]->cur_pos_ + kDsparkVerifyWidth < ranks[0]->max_seq_) {
+    if (can_dspark &&
+        ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + kDsparkVerifyWidth <
+            ranks[0]->max_seq_) {
       const int init_pos = ranks[0]->cur_pos_;
       run_parallel([&](int r) {
         ranks[static_cast<size_t>(r)]->run_dspark_draft(
@@ -4455,7 +4510,10 @@ struct Engine::FullTpCluster {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during TP decode");
       }
-      if (ranks[0]->cur_pos_ + kDsparkVerifyWidth >= ranks[0]->max_seq_) break;
+      if (ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + kDsparkVerifyWidth >=
+          ranks[0]->max_seq_) {
+        break;
+      }
 
       // Full-duplex mid-decode live video frame injection across all TP ranks!
       if (live_sid != nullptr && res.decode_steps >= 1 &&
@@ -4483,13 +4541,17 @@ struct Engine::FullTpCluster {
             run_parallel([&](int r) {
               auto* impl = ranks[static_cast<size_t>(r)];
               impl->init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
-              if (can_dspark && new_pos + kDsparkVerifyWidth < impl->max_seq_) {
+              if (can_dspark &&
+                  new_pos + impl->rope_offset_ + kDsparkVerifyWidth <
+                      impl->max_seq_) {
                 impl->run_dspark_draft(cur_tok, new_pos, sampling, (r == 0),
                                        (r == 0));
               }
             });
-            draft_ready = (can_dspark &&
-                           new_pos + kDsparkVerifyWidth < ranks[0]->max_seq_);
+            draft_ready =
+                (can_dspark &&
+                 new_pos + ranks[0]->rope_offset_ + kDsparkVerifyWidth <
+                     ranks[0]->max_seq_);
             continue;
           }
           fast_spin.store(true, std::memory_order_release);
@@ -5008,7 +5070,7 @@ struct Engine::FullTpCluster {
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
       impl->ensure_visual_session_resident(session_id);
-      if (impl->cur_pos_ + m + 32 > impl->max_seq_) {
+      if (impl->cur_pos_ + impl->rope_offset_ + m + 32 > impl->max_seq_) {
         throw std::runtime_error(
             "stream_visual_append_frame: frame exceeds max_seq headroom");
       }
@@ -5043,11 +5105,13 @@ struct Engine::FullTpCluster {
       auto* impl = ranks[static_cast<size_t>(r)];
       auto& sess = impl->visual_sessions_.at(session_id);
       sess.live_len = impl->cur_pos_;
+      sess.live_rope_offset = impl->rope_offset_;
       impl->live_visual_session_id_ = session_id;
     });
 
     sess0.stats.frames_ingested += 1;
     sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+    sess0.stats.rope_offset = ranks[0]->rope_offset_;
     sess0.stats.over_base_max = sess0.ctrl->stats().over_base_max;
     sess0.stats.last_vision_ms = pv.vision_ms;
     sess0.stats.last_prefill_ms = prefill_ms;
@@ -5072,7 +5136,7 @@ struct Engine::FullTpCluster {
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
       impl->ensure_visual_session_resident(session_id);
-      if (impl->cur_pos_ + m + 64 > impl->max_seq_) {
+      if (impl->cur_pos_ + impl->rope_offset_ + m + 64 > impl->max_seq_) {
         throw std::runtime_error(
             "stream_visual_append_text: tokens exceed max_seq headroom");
       }
@@ -5101,9 +5165,11 @@ struct Engine::FullTpCluster {
       auto* impl = ranks[static_cast<size_t>(r)];
       auto& sess = impl->visual_sessions_.at(session_id);
       sess.live_len = impl->cur_pos_;
+      sess.live_rope_offset = impl->rope_offset_;
       impl->live_visual_session_id_ = session_id;
     });
     sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+    sess0.stats.rope_offset = ranks[0]->rope_offset_;
     sess0.stats.over_base_max = sess0.ctrl->stats().over_base_max;
     sess0.stats.last_prefill_ms = prefill_ms;
     sess0.stats.resident_tier = "L1_HBM3";
@@ -5148,7 +5214,10 @@ struct Engine::FullTpCluster {
     const std::vector<ImageInput> imgs{live_f.image};
     const PreparedVision pv = ranks[0]->prepare_vision_inputs(bridge_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (ranks[0]->cur_pos_ + m + 32 > ranks[0]->max_seq_) return false;
+    if (ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + m + 32 >
+        ranks[0]->max_seq_) {
+      return false;
+    }
     broadcast_vision_from_rank0(pv.num_vision_tokens);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -5166,6 +5235,7 @@ struct Engine::FullTpCluster {
       }
       DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
       impl->visual_sessions_.at(session_id).live_len = impl->cur_pos_;
+      impl->visual_sessions_.at(session_id).live_rope_offset = impl->rope_offset_;
       impl->live_visual_session_id_ = session_id;
     });
     const double prefill_ms = ms_since(t0);
@@ -5180,6 +5250,8 @@ struct Engine::FullTpCluster {
           auto* impl = ranks[static_cast<size_t>(r)];
           impl->compact_live_kv_with_keep_cols(keep_cols, old_len, track_dspark);
           impl->visual_sessions_.at(session_id).live_len = impl->cur_pos_;
+          impl->visual_sessions_.at(session_id).live_rope_offset =
+              impl->rope_offset_;
           impl->live_visual_session_id_ = session_id;
         });
         sess0.stats.compactions += 1;
@@ -5194,6 +5266,7 @@ struct Engine::FullTpCluster {
     sess0.stats.frames_ingested += 1;
     sess0.stats.live_frames_injected += 1;
     sess0.stats.cur_tokens = ranks[0]->cur_pos_;
+    sess0.stats.rope_offset = ranks[0]->rope_offset_;
     sess0.stats.last_vision_ms = pv.vision_ms;
     sess0.stats.last_prefill_ms = prefill_ms;
     sess0.stats.over_base_max = sess0.ctrl ? sess0.ctrl->stats().over_base_max : 0;
@@ -5228,7 +5301,8 @@ struct Engine::FullTpCluster {
       impl->ensure_visual_session_resident(session_id);
       if (!commit_to_stream) {
         auto& sr = impl->visual_sessions_.at(session_id);
-        if (sr.snapshot.len != sr.live_len) {
+        if (sr.snapshot.len != sr.live_len ||
+            sr.snapshot.rope_offset != sr.live_rope_offset) {
           impl->snapshot_live_kv_into(sr.snapshot, impl->cur_pos_,
                                       sr.track_dspark, /*to_host=*/true);
           sr.stats.offload_bytes = sr.snapshot.total_bytes;
@@ -5238,13 +5312,16 @@ struct Engine::FullTpCluster {
     });
 
     const int base_len = ranks[0]->cur_pos_;
+    const int64_t base_rope_off = ranks[0]->rope_offset_;
     const int initial_live_frames = sess0.stats.live_frames_injected;
     const int q_len = static_cast<int>(query_token_ids.size());
     int clamped_max_new = max_new_tokens;
-    if (base_len + q_len + clamped_max_new + kDsparkVerifyWidth >
+    if (base_len + base_rope_off + q_len + clamped_max_new +
+            kDsparkVerifyWidth >
         ranks[0]->max_seq_) {
-      clamped_max_new = std::max(
-          1, ranks[0]->max_seq_ - base_len - q_len - kDsparkVerifyWidth);
+      clamped_max_new = static_cast<int>(std::max<int64_t>(
+          1, ranks[0]->max_seq_ - base_len - base_rope_off - q_len -
+                 kDsparkVerifyWidth));
     }
 
     GenResult res;
@@ -5294,13 +5371,16 @@ struct Engine::FullTpCluster {
           auto* impl = ranks[static_cast<size_t>(r)];
           auto& sr = impl->visual_sessions_.at(session_id);
           const int target_len = live_injected ? sr.live_len : base_len;
-          if (!live_injected && sr.snapshot.len == base_len) {
+          if (!live_injected && sr.snapshot.len == base_len &&
+              sr.snapshot.rope_offset == impl->rollback_rope_offset_) {
             impl->restore_live_kv_from(sr.snapshot);
           } else {
             impl->rollback_live_kv_to(target_len, run_ds);
           }
           sr.live_len = impl->cur_pos_;
+          sr.live_rope_offset = impl->rope_offset_;
           sr.stats.cur_tokens = impl->cur_pos_;
+          sr.stats.rope_offset = impl->rope_offset_;
         });
         throw GenerationAborted("aborted during TP stream_visual_query");
       }
@@ -5331,7 +5411,9 @@ struct Engine::FullTpCluster {
         auto* impl = ranks[static_cast<size_t>(r)];
         auto& sr = impl->visual_sessions_.at(session_id);
         sr.live_len = impl->cur_pos_;
+        sr.live_rope_offset = impl->rope_offset_;
         sr.stats.cur_tokens = impl->cur_pos_;
+        sr.stats.rope_offset = impl->rope_offset_;
         sr.stats.committed_turns += 1;
         sr.stats.resident_tier = "L1_HBM3";
         impl->live_visual_session_id_ = session_id;

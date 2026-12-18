@@ -328,7 +328,16 @@ final class SkyLiveController: ObservableObject {
     var currentTurnGeneration: UInt64 { turnGeneration }
 
     var isBusy: Bool {
-        isExecutingActions || isThinking || status == "Thinking…" || status.hasPrefix("Executing")
+        isExecutingActions ||
+        isThinking ||
+        status == "Thinking…" ||
+        status.hasPrefix("Executing") ||
+        status == "Speaking…" ||
+        status == "Live · Observing result…" ||
+        status == "思考中…" ||
+        status == "自动重试中…" ||
+        status == "重新校准中…" ||
+        status == "自动续跑中…"
     }
 
     var shortStatusLabel: String {
@@ -336,13 +345,28 @@ final class SkyLiveController: ObservableObject {
         if isEnrollingVoiceprint { return "录声纹" }
         if pendingGuardian != nil { return "待确认" }
         if isExecutingActions { return "执行中" }
-        if isThinking || status == "Thinking…" { return "思考中" }
+        if isThinking || status == "Thinking…" || status == "思考中…" { return "思考中" }
+        if status == "Live · Observing result…" { return "观察中" }
+        if status == "Speaking…" { return "播报中" }
         if isUserSpeaking || status == "Listening…" { return "聆听中" }
         if status.hasPrefix("Reconnecting") { return "重连中" }
         if status.hasPrefix("Connecting") || status.hasPrefix("Discovering") { return "连接中" }
-        if status.hasPrefix("Paused") || status.contains("Interrupted") { return "已暂停" }
+        if status == "已停止" || status.hasPrefix("Paused") || status.contains("Interrupted") { return "已停止" }
         if isMicEnabled { return "聆听中" }
         return "就绪"
+    }
+
+    private nonisolated static let explicitStopWords: Set<String> = [
+        "停", "停下", "停止", "别画了", "取消",
+        "stop", "cancel", "pause", "halt",
+    ]
+
+    nonisolated static func isExplicitStopCommand(_ text: String) -> Bool {
+        let cleaned = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。！!.，,？?"))
+            .lowercased()
+        return explicitStopWords.contains(cleaned)
     }
 
     var reasoningEffortShortLabel: String {
@@ -697,11 +721,7 @@ final class SkyLiveController: ObservableObject {
                 // Pause passive background polling while Sky is actively
                 // thinking or executing a batch — typed prompts, speech_started,
                 // and post-action settle already sync the exact freshest frame.
-                if self.isExecutingActions ||
-                    self.isThinking ||
-                    self.status == "Thinking…" ||
-                    self.status.hasPrefix("Executing") ||
-                    self.status == "Live · Observing result…" {
+                if self.isBusy {
                     return
                 }
                 self.sendScreenFrame(frame, passive: true)
@@ -878,6 +898,10 @@ final class SkyLiveController: ObservableObject {
         if !enabled {
             audioPlayer.stop()
             activeAudioResponseID = ""
+            if status == "Speaking…" {
+                status = "Live · Watching screen"
+                syncOverlay()
+            }
         }
         guard isActive else { return }
         Task { [weak self] in
@@ -898,6 +922,35 @@ final class SkyLiveController: ObservableObject {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isActive else { return }
         draftPrompt = ""
+
+        if isBusy {
+            if Self.isExplicitStopCommand(trimmed) {
+                triggerHumanInterrupt(reason: "typed_stop")
+                return
+            }
+            // True full-duplex mid-task steering: keep current execution/thinking
+            // running untouched and fold the new prompt into the next step.
+            appendLog(.user, trimmed)
+            savePersistedTurn(role: "user", content: trimmed)
+            showNotice("已融入下一步")
+            overlay.pulseLiveInputNotice("已融入下一步")
+            let connectGen = self.connectGeneration
+            Task { [weak self] in
+                guard let self, self.connectGeneration == connectGen, self.isActive else { return }
+                do {
+                    let payload = try SkyRealtimeWire.encodeJSON([
+                        "type": "input_text",
+                        "text": trimmed,
+                    ])
+                    try await self.sendText(payload)
+                } catch {
+                    self.lastError = "发送指令失败：\(error.localizedDescription)"
+                    self.appendLog(.guardian, "发送指令失败：\(error.localizedDescription)")
+                }
+            }
+            return
+        }
+
         cancelInFlightTurnTasks()
         finishActiveThinking()
         executor.abortCurrentBatch()
@@ -964,21 +1017,37 @@ final class SkyLiveController: ObservableObject {
 
     func triggerHumanInterrupt(reason: String) {
         guard isActive else { return }
+        let wasBusy = isBusy || pendingGuardian != nil || isEnrollingVoiceprint
+        if (reason == "double_esc" || reason == "double_escape") && !wasBusy {
+            stop()
+            showNotice("已停止 Sky")
+            return
+        }
         cancelInFlightTurnTasks()
         finishActiveThinking()
+        hearingDecayTask?.cancel()
+        hearingDecayTask = nil
         audioPlayer.stop()
         activeAudioResponseID = ""
+        if let activeResp = activeAssistantResponseID, !activeResp.isEmpty {
+            cancelledResponseIDs.insert(activeResp)
+        }
+        activeAssistantLogID = nil
+        activeAssistantResponseID = nil
         executor.abortCurrentBatch()
         humanGuard.setAgentExecuting(false)
         isExecutingActions = false
+        isUserSpeaking = false
+        isHearingSound = false
+        livePartialCaption = ""
         isEnrollingVoiceprint = false
         voiceprintProgress = 0.0
         enrollPCMBuffer.removeAll(keepingCapacity: false)
         pendingGuardian = nil
         pendingAutoResumeAfterReconnect = false
         saveCheckpoint(nil)
-        status = "Paused (\(reason))"
-        showNotice("已暂停执行")
+        status = "已停止"
+        showNotice("已停止任务")
         syncOverlay()
         Task { [weak self] in
             guard let self else { return }
@@ -1175,15 +1244,19 @@ final class SkyLiveController: ObservableObject {
                     } else {
                         scheduleHearingDecay()
                     }
-                    autoResumeTask?.cancel()
-                    autoResumeTask = nil
-                    pendingAutoResumeAfterReconnect = false
-                    saveCheckpoint(nil)
-                    currentGoalText = segText
-                    activeAssistantLogID = nil
+                    if !isBusy {
+                        autoResumeTask?.cancel()
+                        autoResumeTask = nil
+                        pendingAutoResumeAfterReconnect = false
+                        saveCheckpoint(nil)
+                        currentGoalText = segText
+                        activeAssistantLogID = nil
+                    }
                     appendLog(.user, segText)
                     savePersistedTurn(role: "user", content: segText)
-                    status = "Thinking…"
+                    if !isBusy {
+                        status = "Thinking…"
+                    }
                 }
                 syncOverlay()
             }
@@ -1349,38 +1422,46 @@ final class SkyLiveController: ObservableObject {
             runCommandBatch(batchID: batchID, commands: parsed)
 
         case "input_audio_buffer.speech_started":
-            audioPlayer.stop()
-            activeAudioResponseID = ""
+            let nonInterrupting = (root["non_interrupting"] as? Bool) ?? false
             isUserSpeaking = true
             hearingDecayTask?.cancel()
             hearingDecayTask = nil
             isHearingSound = true
-            let wasThinkingOrActing =
-                self.isExecutingActions ||
-                self.isThinking ||
-                self.status == "Thinking…" ||
-                self.status.hasPrefix("Executing") ||
-                self.autoResumeTask != nil
-            if wasThinkingOrActing {
-                cancelInFlightTurnTasks()
-                finishActiveThinking()
-                executor.abortCurrentBatch()
-                humanGuard.setAgentExecuting(false)
-                isExecutingActions = false
-                pendingAutoResumeAfterReconnect = false
-            }
-            status = "Listening…"
-            syncOverlay()
-            // Sync any recent screen change PASSIVELY when the user starts
-            // speaking so the upcoming voice command sees the exact screen
-            // WITHOUT hijacking an in-flight thinking/tool generation!
-            if hasScreenPermission && !wasThinkingOrActing {
-                Task { [weak self] in
-                    guard let self, self.isActive else { return }
-                    if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: true) {
-                        await self.sendScreenFrameNow(fresh, passive: true)
+            if !nonInterrupting {
+                audioPlayer.stop()
+                activeAudioResponseID = ""
+                let wasThinkingOrActing =
+                    self.isBusy ||
+                    self.autoResumeTask != nil
+                if wasThinkingOrActing {
+                    cancelInFlightTurnTasks()
+                    finishActiveThinking()
+                    executor.abortCurrentBatch()
+                    humanGuard.setAgentExecuting(false)
+                    isExecutingActions = false
+                    pendingAutoResumeAfterReconnect = false
+                }
+                status = "Listening…"
+                // Sync any recent screen change PASSIVELY when the user starts
+                // speaking so the upcoming voice command sees the exact screen
+                // WITHOUT hijacking an in-flight thinking/tool generation!
+                if hasScreenPermission && !wasThinkingOrActing {
+                    Task { [weak self] in
+                        guard let self, self.isActive else { return }
+                        if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: true) {
+                            await self.sendScreenFrameNow(fresh, passive: true)
+                        }
                     }
                 }
+            }
+            syncOverlay()
+
+        case "computer.live_input_queued":
+            let text = ((root["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let notice = text.isEmpty ? "已融入下一步" : "已融入：\(String(text.prefix(16)))"
+            showNotice(notice)
+            if isActive {
+                overlay.pulseLiveInputNotice(notice)
             }
 
         case "input_audio_buffer.speech_stopped":
@@ -1421,6 +1502,10 @@ final class SkyLiveController: ObservableObject {
             let respID = (root["response_id"] as? String) ?? ""
             let finalCursor = (root["text_cursor"] as? NSNumber)?.intValue
             audioPlayer.finishStream()
+            if status == "Speaking…" && !isExecutingActions && !isThinking && pendingGuardian == nil {
+                status = "Live · Watching screen"
+                syncOverlay()
+            }
             if let cursor = finalCursor, !respID.isEmpty {
                 Task { [weak self] in
                     guard let self else { return }
@@ -1451,21 +1536,28 @@ final class SkyLiveController: ObservableObject {
             activeAudioResponseID = ""
             activeAssistantLogID = nil
             activeAssistantResponseID = nil
-            status = "Interrupted · Listening"
+            if status != "已停止" {
+                status = "Interrupted · Listening"
+            }
             syncOverlay()
 
         case "computer.interrupted":
             cancelInFlightTurnTasks()
             finishActiveThinking()
+            hearingDecayTask?.cancel()
+            hearingDecayTask = nil
             audioPlayer.stop()
             activeAudioResponseID = ""
             executor.abortCurrentBatch()
             isExecutingActions = false
+            isUserSpeaking = false
+            isHearingSound = false
+            livePartialCaption = ""
             humanGuard.setAgentExecuting(false)
             pendingGuardian = nil
             pendingAutoResumeAfterReconnect = false
             saveCheckpoint(nil)
-            status = "Live · Interrupted"
+            status = "已停止"
             syncOverlay()
 
         case "computer.step_limit_reached":
@@ -2172,7 +2264,7 @@ struct SkyLivePanelView: View {
     private var orbColor: Color {
         if !sky.isActive { return theme.tertiary }
         if sky.isExecutingActions { return .orange }
-        if sky.isThinking || sky.status == "Thinking…" { return theme.accent }
+        if sky.isThinking || sky.status == "Thinking…" || sky.status == "思考中…" { return theme.accent }
         if sky.isUserSpeaking || sky.isHearingSound { return Color(red: 0.18, green: 0.78, blue: 0.54) }
         return theme.accent
     }
@@ -2311,7 +2403,7 @@ struct SkyLivePanelView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 8.5, weight: .bold))
-                        Text("停止 · 2×Esc")
+                        Text("停止任务")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -2321,11 +2413,11 @@ struct SkyLivePanelView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("立即停止当前执行（也可双击 Esc）")
+                .help("立即停止当前任务（也可双击 Esc）")
                 .accessibilityIdentifier("sky-live")
             } else {
                 Button {
-                    sky.triggerHumanInterrupt(reason: "stop_button")
+                    sky.stop()
                 } label: {
                     Text("停止")
                         .font(.system(size: 11.5, weight: .medium))
@@ -2337,7 +2429,7 @@ struct SkyLivePanelView: View {
                         .overlay(Capsule().stroke(theme.line, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .help("停止 / 暂停任务（双击 Esc）")
+                .help("断开连接并停止监听（也可双击 Esc）")
                 .accessibilityIdentifier("sky-live")
             }
 
@@ -2777,29 +2869,42 @@ struct SkyLivePanelView: View {
             }
 
             HStack(alignment: .center, spacing: 10) {
-                // Leading Mic button + tiny 4-bar voice meter
-                HStack(spacing: 5) {
-                    Button {
-                        sky.setMicEnabled(!sky.isMicEnabled)
-                    } label: {
-                        Image(systemName: sky.isMicEnabled ? "mic.fill" : "mic.slash")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(sky.isMicEnabled ? theme.accent : theme.tertiary)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!sky.isActive)
-                    .help(sky.isMicEnabled ? "关闭麦克风（当前：\(sky.selectedMicName)）" : "开启麦克风")
-
-                    if sky.isMicEnabled {
+                // Single sleek clickable 4-bar voice indicator (toggles mic mute)
+                let voiceLit = sky.isMicEnabled && (sky.isUserSpeaking || sky.isHearingSound)
+                Button {
+                    sky.setMicEnabled(!sky.isMicEnabled)
+                } label: {
+                    ZStack {
                         MiniVoiceBarsView(
-                            level: sky.micLevel,
-                            isActive: sky.isUserSpeaking || sky.isHearingSound,
+                            level: sky.isMicEnabled ? sky.micLevel : 0.0,
+                            isActive: voiceLit,
                             activeColor: theme.accent,
-                            idleColor: theme.tertiary.opacity(0.45)
+                            idleColor: sky.isMicEnabled
+                                ? theme.tertiary.opacity(0.55)
+                                : theme.tertiary.opacity(0.25)
                         )
+                        if !sky.isMicEnabled {
+                            Capsule()
+                                .fill(theme.tertiary.opacity(0.65))
+                                .frame(width: 16, height: 1.4)
+                                .rotationEffect(.degrees(-32))
+                        }
                     }
+                    .frame(width: 28, height: 26)
+                    .background(
+                        Capsule()
+                            .fill(voiceLit ? theme.accent.opacity(0.12) : Color.clear)
+                    )
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .disabled(!sky.isActive)
+                .animation(.easeOut(duration: 0.18), value: voiceLit)
+                .help(
+                    sky.isMicEnabled
+                        ? "麦克风已开启（\(sky.selectedMicName)），点击静音"
+                        : "麦克风已静音，点击开启"
+                )
 
                 // Borderless multiline input
                 TextField("说句话或输入指令…", text: $sky.draftPrompt, axis: .vertical)
@@ -2821,7 +2926,7 @@ struct SkyLivePanelView: View {
                             .foregroundStyle(theme.danger)
                     }
                     .buttonStyle(.plain)
-                    .help("停止当前执行")
+                    .help("停止当前任务")
                 } else {
                     Button {
                         sky.sendTypedPrompt()
@@ -2832,7 +2937,7 @@ struct SkyLivePanelView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .help("发送指令")
+                    .help(sky.isBusy ? "融入当前任务下一步" : "发送指令")
                 }
             }
             .padding(.horizontal, 12)

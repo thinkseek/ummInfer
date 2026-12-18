@@ -481,6 +481,7 @@ nlohmann::json visual_stats_to_json(
       {"session_id", st.session_id},
       {"frames_ingested", st.frames_ingested},
       {"cur_tokens", st.cur_tokens},
+      {"rope_offset", st.rope_offset},
       {"prefix_tokens", st.prefix_tokens},
       {"budget_tokens", st.budget_tokens},
       {"compactions", st.compactions},
@@ -636,7 +637,8 @@ class Dsv41ControlServer {
               dsv::Engine::StreamVisualMemoryConfig cfg;
               int req_budget = req.value("budget_tokens", 16384);
               cfg.budget_tokens = std::max(2048, req_budget);
-              cfg.recent_window = std::clamp(cfg.budget_tokens / 4, 512, 2048);
+              cfg.recent_window = std::clamp(cfg.budget_tokens / 3, 512, 4608);
+              cfg.min_recent_visual_chunks = (cfg.budget_tokens >= 8192) ? 2 : 1;
               cfg.sink_tokens = 8;
               cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
               cfg.shared_all = true;
@@ -933,8 +935,10 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         int req_budget = param_int("visual_budget_tokens", 16384);
         vcfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
         const int default_recent =
-            std::clamp(vcfg.budget_tokens / 4, 512, 2048);
+            std::clamp(vcfg.budget_tokens / 3, 512, 4608);
         vcfg.recent_window = param_int("visual_recent_window", default_recent);
+        vcfg.min_recent_visual_chunks = param_int(
+            "visual_min_recent_frames", vcfg.budget_tokens >= 8192 ? 2 : 1);
         vcfg.sink_tokens = param_int("visual_sink_tokens", 8);
         vcfg.nonvis_scale = param_float("visual_nonvis_scale",
                                         vcfg.budget_tokens >= 8192 ? 1.0f : 0.0f);
@@ -1068,6 +1072,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         std::string pending_think_utf8;
         std::string visible_accum;
         std::vector<int> visible_ids;
+        bool seen_non_ws_visible = false;
+        std::string raw_visible_dbg;
         // TTFT: stage compute entry (~ZMQ recv) -> first non-empty visible text
         // chunk handed to the stream sink. -1 when no visible token was emitted.
         double first_visible_ttft_ms = -1.0;
@@ -1129,16 +1135,27 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           if (safe > 0) {
             const std::string chunk_str = pending_utf8.substr(0, safe);
             pending_utf8.erase(0, safe);
+            if (raw_visible_dbg.size() < 240) {
+              raw_visible_dbg.append(
+                  chunk_str, 0,
+                  std::min(chunk_str.size(), 240 - raw_visible_dbg.size()));
+            }
             const std::string vis = sky_filter.feed(chunk_str);
             if (!vis.empty()) {
-              visible_accum += vis;
-              if (first_visible_ttft_ms < 0.0) {
-                first_visible_ttft_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - ttft_start)
-                        .count();
+              if (!seen_non_ws_visible &&
+                  !serve_detail::trim_ascii(vis).empty()) {
+                seen_non_ws_visible = true;
               }
-              emit_stream_text(vis);
+              if (seen_non_ws_visible) {
+                visible_accum += vis;
+                if (first_visible_ttft_ms < 0.0) {
+                  first_visible_ttft_ms =
+                      std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - ttft_start)
+                          .count();
+                }
+                emit_stream_text(vis);
+              }
             }
           }
           // Normal prose runs tight repeat cutoff; inside open structured tool
@@ -1324,14 +1341,17 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               throw;
             }
           }
-          // Zero-empty-reply thinking-cap recovery: close </think> and emit answer!
+          // Zero-empty-reply thinking-cap recovery: close </think> gracefully and emit answer!
           if (thinking_capped && visible_ids.empty() && !tracker()) {
             flush_think_utf8(/*flush_all=*/true);
             in_thinking = false;
             thinking_capped = false;
             visible_cap_reached = false;
             (void)sky_filter.feed("</think>");
-            std::vector<int> close_think = {dsv::kThinkEndId};
+            std::vector<int> close_think;
+            append_encoded(close_think, *tokenizer,
+                           "\nNow I will act or answer concisely.\n", false);
+            close_think.push_back(dsv::kThinkEndId);
             try {
               auto gen2 = engine->stream_visual_query(
                   sid, close_think, tool_tag_cap + 128, use_dspark, emit_token,
@@ -1364,17 +1384,34 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         flush_think_utf8(/*flush_all=*/true);
 
         if (!pending_utf8.empty()) {
+          if (raw_visible_dbg.size() < 240) {
+            raw_visible_dbg.append(
+                pending_utf8, 0,
+                std::min(pending_utf8.size(), 240 - raw_visible_dbg.size()));
+          }
           const std::string vis = sky_filter.feed(pending_utf8);
           pending_utf8.clear();
           if (!vis.empty()) {
-            visible_accum += vis;
-            emit_stream_text(vis);
+            if (!seen_non_ws_visible &&
+                !serve_detail::trim_ascii(vis).empty()) {
+              seen_non_ws_visible = true;
+            }
+            if (seen_non_ws_visible) {
+              visible_accum += vis;
+              emit_stream_text(vis);
+            }
           }
         }
         const std::string tail = sky_filter.finish();
         if (!tail.empty()) {
-          visible_accum += tail;
-          emit_stream_text(tail);
+          if (!seen_non_ws_visible &&
+              !serve_detail::trim_ascii(tail).empty()) {
+            seen_non_ws_visible = true;
+          }
+          if (seen_non_ws_visible) {
+            visible_accum += tail;
+            emit_stream_text(tail);
+          }
         }
 
         // Emit parsed parallel DSML / tool commands in canonical `<sky_cmd>` wire
@@ -1390,6 +1427,26 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         }
         for (const auto& err : sky_filter.parse_errors()) {
           const std::string eb = "\n<sky_cmd_error>" + err + "</sky_cmd_error>\n";
+          cmd_blocks += eb;
+          emit_stream_text(eb);
+        }
+        if (visible_ids.size() > 0 && sky_filter.commands().empty() &&
+            sky_filter.parse_errors().empty() &&
+            serve_detail::trim_ascii(visible_accum).empty()) {
+          std::string dbg_escaped;
+          dbg_escaped.reserve(raw_visible_dbg.size());
+          for (char c : raw_visible_dbg) {
+            if (c == '\n') dbg_escaped += "\\n";
+            else if (c == '\r') dbg_escaped += "\\r";
+            else dbg_escaped.push_back(c);
+          }
+          std::cerr << "deepseek-v41 empty_visible_after_think sid=" << sid
+                    << " vis_ids=" << visible_ids.size()
+                    << " raw=\"" << dbg_escaped << "\"\n";
+          const std::string eb =
+              "\n<sky_cmd_error>Output contained no executable tool call or "
+              "answer text after thinking; invoke a valid declared tool or "
+              "finish_task concisely now.</sky_cmd_error>\n";
           cmd_blocks += eb;
           emit_stream_text(eb);
         }
@@ -1411,6 +1468,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                   << " query_tokens=" << gen.prefill_tokens
                   << " cur_tokens=" << after_st.cur_tokens << "/"
                   << after_st.budget_tokens
+                  << " rope_off=" << after_st.rope_offset
                   << " thinking=" << thinking_tokens
                   << " visible=" << visible_ids.size()
                   << " cmds=" << sky_filter.commands().size()

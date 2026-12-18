@@ -395,7 +395,7 @@ __global__ void compressor_pool_norm_devpos_kernel(
 __device__ __forceinline__ void comp_kv_rope_insert_impl(
     const bf16* __restrict__ latent_pre_rope, CompKvRecord* __restrict__ cache,
     int start_comp_idx, int n_emitted, int ratio,
-    const float* __restrict__ cos_sin) {
+    const float* __restrict__ cos_sin, int64_t rope_offset) {
   const int j = blockIdx.x;
   const int lane = threadIdx.x;  // 0..31 -> 16 dims each (= 1 FP4 scale block!)
   if (j >= n_emitted || lane >= 32) return;
@@ -419,7 +419,7 @@ __device__ __forceinline__ void comp_kv_rope_insert_impl(
 
   const int comp_slot = start_comp_idx + j;
   if (lane >= 28) {
-    const int64_t pos = static_cast<int64_t>(comp_slot) * ratio;
+    const int64_t pos = static_cast<int64_t>(comp_slot) * ratio + rope_offset;
     const float* cs = cos_sin + pos * 64 + (lane - 28) * 8;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -466,20 +466,21 @@ __device__ __forceinline__ void comp_kv_rope_insert_impl(
 __global__ void comp_kv_rope_insert_kernel(
     const bf16* __restrict__ latent_pre_rope, CompKvRecord* __restrict__ cache,
     int start_comp_idx, int n_emitted, int ratio,
-    const float* __restrict__ cos_sin) {
+    const float* __restrict__ cos_sin, int64_t rope_offset) {
   comp_kv_rope_insert_impl(latent_pre_rope, cache, start_comp_idx, n_emitted,
-                           ratio, cos_sin);
+                           ratio, cos_sin, rope_offset);
 }
 
 __global__ void comp_kv_rope_insert_devpos_kernel(
     const bf16* __restrict__ latent_pre_rope, CompKvRecord* __restrict__ cache,
     const int* __restrict__ d_start_pos, int m, int ratio,
-    const float* __restrict__ cos_sin) {
+    const float* __restrict__ cos_sin, const int64_t* __restrict__ d_rope_offset) {
   const int start_pos = ldg_cg_s32(d_start_pos);
+  const int64_t rope_offset = d_rope_offset ? ldg_cg_s64(d_rope_offset) : 0;
   const int start_comp_idx = start_pos / ratio;
   const int n_emitted = ((start_pos + m) / ratio) - start_comp_idx;
   comp_kv_rope_insert_impl(latent_pre_rope, cache, start_comp_idx, n_emitted,
-                           ratio, cos_sin);
+                           ratio, cos_sin, rope_offset);
 }
 
 // ---- Split-KV TensorCore Sparse MLA (m16n8k16, zero head padding for 16H) ---
@@ -837,7 +838,7 @@ __device__ __forceinline__ void indexer_k_insert_impl(
     const bf16* __restrict__ k_raw, const bf16* __restrict__ k_norm_w,
     float eps, uint8_t* __restrict__ k_fp8, float* __restrict__ k_scale,
     int start_comp_idx, int n_emitted, int ratio,
-    const float* __restrict__ cos_sin, bool simulate_fp4) {
+    const float* __restrict__ cos_sin, bool simulate_fp4, int64_t rope_offset) {
   const int j = blockIdx.x;
   const int lane = threadIdx.x;  // 0..31 -> 4 dims each (128 dims total)
   if (j >= n_emitted || lane >= 32) return;
@@ -860,7 +861,7 @@ __device__ __forceinline__ void indexer_k_insert_impl(
   const int comp_slot = start_comp_idx + j;
   // RoPE on last 64 dims (lanes 16..31)
   if (lane >= 16) {
-    const int64_t pos = static_cast<int64_t>(comp_slot) * ratio;
+    const int64_t pos = static_cast<int64_t>(comp_slot) * ratio + rope_offset;
     const float* cs = cos_sin + pos * 64 + (lane - 16) * 2;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -895,21 +896,23 @@ __global__ void indexer_k_insert_kernel(
     const bf16* __restrict__ k_raw, const bf16* __restrict__ k_norm_w,
     float eps, uint8_t* __restrict__ k_fp8, float* __restrict__ k_scale,
     int start_comp_idx, int n_emitted, int ratio,
-    const float* __restrict__ cos_sin, bool simulate_fp4) {
+    const float* __restrict__ cos_sin, bool simulate_fp4, int64_t rope_offset) {
   indexer_k_insert_impl(k_raw, k_norm_w, eps, k_fp8, k_scale, start_comp_idx,
-                        n_emitted, ratio, cos_sin, simulate_fp4);
+                        n_emitted, ratio, cos_sin, simulate_fp4, rope_offset);
 }
 
 __global__ void indexer_k_insert_devpos_kernel(
     const bf16* __restrict__ k_raw, const bf16* __restrict__ k_norm_w,
     float eps, uint8_t* __restrict__ k_fp8, float* __restrict__ k_scale,
     const int* __restrict__ d_start_pos, int m, int ratio,
-    const float* __restrict__ cos_sin, bool simulate_fp4) {
+    const float* __restrict__ cos_sin, bool simulate_fp4,
+    const int64_t* __restrict__ d_rope_offset) {
   const int start_pos = ldg_cg_s32(d_start_pos);
+  const int64_t rope_offset = d_rope_offset ? ldg_cg_s64(d_rope_offset) : 0;
   const int start_comp_idx = start_pos / ratio;
   const int n_emitted = ((start_pos + m) / ratio) - start_comp_idx;
   indexer_k_insert_impl(k_raw, k_norm_w, eps, k_fp8, k_scale, start_comp_idx,
-                        n_emitted, ratio, cos_sin, simulate_fp4);
+                        n_emitted, ratio, cos_sin, simulate_fp4, rope_offset);
 }
 
 __global__ void indexer_q_rope_quant_kernel(
@@ -1840,20 +1843,22 @@ void launch_dsv41_comp_kv_rope_insert(const bf16* latent_pre_rope,
                                       CompKvRecord* comp_cache,
                                       int start_comp_idx, int n_emitted,
                                       int ratio, const float* cos_sin,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, int64_t rope_offset) {
   if (n_emitted <= 0) return;
   comp_kv_rope_insert_kernel<<<n_emitted, 32, 0, stream>>>(
-      latent_pre_rope, comp_cache, start_comp_idx, n_emitted, ratio, cos_sin);
+      latent_pre_rope, comp_cache, start_comp_idx, n_emitted, ratio, cos_sin,
+      rope_offset);
 }
 
 void launch_dsv41_comp_kv_rope_insert_devpos(
     const bf16* latent_pre_rope, CompKvRecord* comp_cache,
     const int* d_start_pos, int m, int ratio, const float* cos_sin,
-    cudaStream_t stream) {
+    cudaStream_t stream, const int64_t* d_rope_offset) {
   if (m <= 0 || ratio <= 0) return;
   const int max_emitted = (m + ratio - 1) / ratio;
   comp_kv_rope_insert_devpos_kernel<<<max_emitted, 32, 0, stream>>>(
-      latent_pre_rope, comp_cache, d_start_pos, m, ratio, cos_sin);
+      latent_pre_rope, comp_cache, d_start_pos, m, ratio, cos_sin,
+      d_rope_offset);
 }
 
 void launch_dsv41_sparse_mla(
@@ -1904,22 +1909,23 @@ void launch_dsv41_indexer_k_insert(const bf16* k_raw, const bf16* k_norm_w,
                                    float eps, IndexerKCache k_cache,
                                    int start_comp_idx, int n_emitted, int ratio,
                                    const float* cos_sin, bool simulate_fp4,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, int64_t rope_offset) {
   if (n_emitted <= 0) return;
   indexer_k_insert_kernel<<<n_emitted, 32, 0, stream>>>(
       k_raw, k_norm_w, eps, k_cache.k_fp8, k_cache.k_scale, start_comp_idx,
-      n_emitted, ratio, cos_sin, simulate_fp4);
+      n_emitted, ratio, cos_sin, simulate_fp4, rope_offset);
 }
 
 void launch_dsv41_indexer_k_insert_devpos(
     const bf16* k_raw, const bf16* k_norm_w, float eps,
     IndexerKCache k_cache, const int* d_start_pos, int m, int ratio,
-    const float* cos_sin, bool simulate_fp4, cudaStream_t stream) {
+    const float* cos_sin, bool simulate_fp4, cudaStream_t stream,
+    const int64_t* d_rope_offset) {
   if (m <= 0 || ratio <= 0) return;
   const int max_emitted = (m + ratio - 1) / ratio;
   indexer_k_insert_devpos_kernel<<<max_emitted, 32, 0, stream>>>(
       k_raw, k_norm_w, eps, k_cache.k_fp8, k_cache.k_scale, d_start_pos, m,
-      ratio, cos_sin, simulate_fp4);
+      ratio, cos_sin, simulate_fp4, d_rope_offset);
 }
 
 void launch_dsv41_indexer_q_rope_quant(

@@ -374,6 +374,7 @@ class Engine {
     int budget_tokens = 8192;
     int sink_tokens = 8;
     int recent_window = 1024;
+    int min_recent_visual_chunks = 0;
     float nonvis_scale = 1.0f;
     float vnorm_pow = 1.0f;
     float gate_pow = 1.0f;
@@ -386,6 +387,7 @@ class Engine {
     std::string session_id;
     int frames_ingested = 0;
     int cur_tokens = 0;
+    int64_t rope_offset = 0;
     int prefix_tokens = 0;
     int budget_tokens = 0;
     int compactions = 0;

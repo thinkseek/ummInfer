@@ -23,14 +23,17 @@ void launch_dsv41_indexer_k_insert(const bf16* k_raw, const bf16* k_norm_w,
                                    float eps, IndexerKCache k_cache,
                                    int start_comp_idx, int n_emitted, int ratio,
                                    const float* cos_sin, bool simulate_fp4,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream,
+                                   int64_t rope_offset = 0);
 
 // Graph-capturable device-position variant of indexer_k_insert:
-// fixed grid ceil(m / ratio), reads start_pos = *d_start_pos on GPU.
+// fixed grid ceil(m / ratio), reads start_pos = *d_start_pos (and optional
+// logical RoPE offset `*d_rope_offset`, strictly even) on GPU.
 void launch_dsv41_indexer_k_insert_devpos(
     const bf16* k_raw, const bf16* k_norm_w, float eps,
     IndexerKCache k_cache, const int* d_start_pos, int m, int ratio,
-    const float* cos_sin, bool simulate_fp4, cudaStream_t stream);
+    const float* cos_sin, bool simulate_fp4, cudaStream_t stream,
+    const int64_t* d_rope_offset = nullptr);
 
 // Indexer Q RoPE + per-head E4M3 FP8 quant (with optional per-32 UE8M0 FP4
 // rounding to match model.py:556).
