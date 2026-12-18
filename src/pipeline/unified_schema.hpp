@@ -53,6 +53,7 @@ struct ValidatedSubmission {
 
 UnifiedModality modality_of_part_type(const std::string& type);
 std::string_view chunk_text(const Value& chunk);
+std::string_view chunk_thinking(const Value& chunk);
 bool chunk_is_final(const Value& chunk);
 std::optional<std::string> asr_result_text(const Value& result);
 std::optional<std::string> vlm_result_text(const Value& result);

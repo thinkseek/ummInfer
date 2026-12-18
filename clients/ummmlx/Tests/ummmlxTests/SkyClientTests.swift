@@ -461,4 +461,233 @@ struct SkyLiveTests {
         #expect(cu["reasoning_effort"] as? String == "none")
         #expect(cu["max_steps"] as? Int == 1000)
     }
+
+    @Test("Streamed response.thinking.delta attaches to assistant turn and auto-collapses on text/completed")
+    @MainActor
+    func thinkingDeltaStreamingAndAutoCollapse() throws {
+        let suiteName = "dev.umminfer.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sky = SkyLiveController(userDefaults: defaults, persistenceEnabled: false)
+
+        // 1. Stream thinking deltas (both `delta` and `text` schema keys) for resp_1.
+        let t1 = try SkyRealtimeWire.encodeJSON([
+            "type": "response.thinking.delta",
+            "response_id": "resp_1",
+            "delta": "先看屏幕右上角",
+        ])
+        let t2 = try SkyRealtimeWire.encodeJSON([
+            "type": "response.thinking.delta",
+            "response_id": "resp_1",
+            "text": "，确认窗口焦点。",
+        ])
+        sky.handleServerJSON(t1)
+        sky.handleServerJSON(t2)
+
+        #expect(sky.isThinking == true)
+        #expect(sky.activeThinkingPreview.contains("确认窗口焦点"))
+        #expect(sky.logs.count == 1)
+        #expect(sky.logs[0].role == .assistant)
+        #expect(sky.logs[0].thinking == "先看屏幕右上角，确认窗口焦点。")
+        #expect(sky.logs[0].isThinkingActive == true)
+        #expect(sky.logs[0].text.isEmpty)
+
+        // 2. First answer delta attaches to the SAME assistant entry and collapses thinking.
+        let ans = try SkyRealtimeWire.encodeJSON([
+            "type": "response.text.delta",
+            "response_id": "resp_1",
+            "text": "已经帮你看清楚了。",
+        ])
+        sky.handleServerJSON(ans)
+        #expect(sky.logs.count == 1)
+        #expect(sky.isThinking == false)
+        #expect(sky.activeThinkingPreview.isEmpty)
+        #expect(sky.logs[0].isThinkingActive == false)
+        #expect(sky.logs[0].thinking == "先看屏幕右上角，确认窗口焦点。")
+        #expect(sky.logs[0].text == "已经帮你看清楚了。")
+
+        // 3. Thinking-only turn auto-collapses on response.completed cleanly.
+        let tOnly = try SkyRealtimeWire.encodeJSON([
+            "type": "response.thinking.delta",
+            "response_id": "resp_2",
+            "delta": "准备点击按钮",
+        ])
+        sky.handleServerJSON(tOnly)
+        #expect(sky.logs.count == 2)
+        #expect(sky.logs[1].isThinkingActive == true)
+        #expect(sky.isThinking == true)
+
+        let done = try SkyRealtimeWire.encodeJSON([
+            "type": "response.completed",
+            "response_id": "resp_2",
+        ])
+        sky.handleServerJSON(done)
+        #expect(sky.isThinking == false)
+        #expect(sky.logs[1].isThinkingActive == false)
+        #expect(sky.logs[1].text.isEmpty)
+        #expect(sky.logs[1].thinking == "准备点击按钮")
+    }
+
+    @Test("autoResumeLongTasks defaults to false and checkpoints only persist during multi-step tool loops and clear on terminal events")
+    @MainActor
+    func autoResumeDefaultAndCheckpointLifecycle() throws {
+        let suiteName = "dev.umminfer.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sky = SkyLiveController(userDefaults: defaults, persistenceEnabled: false)
+        #expect(sky.autoResumeLongTasks == false)
+        #expect(sky.activeCheckpointSnapshot == nil)
+
+        // Ordinary voice final prompt must NOT persist a checkpoint!
+        let finalSeg = try SkyRealtimeWire.encodeJSON([
+            "type": "transcription.segment",
+            "text": "打开浏览器查天气",
+            "is_final": true,
+        ])
+        sky.handleServerJSON(finalSeg)
+        #expect(sky.activeCheckpointSnapshot == nil)
+
+        // When a multi-step tool loop starts (computer.commands without done), checkpoint activates.
+        let cmdBatch = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.commands",
+            "batch_id": "batch_001",
+            "has_done": false,
+            "commands": [
+                ["kind": "wait", "raw": "wait 10", "ms": 10],
+            ],
+        ])
+        sky.handleServerJSON(cmdBatch)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+        #expect(sky.activeCheckpointSnapshot?.goal == "打开浏览器查天气")
+        #expect(sky.activeCheckpointSnapshot?.totalSteps == 1)
+
+        // Duplicate batch_id must be ignored (no double execution or step increment).
+        let logsBeforeDup = sky.logs.count
+        sky.handleServerJSON(cmdBatch)
+        #expect(sky.logs.count == logsBeforeDup)
+        #expect(sky.activeCheckpointSnapshot?.totalSteps == 1)
+
+        // Terminal computer.status clears checkpoint.
+        let termStatus = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.status",
+            "phase": "stopped_after_retries",
+            "detail": "重试已达上限",
+        ])
+        sky.handleServerJSON(termStatus)
+        #expect(sky.activeCheckpointSnapshot == nil)
+
+        // Re-arm checkpoint via new batch, then verify response.completed clears it when idle.
+        let cmdBatch2 = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.commands",
+            "batch_id": "batch_002",
+            "has_done": false,
+            "commands": [
+                ["kind": "wait", "raw": "wait 10", "ms": 10],
+            ],
+        ])
+        sky.handleServerJSON(cmdBatch2)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+        sky.isExecutingActions = false
+        let respDone = try SkyRealtimeWire.encodeJSON([
+            "type": "response.completed",
+            "response_id": "resp_done",
+        ])
+        sky.handleServerJSON(respDone)
+        #expect(sky.activeCheckpointSnapshot == nil)
+
+        // Interrupt bumps turnGeneration and clears checkpoint.
+        let genBefore = sky.currentTurnGeneration
+        sky.isActive = true
+        sky.triggerHumanInterrupt(reason: "test_stop")
+        #expect(sky.currentTurnGeneration > genBefore)
+        #expect(sky.activeCheckpointSnapshot == nil)
+
+        // Verify remaining terminal events (safety denied, error, duplicate_action_loop_guard, computer.interrupted) clear checkpoints.
+        for (idx, termEvent) in [
+            ["type": "computer.safety.finished", "outcome": "denied"],
+            ["type": "error", "error": "backend timeout"],
+            ["type": "computer.step_limit_reached", "reason": "duplicate_action_loop_guard", "steps": 6],
+            ["type": "computer.interrupted"],
+        ].enumerated() {
+            let batch = try SkyRealtimeWire.encodeJSON([
+                "type": "computer.commands",
+                "batch_id": "batch_term_\(idx)",
+                "has_done": false,
+                "commands": [["kind": "wait", "raw": "wait 5", "ms": 5]],
+            ])
+            sky.handleServerJSON(batch)
+            #expect(sky.activeCheckpointSnapshot?.active == true)
+            let term = try SkyRealtimeWire.encodeJSON(termEvent)
+            sky.handleServerJSON(term)
+            #expect(sky.activeCheckpointSnapshot == nil)
+        }
+
+        // Cleanup any background task created by test batch.
+        sky.stop()
+    }
+
+    @Test("Voice indicator tracks speech_started, partial captions without log spam, isFinal commit, and speech_stopped")
+    @MainActor
+    func voiceIndicatorAndCaptionStateMachine() throws {
+        let suiteName = "dev.umminfer.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sky = SkyLiveController(userDefaults: defaults, persistenceEnabled: false)
+        sky.isMicEnabled = true
+
+        // 1. Acoustic energy above threshold activates isHearingSound.
+        #expect(sky.isHearingSound == false)
+        sky.handleMicLevel(0.12)
+        #expect(sky.isHearingSound == true)
+
+        // 2. Server VAD speech_started marks isUserSpeaking + isHearingSound.
+        let started = try SkyRealtimeWire.encodeJSON([
+            "type": "input_audio_buffer.speech_started",
+        ])
+        sky.handleServerJSON(started)
+        #expect(sky.isUserSpeaking == true)
+        #expect(sky.isHearingSound == true)
+
+        // 3. Non-final transcription updates livePartialCaption WITHOUT adding draft bubbles to logs.
+        let partial1 = try SkyRealtimeWire.encodeJSON([
+            "type": "transcription.segment",
+            "text": "帮我打开",
+            "is_final": false,
+        ])
+        let partial2 = try SkyRealtimeWire.encodeJSON([
+            "type": "transcription.segment",
+            "text": "帮我打开备忘录",
+            "is_final": false,
+        ])
+        sky.handleServerJSON(partial1)
+        #expect(sky.livePartialCaption == "帮我打开")
+        #expect(sky.logs.isEmpty)
+        sky.handleServerJSON(partial2)
+        #expect(sky.livePartialCaption == "帮我打开备忘录")
+        #expect(sky.logs.isEmpty)
+
+        // 4. speech_stopped clears isUserSpeaking cleanly.
+        let stopped = try SkyRealtimeWire.encodeJSON([
+            "type": "input_audio_buffer.speech_stopped",
+        ])
+        sky.handleServerJSON(stopped)
+        #expect(sky.isUserSpeaking == false)
+
+        // 5. Final transcription clears livePartialCaption and appends a single crisp user entry.
+        sky.micLevel = 0.0
+        let finalSeg = try SkyRealtimeWire.encodeJSON([
+            "type": "transcription.segment",
+            "text": "帮我打开备忘录",
+            "is_final": true,
+        ])
+        sky.handleServerJSON(finalSeg)
+        #expect(sky.livePartialCaption.isEmpty)
+        #expect(sky.isHearingSound == false)
+        #expect(sky.logs.count == 1)
+        #expect(sky.logs[0].role == .user)
+        #expect(sky.logs[0].text == "帮我打开备忘录")
+    }
 }

@@ -806,6 +806,12 @@ struct Engine::Impl {
   uint8_t* d_compact_idx_fp8_tmp_ = nullptr;
   float* d_compact_idx_sc_tmp_ = nullptr;
   K::SwaKvRecord* d_compact_swa_tmp_ = nullptr;  // [40 * 128]
+  // Lightweight device rollback buffers for bit-exact external-abort recovery
+  // on committed streaming visual sessions (even when sess.snapshot.len == 0).
+  K::SwaKvRecord* d_rollback_swa_ = nullptr;         // [40 * 1024]
+  K::SwaKvRecord* d_rollback_dspark_swa_ = nullptr;  // [3 * 133]
+  float* d_rollback_comp_kv_state_ = nullptr;        // [3 * 2 * 512]
+  float* d_rollback_comp_sc_state_ = nullptr;        // [3 * 2 * 512]
 
   // Pinned host readbacks.
   int* h_pinned_out_ = nullptr;      // [16] (argmax / accepted tokens + count)
@@ -1149,6 +1155,10 @@ struct Engine::Impl {
     cf(d_compact_idx_fp8_tmp_);
     cf(d_compact_idx_sc_tmp_);
     cf(d_compact_swa_tmp_);
+    cf(d_rollback_swa_);
+    cf(d_rollback_dspark_swa_);
+    cf(d_rollback_comp_kv_state_);
+    cf(d_rollback_comp_sc_state_);
     for (int i = 0; i < 2; ++i) {
       if (h_engram_pinned_[i]) {
         cudaFreeHost(h_engram_pinned_[i]);
@@ -3233,6 +3243,82 @@ struct Engine::Impl {
     }
   }
 
+  // Save O(1) mutable ring/carry state before a committed visual_shared query
+  // so an external abort (voice barge-in / client disconnect) rolls GPU KV and
+  // Engram history back to exact `base_len` even when no host snapshot exists.
+  void save_rollback_tail(bool save_dspark) {
+    const size_t swa_bytes =
+        static_cast<size_t>(kLayers) * kSwaRingSlots * sizeof(K::SwaKvRecord);
+    const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
+    if (!d_rollback_swa_) {
+      DSV41_CUDA_CHECK(cudaMalloc(&d_rollback_swa_, swa_bytes));
+      DSV41_CUDA_CHECK(cudaMalloc(&d_rollback_comp_kv_state_, st_bytes));
+      DSV41_CUDA_CHECK(cudaMalloc(&d_rollback_comp_sc_state_, st_bytes));
+    }
+    if (save_dspark && !d_rollback_dspark_swa_ && enable_dspark_ && weights_ &&
+        weights_->dspark.loaded) {
+      const size_t ds_bytes = static_cast<size_t>(kDsparkLayers) *
+                              kDsparkSwaSlots * sizeof(K::SwaKvRecord);
+      DSV41_CUDA_CHECK(cudaMalloc(&d_rollback_dspark_swa_, ds_bytes));
+    }
+    DSV41_CUDA_CHECK(cudaMemcpyAsync(d_rollback_swa_, swa_cache_, swa_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+    DSV41_CUDA_CHECK(cudaMemcpyAsync(d_rollback_comp_kv_state_, comp_kv_state_,
+                                     st_bytes, cudaMemcpyDeviceToDevice, stream_));
+    DSV41_CUDA_CHECK(cudaMemcpyAsync(d_rollback_comp_sc_state_, comp_sc_state_,
+                                     st_bytes, cudaMemcpyDeviceToDevice, stream_));
+    if (save_dspark && d_rollback_dspark_swa_) {
+      const size_t ds_bytes = static_cast<size_t>(kDsparkLayers) *
+                              kDsparkSwaSlots * sizeof(K::SwaKvRecord);
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(d_rollback_dspark_swa_, dspark_swa_,
+                                       ds_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
+  }
+
+  void rollback_live_kv_to(int base_len, bool restore_dspark) {
+    if (d_rollback_swa_) {
+      const size_t swa_bytes =
+          static_cast<size_t>(kLayers) * kSwaRingSlots * sizeof(K::SwaKvRecord);
+      const size_t st_bytes = 3u * 2u * kHeadDim * sizeof(float);
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(swa_cache_, d_rollback_swa_, swa_bytes,
+                                       cudaMemcpyDeviceToDevice, stream_));
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_kv_state_, d_rollback_comp_kv_state_,
+                                       st_bytes, cudaMemcpyDeviceToDevice, stream_));
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(comp_sc_state_, d_rollback_comp_sc_state_,
+                                       st_bytes, cudaMemcpyDeviceToDevice, stream_));
+      if (restore_dspark && d_rollback_dspark_swa_) {
+        const size_t ds_bytes = static_cast<size_t>(kDsparkLayers) *
+                                kDsparkSwaSlots * sizeof(K::SwaKvRecord);
+        DSV41_CUDA_CHECK(cudaMemcpyAsync(dspark_swa_, d_rollback_dspark_swa_,
+                                         ds_bytes, cudaMemcpyDeviceToDevice, stream_));
+      }
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    cur_pos_ = base_len;
+    if (static_cast<int>(engram_hist_ids_.size()) > base_len) {
+      engram_hist_ids_.resize(static_cast<size_t>(base_len));
+    }
+    if (static_cast<int>(engram_hist_mask_.size()) > base_len) {
+      engram_hist_mask_.resize(static_cast<size_t>(base_len));
+    }
+    if (engram_session_) {
+      engram_session_->reset();
+      if (!engram_hist_ids_.empty()) {
+        const int n = static_cast<int>(engram_hist_ids_.size());
+        const int tail_start = std::max(0, n - 16);
+        const int tail_n = n - tail_start;
+        std::vector<int64_t> dummy(
+            static_cast<size_t>(tail_n) *
+            static_cast<size_t>(engram_session_->num_layers() *
+                                engram_session_->num_hash_cols()));
+        engram_session_->hash_tokens(
+            engram_hist_ids_.data() + tail_start, tail_n, tail_start,
+            engram_hist_mask_.empty() ? nullptr : engram_hist_mask_.data() + tail_start,
+            dummy.data());
+      }
+    }
+  }
+
   // Physical GPU KV compaction for PR #1 `visual_shared` sliding window.
   void compact_live_kv_with_keep_cols(const std::vector<int>& keep_cols,
                                       int old_len, bool compact_dspark) {
@@ -3689,6 +3775,7 @@ struct Engine::Impl {
       }
     }
     sess.live_len = cur_pos_;
+    save_rollback_tail(track_dspark);
     sess.stats.frames_ingested += 1;
     sess.stats.live_frames_injected += 1;
     sess.stats.cur_tokens = cur_pos_;
@@ -3969,6 +4056,10 @@ struct Engine::Impl {
     }
 
     const int base_len = cur_pos_;
+    const int initial_live_frames = sess.stats.live_frames_injected;
+    if (commit_to_stream) {
+      save_rollback_tail(run_ds);
+    }
     const int q_len = static_cast<int>(query_token_ids.size());
     if (base_len + q_len + max_new_tokens + kDsparkVerifyWidth > max_seq_) {
       const int avail =
@@ -4007,7 +4098,16 @@ struct Engine::Impl {
 
     if (commit_to_stream) {
       if (external_aborted) {
-        if (sess.snapshot.len > 0) restore_live_kv_from(sess.snapshot);
+        const bool live_injected =
+            (sess.stats.live_frames_injected != initial_live_frames);
+        const int target_len = live_injected ? sess.live_len : base_len;
+        if (!live_injected && sess.snapshot.len == base_len) {
+          restore_live_kv_from(sess.snapshot);
+        } else {
+          rollback_live_kv_to(target_len, run_ds);
+        }
+        sess.live_len = cur_pos_;
+        sess.stats.cur_tokens = cur_pos_;
         throw GenerationAborted("aborted during stream_visual_query");
       }
       if (sess.ctrl) {
@@ -5087,6 +5187,10 @@ struct Engine::FullTpCluster {
             std::max(0, old_len - static_cast<int>(keep_cols.size()));
       }
     }
+    run_parallel([&](int r) {
+      auto* impl = ranks[static_cast<size_t>(r)];
+      impl->save_rollback_tail(track_dspark);
+    });
     sess0.stats.frames_ingested += 1;
     sess0.stats.live_frames_injected += 1;
     sess0.stats.cur_tokens = ranks[0]->cur_pos_;
@@ -5134,6 +5238,7 @@ struct Engine::FullTpCluster {
     });
 
     const int base_len = ranks[0]->cur_pos_;
+    const int initial_live_frames = sess0.stats.live_frames_injected;
     const int q_len = static_cast<int>(query_token_ids.size());
     int clamped_max_new = max_new_tokens;
     if (base_len + q_len + clamped_max_new + kDsparkVerifyWidth >
@@ -5150,6 +5255,9 @@ struct Engine::FullTpCluster {
     double eng_ms = 0.0;
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
+      if (commit_to_stream) {
+        impl->save_rollback_tail(run_ds);
+      }
       double em = 0.0;
       impl->prefill_slice(query_token_ids.data(), nullptr, nullptr, base_len,
                           q_len, run_ds, /*compute_last_logits=*/true, sampling,
@@ -5180,10 +5288,19 @@ struct Engine::FullTpCluster {
 
     if (commit_to_stream) {
       if (external_aborted) {
+        const bool live_injected =
+            (sess0.stats.live_frames_injected != initial_live_frames);
         run_parallel([&](int r) {
           auto* impl = ranks[static_cast<size_t>(r)];
           auto& sr = impl->visual_sessions_.at(session_id);
-          if (sr.snapshot.len > 0) impl->restore_live_kv_from(sr.snapshot);
+          const int target_len = live_injected ? sr.live_len : base_len;
+          if (!live_injected && sr.snapshot.len == base_len) {
+            impl->restore_live_kv_from(sr.snapshot);
+          } else {
+            impl->rollback_live_kv_to(target_len, run_ds);
+          }
+          sr.live_len = impl->cur_pos_;
+          sr.stats.cur_tokens = impl->cur_pos_;
         });
         throw GenerationAborted("aborted during TP stream_visual_query");
       }

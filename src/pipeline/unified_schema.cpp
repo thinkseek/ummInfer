@@ -43,6 +43,13 @@ std::string_view chunk_text(const Value& chunk) {
   return {};
 }
 
+std::string_view chunk_thinking(const Value& chunk) {
+  if (!chunk.is_map()) return {};
+  const Value* thinking = chunk.find("thinking");
+  if (thinking != nullptr && thinking->is_str()) return thinking->as_str();
+  return {};
+}
+
 bool chunk_is_final(const Value& chunk) {
   if (!chunk.is_map()) return false;
   const Value* flag = chunk.find("is_final");

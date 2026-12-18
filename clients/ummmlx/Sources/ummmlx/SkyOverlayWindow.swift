@@ -26,12 +26,65 @@ final class SkyOverlayState: ObservableObject {
     @Published var annotations: [SkyAnnotation] = []
     @Published var statusBadge: String = ""
     @Published var isExecuting: Bool = false
-    @Published var bubbles: [SkyLogEntry] = []
+    @Published var isThinking: Bool = false
+    @Published var thinkingPreview: String = ""
+    @Published var isHearingSound: Bool = false
+    @Published var isUserSpeaking: Bool = false
+    @Published var micLevel: Double = 0.0
+    @Published var livePartialCaption: String = ""
+    @Published var latestSummary: String = ""
+    @Published var latestIsAction: Bool = false
+    @Published var isPillVisible: Bool = false
+}
+
+/// Tiny 4-bar voice level meter (~14pt wide) shared by the composer, caption pill,
+/// and floating desktop overlay pill.
+struct MiniVoiceBarsView: View {
+    let level: Double
+    let isActive: Bool
+    var activeColor: Color = Color(red: 0.17, green: 0.70, blue: 0.64)
+    var idleColor: Color = Color.secondary.opacity(0.32)
+
+    private static let weights: [Double] = [0.54, 1.0, 0.76, 0.46]
+
+    var body: some View {
+        let clamped = min(max(level, 0.0), 1.0)
+        let active = isActive || clamped > 0.045
+        let effective = active ? max(clamped, 0.22) : 0.0
+        HStack(alignment: .center, spacing: 2) {
+            ForEach(0..<4, id: \.self) { idx in
+                let h = active
+                    ? 3.0 + CGFloat(min(1.0, effective * Self.weights[idx] * 1.18)) * 9.0
+                    : 3.0
+                Capsule()
+                    .fill(active ? activeColor : idleColor)
+                    .frame(width: 2, height: max(3, min(12, h)))
+            }
+        }
+        .frame(width: 14, height: 12)
+        .animation(.spring(response: 0.16, dampingFraction: 0.68), value: clamped)
+        .animation(.easeOut(duration: 0.18), value: active)
+    }
 }
 
 private struct SkyOverlayCanvasView: View {
     @ObservedObject var state: SkyOverlayState
     let screenHeight: CGFloat
+
+    private var dotColor: Color {
+        if state.isExecuting { return .orange }
+        if state.isThinking { return Color(red: 0.17, green: 0.70, blue: 0.64) }
+        if state.isUserSpeaking || state.isHearingSound { return Color(red: 0.25, green: 0.85, blue: 0.65) }
+        return Color.white.opacity(0.6)
+    }
+
+    private var showVoice: Bool {
+        state.isHearingSound || state.isUserSpeaking || !state.livePartialCaption.isEmpty
+    }
+
+    private var hasPillContent: Bool {
+        showVoice || state.isThinking || !state.latestSummary.isEmpty || !state.statusBadge.isEmpty
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -105,135 +158,88 @@ private struct SkyOverlayCanvasView: View {
                 .position(x: pt.x, y: pt.y)
             }
 
-            // Floating on-screen dialogue & tool-call bubbles (click-through,
+            // Single sleek frosted Dynamic-Island pill (click-through,
             // invisible to ScreenCaptureKit via sharingType = .none).
-            if !state.bubbles.isEmpty || !state.statusBadge.isEmpty {
-                VStack(alignment: .trailing, spacing: 8) {
+            if hasPillContent {
+                VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 6) {
-                            if !state.statusBadge.isEmpty {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(state.isExecuting ? Color.orange : Color.cyan)
-                                        .frame(width: 7, height: 7)
-                                    Text("Sky · \(state.statusBadge)")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.92))
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(Color.black.opacity(0.72))
-                                        .overlay(
-                                            Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 1)
-                                        )
-                                )
-                            }
-
-                            ForEach(state.bubbles.suffix(5)) { item in
-                                SkyFloatingBubbleRow(entry: item)
-                                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                            }
-                        }
-                        .frame(maxWidth: 420, alignment: .trailing)
-                        .animation(.easeOut(duration: 0.18), value: state.bubbles.count)
+                        overlayPill
+                            .opacity(state.isPillVisible ? 1.0 : 0.0)
+                            .scaleEffect(state.isPillVisible ? 1.0 : 0.96, anchor: .bottomTrailing)
+                            .animation(.easeOut(duration: 0.25), value: state.isPillVisible)
                     }
                 }
-                .padding(.trailing, 22)
-                .padding(.bottom, 54)
+                .padding(.trailing, 20)
+                .padding(.bottom, 44)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
     }
-}
 
-private struct SkyFloatingBubbleRow: View {
-    let entry: SkyLogEntry
+    private var overlayPill: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6.5, height: 6.5)
 
-    var body: some View {
-        let isUser = entry.role == .user
-        let isAction = entry.role == .action
-        let isGuardian = entry.role == .guardian
-
-        HStack(alignment: .top, spacing: 6) {
-            if isAction {
-                Image(systemName: "wrench.and.screwdriver.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(red: 0.78, green: 0.62, blue: 1.0))
-                    .padding(.top, 2)
-            } else if isGuardian {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .padding(.top, 2)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(labelText)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(labelColor)
-                Text(entry.text)
-                    .font(.system(size: isAction ? 11.5 : 13, weight: .regular, design: isAction ? .monospaced : .default))
-                    .foregroundStyle(.white.opacity(0.96))
-                    .lineLimit(5)
-                    .multilineTextAlignment(.leading)
+            if showVoice {
+                MiniVoiceBarsView(
+                    level: state.micLevel,
+                    isActive: state.isUserSpeaking || state.isHearingSound,
+                    activeColor: Color(red: 0.25, green: 0.85, blue: 0.65),
+                    idleColor: Color.white.opacity(0.32)
+                )
+                Text(
+                    !state.livePartialCaption.isEmpty
+                        ? state.livePartialCaption
+                        : (state.isUserSpeaking ? "正在听…" : "听到声音…")
+                )
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.94))
+                .lineLimit(1)
+                .truncationMode(.head)
+            } else if state.isThinking {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 0.74))
+                Text(state.thinkingPreview.isEmpty ? "思考中…" : state.thinkingPreview)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            } else if !state.latestSummary.isEmpty {
+                if state.latestIsAction {
+                    Image(systemName: "cursorarrow.click")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                Text(state.latestSummary)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                Text("Sky · \(state.statusBadge)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 300, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(backgroundColor)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.84))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(borderColor, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
                 )
         )
-        .shadow(color: .black.opacity(0.38), radius: 10, x: 0, y: 4)
-        .frame(maxWidth: isUser ? 320 : 410, alignment: isUser ? .trailing : .leading)
-    }
-
-    private var labelText: String {
-        switch entry.role {
-        case .user: return "YOU"
-        case .assistant: return "SKY"
-        case .action: return "TOOL CALL"
-        case .guardian: return "GUARDIAN"
-        case .system: return "SYSTEM"
-        }
-    }
-
-    private var labelColor: Color {
-        switch entry.role {
-        case .user: return Color(red: 0.68, green: 0.88, blue: 1.0)
-        case .assistant: return .cyan
-        case .action: return Color(red: 0.82, green: 0.66, blue: 1.0)
-        case .guardian: return .orange
-        case .system: return .white.opacity(0.65)
-        }
-    }
-
-    private var backgroundColor: Color {
-        switch entry.role {
-        case .user: return Color(red: 0.10, green: 0.28, blue: 0.56).opacity(0.84)
-        case .assistant: return Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.84)
-        case .action: return Color(red: 0.16, green: 0.08, blue: 0.28).opacity(0.86)
-        case .guardian: return Color(red: 0.32, green: 0.16, blue: 0.04).opacity(0.88)
-        case .system: return Color.black.opacity(0.68)
-        }
-    }
-
-    private var borderColor: Color {
-        switch entry.role {
-        case .user: return Color.blue.opacity(0.55)
-        case .assistant: return Color.cyan.opacity(0.42)
-        case .action: return Color.purple.opacity(0.62)
-        case .guardian: return Color.orange.opacity(0.75)
-        case .system: return Color.white.opacity(0.18)
-        }
+        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 4)
     }
 }
 
@@ -242,6 +248,8 @@ final class SkyOverlayController {
     let state = SkyOverlayState()
     private var window: NSWindow?
     private var clearCursorTask: Task<Void, Never>?
+    private var idleFadeTask: Task<Void, Never>?
+    private var lastContentSignature: String = ""
 
     func show() {
         if window != nil {
@@ -276,20 +284,109 @@ final class SkyOverlayController {
     func hide() {
         clearCursorTask?.cancel()
         clearCursorTask = nil
+        idleFadeTask?.cancel()
+        idleFadeTask = nil
+        lastContentSignature = ""
         state.cursorPosition = nil
         state.annotations.removeAll()
-        state.bubbles.removeAll()
         state.statusBadge = ""
         state.isExecuting = false
+        state.isThinking = false
+        state.thinkingPreview = ""
+        state.isHearingSound = false
+        state.isUserSpeaking = false
+        state.micLevel = 0.0
+        state.livePartialCaption = ""
+        state.latestSummary = ""
+        state.latestIsAction = false
+        state.isPillVisible = false
         window?.orderOut(nil)
         window = nil
     }
 
-    func updateBubbles(_ logs: [SkyLogEntry], status: String, isExecuting: Bool) {
+    func updateBubbles(
+        _ logs: [SkyLogEntry],
+        status: String,
+        isExecuting: Bool,
+        isThinking: Bool = false,
+        thinkingPreview: String = "",
+        micLevel: Double = 0.0,
+        isHearingSound: Bool = false,
+        isUserSpeaking: Bool = false,
+        livePartialCaption: String = ""
+    ) {
         if window == nil { show() }
-        state.bubbles = Array(logs.filter { $0.role != .system }.suffix(5))
+        let latest = logs.last {
+            $0.role != .system && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let summary: String
+        if let latest {
+            summary = latest.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            summary = ""
+        }
+
         state.statusBadge = status
         state.isExecuting = isExecuting
+        state.isThinking = isThinking
+        state.thinkingPreview = thinkingPreview
+        state.micLevel = micLevel
+        state.isHearingSound = isHearingSound
+        state.isUserSpeaking = isUserSpeaking
+        state.livePartialCaption = livePartialCaption
+        state.latestSummary = summary
+        state.latestIsAction = latest?.role == .action
+
+        let isBusy = isExecuting || isThinking || isHearingSound || isUserSpeaking || !livePartialCaption.isEmpty
+        let signature = "\(status)|\(summary)|\(thinkingPreview)|\(livePartialCaption)"
+        if isBusy {
+            idleFadeTask?.cancel()
+            idleFadeTask = nil
+            state.isPillVisible = true
+            lastContentSignature = signature
+        } else if signature != lastContentSignature {
+            lastContentSignature = signature
+            state.isPillVisible = true
+            scheduleIdleFade()
+        } else if state.isPillVisible && idleFadeTask == nil {
+            scheduleIdleFade()
+        }
+    }
+
+    func updateAudioLevel(
+        _ level: Double,
+        isHearingSound: Bool,
+        isUserSpeaking: Bool,
+        livePartialCaption: String
+    ) {
+        state.micLevel = level
+        state.isHearingSound = isHearingSound
+        state.isUserSpeaking = isUserSpeaking
+        state.livePartialCaption = livePartialCaption
+        if isHearingSound || isUserSpeaking || !livePartialCaption.isEmpty {
+            if window == nil { show() }
+            idleFadeTask?.cancel()
+            idleFadeTask = nil
+            state.isPillVisible = true
+        } else if !state.isExecuting && !state.isThinking && state.isPillVisible && idleFadeTask == nil {
+            scheduleIdleFade()
+        }
+    }
+
+    private func scheduleIdleFade() {
+        idleFadeTask?.cancel()
+        idleFadeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.idleFadeTask = nil
+            if !self.state.isExecuting && !self.state.isThinking &&
+                !self.state.isHearingSound && !self.state.isUserSpeaking &&
+                self.state.livePartialCaption.isEmpty {
+                self.state.isPillVisible = false
+            }
+        }
     }
 
     func moveCursor(to point: CGPoint) {

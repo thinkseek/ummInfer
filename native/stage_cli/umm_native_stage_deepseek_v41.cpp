@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "deepseek_v41/engine.hpp"
@@ -423,6 +424,16 @@ std::vector<int> build_visual_system_prefix_ids(
   return to_int_vec(tokenizer.render_chat({sys_msg}, opts));
 }
 
+// Encode `text` and append to `dst`. Use `match_added_tokens=true` ONLY for
+// trusted template control tags (e.g. `<tool_result>`/`</tool_result>`) and
+// `match_added_tokens=false` for untrusted user/screen/tool payloads.
+void append_encoded(std::vector<int>& dst, const dsv::Dsv41Tokenizer& tokenizer,
+                    std::string_view text, bool match_added_tokens) {
+  if (text.empty()) return;
+  auto enc = tokenizer.encode(text, match_added_tokens);
+  dst.insert(dst.end(), enc.begin(), enc.end());
+}
+
 // Build DeepSeek-V4.1-Flash-1214 frame-append token IDs (safe control-span
 // encoding so untrusted screen text/AX metadata can never inject control tokens).
 std::vector<int> build_visual_frame_ids(const dsv::Dsv41Tokenizer& tokenizer,
@@ -431,18 +442,14 @@ std::vector<int> build_visual_frame_ids(const dsv::Dsv41Tokenizer& tokenizer,
   std::vector<int> ids;
   ids.push_back(dsv::kUserTokenId);
   if (is_tool_result) {
-    auto open = tokenizer.encode("<tool_result>", /*match_added_tokens=*/false);
-    ids.insert(ids.end(), open.begin(), open.end());
+    append_encoded(ids, tokenizer, "<tool_result>", /*match_added_tokens=*/true);
   }
   ids.push_back(dsv::kImageTokenId);
   if (!meta.empty()) {
-    auto m = tokenizer.encode("\n" + meta, /*match_added_tokens=*/false);
-    ids.insert(ids.end(), m.begin(), m.end());
+    append_encoded(ids, tokenizer, "\n" + meta, /*match_added_tokens=*/false);
   }
   if (is_tool_result) {
-    auto close =
-        tokenizer.encode("</tool_result>", /*match_added_tokens=*/false);
-    ids.insert(ids.end(), close.begin(), close.end());
+    append_encoded(ids, tokenizer, "</tool_result>", /*match_added_tokens=*/true);
   }
   return ids;
 }
@@ -501,14 +508,17 @@ nlohmann::json visual_stats_to_json(
 //   - visual_session_offload
 class Dsv41ControlServer {
  public:
-  Dsv41ControlServer(std::shared_ptr<dsv::Engine> engine,
-                     std::shared_ptr<dsv::Dsv41Tokenizer> tokenizer,
-                     std::shared_ptr<std::mutex> engine_mu,
-                     std::string endpoint, int gpu, bool use_dspark,
-                     dsv::ReasoningControl default_rc)
+  Dsv41ControlServer(
+      std::shared_ptr<dsv::Engine> engine,
+      std::shared_ptr<dsv::Dsv41Tokenizer> tokenizer,
+      std::shared_ptr<std::mutex> engine_mu,
+      std::shared_ptr<std::unordered_set<std::string>> session_needs_eos,
+      std::string endpoint, int gpu, bool use_dspark,
+      dsv::ReasoningControl default_rc)
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         engine_mu_(std::move(engine_mu)),
+        session_needs_eos_(std::move(session_needs_eos)),
         endpoint_(std::move(endpoint)),
         gpu_(gpu),
         use_dspark_(use_dspark),
@@ -607,7 +617,7 @@ class Dsv41ControlServer {
                 "visual_live_append requires non-empty session_id and image_url");
           }
           const dsv::ImageInput frame_img = decode_dsv41_image(image_url);
-          const auto idle_ids = build_visual_frame_ids(*tokenizer_, meta, false);
+          auto idle_ids = build_visual_frame_ids(*tokenizer_, meta, false);
           const auto live_ids = build_live_mid_decode_ids(*tokenizer_, meta);
 
           const bool wait_idle = req.value("wait_idle", false);
@@ -631,6 +641,9 @@ class Dsv41ControlServer {
               cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
               cfg.shared_all = true;
               engine_->stream_visual_reset(sid, sys_ids, cfg);
+              session_needs_eos_->erase(sid);
+            } else if (session_needs_eos_->erase(sid) > 0) {
+              idle_ids.insert(idle_ids.begin(), dsv::kEosTokenId);
             }
             const auto st =
                 engine_->stream_visual_append_frame(sid, idle_ids, frame_img);
@@ -684,6 +697,7 @@ class Dsv41ControlServer {
   std::shared_ptr<dsv::Engine> engine_;
   std::shared_ptr<dsv::Dsv41Tokenizer> tokenizer_;
   std::shared_ptr<std::mutex> engine_mu_;
+  std::shared_ptr<std::unordered_set<std::string>> session_needs_eos_;
   std::string endpoint_;
   int gpu_ = 0;
   bool use_dspark_ = true;
@@ -820,16 +834,17 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               << " engram=" << (engine->engram_loaded() ? 1 : 0) << std::endl;
   }
   auto engine_mu = std::make_shared<std::mutex>();
+  auto session_needs_eos = std::make_shared<std::unordered_set<std::string>>();
 
   std::shared_ptr<Dsv41ControlServer> control_server;
   if (!cfg.control_endpoint.empty()) {
     control_server = std::make_shared<Dsv41ControlServer>(
-        engine, tokenizer, engine_mu, cfg.control_endpoint, gpu, use_dspark,
-        default_rc);
+        engine, tokenizer, engine_mu, session_needs_eos, cfg.control_endpoint,
+        gpu, use_dspark, default_rc);
   }
 
-  return [tokenizer, engine, engine_mu, control_server, gpu, max_seq,
-          default_tokens, use_dspark,
+  return [tokenizer, engine, engine_mu, session_needs_eos, control_server, gpu,
+          max_seq, default_tokens, use_dspark,
           default_rc](const Value& work, const AbortCheck& aborted) {
     (void)control_server;
     const auto started = std::chrono::steady_clock::now();
@@ -869,6 +884,17 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       }
       return def;
     };
+    auto param_bool = [&](const char* k, bool def) -> bool {
+      auto it = params.find(k);
+      if (it == params.end()) return def;
+      if (it->second.is_bool()) return it->second.as_bool();
+      if (it->second.is_int()) return it->second.as_int() != 0;
+      if (it->second.is_str()) {
+        const std::string& s = it->second.as_str();
+        return s == "1" || s == "true" || s == "on";
+      }
+      return def;
+    };
     auto param_float = [&](const char* k, float def) -> float {
       auto it = params.find(k);
       if (it != params.end() &&
@@ -878,11 +904,20 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       return def;
     };
 
+    const bool stream_thinking = param_bool("stream_thinking", false);
     const StreamFn stream = bound_stream_fn();
     auto emit_stream_text = [&](const std::string& out_chunk) {
       if (out_chunk.empty()) return;
       Value::Map chunk;
       chunk["text"] = Value(out_chunk);
+      Value value(std::move(chunk));
+      if (stream) stream(req_id, std::move(value));
+      else emit_stage_stream(std::move(value));
+    };
+    auto emit_stream_thinking = [&](const std::string& out_chunk) {
+      if (out_chunk.empty()) return;
+      Value::Map chunk;
+      chunk["thinking"] = Value(out_chunk);
       Value value(std::move(chunk));
       if (stream) stream(req_id, std::move(value));
       else emit_stage_stream(std::move(value));
@@ -930,10 +965,11 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       if (vs_op == "drop") {
         std::lock_guard<std::mutex> lock(*engine_mu);
         engine->stream_visual_drop(sid);
+        session_needs_eos->erase(sid);
         return omni_result("{\"dropped\":true}", 0, 0.0, 0.0, "stop");
       }
       if (vs_op == "offload") {
-        const bool spill_l3 = param_int("spill_to_l3", 0) != 0;
+        const bool spill_l3 = param_bool("spill_to_l3", false);
         std::lock_guard<std::mutex> lock(*engine_mu);
         const auto st = engine->stream_visual_offload(sid, spill_l3);
         return omni_result(visual_stats_to_json(st).dump(), 0,
@@ -944,6 +980,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         const auto vcfg = make_vs_cfg();
         std::lock_guard<std::mutex> lock(*engine_mu);
         const auto st = engine->stream_visual_reset(sid, sys_ids, vcfg);
+        session_needs_eos->erase(sid);
         return omni_result(visual_stats_to_json(st).dump(), 0,
                            st.last_prefill_ms, 0.0, "stop");
       }
@@ -955,11 +992,13 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         }
         std::vector<int> t_ids;
         t_ids.push_back(dsv::kUserTokenId);
-        auto enc = tokenizer->encode(txt, /*match_added_tokens=*/false);
-        t_ids.insert(t_ids.end(), enc.begin(), enc.end());
+        append_encoded(t_ids, *tokenizer, txt, /*match_added_tokens=*/false);
         std::lock_guard<std::mutex> lock(*engine_mu);
         if (engine->stream_visual_stats(sid).session_id.empty()) {
           engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+          session_needs_eos->erase(sid);
+        } else if (session_needs_eos->erase(sid) > 0) {
+          t_ids.insert(t_ids.begin(), dsv::kEosTokenId);
         }
         const auto st = engine->stream_visual_append_text(sid, t_ids);
         return omni_result(visual_stats_to_json(st).dump(), 0,
@@ -973,10 +1012,13 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         const std::string meta =
             !input.text.empty() ? input.text
                                 : param_str("visual_frame_meta", "[Live screen frame]");
-        const auto frame_ids = build_visual_frame_ids(*tokenizer, meta, false);
+        auto frame_ids = build_visual_frame_ids(*tokenizer, meta, false);
         std::lock_guard<std::mutex> lock(*engine_mu);
         if (engine->stream_visual_stats(sid).session_id.empty()) {
           engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+          session_needs_eos->erase(sid);
+        } else if (session_needs_eos->erase(sid) > 0) {
+          frame_ids.insert(frame_ids.begin(), dsv::kEosTokenId);
         }
         const auto st =
             engine->stream_visual_append_frame(sid, frame_ids, frame_img);
@@ -1006,59 +1048,13 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                    turns.back().first != "tool") {
           turns.emplace_back("user", input.text);
         }
-        const bool stream_commit = param_int("visual_stream_commit", 1) != 0;
-        int prev_committed = 0;
-        {
-          std::lock_guard<std::mutex> lock(*engine_mu);
-          prev_committed = engine->stream_visual_stats(sid).committed_turns;
-        }
-        size_t start_idx = 0;
-        if (stream_commit && prev_committed > 0) {
-          start_idx = turns.size() - 1;
-        } else if (turns.size() > 32) {
-          start_idx = turns.size() - 32;
-        }
-
+        const bool stream_commit = param_bool("visual_stream_commit", true);
+        const bool close_aborted_tool =
+            param_bool("visual_close_aborted_tool", false);
         const std::string vs_meta = param_str("visual_frame_meta");
         const std::string vs_tools = param_str("visual_tools_json");
         const std::string vs_tool_name = param_str("visual_tool_name");
         const bool has_native_tools = !vs_tools.empty();
-
-        // Build incremental 1214 prompt delta for this query turn.
-        std::vector<int> q_ids;
-        for (size_t i = start_idx; i < turns.size(); ++i) {
-          const std::string& role = turns[i].first;
-          const std::string& body = turns[i].second;
-          if (role == "assistant") {
-            q_ids.push_back(dsv::kAssistantTokenId);
-            q_ids.push_back(dsv::kThinkEndId);
-            auto enc = tokenizer->encode(body, /*match_added_tokens=*/false);
-            q_ids.insert(q_ids.end(), enc.begin(), enc.end());
-            q_ids.push_back(dsv::kEosTokenId);
-          } else if (role == "tool" ||
-                     (i + 1 == turns.size() && !vs_tool_name.empty())) {
-            q_ids.push_back(dsv::kUserTokenId);
-            std::string tr = "<tool_result>" + body;
-            if (i + 1 == turns.size() && !vs_meta.empty() &&
-                body.find("[CURRENT SCREEN") == std::string::npos) {
-              tr += "\n" + vs_meta;
-            }
-            tr += "</tool_result>";
-            auto enc = tokenizer->encode(tr, /*match_added_tokens=*/false);
-            q_ids.insert(q_ids.end(), enc.begin(), enc.end());
-          } else {
-            q_ids.push_back(dsv::kUserTokenId);
-            std::string ub = body;
-            if (has_native_tools && i + 1 == turns.size() && !vs_meta.empty()) {
-              ub = vs_meta + "\n" + ub;
-            }
-            auto enc = tokenizer->encode(ub, /*match_added_tokens=*/false);
-            q_ids.insert(q_ids.end(), enc.begin(), enc.end());
-          }
-        }
-        q_ids.push_back(dsv::kAssistantTokenId);
-        q_ids.push_back(rc.thinking_enabled ? dsv::kThinkStartId
-                                            : dsv::kThinkEndId);
 
         // Single strongly-typed streaming filter (handles <think>, parallel DSML,
         // <tool_call>, <sky_cmd>, and native <｜ref｜>/<｜point｜>/<｜box｜>).
@@ -1069,12 +1065,30 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         bool thinking_capped = false;
         bool visible_cap_reached = false;
         std::string pending_utf8;
+        std::string pending_think_utf8;
         std::string visible_accum;
         std::vector<int> visible_ids;
         // TTFT: stage compute entry (~ZMQ recv) -> first non-empty visible text
         // chunk handed to the stream sink. -1 when no visible token was emitted.
         double first_visible_ttft_ms = -1.0;
         const auto ttft_start = started;
+
+        auto flush_think_utf8 = [&](bool flush_all) {
+          if (!stream_thinking || pending_think_utf8.empty()) {
+            if (flush_all) pending_think_utf8.clear();
+            return;
+          }
+          if (flush_all) {
+            emit_stream_thinking(pending_think_utf8);
+            pending_think_utf8.clear();
+            return;
+          }
+          const size_t safe = utf8_complete_prefix(pending_think_utf8);
+          if (safe > 0) {
+            emit_stream_thinking(pending_think_utf8.substr(0, safe));
+            pending_think_utf8.erase(0, safe);
+          }
+        };
 
         auto emit_token = [&](int id) -> bool {
           if (tracker()) return false;
@@ -1083,14 +1097,21 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             return true;
           }
           if (id == dsv::kThinkEndId) {
+            flush_think_utf8(/*flush_all=*/true);
             in_thinking = false;
             (void)sky_filter.feed("</think>");
             return true;
           }
           if (in_thinking) {
             ++thinking_tokens;
+            if (stream_thinking) {
+              pending_think_utf8 +=
+                  tokenizer->decode_one(id, /*skip_special=*/true);
+              flush_think_utf8(/*flush_all=*/false);
+            }
             if (rc.max_thinking_tokens > 0 &&
                 thinking_tokens >= rc.max_thinking_tokens) {
+              flush_think_utf8(/*flush_all=*/true);
               thinking_capped = true;
               visible_cap_reached = true;
               return false;
@@ -1147,6 +1168,38 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           return true;
         };
 
+        auto append_history_turn = [&](std::vector<int>& dst,
+                                       const std::string& role,
+                                       const std::string& body) {
+          if (role == "assistant") {
+            dst.push_back(dsv::kAssistantTokenId);
+            dst.push_back(dsv::kThinkEndId);
+            append_encoded(dst, *tokenizer, body, /*match_added_tokens=*/false);
+            dst.push_back(dsv::kEosTokenId);
+          } else if (role == "tool") {
+            dst.push_back(dsv::kUserTokenId);
+            append_encoded(dst, *tokenizer, "<tool_result>", true);
+            append_encoded(dst, *tokenizer, body, false);
+            append_encoded(dst, *tokenizer, "</tool_result>", true);
+          } else {
+            dst.push_back(dsv::kUserTokenId);
+            append_encoded(dst, *tokenizer, body, false);
+          }
+        };
+        auto append_aborted_tool_closure = [&](std::vector<int>& dst) {
+          dst.push_back(dsv::kUserTokenId);
+          append_encoded(dst, *tokenizer, "<tool_result>", true);
+          append_encoded(
+              dst, *tokenizer,
+              "{\"interrupted\":true,\"note\":\"Previous action cancelled by user.\"}",
+              false);
+          append_encoded(dst, *tokenizer, "</tool_result>", true);
+          dst.push_back(dsv::kAssistantTokenId);
+          dst.push_back(dsv::kThinkEndId);
+          append_encoded(dst, *tokenizer, "已停止。", false);
+          dst.push_back(dsv::kEosTokenId);
+        };
+
         const int tool_tag_cap =
             std::max(max_new_tokens, std::min(max_new_tokens + 1024, 1536));
         const int gen_max = tool_tag_cap + rc.max_thinking_tokens + 256;
@@ -1154,25 +1207,95 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         dsv::Engine::StreamVisualMemoryStats after_st;
         try {
           std::lock_guard<std::mutex> lock(*engine_mu);
-          if (engine->stream_visual_stats(sid).session_id.empty()) {
-            engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+          auto cur_st = engine->stream_visual_stats(sid);
+          if (cur_st.session_id.empty()) {
+            cur_st = engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
+            session_needs_eos->erase(sid);
           }
+          const int prev_committed = cur_st.committed_turns;
+          const bool prepend_eos = (session_needs_eos->erase(sid) > 0);
+          size_t start_idx = 0;
+          if (stream_commit && prev_committed > 0) {
+            start_idx = turns.size() - 1;
+          } else if (turns.size() > 32) {
+            start_idx = turns.size() - 32;
+          }
+
+          const std::string& last_role = turns.back().first;
+          const std::string& last_body = turns.back().second;
+          const bool last_is_tool =
+              (last_role == "tool" || !vs_tool_name.empty());
+          const bool need_meta =
+              !vs_meta.empty() &&
+              last_body.find("[Frame #") == std::string::npos &&
+              last_body.find("[CURRENT SCREEN") == std::string::npos;
+
+          std::vector<int> q_ids;
           if (has_attached) {
-            const bool is_tool_turn =
-                !vs_tool_name.empty() ||
-                (!turns.empty() && turns.back().first == "tool");
-            const std::string fmeta =
-                is_tool_turn ? "" : param_str("visual_frame_meta", "[CURRENT SCREEN]");
-            engine->stream_visual_append_frame(
-                sid, build_visual_frame_ids(*tokenizer, fmeta, is_tool_turn),
-                attached_img);
+            // Merge multimodal tool/user turn into ONE canonical 1214 turn
+            // with exact single EOS boundary (never two back-to-back <|User|>
+            // turns and never leaving an unclosed <tool_result> on abort).
+            std::vector<int> frame_ids;
+            if (prepend_eos) frame_ids.push_back(dsv::kEosTokenId);
+            if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
+              append_aborted_tool_closure(frame_ids);
+            }
+            for (size_t i = start_idx; i + 1 < turns.size(); ++i) {
+              append_history_turn(frame_ids, turns[i].first, turns[i].second);
+            }
+            if (last_is_tool) {
+              frame_ids.push_back(dsv::kUserTokenId);
+              append_encoded(frame_ids, *tokenizer, "<tool_result>", true);
+              std::string tb = last_body;
+              if (need_meta) tb += "\n" + vs_meta;
+              append_encoded(frame_ids, *tokenizer, tb + "\n\n", false);
+              frame_ids.push_back(dsv::kImageTokenId);
+              append_encoded(frame_ids, *tokenizer, "</tool_result>", true);
+            } else {
+              frame_ids.push_back(dsv::kUserTokenId);
+              std::string ub = last_body;
+              if (has_native_tools && need_meta) {
+                ub = vs_meta + "\n" + ub;
+              }
+              append_encoded(frame_ids, *tokenizer, ub + "\n", false);
+              frame_ids.push_back(dsv::kImageTokenId);
+            }
+            engine->stream_visual_append_frame(sid, frame_ids, attached_img);
+          } else {
+            if (prepend_eos) q_ids.push_back(dsv::kEosTokenId);
+            if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
+              append_aborted_tool_closure(q_ids);
+            }
+            for (size_t i = start_idx; i + 1 < turns.size(); ++i) {
+              append_history_turn(q_ids, turns[i].first, turns[i].second);
+            }
+            if (last_is_tool) {
+              q_ids.push_back(dsv::kUserTokenId);
+              append_encoded(q_ids, *tokenizer, "<tool_result>", true);
+              std::string tb = last_body;
+              if (need_meta) tb += "\n" + vs_meta;
+              append_encoded(q_ids, *tokenizer, tb, false);
+              append_encoded(q_ids, *tokenizer, "</tool_result>", true);
+            } else {
+              q_ids.push_back(dsv::kUserTokenId);
+              std::string ub = last_body;
+              if (has_native_tools && need_meta) {
+                ub = vs_meta + "\n" + ub;
+              }
+              append_encoded(q_ids, *tokenizer, ub, false);
+            }
           }
+          q_ids.push_back(dsv::kAssistantTokenId);
+          q_ids.push_back(rc.thinking_enabled ? dsv::kThinkStartId
+                                              : dsv::kThinkEndId);
+
           auto abort_cb = [&tracker]() { return tracker(); };
           auto on_live_frame = [stream, req_id, &in_thinking, &pending_utf8,
-                                &sky_filter, &visible_ids](
+                                &pending_think_utf8, &sky_filter, &visible_ids](
                                    const dsv::Engine::StreamVisualMemoryStats& lst) {
             in_thinking = false;
             pending_utf8.clear();
+            pending_think_utf8.clear();
             sky_filter.set_initial_in_thinking(false);
             Value::Map chunk;
             chunk["text"] = Value(visible_ids.empty() ? "" : "\n");
@@ -1194,10 +1317,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                                               stream_commit, on_live_frame,
                                               sampling);
           } catch (const dsv::GenerationAborted&) {
-            if (!visible_cap_reached || tracker()) throw;
+            if (!visible_cap_reached || tracker()) {
+              // GPU KV rolled back to pre-query base_len; preserve EOS flag if
+              // no frame was appended ahead of this aborted query.
+              if (!has_attached && prepend_eos) session_needs_eos->insert(sid);
+              throw;
+            }
           }
           // Zero-empty-reply thinking-cap recovery: close </think> and emit answer!
           if (thinking_capped && visible_ids.empty() && !tracker()) {
+            flush_think_utf8(/*flush_all=*/true);
             in_thinking = false;
             thinking_capped = false;
             visible_cap_reached = false;
@@ -1213,8 +1342,15 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               gen.mtp_accepted += gen2.mtp_accepted;
               gen.ids.insert(gen.ids.end(), gen2.ids.begin(), gen2.ids.end());
             } catch (const dsv::GenerationAborted&) {
-              if (!visible_cap_reached || tracker()) throw;
+              if (!visible_cap_reached || tracker()) {
+                // Pass 1 already committed partial assistant tokens; mark EOS needed.
+                if (stream_commit) session_needs_eos->insert(sid);
+                throw;
+              }
             }
+          }
+          if (stream_commit) {
+            session_needs_eos->insert(sid);
           }
           after_st = engine->stream_visual_stats(sid);
         } catch (const dsv::GenerationAborted& err) {
@@ -1225,6 +1361,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         if (tracker()) {
           throw RequestAborted("aborted during deepseek-v41 visual_shared query");
         }
+        flush_think_utf8(/*flush_all=*/true);
 
         if (!pending_utf8.empty()) {
           const std::string vis = sky_filter.feed(pending_utf8);
@@ -1325,8 +1462,26 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
     bool thinking_capped = false;
     bool visible_cap_reached = false;
     std::string pending_utf8;
+    std::string pending_think_utf8;
     std::vector<int> visible_ids;
     std::vector<int> all_gen_ids;
+
+    auto flush_think_utf8 = [&](bool flush_all) {
+      if (!stream_thinking || pending_think_utf8.empty()) {
+        if (flush_all) pending_think_utf8.clear();
+        return;
+      }
+      if (flush_all) {
+        emit_stream_thinking(pending_think_utf8);
+        pending_think_utf8.clear();
+        return;
+      }
+      const size_t safe = utf8_complete_prefix(pending_think_utf8);
+      if (safe > 0) {
+        emit_stream_thinking(pending_think_utf8.substr(0, safe));
+        pending_think_utf8.erase(0, safe);
+      }
+    };
 
     auto emit_token = [&](int id) -> bool {
       if (tracker()) return false;
@@ -1336,13 +1491,20 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         return true;
       }
       if (id == dsv::kThinkEndId) {
+        flush_think_utf8(/*flush_all=*/true);
         in_thinking = false;
         return true;
       }
       if (in_thinking) {
         ++thinking_tokens;
+        if (stream_thinking) {
+          pending_think_utf8 +=
+              tokenizer->decode_one(id, /*skip_special=*/true);
+          flush_think_utf8(/*flush_all=*/false);
+        }
         if (rc.max_thinking_tokens > 0 &&
             thinking_tokens >= rc.max_thinking_tokens) {
+          flush_think_utf8(/*flush_all=*/true);
           thinking_capped = true;
           visible_cap_reached = true;
           return false;
@@ -1385,6 +1547,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       }
       // Zero-empty-reply thinking-cap recovery on standard chat path.
       if (thinking_capped && visible_ids.empty() && !tracker()) {
+        flush_think_utf8(/*flush_all=*/true);
         in_thinking = false;
         thinking_capped = false;
         visible_cap_reached = false;
@@ -1426,6 +1589,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       throw RequestAborted("aborted during deepseek-v41 generate");
     }
 
+    flush_think_utf8(/*flush_all=*/true);
     if (!pending_utf8.empty()) {
       emit_stream_text(pending_utf8);
       pending_utf8.clear();

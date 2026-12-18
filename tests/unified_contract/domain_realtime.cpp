@@ -2026,6 +2026,218 @@ void test_realtime_spoken_audio_format_and_leg_error() {
                  "system_prompt=PASS\n";
   }
 
+  // W149.2: Text-only Sky full-duplex voice barge-in during active tool batch
+  // (playing=false to ATD, 2x <|background_user_speak|> triggers computer.interrupted
+  // + speech_started, and stale in-flight computer.command.results is dropped).
+  {
+    const std::string ep =
+        "ipc:///tmp/umminfer-w149-sky-barge-" + std::to_string(::getpid());
+    std::atomic<bool> stop_flag{false};
+    std::atomic<int> step_idx{0};
+    std::atomic<bool> saw_playing_true{false};
+    const std::vector<std::string> script = {
+        "<|background_user_speak|>",
+        "<|background_user_speak|>",
+        "<|user_turn_end|>",
+    };
+    void* zctx = zmq_ctx_new();
+    void* zrep = zmq_socket(zctx, ZMQ_REP);
+    const int linger = 0;
+    const int rcvtimeo = 50;
+    zmq_setsockopt(zrep, ZMQ_LINGER, &linger, sizeof(linger));
+    zmq_setsockopt(zrep, ZMQ_RCVTIMEO, &rcvtimeo, sizeof(rcvtimeo));
+    check(zmq_bind(zrep, ep.c_str()) == 0, "W149.2 mock ATD bind failed");
+
+    std::thread mock_atd([&] {
+      while (!stop_flag.load(std::memory_order_acquire)) {
+        zmq_msg_t msg;
+        zmq_msg_init(&msg);
+        if (zmq_msg_recv(&msg, zrep, 0) < 0) {
+          zmq_msg_close(&msg);
+          continue;
+        }
+        const std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
+                              zmq_msg_size(&msg));
+        zmq_msg_close(&msg);
+        const Value req = unpack(raw);
+        const std::string op =
+            req.is_map() && req.find("op") && req.find("op")->is_str()
+                ? req.find("op")->as_str()
+                : "";
+        Value::Map out;
+        out["ok"] = Value(true);
+        if (op == "step") {
+          if (req.find("playing") && req.find("playing")->is_bool() &&
+              req.find("playing")->as_bool()) {
+            saw_playing_true.store(true, std::memory_order_relaxed);
+          }
+          const int idx = step_idx.fetch_add(1, std::memory_order_relaxed);
+          const std::string tok =
+              idx < static_cast<int>(script.size())
+                  ? script[idx]
+                  : std::string("<|background_user_silent|>");
+          out["decoded_token"] = Value(tok);
+          out["raw_token"] = Value(tok);
+          out["step_ms"] = Value(14.0);
+        }
+        const std::string enc = pack(Value(std::move(out)));
+        zmq_send(zrep, enc.data(), enc.size(), 0);
+      }
+    });
+
+    Harness hs("w149-sky-barge");
+    ApiConfig scfg;
+    scfg.port = 0;
+    scfg.model = "omni";
+    scfg.entry_stage = "asr";
+    scfg.atd_endpoint = ep;
+    UnifiedEngine engs(hs.coordinator, realtime_history_config(hs));
+    RealtimeApi rts(hs.coordinator, scfg);
+    rts.attach_unified(engs);
+    engs.on_event = [&](const UnifiedEvent& ev) { rts.forward_event(ev); };
+    rts.install_stream_sink();
+    check(rts.bind(), "W149.2 Sky barge-in server did not bind");
+    hs.start_pump();
+    std::thread rts_thread([&] { rts.listen(); });
+
+    const std::string ws_url_s =
+        "ws://127.0.0.1:" + std::to_string(rts.bound_port()) +
+        "/v1/realtime?intent=transcription&model=omni";
+    {
+      W130WsClient client(ws_url_s);
+      client.send(json{
+          {"type", "session.update"},
+          {"session",
+           {{"input_audio_format", "pcm16"},
+            {"turn_detection", {{"type", "server_vad"}, {"silence_ms", 600}}},
+            {"audio_output", nullptr},
+            {"computer_use",
+             {{"enabled", true},
+              {"screen_width", 2560},
+              {"screen_height", 1440},
+              {"visual_budget_tokens", 16384}}}}}});
+      check(client.wait_for("transcription_session.updated").has_value(),
+            "W149.2 Sky session.update failed");
+
+      // Trigger Sky drawing batch so server enters SkyAgentLoop::Phase::kWaitingTool
+      // and sets has_unclosed_tool_call=true.
+      client.send(json{{"type", "input_text"}, {"text", "画一只唐老鸭"}});
+      auto vlm0 = hs.next_submit(hs.vlm_recv);
+      check(vlm0.has_value(), "W149.2 Sky did not submit VLM");
+      if (vlm0) {
+        const StagePayload sp0 = StagePayload::from_value(vlm0->data);
+        const auto st_it = sp0.request.params.find("stream_thinking");
+        check(st_it != sp0.request.params.end() && st_it->second.is_int() &&
+                  st_it->second.as_int() == 1,
+              "W149.2 Sky turn did not set stream_thinking=1");
+        check(sp0.request.params.find("visual_close_aborted_tool") ==
+                  sp0.request.params.end(),
+              "W149.2 initial Sky turn unexpectedly set visual_close_aborted_tool");
+        hs.complete(vlm0->request_id, "vlm", true,
+                    text_result("<sky_cmd>drag 100,100 -> 200,200</sky_cmd>"));
+      }
+      auto cmds_ev = client.wait_for("computer.commands");
+      check(cmds_ev.has_value(), "W149.2 Sky did not emit computer.commands");
+      const std::string batch_id =
+          cmds_ev ? cmds_ev->value("batch_id", std::string("sky-1")) : "sky-1";
+      check(client.wait_for("response.completed").has_value(),
+            "W149.2 initial Sky draw turn did not emit response.completed");
+
+      // Stream 2 consecutive <|background_user_speak|> chunks while Sky waits
+      // on Mac drawing — chunk 1 alone must not barge in, chunk 2 must!
+      const std::string c0(10720, '\x10');
+      const std::string c1(10240, '\x10');
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c0)}});
+      wait_until([&] { return step_idx.load() >= 1; },
+                 "W149.2 mock ATD did not process chunk 0");
+      check(!client.wait_for("computer.interrupted",
+                             [](const json&) { return true; }, 0.2)
+                 .has_value(),
+            "W149.2 single 320ms noise chunk falsely interrupted Sky");
+
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      auto interrupted = client.wait_for("computer.interrupted");
+      check(interrupted.has_value() &&
+                (*interrupted).value("reason", "") == "user_voice_barge_in",
+            "W149.2 2x <|background_user_speak|> did not trigger Sky voice barge-in");
+      check(client.wait_for("input_audio_buffer.speech_started").has_value(),
+            "W149.2 Sky voice barge-in missing speech_started");
+      check(!saw_playing_true.load(),
+            "W149.2 text-only Sky falsely reported playing=true to ATD");
+
+      // Inject stale in-flight computer.command.results while user is speaking:
+      // must be dropped without launching a ghost VLM step!
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", batch_id},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      check(hs.no_submit(hs.vlm_recv),
+            "W149.2 stale computer.command.results launched a ghost step during voice barge-in");
+
+      // Chunk 2: <|user_turn_end|> -> commits barging-in voice turn to ASR.
+      client.send(json{{"type", "input_audio_buffer.append"},
+                       {"audio", util::base64_encode(c1)}});
+      std::optional<SubmitMessage> asr0;
+      while (auto req = hs.next_submit(hs.asr_recv)) {
+        if (req->request_id.rfind("realtime-preview-", 0) == 0) {
+          hs.complete(req->request_id, "asr", true, text_result("停下"));
+          continue;
+        }
+        asr0 = *req;
+        break;
+      }
+      check(asr0.has_value(), "W149.2 barging-in voice turn did not submit ASR");
+      if (asr0) {
+        hs.complete(asr0->request_id, "asr", true, text_result("停下来别画了"));
+      }
+      auto vlm1 = hs.next_submit(hs.vlm_recv);
+      check(vlm1.has_value(), "W149.2 barging-in voice turn did not reach VLM");
+      if (vlm1) {
+        const StagePayload sp1 = StagePayload::from_value(vlm1->data);
+        const auto cat_it = sp1.request.params.find("visual_close_aborted_tool");
+        check(cat_it != sp1.request.params.end() && cat_it->second.is_bool() &&
+                  cat_it->second.as_bool(),
+              "W149.2 barging-in turn did not set visual_close_aborted_tool=true");
+        // Stream dedicated kVlmThinkingDelta (`thinking`) + visible prose (`text`):
+        // thinking must arrive ONLY on `response.thinking.delta`, never `response.text.delta`!
+        Value::Map think_chunk;
+        think_chunk["thinking"] = Value("用户让我停下，立即确认停止。");
+        hs.stream(vlm1->request_id, "vlm", Value(std::move(think_chunk)));
+        hs.stream(vlm1->request_id, "vlm", text_chunk("好的，已经停下。", false));
+        hs.complete(vlm1->request_id, "vlm", true, text_result("好的，已经停下。"));
+      }
+      auto think_ev = client.wait_for("response.thinking.delta");
+      check(think_ev.has_value() &&
+                think_ev->value("delta", "") == "用户让我停下，立即确认停止。" &&
+                think_ev->value("text", "") == "用户让我停下，立即确认停止。",
+            "W149.2 dedicated kVlmThinkingDelta did not stream response.thinking.delta");
+      auto text_ev = client.wait_for("response.text.delta");
+      check(text_ev.has_value() &&
+                text_ev->value("text", "") == "好的，已经停下。" &&
+                text_ev->value("text", "").find("用户让我停下") == std::string::npos,
+            "W149.2 response.text.delta missing prose or leaked thinking bytes");
+      check(client.wait_for("response.completed").has_value(),
+            "W149.2 barging-in voice turn did not complete");
+    }
+
+    rts.stop();
+    rts_thread.join();
+    wait_until([&] { return engs.in_flight() == 0; },
+               "W149.2 Sky barge-in test ended with requests in flight");
+    stop_flag.store(true, std::memory_order_release);
+    mock_atd.join();
+    zmq_close(zrep);
+    zmq_ctx_term(zctx);
+    std::cout << "W149_2_SKY_VOICE_BARGEIN_WIRE playing_honest=PASS "
+                 "noise_1chunk_no_barge=PASS voice_2chunk_barge=PASS "
+                 "stale_results_dropped=PASS aborted_tool_closed=PASS "
+                 "thinking_delta_channel=PASS\n";
+  }
+
   // W132: Audio Front-End wire contract (GTCRN clean_audio -> ASR, CAM++
   // neural speaker enrollment/verification, pre-barge-in bystander rejection).
   {
@@ -2593,6 +2805,76 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         }
         check(salvage_f.parse_errors().empty() && salvaged_drags == 20,
               "W149.1 DSML stringified/truncated array salvage & 2D stroke wrap failed");
+
+        // W149.2: Real C++20 complex DFT from `points`, `rx/ry` shorthand, and
+        // explicit all-zero rejection diagnostic.
+        serve_detail::SkyTagStreamFilter dft_f;
+        (void)dft_f.feed(
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"draw_fourier\">\n"
+            "<｜DSML｜ parameter name=\"reselect_key\" string=\"true\">7</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"curves\" string=\"false\">"
+            "[{\"points\":[[500,300],[600,260],[700,300],[680,420],[520,420]],\"harmonics\":5,\"closed\":true,\"samples\":16},"
+            "{\"cx\":600,\"cy\":340,\"rx\":60,\"ry\":40,\"samples\":12}]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>");
+        (void)dft_f.finish();
+        int dft_drags = 0;
+        for (const auto& c : dft_f.commands()) {
+          if (c.kind == serve_detail::SkyCommandKind::kDrag) ++dft_drags;
+        }
+        check(dft_f.parse_errors().empty() && dft_drags == 28,
+              "W149.2 draw_fourier C++20 DFT points & rx/ry shorthand failed");
+
+        serve_detail::SkyTagStreamFilter zero_f;
+        (void)zero_f.feed(
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"draw_fourier\">\n"
+            "<｜DSML｜ parameter name=\"curves\" string=\"false\">"
+            "[{\"cx\":640,\"cy\":360,\"x_cos\":[0,0,0,0],\"y_sin\":[0,0,0,0]}]</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>");
+        (void)zero_f.finish();
+        check(zero_f.commands().empty() && !zero_f.parse_errors().empty() &&
+                  zero_f.parse_errors()[0].find("all-zero") != std::string::npos,
+              "W149.2 draw_fourier all-zero diagnostic missing");
+
+        // W149.2: Orphan closing DSML markup must never leak into visible chat bubbles.
+        serve_detail::SkyTagStreamFilter orphan_f;
+        const std::string v_orphan =
+            orphan_f.feed("画好了！</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>") +
+            orphan_f.finish();
+        check(v_orphan.find("DSML") == std::string::npos &&
+                  v_orphan.find("画好了！") != std::string::npos,
+              "W149.2 orphan DSML closing tag leaked into visible prose");
+
+        // W150: Incremental `<think>...</think>` streaming via 2-arg feed() + finish()
+        // without leaking into visible prose or double-appending thinking().
+        {
+          serve_detail::SkyTagStreamFilter tf;
+          const std::string s = "<think>第一段思考</think>回复一<think>第二段</think>回复二";
+          std::string vis_acc;
+          std::string think_acc;
+          int think_chunks = 0;
+          for (size_t i = 0; i < s.size(); i += 2) {
+            std::string td;
+            vis_acc += tf.feed(
+                std::string_view(s).substr(i, std::min<size_t>(2, s.size() - i)),
+                &td);
+            if (!td.empty()) {
+              think_acc += td;
+              ++think_chunks;
+            }
+          }
+          std::string td_end;
+          vis_acc += tf.finish(&td_end);
+          think_acc += td_end;
+          check(vis_acc == "回复一回复二" &&
+                    think_acc == "第一段思考\n第二段" &&
+                    tf.thinking() == "第一段思考\n第二段" &&
+                    think_chunks >= 3,
+                "W150 SkyTagStreamFilter incremental thinking_delta_out mismatch");
+        }
       }
     }
 
@@ -2884,9 +3166,145 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
       const auto done_evt = client.wait_for("response.completed");
       check(done_evt.has_value(), "W137 tool-result follow-up turn did not complete");
     }
+
+    // Step 7 (W150): Lean handle_computer_results (no raw drag coordinate output
+    // dumps + compact completed_steps), monotonic frame_seq guard, <think> wire
+    // streaming, and duplicate draw breakout/loop-guard interception.
+    {
+      W130WsClient client(sky_ws_url);
+      client.send(json{
+          {"type", "session.update"},
+          {"session",
+           {{"input_audio_format", "pcm16"},
+            {"turn_detection", {{"type", "server_vad"}, {"silence_ms", 400}}},
+            {"audio_output", nullptr},
+            {"computer_use",
+             {{"enabled", true},
+              {"visual_budget_tokens", 2048},
+              {"max_steps", 8},
+              {"screen_width", 1440},
+              {"screen_height", 900}}}}}});
+      check(client.wait_for("transcription_session.updated").has_value(),
+            "W150 session.update failed");
+
+      // Monotonic frame_seq guard: ingest seq=10, then older out-of-order seq=5
+      // must be ignored (no second append_frame submitted).
+      client.send(json{{"type", "input_screen_frame"},
+                       {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                       {"front_app", "Excalidraw"},
+                       {"frame_seq", 10}});
+      if (auto ing10 = h4.next_submit(h4.vlm_recv)) {
+        h4.complete(ing10->request_id, "vlm", true,
+                    text_result("{\"frames_ingested\":1,\"cur_tokens\":300,"
+                                "\"budget_tokens\":2048,\"compactions\":0,"
+                                "\"over_base_max\":0}"));
+      }
+      check(client.wait_for("screen.memory.updated").has_value(),
+            "W150 frame_seq=10 ingest missing");
+      client.send(json{{"type", "input_screen_frame"},
+                       {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                       {"front_app", "StaleApp"},
+                       {"frame_seq", 5}});
+      check(h4.no_submit(h4.vlm_recv),
+            "W150 out-of-order older frame_seq=5 was not dropped");
+
+      // 1) `<think>` streamed through SkyTagStreamFilter emits `response.thinking.delta`
+      //    and never leaks into `response.text.delta`; first draw dispatches cleanly.
+      client.send(json{{"type", "input_text"}, {"text", "画一个圆"}});
+      if (auto q_draw1 = h4.next_submit(h4.vlm_recv)) {
+        h4.stream(q_draw1->request_id, "vlm",
+                  text_chunk("<think>先画主轮廓圆。</think>开始画圆。<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>", false));
+        h4.complete(q_draw1->request_id, "vlm", true,
+                    text_result("<think>先画主轮廓圆。</think>开始画圆。<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>"));
+      }
+      auto th_ev = client.wait_for("response.thinking.delta");
+      check(th_ev.has_value() && th_ev->value("delta", "") == "先画主轮廓圆。",
+            "W150 <think> tag did not stream response.thinking.delta");
+      auto tx_ev = client.wait_for("response.text.delta");
+      check(tx_ev.has_value() && tx_ev->value("text", "") == "开始画圆。" &&
+                tx_ev->value("text", "").find("主轮廓圆") == std::string::npos,
+            "W150 <think> leaked into response.text.delta");
+      auto cmd1 = client.wait_for("computer.commands");
+      check(cmd1.has_value(), "W150 first draw batch did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 first draw turn did not complete");
+
+      // 2) Lean `handle_computer_results`: send interleaved press + drag results
+      //    with verbose raw coordinate `output` strings and verify they are NOT
+      //    dumped into the follow-up VLM prompt AND summary is compact `draw(N):ok`.
+      json noisy_res = json::array();
+      for (int k = 0; k < 6; ++k) {
+        noisy_res.push_back({{"index", k * 2},
+                             {"kind", "press"},
+                             {"ok", true},
+                             {"output", "pressed key 7 at tick " + std::to_string(k)}});
+        noisy_res.push_back({{"index", k * 2 + 1},
+                             {"kind", "drag"},
+                             {"ok", true},
+                             {"output", "RAW_DRAG_COORD_DUMP_400_300_TO_500_300"}});
+      }
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", "sky-1"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", noisy_res}});
+      auto q_draw2 = h4.next_submit(h4.vlm_recv);
+      check(q_draw2.has_value(), "W150 lean tool result did not trigger VLM");
+      if (q_draw2) {
+        const StagePayload sp = StagePayload::from_value(q_draw2->data);
+        const auto& msgs = sp.request.inputs.as_map().at("messages").as_array();
+        const Value& last_c = msgs.back().as_map().at("content");
+        std::string obs_str;
+        if (last_c.is_str()) {
+          obs_str = last_c.as_str();
+        } else if (last_c.is_array()) {
+          for (const auto& part : last_c.as_array()) {
+            if (part.is_map() && part.find("text") != nullptr &&
+                part.find("text")->is_str()) {
+              obs_str += part.find("text")->as_str();
+            }
+          }
+        }
+        check(obs_str.find("RAW_DRAG_COORD_DUMP") == std::string::npos &&
+                  obs_str.find("pressed key 7") == std::string::npos &&
+                  obs_str.find("draw(12):ok") != std::string::npos,
+              "W150 handle_computer_results leaked desktop drag/press outputs or missed compact draw summary");
+        // Emit the EXACT SAME draw batch a 2nd time -> must be INTERCEPTED
+        // BEFORE dispatching a 2nd computer.commands, and trigger warm T=0.45 breakout!
+        h4.complete(q_draw2->request_id, "vlm", true,
+                    text_result("<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>"));
+      }
+      auto breakout_st = client.wait_for("computer.status", [](const json& e) {
+        return e.value("phase", "") == "repeat_breakout";
+      });
+      check(breakout_st.has_value(),
+            "W150 duplicate draw batch did not trigger pre-dispatch repeat_breakout");
+      auto q_breakout = h4.next_submit(h4.vlm_recv);
+      check(q_breakout.has_value(),
+            "W150 repeat_breakout did not launch warm retry VLM turn");
+      if (q_breakout) {
+        const StagePayload spb = StagePayload::from_value(q_breakout->data);
+        const auto temp_it = spb.request.params.find("temperature");
+        check(temp_it != spb.request.params.end() && temp_it->second.is_float() &&
+                  temp_it->second.as_double() > 0.3,
+              "W150 repeat_breakout retry did not raise temperature");
+        // Emit duplicate draw a 3rd time -> must hard-stop with duplicate_action_loop_guard!
+        h4.complete(q_breakout->request_id, "vlm", true,
+                    text_result("<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>"));
+      }
+      auto stopped_guard = client.wait_for("computer.step_limit_reached");
+      check(stopped_guard.has_value() &&
+                stopped_guard->value("reason", "") == "duplicate_action_loop_guard",
+            "W150 repeated draw after breakout did not trip duplicate_action_loop_guard");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 loop-guard turn did not emit response.completed");
+    }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
-                 "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS\n";
+                 "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS "
+                 "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
+                 "w150_monotonic_frame_seq=PASS\n";
   }
 }
 

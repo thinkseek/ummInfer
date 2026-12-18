@@ -54,6 +54,8 @@ struct SkyLogEntry: Identifiable, Equatable, Sendable {
     let id = UUID()
     let role: Role
     var text: String
+    var thinking: String = ""
+    var isThinkingActive: Bool = false
     let timestamp = Date()
 }
 
@@ -259,6 +261,13 @@ final class SkyLiveController: ObservableObject {
     @Published var isMicEnabled: Bool = false
     @Published var isVoiceReplyEnabled: Bool = false
     @Published var isExecutingActions: Bool = false
+    @Published var isThinking: Bool = false
+    @Published var activeThinkingPreview: String = ""
+    @Published var isUserSpeaking: Bool = false
+    @Published var isHearingSound: Bool = false
+    @Published var livePartialCaption: String = ""
+    @Published var transientNotice: String?
+    @Published var showScreenPreview: Bool = false
     @Published var status: String = "Idle"
     @Published var draftPrompt: String = ""
     @Published var logs: [SkyLogEntry] = []
@@ -276,24 +285,15 @@ final class SkyLiveController: ObservableObject {
     @Published var bystanderBlockedCount: Int = 0
     @Published var micLevel: Double = 0.0
     @Published var availableMics: [SkyAudioInputDevice] = []
-    @Published var selectedMicUID: String = UserDefaults.standard.string(forKey: "sky.captureMicUID") ?? ""
+    @Published var selectedMicUID: String
     @Published var lastVoiceprintTranscript: String = ""
-    @Published var maxStepsLimit: Int = {
-        let saved = UserDefaults.standard.integer(forKey: "sky.maxStepsLimit")
-        return saved >= 20 ? min(saved, 5000) : 1000
-    }()
-    @Published var autoResumeLongTasks: Bool = {
-        if UserDefaults.standard.object(forKey: "sky.autoResumeLongTasks") == nil {
-            return true
-        }
-        return UserDefaults.standard.bool(forKey: "sky.autoResumeLongTasks")
-    }()
+    @Published var maxStepsLimit: Int
+    /// Opt-in toggle for overnight multi-thousand-step tasks.
+    /// Defaults to `false` so finished prompts NEVER silently re-fire on reconnect.
+    @Published var autoResumeLongTasks: Bool
     /// Default `"none"` gives ultra-fast (~0.2-0.5s) desktop control with zero
     /// mid-thought thinking-cap truncation; switchable in toolbar to `"low"` / `"medium"`.
-    @Published var reasoningEffort: String = {
-        let saved = UserDefaults.standard.string(forKey: "sky.reasoningEffort") ?? ""
-        return ["none", "low", "medium"].contains(saved) ? saved : "none"
-    }()
+    @Published var reasoningEffort: String
 
     struct PersistedTurn: Codable, Equatable {
         let role: String
@@ -306,12 +306,53 @@ final class SkyLiveController: ObservableObject {
         var active: Bool
     }
 
+    private let userDefaults: UserDefaults
+    private let persistenceEnabled: Bool
     private var persistedTurns: [PersistedTurn] = []
     private var activeCheckpoint: ActiveTaskCheckpoint?
+    private var currentGoalText: String = ""
     private var pendingAutoResumeAfterReconnect: Bool = false
     private var reconnectAttempts: Int = 0
     private var lastModelRequested: String = "deepseek-v41-native"
     private var lastMicEnabledRequested: Bool = true
+    private var turnGeneration: UInt64 = 0
+    private var connectGeneration: UInt64 = 0
+    private var connectTask: Task<Void, Never>?
+    private var activeBatchTask: Task<Void, Never>?
+    private var autoResumeTask: Task<Void, Never>?
+    private var hearingDecayTask: Task<Void, Never>?
+    private var noticeClearTask: Task<Void, Never>?
+    private var handledBatchIDs: Set<String> = []
+
+    var activeCheckpointSnapshot: ActiveTaskCheckpoint? { activeCheckpoint }
+    var currentTurnGeneration: UInt64 { turnGeneration }
+
+    var isBusy: Bool {
+        isExecutingActions || isThinking || status == "Thinking…" || status.hasPrefix("Executing")
+    }
+
+    var shortStatusLabel: String {
+        if !isActive { return "已断开" }
+        if isEnrollingVoiceprint { return "录声纹" }
+        if pendingGuardian != nil { return "待确认" }
+        if isExecutingActions { return "执行中" }
+        if isThinking || status == "Thinking…" { return "思考中" }
+        if isUserSpeaking || status == "Listening…" { return "聆听中" }
+        if status.hasPrefix("Reconnecting") { return "重连中" }
+        if status.hasPrefix("Connecting") || status.hasPrefix("Discovering") { return "连接中" }
+        if status.hasPrefix("Paused") || status.contains("Interrupted") { return "已暂停" }
+        if isMicEnabled { return "聆听中" }
+        return "就绪"
+    }
+
+    var reasoningEffortShortLabel: String {
+        switch reasoningEffort {
+        case "low": return "轻思"
+        case "medium": return "深思"
+        default: return "直出"
+        }
+    }
+
     private static let historyStorageURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -323,17 +364,36 @@ final class SkyLiveController: ObservableObject {
         historyStorageURL.deletingLastPathComponent().appendingPathComponent("sky_checkpoint.json")
     }()
 
-    init() {
+    init(userDefaults: UserDefaults = .standard, persistenceEnabled: Bool = true) {
+        self.userDefaults = userDefaults
+        self.persistenceEnabled = persistenceEnabled
+        self.selectedMicUID = userDefaults.string(forKey: "sky.captureMicUID") ?? ""
+        let savedSteps = userDefaults.integer(forKey: "sky.maxStepsLimit")
+        self.maxStepsLimit = savedSteps >= 20 ? min(savedSteps, 5000) : 1000
+        if userDefaults.object(forKey: "sky.autoResumeLongTasks") == nil {
+            self.autoResumeLongTasks = false
+        } else {
+            self.autoResumeLongTasks = userDefaults.bool(forKey: "sky.autoResumeLongTasks")
+        }
+        let savedEffort = userDefaults.string(forKey: "sky.reasoningEffort") ?? ""
+        self.reasoningEffort = ["none", "low", "medium"].contains(savedEffort) ? savedEffort : "none"
+
+        guard persistenceEnabled else { return }
         loadPersistedHistory()
-        if let data = try? Data(contentsOf: Self.checkpointStorageURL),
+        if self.autoResumeLongTasks,
+           let data = try? Data(contentsOf: Self.checkpointStorageURL),
            let ck = try? JSONDecoder().decode(ActiveTaskCheckpoint.self, from: data),
            ck.active, !ck.goal.isEmpty {
             activeCheckpoint = ck
+        } else {
+            // Clear any stale checkpoint left over when auto-resume is off.
+            try? FileManager.default.removeItem(at: Self.checkpointStorageURL)
         }
     }
 
     private func saveCheckpoint(_ ck: ActiveTaskCheckpoint?) {
         activeCheckpoint = ck
+        guard persistenceEnabled else { return }
         if let ck, ck.active, !ck.goal.isEmpty {
             if let encoded = try? JSONEncoder().encode(ck) {
                 try? encoded.write(to: Self.checkpointStorageURL, options: .atomic)
@@ -343,18 +403,67 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
+    private func showNotice(_ text: String) {
+        transientNotice = text
+        noticeClearTask?.cancel()
+        noticeClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.transientNotice = nil
+            self.noticeClearTask = nil
+        }
+    }
+
+    private func cancelInFlightTurnTasks() {
+        turnGeneration &+= 1
+        autoResumeTask?.cancel()
+        autoResumeTask = nil
+        activeBatchTask?.cancel()
+        activeBatchTask = nil
+    }
+
+    private func finishActiveThinking(responseID: String = "") {
+        isThinking = false
+        activeThinkingPreview = ""
+        if !responseID.isEmpty,
+           let bubbleID = assistantBubbleByResponseID[responseID],
+           let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
+            logs[idx].isThinkingActive = false
+        }
+        for idx in logs.indices where logs[idx].isThinkingActive {
+            logs[idx].isThinkingActive = false
+        }
+    }
+
+    private static func makeThinkingPreview(_ raw: String) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        if collapsed.count <= 140 {
+            return collapsed
+        }
+        return "…" + String(collapsed.suffix(136))
+    }
+
     func setAutoResumeLongTasks(_ enabled: Bool) {
         autoResumeLongTasks = enabled
-        UserDefaults.standard.set(enabled, forKey: "sky.autoResumeLongTasks")
-        appendLog(.system, enabled ? "已开启满步/断连自动续跑" : "已关闭自动续跑（达步数上限将暂停）")
+        userDefaults.set(enabled, forKey: "sky.autoResumeLongTasks")
+        if !enabled {
+            autoResumeTask?.cancel()
+            autoResumeTask = nil
+            pendingAutoResumeAfterReconnect = false
+        }
+        showNotice(enabled ? "已开启自动续跑" : "已关闭自动续跑")
     }
 
     func setReasoningEffort(_ effort: String) {
         let clean = ["none", "low", "medium"].contains(effort) ? effort : "none"
         reasoningEffort = clean
-        UserDefaults.standard.set(clean, forKey: "sky.reasoningEffort")
-        let label = clean == "none" ? "极速直出 (none)" : (clean == "low" ? "轻量思考 (low)" : "深度思考 (medium)")
-        appendLog(.system, "推理模式已切换为：\(label)")
+        userDefaults.set(clean, forKey: "sky.reasoningEffort")
+        let label = clean == "none" ? "极速直出" : (clean == "low" ? "轻量思考" : "深度思考")
+        showNotice("思考模式：\(label)")
         guard isActive else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -438,6 +547,7 @@ final class SkyLiveController: ObservableObject {
         if persistedTurns.count > 48 {
             persistedTurns.removeFirst(persistedTurns.count - 48)
         }
+        guard persistenceEnabled else { return }
         if let encoded = try? JSONEncoder().encode(persistedTurns) {
             try? encoded.write(to: Self.historyStorageURL, options: .atomic)
         }
@@ -450,8 +560,8 @@ final class SkyLiveController: ObservableObject {
     func setMaxStepsLimit(_ steps: Int) {
         let clamped = max(20, min(steps, 5000))
         maxStepsLimit = clamped
-        UserDefaults.standard.set(clamped, forKey: "sky.maxStepsLimit")
-        appendLog(.system, "连续执行上限已切换为 \(clamped) 步")
+        userDefaults.set(clamped, forKey: "sky.maxStepsLimit")
+        showNotice("单轮上限：\(clamped) 步")
         guard isActive else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -468,12 +578,18 @@ final class SkyLiveController: ObservableObject {
     }
 
     func clearHistory() {
+        cancelInFlightTurnTasks()
+        finishActiveThinking()
         persistedTurns.removeAll()
-        try? FileManager.default.removeItem(at: Self.historyStorageURL)
+        if persistenceEnabled {
+            try? FileManager.default.removeItem(at: Self.historyStorageURL)
+        }
         saveCheckpoint(nil)
+        currentGoalText = ""
+        handledBatchIDs.removeAll()
         pendingAutoResumeAfterReconnect = false
         logs.removeAll()
-        appendLog(.system, "已清空历史记录，开始全新对话")
+        showNotice("已清空历史对话")
         if isActive {
             let ep = lastEndpoint
             let mdl = resolvedModelName.isEmpty ? lastModelRequested : resolvedModelName
@@ -499,14 +615,14 @@ final class SkyLiveController: ObservableObject {
         availableMics = devs
         if !selectedMicUID.isEmpty && !devs.contains(where: { $0.uid == selectedMicUID }) {
             selectedMicUID = ""
-            UserDefaults.standard.set("", forKey: "sky.captureMicUID")
+            userDefaults.set("", forKey: "sky.captureMicUID")
         }
     }
 
     func selectMicrophone(uid: String) {
         selectedMicUID = uid
-        UserDefaults.standard.set(uid, forKey: "sky.captureMicUID")
-        appendLog(.system, "已切换麦克风：\(selectedMicName)")
+        userDefaults.set(uid, forKey: "sky.captureMicUID")
+        showNotice("麦克风：\(selectedMicName)")
         if isActive && isMicEnabled {
             startMicrophone()
         }
@@ -542,7 +658,6 @@ final class SkyLiveController: ObservableObject {
     private var activeAssistantResponseID: String?
     private var assistantBubbleByResponseID: [String: UUID] = [:]
     private var cancelledResponseIDs: Set<String> = []
-    private var currentVoicePartialID: UUID?
 
     var currentEndpoint: String { lastEndpoint }
 
@@ -583,6 +698,7 @@ final class SkyLiveController: ObservableObject {
                 // thinking or executing a batch — typed prompts, speech_started,
                 // and post-action settle already sync the exact freshest frame.
                 if self.isExecutingActions ||
+                    self.isThinking ||
                     self.status == "Thinking…" ||
                     self.status.hasPrefix("Executing") ||
                     self.status == "Live · Observing result…" {
@@ -616,7 +732,7 @@ final class SkyLiveController: ObservableObject {
         isReconnect: Bool = false,
         onResolvedModel: ((String) -> Void)? = nil
     ) {
-        stop()
+        teardownSession(preserveCheckpointForReconnect: isReconnect && autoResumeLongTasks)
         lastError = nil
         refreshPermissions()
 
@@ -631,21 +747,23 @@ final class SkyLiveController: ObservableObject {
         if !isReconnect {
             self.reconnectAttempts = 0
         }
+        self.connectGeneration &+= 1
+        let myConnectGen = self.connectGeneration
         self.isActive = true
         self.status = "Discovering server model…"
 
         permissionPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard let self, self.isActive else { break }
+                guard let self, self.isActive, self.connectGeneration == myConnectGen else { break }
                 self.refreshPermissions()
             }
         }
 
-        Task { [weak self] in
+        connectTask = Task { [weak self] in
             guard let self else { return }
             let effectiveModel = await SkyRealtimeWire.discoverServedModel(baseEndpoint: endpoint) ?? model
-            guard self.isActive else { return }
+            guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
             self.resolvedModelName = effectiveModel
             onResolvedModel?(effectiveModel)
 
@@ -670,15 +788,14 @@ final class SkyLiveController: ObservableObject {
             self.status = "Connecting (\(effectiveModel))…"
             task.resume()
 
-            let modeDesc = self.isVoiceReplyEnabled ? "voice+visual" : "text+autonomous Mac control"
-            self.appendLog(.system, "Sky Live connected to \(effectiveModel) (\(screenW)×\(screenH), \(modeDesc))")
+            self.showNotice("已连接 \(effectiveModel)")
             self.overlay.show()
             self.humanGuard.start { [weak self] reason in
                 self?.triggerHumanInterrupt(reason: reason)
             }
 
             self.receiveTask = Task { [weak self] in
-                await self?.runReceiveLoop()
+                await self?.runReceiveLoop(connectGen: myConnectGen)
             }
 
             do {
@@ -692,15 +809,14 @@ final class SkyLiveController: ObservableObject {
                     reasoningEffort: self.reasoningEffort
                 )
                 try await self.sendText(msg)
-                if !histWire.isEmpty {
-                    self.appendLog(.system, "已恢复最近 \(histWire.count) 条历史对话上下文")
-                }
+                guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
                 self.status = "Watching screen · Ready"
                 self.startScreenWatcher()
                 if enableMic {
                     self.setMicEnabled(true)
                 }
             } catch {
+                guard !Task.isCancelled, self.connectGeneration == myConnectGen else { return }
                 self.lastError = error.localizedDescription
                 self.stop()
             }
@@ -708,8 +824,19 @@ final class SkyLiveController: ObservableObject {
     }
 
     func stop() {
+        teardownSession(preserveCheckpointForReconnect: false)
+    }
+
+    private func teardownSession(preserveCheckpointForReconnect: Bool) {
+        connectGeneration &+= 1
+        connectTask?.cancel()
+        connectTask = nil
+        cancelInFlightTurnTasks()
+        finishActiveThinking()
         permissionPollTask?.cancel()
         permissionPollTask = nil
+        hearingDecayTask?.cancel()
+        hearingDecayTask = nil
         screenCapture.stop()
         stopMicrophone()
         audioPlayer.stop()
@@ -726,6 +853,9 @@ final class SkyLiveController: ObservableObject {
         isActive = false
         isMicEnabled = false
         isExecutingActions = false
+        isUserSpeaking = false
+        isHearingSound = false
+        livePartialCaption = ""
         isEnrollingVoiceprint = false
         voiceprintProgress = 0.0
         enrollPCMBuffer.removeAll(keepingCapacity: false)
@@ -734,8 +864,12 @@ final class SkyLiveController: ObservableObject {
         activeAssistantResponseID = nil
         assistantBubbleByResponseID.removeAll()
         cancelledResponseIDs.removeAll()
-        currentVoicePartialID = nil
+        handledBatchIDs.removeAll()
         latestPreviewImage = nil
+        if !preserveCheckpointForReconnect {
+            pendingAutoResumeAfterReconnect = false
+            saveCheckpoint(nil)
+        }
         status = "Idle"
     }
 
@@ -764,29 +898,42 @@ final class SkyLiveController: ObservableObject {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isActive else { return }
         draftPrompt = ""
+        cancelInFlightTurnTasks()
+        finishActiveThinking()
+        executor.abortCurrentBatch()
+        humanGuard.setAgentExecuting(false)
+        isExecutingActions = false
+        pendingAutoResumeAfterReconnect = false
+        saveCheckpoint(nil)
+        currentGoalText = trimmed
         appendLog(.user, trimmed)
         savePersistedTurn(role: "user", content: trimmed)
-        saveCheckpoint(ActiveTaskCheckpoint(goal: trimmed, totalSteps: 0, active: true))
         activeAssistantLogID = nil
+        let gen = self.turnGeneration
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.turnGeneration == gen, self.isActive else { return }
             // Capture and synchronously await sending one fresh frame BEFORE
             // sending input_text so the server NEVER races against stale screen KV!
             if self.hasScreenPermission,
                let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
                 await self.sendScreenFrameNow(fresh)
             }
+            guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
             do {
                 let payload = try SkyRealtimeWire.encodeJSON([
                     "type": "input_text",
                     "text": trimmed,
                 ])
                 try await self.sendText(payload)
-                self.status = "Thinking…"
+                if self.turnGeneration == gen {
+                    self.status = "Thinking…"
+                    self.syncOverlay()
+                }
             } catch {
                 self.lastError = "发送指令失败：\(error.localizedDescription)"
                 self.status = "发送失败"
-                self.appendLog(.guardian, "❌ 发送指令失败：\(error.localizedDescription)")
+                self.appendLog(.guardian, "发送指令失败：\(error.localizedDescription)")
             }
         }
     }
@@ -794,7 +941,10 @@ final class SkyLiveController: ObservableObject {
     func respondToGuardian(allow: Bool) {
         guard let pending = pendingGuardian else { return }
         pendingGuardian = nil
-        appendLog(.guardian, allow ? "Approved: \(pending.reason)" : "Denied: \(pending.reason)")
+        if !allow {
+            saveCheckpoint(nil)
+        }
+        appendLog(.guardian, allow ? "已批准：\(pending.reason)" : "已拒绝：\(pending.reason)")
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -807,13 +957,15 @@ final class SkyLiveController: ObservableObject {
             } catch {
                 self.lastError = "发送指令失败：\(error.localizedDescription)"
                 self.status = "发送失败"
-                self.appendLog(.guardian, "❌ 发送指令失败：\(error.localizedDescription)")
+                self.appendLog(.guardian, "发送指令失败：\(error.localizedDescription)")
             }
         }
     }
 
     func triggerHumanInterrupt(reason: String) {
         guard isActive else { return }
+        cancelInFlightTurnTasks()
+        finishActiveThinking()
         audioPlayer.stop()
         activeAudioResponseID = ""
         executor.abortCurrentBatch()
@@ -826,7 +978,8 @@ final class SkyLiveController: ObservableObject {
         pendingAutoResumeAfterReconnect = false
         saveCheckpoint(nil)
         status = "Paused (\(reason))"
-        appendLog(.system, "Interrupted by user (\(reason)) — you have full control.")
+        showNotice("已暂停执行")
+        syncOverlay()
         Task { [weak self] in
             guard let self else { return }
             if let payload = try? SkyRealtimeWire.encodeJSON([
@@ -842,6 +995,7 @@ final class SkyLiveController: ObservableObject {
         if !enabled {
             stopMicrophone()
             isMicEnabled = false
+            syncOverlay()
             return
         }
         guard isActive else { return }
@@ -874,10 +1028,11 @@ final class SkyLiveController: ObservableObject {
         try await wsTask.send(.string(text))
     }
 
-    private func runReceiveLoop() async {
-        while !Task.isCancelled, let wsTask {
+    private func runReceiveLoop(connectGen: UInt64) async {
+        while !Task.isCancelled, self.connectGeneration == connectGen, let wsTask {
             do {
                 let message = try await wsTask.receive()
+                guard !Task.isCancelled, self.connectGeneration == connectGen else { break }
                 switch message {
                 case .string(let text):
                     handleServerJSON(text)
@@ -887,28 +1042,31 @@ final class SkyLiveController: ObservableObject {
                     break
                 }
             } catch {
-                if !Task.isCancelled && isActive {
-                    let msg = "Sky 连接断开：\(error.localizedDescription)"
+                if !Task.isCancelled && self.connectGeneration == connectGen && isActive {
+                    let msg = "连接断开：\(error.localizedDescription)"
                     lastError = msg
                     isExecutingActions = false
+                    finishActiveThinking()
                     if reconnectAttempts < 5 {
                         reconnectAttempts += 1
                         let attempt = reconnectAttempts
                         let hadActiveTask = (activeCheckpoint?.active == true)
                         pendingAutoResumeAfterReconnect = hadActiveTask && autoResumeLongTasks
                         status = "Reconnecting (\(attempt)/5)…"
-                        appendLog(.system, "🔄 \(msg) — 2 秒后自动重连并恢复历史上下文（第 \(attempt)/5 次）")
+                        showNotice("连接断开，正在重连 (\(attempt)/5)…")
                         let ep = lastEndpoint
                         let mdl = resolvedModelName.isEmpty ? lastModelRequested : resolvedModelName
                         let mic = isMicEnabled || lastMicEnabledRequested
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        if isActive {
+                        if !Task.isCancelled && self.connectGeneration == connectGen && isActive {
                             start(endpoint: ep, model: mdl, enableMic: mic, isReconnect: true)
                         }
                     } else {
                         status = "Disconnected"
                         isActive = false
-                        appendLog(.guardian, "❌ \(msg)")
+                        saveCheckpoint(nil)
+                        pendingAutoResumeAfterReconnect = false
+                        appendLog(.guardian, msg)
                     }
                 }
                 break
@@ -916,7 +1074,7 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
-    private func handleServerJSON(_ text: String) {
+    func handleServerJSON(_ text: String) {
         guard let data = text.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = root["type"] as? String else {
@@ -928,21 +1086,29 @@ final class SkyLiveController: ObservableObject {
             reconnectAttempts = 0
             status = "Live · Watching screen"
             autoEnrollSavedVoiceprintIfPresent()
-            if pendingAutoResumeAfterReconnect, let ck = activeCheckpoint, ck.active, !ck.goal.isEmpty {
+            if pendingAutoResumeAfterReconnect, autoResumeLongTasks,
+               let ck = activeCheckpoint, ck.active, !ck.goal.isEmpty {
                 pendingAutoResumeAfterReconnect = false
-                appendLog(.system, "♻️ 断连已恢复，自动续跑原目标（已累计 \(ck.totalSteps) 步）：\(ck.goal)")
-                Task { [weak self] in
-                    guard let self, self.isActive else { return }
+                showNotice("已重连，自动续跑原任务")
+                let gen = self.turnGeneration
+                autoResumeTask?.cancel()
+                autoResumeTask = Task { [weak self] in
+                    guard let self, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     if self.hasScreenPermission,
                        let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                        guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                         await self.sendScreenFrameNow(fresh, passive: false)
                     }
+                    guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     let resumePrompt = "[断点自动恢复] 网络重连已恢复上下文（已完成约 \(ck.totalSteps) 步）。请看最新屏幕，继续推进原目标：「\(ck.goal)」，直到完整达成再调用 finish_task。"
                     if let msg = try? SkyRealtimeWire.encodeJSON(["type": "input_text", "text": resumePrompt]) {
                         try? await self.sendText(msg)
                     }
                 }
+            } else {
+                pendingAutoResumeAfterReconnect = false
             }
 
         case "speaker.enrolled":
@@ -951,9 +1117,8 @@ final class SkyLiveController: ObservableObject {
             voiceprintProgress = 1.0
             let backend = (root["backend"] as? String) ?? "campplus"
             voiceprintBackend = backend.uppercased()
-            let thr = (root["threshold"] as? NSNumber)?.doubleValue ?? 0.50
-            status = "声纹已锁 (\(voiceprintBackend))"
-            appendLog(.system, String(format: "声纹锁定成功（%@，阈值 %.2f），已自动过滤旁人声音", voiceprintBackend, thr))
+            status = "Live · Watching screen"
+            showNotice("声纹已锁定 (\(voiceprintBackend))")
             syncOverlay()
 
         case "speaker.cleared":
@@ -961,7 +1126,7 @@ final class SkyLiveController: ObservableObject {
             isEnrollingVoiceprint = false
             voiceprintProgress = 0.0
             status = "Live · Watching screen"
-            appendLog(.system, "声纹锁已清除")
+            showNotice("声纹锁已清除")
             syncOverlay()
 
         case "speaker.enroll_failed":
@@ -969,12 +1134,12 @@ final class SkyLiveController: ObservableObject {
             voiceprintProgress = 0.0
             let err = (root["error"] as? String) ?? "enrollment failed"
             lastError = "声纹录入失败：\(err)"
-            appendLog(.system, "声纹录入失败（\(err)），请靠近麦克风正常说满 3 秒重试")
+            showNotice("声纹录入失败，请靠近麦克风重试")
             syncOverlay()
 
         case "input_audio_buffer.speaker_rejected", "speaker.rejected":
             bystanderBlockedCount += 1
-            status = "已过滤旁人语音 (#\(bystanderBlockedCount))"
+            showNotice("已过滤旁人语音 (#\(bystanderBlockedCount))")
             syncOverlay()
 
         case "screen.memory.updated":
@@ -989,29 +1154,42 @@ final class SkyLiveController: ObservableObject {
             memoryHUD.lastCompactMs = (root["last_compact_ms"] as? NSNumber)?.doubleValue ?? memoryHUD.lastCompactMs
 
         case "transcription.segment":
-            let segText = (root["text"] as? String) ?? ""
+            let segText = ((root["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let isFinal = (root["is_final"] as? Bool) ?? false
             if !segText.isEmpty {
-                if let id = currentVoicePartialID,
-                   let idx = logs.firstIndex(where: { $0.id == id }) {
-                    logs[idx].text = isFinal ? segText : "\(segText)…"
+                if !isFinal {
+                    livePartialCaption = segText
+                    if !isHearingSound {
+                        isHearingSound = true
+                        if !isUserSpeaking {
+                            scheduleHearingDecay()
+                        }
+                    }
                 } else {
-                    let entry = SkyLogEntry(role: .user, text: isFinal ? segText : "\(segText)…")
-                    currentVoicePartialID = entry.id
-                    logs.append(entry)
-                }
-                if isFinal {
-                    currentVoicePartialID = nil
+                    livePartialCaption = ""
+                    isUserSpeaking = false
+                    if !isMicEnabled || micLevel <= 0.045 {
+                        isHearingSound = false
+                        hearingDecayTask?.cancel()
+                        hearingDecayTask = nil
+                    } else {
+                        scheduleHearingDecay()
+                    }
+                    autoResumeTask?.cancel()
+                    autoResumeTask = nil
+                    pendingAutoResumeAfterReconnect = false
+                    saveCheckpoint(nil)
+                    currentGoalText = segText
                     activeAssistantLogID = nil
+                    appendLog(.user, segText)
                     savePersistedTurn(role: "user", content: segText)
-                    saveCheckpoint(ActiveTaskCheckpoint(goal: segText, totalSteps: 0, active: true))
                     status = "Thinking…"
                 }
                 syncOverlay()
             }
 
-        case "response.text.delta":
-            let delta = (root["text"] as? String) ?? ""
+        case "response.thinking.delta":
+            let delta = (root["delta"] as? String) ?? (root["text"] as? String) ?? ""
             guard !delta.isEmpty else { return }
             let respID = (root["response_id"] as? String) ?? ""
             if !respID.isEmpty && cancelledResponseIDs.contains(respID) {
@@ -1020,11 +1198,56 @@ final class SkyLiveController: ObservableObject {
             if !respID.isEmpty,
                let bubbleID = assistantBubbleByResponseID[respID],
                let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
+                logs[idx].thinking += delta
+                logs[idx].isThinkingActive = true
+                activeThinkingPreview = Self.makeThinkingPreview(logs[idx].thinking)
+            } else if respID.isEmpty,
+                      let id = activeAssistantLogID,
+                      let idx = logs.firstIndex(where: { $0.id == id }) {
+                logs[idx].thinking += delta
+                logs[idx].isThinkingActive = true
+                activeThinkingPreview = Self.makeThinkingPreview(logs[idx].thinking)
+            } else {
+                let entry = SkyLogEntry(role: .assistant, text: "", thinking: delta, isThinkingActive: true)
+                activeAssistantLogID = entry.id
+                activeAssistantResponseID = respID.isEmpty ? nil : respID
+                if !respID.isEmpty {
+                    assistantBubbleByResponseID[respID] = entry.id
+                    if assistantBubbleByResponseID.count > 64 {
+                        assistantBubbleByResponseID.removeAll()
+                        assistantBubbleByResponseID[respID] = entry.id
+                    }
+                }
+                logs.append(entry)
+                if logs.count > 120 {
+                    logs.removeFirst(logs.count - 120)
+                }
+                activeThinkingPreview = Self.makeThinkingPreview(delta)
+            }
+            isThinking = true
+            if !isExecutingActions {
+                status = "Thinking…"
+            }
+            syncOverlay()
+
+        case "response.text.delta":
+            let delta = (root["text"] as? String) ?? ""
+            guard !delta.isEmpty else { return }
+            let respID = (root["response_id"] as? String) ?? ""
+            if !respID.isEmpty && cancelledResponseIDs.contains(respID) {
+                return
+            }
+            finishActiveThinking(responseID: respID)
+            if !respID.isEmpty,
+               let bubbleID = assistantBubbleByResponseID[respID],
+               let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
                 logs[idx].text += delta
+                logs[idx].isThinkingActive = false
             } else if respID.isEmpty,
                       let id = activeAssistantLogID,
                       let idx = logs.firstIndex(where: { $0.id == id }) {
                 logs[idx].text += delta
+                logs[idx].isThinkingActive = false
             } else {
                 let entry = SkyLogEntry(role: .assistant, text: delta)
                 activeAssistantLogID = entry.id
@@ -1037,11 +1260,15 @@ final class SkyLiveController: ObservableObject {
                     }
                 }
                 logs.append(entry)
+                if logs.count > 120 {
+                    logs.removeFirst(logs.count - 120)
+                }
             }
             syncOverlay()
 
         case "response.completed":
             let respID = (root["response_id"] as? String) ?? ""
+            finishActiveThinking(responseID: respID)
             if !respID.isEmpty,
                let bubbleID = assistantBubbleByResponseID[respID],
                let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
@@ -1055,11 +1282,13 @@ final class SkyLiveController: ObservableObject {
                 activeAssistantResponseID = nil
             }
             if !isExecutingActions && pendingGuardian == nil {
+                saveCheckpoint(nil)
                 status = "Live · Watching screen"
             }
             syncOverlay()
 
         case "computer.safety.started":
+            finishActiveThinking()
             let checkID = (root["check_id"] as? String) ?? UUID().uuidString
             let respID = (root["response_id"] as? String) ?? ""
             let reason = (root["reason"] as? String) ?? "High-risk action requires approval"
@@ -1072,40 +1301,76 @@ final class SkyLiveController: ObservableObject {
                 commands: parsed
             )
             status = "Waiting for Guardian approval"
-            appendLog(.guardian, "Approval required: \(reason)")
+            appendLog(.guardian, "需要确认：\(reason)")
             NSApp.activate(ignoringOtherApps: false)
 
         case "computer.safety.finished":
             let outcome = (root["outcome"] as? String) ?? ""
             if outcome != "allowed" {
                 pendingGuardian = nil
+                saveCheckpoint(nil)
                 status = "Action \(outcome)"
+                syncOverlay()
             }
 
         case "computer.commands":
             let batchID = (root["batch_id"] as? String) ?? ""
+            if !batchID.isEmpty {
+                if handledBatchIDs.contains(batchID) {
+                    return
+                }
+                if handledBatchIDs.count > 256 {
+                    handledBatchIDs.removeAll()
+                }
+                handledBatchIDs.insert(batchID)
+            }
             let rawCmds = (root["commands"] as? [[String: Any]]) ?? []
             let parsed = rawCmds.compactMap { SkyParsedCommand.parse(from: $0) }
             guard !parsed.isEmpty else { return }
+            finishActiveThinking()
             let hasDone = (root["has_done"] as? Bool) ?? parsed.contains { $0.kind == "done" }
             if hasDone {
                 saveCheckpoint(nil)
             } else if var ck = activeCheckpoint {
                 ck.totalSteps += 1
                 saveCheckpoint(ck)
+            } else {
+                let goal = !currentGoalText.isEmpty
+                    ? currentGoalText
+                    : ((root["goal"] as? String) ?? "")
+                if !goal.isEmpty {
+                    saveCheckpoint(ActiveTaskCheckpoint(goal: goal, totalSteps: 1, active: true))
+                }
             }
-            let summary = Self.compactCommandSummary(parsed)
-            appendLog(.action, summary)
+            if !parsed.allSatisfy({ $0.kind == "done" }) {
+                let summary = Self.compactCommandSummary(parsed)
+                appendLog(.action, summary)
+            }
             runCommandBatch(batchID: batchID, commands: parsed)
 
         case "input_audio_buffer.speech_started":
             audioPlayer.stop()
             activeAudioResponseID = ""
+            isUserSpeaking = true
+            hearingDecayTask?.cancel()
+            hearingDecayTask = nil
+            isHearingSound = true
             let wasThinkingOrActing =
                 self.isExecutingActions ||
+                self.isThinking ||
                 self.status == "Thinking…" ||
-                self.status.hasPrefix("Executing")
+                self.status.hasPrefix("Executing") ||
+                self.autoResumeTask != nil
+            if wasThinkingOrActing {
+                cancelInFlightTurnTasks()
+                finishActiveThinking()
+                executor.abortCurrentBatch()
+                humanGuard.setAgentExecuting(false)
+                isExecutingActions = false
+                pendingAutoResumeAfterReconnect = false
+            }
             status = "Listening…"
+            syncOverlay()
             // Sync any recent screen change PASSIVELY when the user starts
             // speaking so the upcoming voice command sees the exact screen
             // WITHOUT hijacking an in-flight thinking/tool generation!
@@ -1117,6 +1382,11 @@ final class SkyLiveController: ObservableObject {
                     }
                 }
             }
+
+        case "input_audio_buffer.speech_stopped":
+            isUserSpeaking = false
+            scheduleHearingDecay()
+            syncOverlay()
 
         case "audio.delta":
             guard isVoiceReplyEnabled,
@@ -1174,6 +1444,9 @@ final class SkyLiveController: ObservableObject {
                     cancelledResponseIDs.insert(respID)
                 }
             }
+            finishActiveThinking(responseID: respID)
+            autoResumeTask?.cancel()
+            autoResumeTask = nil
             audioPlayer.stop()
             activeAudioResponseID = ""
             activeAssistantLogID = nil
@@ -1182,6 +1455,8 @@ final class SkyLiveController: ObservableObject {
             syncOverlay()
 
         case "computer.interrupted":
+            cancelInFlightTurnTasks()
+            finishActiveThinking()
             audioPlayer.stop()
             activeAudioResponseID = ""
             executor.abortCurrentBatch()
@@ -1191,61 +1466,77 @@ final class SkyLiveController: ObservableObject {
             pendingAutoResumeAfterReconnect = false
             saveCheckpoint(nil)
             status = "Live · Interrupted"
+            syncOverlay()
 
         case "computer.step_limit_reached":
+            finishActiveThinking()
             let reason = (root["reason"] as? String) ?? "step_limit"
             let steps = (root["steps"] as? NSNumber)?.intValue ?? 0
-            let goal = (root["goal"] as? String) ?? (activeCheckpoint?.goal ?? "")
+            let goal = (root["goal"] as? String) ?? (activeCheckpoint?.goal ?? currentGoalText)
             status = "Live · Watching screen"
             if reason == "duplicate_action_loop_guard" {
+                autoResumeTask?.cancel()
+                autoResumeTask = nil
                 saveCheckpoint(nil)
-                appendLog(.system, "已停止重复动作循环（第 \(steps) 步），你可以直接告诉我下一步怎么操作。")
+                appendLog(.guardian, "已停止重复动作循环（第 \(steps) 步），请指示下一步操作。")
             } else if autoResumeLongTasks && isActive && !goal.isEmpty {
                 let totalSoFar = max(steps, activeCheckpoint?.totalSteps ?? steps)
                 saveCheckpoint(ActiveTaskCheckpoint(goal: goal, totalSteps: totalSoFar, active: true))
-                appendLog(.system, "♻️ 已完成本轮 \(steps) 步检查点（累计 \(totalSoFar) 步），1 秒后自动续跑下一轮 \(maxStepsLimit) 步…（双击 Esc 可随时停止）")
+                showNotice("已完成 \(totalSoFar) 步，自动续跑下一轮…")
                 status = "自动续跑中…"
-                Task { [weak self] in
-                    guard let self, self.isActive, self.autoResumeLongTasks else { return }
+                let gen = self.turnGeneration
+                autoResumeTask?.cancel()
+                autoResumeTask = Task { [weak self] in
+                    guard let self, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard self.isActive, self.autoResumeLongTasks else { return }
+                    guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     if self.hasScreenPermission,
                        let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                        guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                         await self.sendScreenFrameNow(fresh, passive: false)
                     }
+                    guard !Task.isCancelled, self.isActive, self.autoResumeLongTasks, self.turnGeneration == gen else { return }
                     if let msg = try? SkyRealtimeWire.encodeJSON(["type": "input_text", "text": "继续"]) {
                         try? await self.sendText(msg)
                     }
                 }
             } else {
-                appendLog(.system, "已达本轮最大操作步数（\(steps) 步），说「继续」可接着执行。")
+                saveCheckpoint(nil)
+                showNotice("已达单轮 \(steps) 步上限，说「继续」可接着执行")
             }
+            syncOverlay()
 
         case "computer.status":
             let phase = (root["phase"] as? String) ?? ""
             let detail = (root["detail"] as? String) ?? ""
             if phase == "retrying_error" || phase == "nudging_parse_error" || phase == "nudging_stall" {
                 status = "自动重试中…"
-                if !detail.isEmpty { appendLog(.system, "🔄 \(detail)") }
+                if !detail.isEmpty { showNotice(detail) }
             } else if phase == "no_pixel_change" {
-                status = "视觉无变化 · 重新校准中…"
-                if !detail.isEmpty { appendLog(.system, "⚠️ \(detail)") }
+                status = "重新校准中…"
+                if !detail.isEmpty { showNotice(detail) }
             } else if phase == "stopped_after_retries" || phase == "visual_error" || phase == "safety_blocked" {
+                finishActiveThinking()
                 isExecutingActions = false
+                saveCheckpoint(nil)
                 status = "Live · Watching screen"
-                if !detail.isEmpty { appendLog(.guardian, "⚠️ \(detail)") }
+                if !detail.isEmpty { appendLog(.guardian, detail) }
             } else if !detail.isEmpty {
-                appendLog(.system, detail)
+                showNotice(detail)
             }
             syncOverlay()
 
         case "error", "response.failed":
+            finishActiveThinking()
+            autoResumeTask?.cancel()
+            autoResumeTask = nil
             let msg = SkyRealtimeWire.extractServerErrorMessage(from: root)
             lastError = msg
             isExecutingActions = false
             humanGuard.setAgentExecuting(false)
+            saveCheckpoint(nil)
             status = "Error · Ready"
-            appendLog(.guardian, "❌ 执行/推理报错：\(msg)")
+            appendLog(.guardian, msg)
             syncOverlay()
 
         default:
@@ -1254,11 +1545,15 @@ final class SkyLiveController: ObservableObject {
     }
 
     private func runCommandBatch(batchID: String, commands: [SkyParsedCommand]) {
+        activeBatchTask?.cancel()
+        activeBatchTask = nil
         isExecutingActions = true
         humanGuard.setAgentExecuting(true)
         status = "Executing (\(commands.count) action\(commands.count == 1 ? "" : "s"))…"
+        syncOverlay()
 
-        Task { [weak self] in
+        let gen = self.turnGeneration
+        activeBatchTask = Task { [weak self] in
             guard let self else { return }
             let touchesDesktop = commands.contains {
                 $0.kind != "web_search" && $0.kind != "fetch_url" &&
@@ -1273,30 +1568,38 @@ final class SkyLiveController: ObservableObject {
             } else {
                 preBaseline = nil
             }
+            guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else {
+                self.humanGuard.setAgentExecuting(false)
+                self.isExecutingActions = false
+                return
+            }
 
             let outcome = await self.executor.executeBatch(commands, overlay: self.overlay)
             self.humanGuard.setAgentExecuting(false)
             self.isExecutingActions = false
+            guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
 
+            let infoKinds: Set<String> = ["web_search", "fetch_url", "shell"]
             for r in outcome.results {
                 if r.kind == "done", let summary = r.output, !summary.isEmpty {
-                    let alreadyShown = self.logs.last?.role == .assistant &&
-                        self.logs.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ==
-                        summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !alreadyShown {
+                    let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lastAsst = self.logs.last(where: { $0.role == .assistant })?
+                        .text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if lastAsst != trimmed {
                         self.appendLog(.assistant, summary)
                     }
                     self.savePersistedTurn(role: "assistant", content: summary)
-                } else if let out = r.output, !out.isEmpty, r.kind != "done" {
-                    let preview = String(out.prefix(240))
-                    self.appendLog(.action, "[\(r.kind) ✓] \(preview)")
                 } else if let err = r.error, !err.isEmpty {
                     self.appendLog(.action, "[\(r.kind) ✗] \(err)")
+                } else if infoKinds.contains(r.kind), let out = r.output, !out.isEmpty {
+                    let preview = String(out.prefix(240))
+                    self.appendLog(.action, "[\(r.kind) ✓] \(preview)")
                 }
             }
 
             if outcome.aborted {
                 self.status = "Paused (user control)"
+                self.saveCheckpoint(nil)
                 let abortPayload: [String: Any] = [
                     "type": "computer.command.results",
                     "batch_id": batchID,
@@ -1309,6 +1612,7 @@ final class SkyLiveController: ObservableObject {
                         return d
                     },
                 ]
+                guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
                 if let json = try? SkyRealtimeWire.encodeJSON(abortPayload) {
                     try? await self.sendText(json)
                 }
@@ -1350,9 +1654,10 @@ final class SkyLiveController: ObservableObject {
                 postFrame = nil
                 visualDiff = nil
             }
+            guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
 
             if let vd = visualDiff, !vd.screenChanged && !outcome.hasDone {
-                self.appendLog(.system, "⚠️ 屏幕像素无变化 (changed_cells=\(vd.changedCells)) — 已通知 Sky 重新校准焦点/工具")
+                self.showNotice("屏幕无变化，重新校准焦点…")
             }
 
             var payload: [String: Any] = [
@@ -1394,29 +1699,45 @@ final class SkyLiveController: ObservableObject {
                 payload["secure_input"] = f.secureInput
                 payload["frame_seq"] = f.frameSeq
             }
+            guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
             do {
                 let json = try SkyRealtimeWire.encodeJSON(payload)
                 do {
+                    guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
                     try await self.sendText(json)
                 } catch {
                     // Transient WebSocket write failure: retry once after 150 ms
                     // before surfacing explicit error to the user (never silent hang!).
                     try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
                     try await self.sendText(json)
                 }
+                guard !Task.isCancelled, self.turnGeneration == gen else { return }
                 self.status = outcome.hasDone ? "Live · Done" : "Live · Observing result…"
+                self.syncOverlay()
             } catch {
+                guard !Task.isCancelled, self.turnGeneration == gen else { return }
                 let errMsg = "指令结果回传失败：\(error.localizedDescription)"
                 self.lastError = errMsg
                 self.status = "回传失败"
-                self.appendLog(.guardian, "❌ \(errMsg)")
+                self.appendLog(.guardian, errMsg)
             }
         }
     }
 
     private func syncOverlay() {
         guard isActive else { return }
-        overlay.updateBubbles(logs, status: status, isExecuting: isExecutingActions)
+        overlay.updateBubbles(
+            logs,
+            status: shortStatusLabel,
+            isExecuting: isExecutingActions,
+            isThinking: isThinking,
+            thinkingPreview: activeThinkingPreview,
+            micLevel: micLevel,
+            isHearingSound: isHearingSound,
+            isUserSpeaking: isUserSpeaking,
+            livePartialCaption: livePartialCaption
+        )
     }
 
     private func appendLog(_ role: SkyLogEntry.Role, _ text: String) {
@@ -1425,6 +1746,47 @@ final class SkyLiveController: ObservableObject {
             logs.removeFirst(logs.count - 120)
         }
         syncOverlay()
+    }
+
+    func handleMicLevel(_ level: Double) {
+        micLevel = level
+        if isMicEnabled && (isUserSpeaking || level > 0.045) {
+            hearingDecayTask?.cancel()
+            hearingDecayTask = nil
+            if !isHearingSound {
+                isHearingSound = true
+                syncOverlay()
+            } else if isActive {
+                overlay.updateAudioLevel(
+                    level,
+                    isHearingSound: true,
+                    isUserSpeaking: isUserSpeaking,
+                    livePartialCaption: livePartialCaption
+                )
+            }
+        } else if isHearingSound && !isUserSpeaking && hearingDecayTask == nil {
+            scheduleHearingDecay()
+        } else if isActive && isHearingSound {
+            overlay.updateAudioLevel(
+                level,
+                isHearingSound: isHearingSound,
+                isUserSpeaking: isUserSpeaking,
+                livePartialCaption: livePartialCaption
+            )
+        }
+    }
+
+    private func scheduleHearingDecay() {
+        hearingDecayTask?.cancel()
+        hearingDecayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.hearingDecayTask = nil
+            if !self.isUserSpeaking && (!self.isMicEnabled || self.micLevel <= 0.045) {
+                self.isHearingSound = false
+                self.syncOverlay()
+            }
+        }
     }
 
     // Continuous 16 kHz mono PCM16 capture via AVCaptureSession -> works cleanly
@@ -1462,7 +1824,7 @@ final class SkyLiveController: ObservableObject {
             let cap = try SkyCaptureMicSession(device: device) { [weak self] pcmData, level in
                 Task { @MainActor [weak self] in
                     guard let self, self.isActive, self.isMicEnabled else { return }
-                    self.micLevel = level
+                    self.handleMicLevel(level)
                     if self.isEnrollingVoiceprint {
                         self.consumeVoiceprintChunk(pcmData)
                         return
@@ -1492,7 +1854,6 @@ final class SkyLiveController: ObservableObject {
         voiceprintProgress = 0.0
         isEnrollingVoiceprint = true
         status = "请朗读示例句录声纹 (5s)…"
-        appendLog(.system, "开始录制 5 秒个人声纹（当前麦：\(selectedMicName)），请正常语速朗读：\(Self.voiceprintSamplePrompt)")
         if !isMicEnabled {
             setMicEnabled(true)
         }
@@ -1502,7 +1863,7 @@ final class SkyLiveController: ObservableObject {
         isEnrollingVoiceprint = false
         voiceprintProgress = 0.0
         enrollPCMBuffer.removeAll(keepingCapacity: false)
-        status = voiceprintEnrolled ? "声纹已锁 (\(voiceprintBackend))" : "Live · Watching screen"
+        status = "Live · Watching screen"
     }
 
     func clearVoiceprint() {
@@ -1529,7 +1890,7 @@ final class SkyLiveController: ObservableObject {
         enrollPCMBuffer.removeAll(keepingCapacity: false)
         isEnrollingVoiceprint = false
         voiceprintProgress = 1.0
-        status = "正在验证录音清晰度并绑定 CAM++ 声纹…"
+        status = "正在绑定 CAM++ 声纹…"
         try? captured.write(to: Self.voiceprintStorageURL, options: .atomic)
         let endpoint = self.lastEndpoint
         let micName = self.selectedMicName
@@ -1542,9 +1903,9 @@ final class SkyLiveController: ObservableObject {
                 self.lastVoiceprintTranscript = heard
                 let hits = ["天气", "不错", "浏览器", "消息", "谢谢"].filter { heard.contains($0) }.count
                 if hits >= 2 {
-                    self.appendLog(.system, "✅ 声纹自检通过（\(micName) 听清：「\(heard)」）")
+                    self.showNotice("声纹自检通过")
                 } else {
-                    self.appendLog(.guardian, "⚠️ 声纹录音较模糊（\(micName) 识别为：「\(heard)」），建议在顶部切换麦克风后点「声纹已锁 → 重新录制声纹」")
+                    self.appendLog(.guardian, "声纹录音较模糊（\(micName) 识别为：「\(heard)」），建议在设置中切换麦克风后重新录制。")
                 }
             }
         }
@@ -1638,11 +1999,16 @@ final class SkyLiveController: ObservableObject {
     }
 
     private func stopMicrophone() {
+        hearingDecayTask?.cancel()
+        hearingDecayTask = nil
         if let cap = micSession {
             cap.stop()
             micSession = nil
         }
         micLevel = 0.0
+        isUserSpeaking = false
+        isHearingSound = false
+        livePartialCaption = ""
     }
 }
 
@@ -1774,451 +2140,1113 @@ private final class SkyCaptureMicSession: NSObject, AVCaptureAudioDataOutputSamp
     }
 }
 
-/// Compact floating Sky Live panel embedded in `RootView` when Sky Live is active.
+/// Ultra-clean Apple-native Sky workspace: single 44px top bar, centered
+/// conversation stream with collapsible thinking cards & muted tool chips,
+/// tiny frosted voice-hearing pill, and floating composer.
 struct SkyLivePanelView: View {
     @ObservedObject var sky: SkyLiveController
+    var endpoint: Binding<String>? = nil
+    var modelName: Binding<String>? = nil
+    var appearance: Binding<String>? = nil
+    var onReconnect: (() -> Void)? = nil
+    var onToggleConnection: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showSettingsPopover = false
+    @FocusState private var composerFocused: Bool
+
+    private var theme: Theme { Theme(dark: colorScheme == .dark) }
+
+    private var visibleLogs: [SkyLogEntry] {
+        sky.logs.filter { entry in
+            guard entry.role != .system else { return false }
+            if entry.role == .assistant {
+                let hasText = !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasThinking = !entry.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return hasText || hasThinking
+            }
+            return !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private var orbColor: Color {
+        if !sky.isActive { return theme.tertiary }
+        if sky.isExecutingActions { return .orange }
+        if sky.isThinking || sky.status == "Thinking…" { return theme.accent }
+        if sky.isUserSpeaking || sky.isHearingSound { return Color(red: 0.18, green: 0.78, blue: 0.54) }
+        return theme.accent
+    }
+
+    private var showVoiceCaptionPill: Bool {
+        !sky.isEnrollingVoiceprint && (sky.isHearingSound || !sky.livePartialCaption.isEmpty)
+    }
 
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
+        VStack(spacing: 0) {
+            unifiedTopBar
+            Divider().overlay(theme.line)
+
+            ZStack(alignment: .topTrailing) {
+                conversationStream
+                if sky.showScreenPreview, let preview = sky.latestPreviewImage {
+                    floatingScreenPreview(preview)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            composerArea
+        }
+        .background(theme.background)
+        .foregroundStyle(theme.text)
+    }
+
+    // MARK: - Unified 44px Top Bar
+
+    private var unifiedTopBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 Circle()
-                    .fill(sky.isExecutingActions ? Color.orange : Color.cyan)
-                    .frame(width: 8, height: 8)
-                Text("Sky Live · \(sky.status)")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                Text(sky.memoryHUD.compactSummary)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.06))
+                    .fill(orbColor)
+                    .frame(width: 7.5, height: 7.5)
+                    .animation(.easeInOut(duration: 0.2), value: sky.isActive)
+                    .animation(.easeInOut(duration: 0.2), value: sky.isExecutingActions)
+                    .animation(.easeInOut(duration: 0.2), value: sky.isThinking)
+                    .accessibilityHidden(true)
+
+                Text("Sky")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(theme.text)
+
+                Text(sky.shortStatusLabel)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(theme.secondary)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("status")
+
+                if let notice = sky.transientNotice, !notice.isEmpty {
+                    Text("· \(notice)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: sky.transientNotice)
+
+            Spacer(minLength: 8)
+
+            // 1. Compact Thinking Effort pill
+            Menu {
+                Button {
+                    sky.setReasoningEffort("none")
+                } label: {
+                    HStack {
+                        Text("极速直出")
+                        if sky.reasoningEffort == "none" { Image(systemName: "checkmark") }
+                    }
+                }
+                Button {
+                    sky.setReasoningEffort("low")
+                } label: {
+                    HStack {
+                        Text("轻量思考")
+                        if sky.reasoningEffort == "low" { Image(systemName: "checkmark") }
+                    }
+                }
+                Button {
+                    sky.setReasoningEffort("medium")
+                } label: {
+                    HStack {
+                        Text("深度思考")
+                        if sky.reasoningEffort == "medium" { Image(systemName: "checkmark") }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: sky.reasoningEffort == "none" ? "bolt.fill" : "sparkles")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(sky.reasoningEffort == "none" ? theme.secondary : theme.accent)
+                    Text(sky.reasoningEffortShortLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.text)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(theme.surface)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(theme.line, lineWidth: 1))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("切换思考深度（直出 / 轻思 / 深思）")
+
+            // 2. Compact Voiceprint icon/pill
+            voiceprintControl
+
+            // 3. Crisp Stop / Connect button
+            if !sky.isActive {
+                Button {
+                    if let onToggleConnection {
+                        onToggleConnection()
+                    } else {
+                        sky.start(endpoint: sky.currentEndpoint, model: sky.resolvedModelName, enableMic: true)
+                    }
+                } label: {
+                    Text("连接")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(theme.accent)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sky-live")
+            } else if sky.isBusy {
+                Button {
+                    sky.triggerHumanInterrupt(reason: "stop_button")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("停止 · 2×Esc")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(theme.danger)
                     .clipShape(Capsule())
-                Menu {
-                    Button {
-                        sky.selectMicrophone(uid: "")
-                    } label: {
-                        HStack {
-                            Text("跟随系统默认")
-                            if sky.selectedMicUID.isEmpty {
-                                Image(systemName: "checkmark")
+                }
+                .buttonStyle(.plain)
+                .help("立即停止当前执行（也可双击 Esc）")
+                .accessibilityIdentifier("sky-live")
+            } else {
+                Button {
+                    sky.triggerHumanInterrupt(reason: "stop_button")
+                } label: {
+                    Text("停止")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.surface)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(theme.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("停止 / 暂停任务（双击 Esc）")
+                .accessibilityIdentifier("sky-live")
+            }
+
+            // 4. Single Settings Popover
+            Button {
+                sky.refreshAudioInputDevices()
+                showSettingsPopover.toggle()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(theme.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(showSettingsPopover ? theme.hover : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("设置与连接选项")
+            .popover(isPresented: $showSettingsPopover, arrowEdge: .bottom) {
+                SkySettingsPopoverView(
+                    sky: sky,
+                    theme: theme,
+                    endpoint: endpoint,
+                    modelName: modelName,
+                    appearance: appearance,
+                    onReconnect: {
+                        showSettingsPopover = false
+                        onReconnect?()
+                    },
+                    onToggleConnection: {
+                        showSettingsPopover = false
+                        if let onToggleConnection {
+                            onToggleConnection()
+                        } else if sky.isActive {
+                            sky.stop()
+                        } else {
+                            sky.start(endpoint: sky.currentEndpoint, model: sky.resolvedModelName, enableMic: true)
+                        }
+                    }
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(theme.background)
+    }
+
+    @ViewBuilder
+    private var voiceprintControl: some View {
+        if sky.isEnrollingVoiceprint {
+            Button {
+                sky.cancelVoiceprintEnrollment()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 10.5))
+                    Text("\(Int(sky.voiceprintProgress * 100))%")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Color.purple)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("点击取消声纹录制")
+        } else if sky.voiceprintEnrolled {
+            Menu {
+                Button("重新录制声纹 (5s)") {
+                    sky.beginVoiceprintEnrollment()
+                }
+                Button("清除声纹锁", role: .destructive) {
+                    sky.clearVoiceprint()
+                }
+            } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "person.wave.2.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 26, height: 26)
+                        .background(theme.surface)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.accent.opacity(0.35), lineWidth: 1))
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(2.5)
+                        .background(Circle().fill(theme.accent))
+                        .offset(x: 2, y: 2)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("声纹已锁定 (\(sky.voiceprintBackend)) · 已过滤旁人 \(sky.bystanderBlockedCount) 次")
+        } else {
+            Button {
+                sky.beginVoiceprintEnrollment()
+            } label: {
+                Image(systemName: "person.wave.2")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(theme.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(theme.surface)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.line, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(!sky.isActive)
+            .help("录制 5 秒个人声纹锁（过滤旁人声音）")
+        }
+    }
+
+    // MARK: - Centered Conversation Stream
+
+    private var conversationStream: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 14) {
+                    inlineBanners
+
+                    if visibleLogs.isEmpty {
+                        emptyStateView
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(visibleLogs) { entry in
+                                messageRow(entry)
+                                    .id(entry.id)
                             }
                         }
                     }
-                    Divider()
-                    ForEach(sky.availableMics) { dev in
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("sky-chat-bottom")
+                }
+                .frame(maxWidth: 680)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+            .onChange(of: sky.logs.count) { _, _ in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    proxy.scrollTo("sky-chat-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: sky.logs.last?.text ?? "") { _, _ in
+                proxy.scrollTo("sky-chat-bottom", anchor: .bottom)
+            }
+            .onChange(of: sky.logs.last?.thinking ?? "") { _, _ in
+                proxy.scrollTo("sky-chat-bottom", anchor: .bottom)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineBanners: some View {
+        if !sky.hasScreenPermission || !sky.hasAccessibilityPermission {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.orange)
+                Text("需要系统权限")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 4)
+                if !sky.hasScreenPermission {
+                    Button("录屏") { sky.requestScreenPermission() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                }
+                if !sky.hasAccessibilityPermission {
+                    Button("辅助功能") { sky.requestAccessibilityPermission() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                }
+                Button("重启生效") { sky.relaunchApp(endpoint: sky.currentEndpoint) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color.orange.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+            )
+        }
+
+        if sky.isEnrollingVoiceprint {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Image(systemName: "waveform.badge.mic")
+                        .foregroundStyle(.purple)
+                    Text("请自然朗读下面这句话（5 秒）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Button("取消") { sky.cancelVoiceprintEnrollment() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondary)
+                }
+                Text(SkyLiveController.voiceprintSamplePrompt)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(theme.text)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                HStack(spacing: 10) {
+                    ProgressView(value: sky.voiceprintProgress)
+                        .tint(.purple)
+                    MiniVoiceBarsView(
+                        level: sky.micLevel,
+                        isActive: sky.micLevel > 0.045,
+                        activeColor: .purple,
+                        idleColor: theme.tertiary
+                    )
+                }
+            }
+            .padding(12)
+            .background(Color.purple.opacity(0.07))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.purple.opacity(0.28), lineWidth: 1)
+            )
+        }
+
+        if let guardian = sky.pendingGuardian {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(.orange)
+                    Text("高风险操作确认")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                }
+                Text(guardian.reason)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(theme.text)
+                if !guardian.commands.isEmpty {
+                    Text(guardian.commands.map(\.raw).joined(separator: "\n"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(theme.background)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                HStack(spacing: 8) {
+                    Button("允许执行") { sky.respondToGuardian(allow: true) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    Button("拒绝") { sky.respondToGuardian(allow: false) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+            )
+        }
+
+        if let err = sky.lastError, !err.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.danger)
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.danger)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    sky.lastError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.danger.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(theme.danger.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(theme.accent.opacity(0.85))
+                .padding(.bottom, 2)
+            Text("有什么我可以帮你？")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(theme.text)
+            Text("直接说话或输入指令，Sky 会看着屏幕实时帮你完成。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(theme.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 96)
+        .padding(.bottom, 48)
+    }
+
+    @ViewBuilder
+    private func messageRow(_ entry: SkyLogEntry) -> some View {
+        switch entry.role {
+        case .user:
+            HStack {
+                Spacer(minLength: 72)
+                Text(entry.text)
+                    .font(.system(size: 13.5))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(theme.ink)
+                    .foregroundStyle(theme.onInk)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+        case .assistant:
+            let hasThinking = !entry.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasAnswer = !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            VStack(alignment: .leading, spacing: 8) {
+                if hasThinking {
+                    SkyThinkingCardView(
+                        thinking: entry.thinking,
+                        isActive: entry.isThinkingActive,
+                        theme: theme
+                    )
+                }
+                if hasAnswer {
+                    MarkdownTextView(text: entry.text, theme: theme)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .action:
+            SkyActionChipView(text: entry.text, theme: theme)
+
+        case .guardian:
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 2)
+                Text(entry.text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(Color.orange.opacity(0.07))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.orange.opacity(0.22), lineWidth: 1)
+            )
+
+        case .system:
+            EmptyView()
+        }
+    }
+
+    private func floatingScreenPreview(_ image: NSImage) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 168, height: 105)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(theme.line, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.16), radius: 10, x: 0, y: 4)
+
+            Button {
+                sky.showScreenPreview = false
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white, Color.black.opacity(0.6))
+            }
+            .buttonStyle(.plain)
+            .padding(5)
+        }
+        .padding(.top, 12)
+        .padding(.trailing, 14)
+        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+    }
+
+    // MARK: - Composer & Voice Indicator
+
+    private var composerArea: some View {
+        VStack(spacing: 8) {
+            if showVoiceCaptionPill {
+                HStack(spacing: 7) {
+                    MiniVoiceBarsView(
+                        level: sky.micLevel,
+                        isActive: sky.isUserSpeaking || sky.isHearingSound,
+                        activeColor: theme.accent,
+                        idleColor: theme.tertiary
+                    )
+                    Text(
+                        !sky.livePartialCaption.isEmpty
+                            ? sky.livePartialCaption
+                            : (sky.isUserSpeaking ? "正在听…" : "听到声音…")
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 26)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(theme.line, lineWidth: 1))
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                // Leading Mic button + tiny 4-bar voice meter
+                HStack(spacing: 5) {
+                    Button {
+                        sky.setMicEnabled(!sky.isMicEnabled)
+                    } label: {
+                        Image(systemName: sky.isMicEnabled ? "mic.fill" : "mic.slash")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(sky.isMicEnabled ? theme.accent : theme.tertiary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!sky.isActive)
+                    .help(sky.isMicEnabled ? "关闭麦克风（当前：\(sky.selectedMicName)）" : "开启麦克风")
+
+                    if sky.isMicEnabled {
+                        MiniVoiceBarsView(
+                            level: sky.micLevel,
+                            isActive: sky.isUserSpeaking || sky.isHearingSound,
+                            activeColor: theme.accent,
+                            idleColor: theme.tertiary.opacity(0.45)
+                        )
+                    }
+                }
+
+                // Borderless multiline input
+                TextField("说句话或输入指令…", text: $sky.draftPrompt, axis: .vertical)
+                    .lineLimit(1...4)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .focused($composerFocused)
+                    .onSubmit { sky.sendTypedPrompt() }
+                    .disabled(!sky.isActive)
+
+                // Trailing Send / Stop circular button
+                let canSend = sky.isActive && !sky.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !canSend && sky.isBusy {
+                    Button {
+                        sky.triggerHumanInterrupt(reason: "stop_button")
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(theme.danger)
+                    }
+                    .buttonStyle(.plain)
+                    .help("停止当前执行")
+                } else {
+                    Button {
+                        sky.sendTypedPrompt()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(canSend ? theme.ink : theme.tertiary.opacity(0.4))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help("发送指令")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(theme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(
+                        (sky.isUserSpeaking || sky.isHearingSound)
+                            ? theme.accent.opacity(0.45)
+                            : theme.line,
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 8, x: 0, y: 2)
+        }
+        .animation(.easeOut(duration: 0.18), value: showVoiceCaptionPill)
+        .frame(maxWidth: 680)
+        .padding(.horizontal, 20)
+        .padding(.top, 6)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .background(theme.background)
+    }
+}
+
+/// Sleek collapsible thinking card for streamed model reasoning (`response.thinking.delta`).
+struct SkyThinkingCardView: View {
+    let thinking: String
+    let isActive: Bool
+    let theme: Theme
+
+    @State private var isExpanded: Bool = false
+
+    private var charCount: Int {
+        thinking.trimmingCharacters(in: .whitespacesAndNewlines).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isActive {
+                streamingCard
+            } else {
+                collapsedOrExpandedCard
+            }
+        }
+        .onChange(of: isActive) { wasActive, nowActive in
+            if wasActive && !nowActive {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded = false
+                }
+            }
+        }
+    }
+
+    private var streamingCard: some View {
+        HStack(alignment: .top, spacing: 9) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(theme.accent.opacity(0.65))
+                .frame(width: 2)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(theme.accent)
+                        .symbolEffect(.pulse, isActive: isActive)
+                    Text("思考中…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondary)
+                    if charCount > 0 {
+                        Text("· \(charCount) 字")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.tertiary)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        Text(thinking)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.secondary)
+                            .lineSpacing(2.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .id("thinking-stream-end")
+                    }
+                    .frame(maxHeight: 68)
+                    .onChange(of: thinking.count) { _, _ in
+                        proxy.scrollTo("thinking-stream-end", anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(theme.surface.opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(theme.line, lineWidth: 1)
+        )
+    }
+
+    private var collapsedOrExpandedCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.accent.opacity(0.8))
+                    Text("思考过程 · \(charCount) 字")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.surface.opacity(isExpanded ? 0.9 : 0.55))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(theme.line, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(theme.accent.opacity(0.45))
+                        .frame(width: 2)
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(thinking)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.secondary)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 220)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(theme.surface.opacity(0.75))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(theme.line, lineWidth: 1)
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+/// Muted 1-line inline tool-action chip (no loud purple box).
+private struct SkyActionChipView: View {
+    let text: String
+    let theme: Theme
+    @State private var expanded = false
+
+    private var iconName: String {
+        if text.contains("web_search") || text.contains("open_url") || text.contains("fetch_url") {
+            return "globe"
+        }
+        if text.contains("绘制") || text.contains("drag") || text.contains("annotate") {
+            return "pencil.tip"
+        }
+        if text.contains("shell") {
+            return "terminal"
+        }
+        if text.contains("type") || text.contains("press") || text.contains("hotkey") {
+            return "keyboard"
+        }
+        return "cursorarrow.click"
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                expanded.toggle()
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(theme.tertiary)
+                Text(text)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(theme.secondary)
+                    .lineLimit(expanded ? nil : 1)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(theme.surface.opacity(0.75))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(theme.line, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Grouped Apple-native settings popover for secondary/diagnostic controls.
+private struct SkySettingsPopoverView: View {
+    @ObservedObject var sky: SkyLiveController
+    let theme: Theme
+    let endpoint: Binding<String>?
+    let modelName: Binding<String>?
+    let appearance: Binding<String>?
+    let onReconnect: () -> Void
+    let onToggleConnection: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Section 1: Server & Connection
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("实时服务")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Button(sky.isActive ? "断开连接" : "连接 Sky") {
+                        onToggleConnection()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let endpoint {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Base URL")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        TextField("http://127.0.0.1:30000/v1", text: endpoint)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .autocorrectionDisabled()
+                    }
+                }
+                if let modelName {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Model")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        TextField("inkling2-native", text: modelName)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .autocorrectionDisabled()
+                    }
+                }
+                if endpoint != nil {
+                    HStack {
+                        Spacer()
+                        Button("应用并重连") {
+                            onReconnect()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Section 2: Audio & Appearance
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("麦克风")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
                         Button {
-                            sky.selectMicrophone(uid: dev.uid)
+                            sky.selectMicrophone(uid: "")
                         } label: {
                             HStack {
-                                Text(dev.isVirtual ? "\(dev.name) (虚拟)" : dev.name)
-                                if dev.uid == sky.selectedMicUID {
-                                    Image(systemName: "checkmark")
+                                Text("跟随系统默认")
+                                if sky.selectedMicUID.isEmpty { Image(systemName: "checkmark") }
+                            }
+                        }
+                        Divider()
+                        ForEach(sky.availableMics) { dev in
+                            Button {
+                                sky.selectMicrophone(uid: dev.uid)
+                            } label: {
+                                HStack {
+                                    Text(dev.isVirtual ? "\(dev.name) (虚拟)" : dev.name)
+                                    if dev.uid == sky.selectedMicUID { Image(systemName: "checkmark") }
                                 }
                             }
                         }
-                    }
-                    Divider()
-                    Button("刷新设备列表") {
-                        sky.refreshAudioInputDevices()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(sky.micLevel > 0.04 ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 7, height: 7)
+                        Divider()
+                        Button("刷新设备列表") { sky.refreshAudioInputDevices() }
+                    } label: {
                         Text(sky.selectedMicName)
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
                             .lineLimit(1)
-                            .frame(maxWidth: 135)
-                    }
-                }
-                .menuStyle(.borderedButton)
-                .controlSize(.small)
-                .help("选择麦克风输入设备（默认跟随系统，支持任意 USB / 无线 / 内置麦克风）")
-                Button {
-                    sky.setMicEnabled(!sky.isMicEnabled)
-                } label: {
-                    Label(sky.isMicEnabled ? "Mic On" : "Mic Off",
-                          systemImage: sky.isMicEnabled ? "mic.fill" : "mic.slash")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .tint(sky.isMicEnabled ? .cyan : .secondary)
-                .controlSize(.small)
-                if sky.isEnrollingVoiceprint {
-                    Button {
-                        sky.cancelVoiceprintEnrollment()
-                    } label: {
-                        Label(String(format: "录声纹 %d%%", Int(sky.voiceprintProgress * 100)),
-                              systemImage: "waveform.badge.mic")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.purple)
-                    .controlSize(.small)
-                } else if sky.voiceprintEnrolled {
-                    Menu {
-                        Button("重新录制声纹 (5s)") {
-                            sky.beginVoiceprintEnrollment()
-                        }
-                        Button("清除声纹锁", role: .destructive) {
-                            sky.clearVoiceprint()
-                        }
-                    } label: {
-                        Label("声纹已锁", systemImage: "person.wave.2.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .frame(maxWidth: 185, alignment: .trailing)
                     }
                     .menuStyle(.borderedButton)
-                    .tint(.green)
-                    .controlSize(.small)
-                } else {
-                    Button {
-                        sky.beginVoiceprintEnrollment()
-                    } label: {
-                        Label("录声纹", systemImage: "person.wave.2")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.purple)
                     .controlSize(.small)
                 }
-                Menu {
-                    Button("默认 1000 步") { sky.setMaxStepsLimit(1000) }
-                    Button("长程 2000 步") { sky.setMaxStepsLimit(2000) }
-                    Button("极限 5000 步") { sky.setMaxStepsLimit(5000) }
-                    Divider()
-                    Button(sky.autoResumeLongTasks ? "✓ 满步/断连自动续跑（已开启）" : "开启满步/断连自动续跑") {
-                        sky.setAutoResumeLongTasks(!sky.autoResumeLongTasks)
-                    }
-                    Divider()
-                    Button(sky.reasoningEffort == "none" ? "✓ 极速直出 (推荐·免截断)" : "极速直出 (none)") {
-                        sky.setReasoningEffort("none")
-                    }
-                    Button(sky.reasoningEffort == "low" ? "✓ 轻量思考 (low)" : "轻量思考 (low)") {
-                        sky.setReasoningEffort("low")
-                    }
-                    Button(sky.reasoningEffort == "medium" ? "✓ 深度思考 (medium)" : "深度思考 (medium)") {
-                        sky.setReasoningEffort("medium")
-                    }
-                    Divider()
-                    Button("清空历史 / 新对话", role: .destructive) { sky.clearHistory() }
-                } label: {
-                    Label(sky.autoResumeLongTasks ? "\(sky.maxStepsLimit)步·续" : "\(sky.maxStepsLimit)步",
-                          systemImage: "infinity")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .menuStyle(.borderedButton)
-                .tint(sky.autoResumeLongTasks ? .orange : .cyan)
-                .controlSize(.small)
-                .help("默认 1000 步且支持满步/断连自动续跑（通宵长程任务，双击 Esc 随时叫停），也可清空历史开始新对话")
-                Button("Stop (2×Esc)") {
-                    sky.triggerHumanInterrupt(reason: "stop_button")
-                }
-                .buttonStyle(.bordered)
-                .tint(.red)
-                .controlSize(.small)
-            }
 
-            if sky.isEnrollingVoiceprint {
-                VStack(alignment: .leading, spacing: 8) {
+                if let appearance {
                     HStack {
-                        Image(systemName: "waveform.badge.mic")
-                            .foregroundStyle(.purple)
-                        Text("正在录制个人声纹（CAM++）— 请用平时正常语速朗读下面这句话：")
-                            .font(.system(size: 12, weight: .semibold))
+                        Text("外观主题")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
                         Spacer()
-                        Button("取消") {
-                            sky.cancelVoiceprintEnrollment()
+                        Picker("", selection: appearance) {
+                            Text("跟随系统").tag("system")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
                         }
-                        .buttonStyle(.bordered)
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 170)
                         .controlSize(.small)
-                    }
-                    Text(SkyLiveController.voiceprintSamplePrompt)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.purple.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    HStack(spacing: 12) {
-                        ProgressView(value: sky.voiceprintProgress)
-                            .tint(.purple)
-                        HStack(spacing: 4) {
-                            Image(systemName: "mic.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(sky.micLevel > 0.08 ? .green : .orange)
-                            ProgressView(value: sky.micLevel)
-                                .frame(width: 72)
-                                .tint(sky.micLevel > 0.08 ? .green : .orange)
-                            Text(sky.micLevel > 0.08 ? "音量正常" : "请大声一点")
-                                .font(.system(size: 10))
-                                .foregroundStyle(sky.micLevel > 0.08 ? .green : .orange)
-                        }
                     }
                 }
-                .padding(10)
-                .background(Color.purple.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.purple.opacity(0.45), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            if !sky.hasScreenPermission || !sky.hasAccessibilityPermission {
-                HStack(spacing: 10) {
-                    Image(systemName: "lock.shield.fill")
-                        .foregroundStyle(.orange)
-                    Text("macOS 操控权限未就绪：")
-                        .font(.system(size: 11, weight: .semibold))
-                    if !sky.hasScreenPermission {
-                        Button("授权录屏（实时看屏）") {
-                            sky.requestScreenPermission()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    } else {
-                        Label("录屏已授权", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.green)
+            Divider()
+
+            // Section 3: Autonomy & Display
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("单轮最大步数")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { sky.maxStepsLimit },
+                        set: { sky.setMaxStepsLimit($0) }
+                    )) {
+                        Text("1000").tag(1000)
+                        Text("2000").tag(2000)
+                        Text("5000").tag(5000)
                     }
-                    if !sky.hasAccessibilityPermission {
-                        Button("授权辅助功能（自动键鼠操作）") {
-                            sky.requestAccessibilityPermission()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    } else {
-                        Label("键鼠操控已授权", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.green)
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                    .controlSize(.small)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { sky.autoResumeLongTasks },
+                    set: { sky.setAutoResumeLongTasks($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("满步/断连自动续跑")
+                            .font(.system(size: 11.5))
+                        Text("仅在通宵千步长任务时按需开启")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
                     }
-                    Button("勾选后点此重启生效") {
-                        sky.relaunchApp(endpoint: sky.currentEndpoint)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Toggle("显示实时屏幕缩略预览", isOn: $sky.showScreenPreview)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                HStack {
+                    Button("清空历史对话", role: .destructive) {
+                        sky.clearHistory()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     Spacer()
                 }
-                .padding(8)
-                .background(Color.orange.opacity(0.14))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.5), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            if let guardian = sky.pendingGuardian {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                            .foregroundStyle(.orange)
-                        Text("Guardian Safety Check")
-                            .font(.system(size: 12, weight: .bold))
-                        Spacer()
-                    }
-                    Text(guardian.reason)
-                        .font(.system(size: 12))
-                    Text(guardian.commands.map(\.raw).joined(separator: "\n"))
-                        .font(.system(size: 11, design: .monospaced))
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.black.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    HStack {
-                        Button("Allow Action") {
-                            sky.respondToGuardian(allow: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                        Button("Deny") {
-                            sky.respondToGuardian(allow: false)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.55), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
+            Divider()
 
-            if let err = sky.lastError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            // Section 4: Permissions & Diagnostics
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 12) {
+                    Label(
+                        sky.hasScreenPermission ? "录屏已就绪" : "录屏未授权",
+                        systemImage: sky.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(sky.hasScreenPermission ? .green : .orange)
 
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let preview = sky.latestPreviewImage {
-                        Image(nsImage: preview)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 210, height: 132)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.cyan.opacity(0.40), lineWidth: 1)
-                            )
-                    } else {
-                        VStack(spacing: 6) {
-                            Image(systemName: sky.hasScreenPermission ? "display" : "lock.shield")
-                                .font(.system(size: 22))
-                                .foregroundStyle(sky.hasScreenPermission ? .cyan : .orange)
-                            Text(sky.hasScreenPermission ? "实时画面就绪中…" : "待授权录屏")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(width: 210, height: 132)
-                        .background(Color.primary.opacity(0.04))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 5) {
-                        Label(
-                            sky.hasScreenPermission ? "录屏权限：已就绪" : "录屏权限：未授权",
-                            systemImage: sky.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(sky.hasScreenPermission ? .green : .orange)
-                        Label(
-                            sky.hasAccessibilityPermission ? "键鼠操控：已就绪" : "键鼠操控：未授权",
-                            systemImage: sky.hasAccessibilityPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(sky.hasAccessibilityPermission ? .green : .orange)
-                        Label(
-                            sky.voiceprintEnrolled
-                                ? "声纹锁：\(sky.voiceprintBackend)（已过滤 \(sky.bystanderBlockedCount) 次）"
-                                : "声纹锁：未开启",
-                            systemImage: sky.voiceprintEnrolled ? "person.wave.2.fill" : "person.wave.2"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(sky.voiceprintEnrolled ? .green : .secondary)
-                    }
-                    .padding(8)
-                    .frame(width: 210, alignment: .leading)
-                    .background(Color.primary.opacity(0.03))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Spacer(minLength: 0)
+                    Label(
+                        sky.hasAccessibilityPermission ? "键鼠已就绪" : "键鼠未授权",
+                        systemImage: sky.hasAccessibilityPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(sky.hasAccessibilityPermission ? .green : .orange)
                 }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            if sky.logs.isEmpty {
-                                VStack(spacing: 8) {
-                                    Image(systemName: "waveform.and.magnifyingglass")
-                                        .font(.system(size: 28))
-                                        .foregroundStyle(.cyan.opacity(0.75))
-                                    Text("边看屏幕 · 边说边做")
-                                        .font(.system(size: 14, weight: .semibold))
-                                    Text("直接开口说话，或在下方输入指令让 Sky 实时操控你的 Mac。")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 64)
-                            }
-                            ForEach(sky.logs) { item in
-                                SkyLogRowView(item: item, roleColor: color(for: item.role))
-                                    .id(item.id)
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("sky-log-bottom")
-                        }
-                        .padding(8)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.primary.opacity(0.03))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .onChange(of: sky.logs.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.12)) {
-                            proxy.scrollTo("sky-log-bottom", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: sky.logs.last?.text ?? "") { _, _ in
-                        proxy.scrollTo("sky-log-bottom", anchor: .bottom)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack(spacing: 8) {
-                TextField("边说边做：直接说话，或输入指令让 Sky 操作电脑…", text: $sky.draftPrompt)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { sky.sendTypedPrompt() }
-                Button("Send") {
-                    sky.sendTypedPrompt()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-                .controlSize(.small)
-                .disabled(sky.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Text(sky.memoryHUD.compactSummary)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
         }
-        .padding(10)
-        .background(Color.cyan.opacity(0.06))
-        .overlay(
-            Rectangle()
-                .frame(height: 1)
-                .foregroundStyle(Color.cyan.opacity(0.25)),
-            alignment: .bottom
-        )
-    }
-
-    private func color(for role: SkyLogEntry.Role) -> Color {
-        switch role {
-        case .user: return .primary
-        case .assistant: return .cyan
-        case .action: return .purple
-        case .guardian: return .orange
-        case .system: return .secondary
-        }
-    }
-}
-
-private struct SkyLogRowView: View {
-    let item: SkyLogEntry
-    let roleColor: Color
-
-    var body: some View {
-        let isAction = item.role == .action
-        let label = isAction ? "TOOL" : item.role.rawValue.uppercased()
-        let textFont: Font = isAction
-            ? .system(size: 12, design: .monospaced)
-            : .system(size: 12)
-        HStack(alignment: .top, spacing: 6) {
-            Text(label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(roleColor)
-                .frame(width: 68, alignment: .leading)
-            Text(item.text)
-                .font(textFont)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(isAction ? 6 : 2)
-        .background(isAction ? Color.purple.opacity(0.10) : Color.clear)
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isAction ? Color.purple.opacity(0.35) : Color.clear, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .padding(14)
+        .frame(width: 312)
     }
 }
