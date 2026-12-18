@@ -7,7 +7,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 /// Vision encoder grid capability negotiated from the ummInfer server
 /// (`/v1/models` and `transcription_session.updated -> session.computer_use.vision_grid`).
