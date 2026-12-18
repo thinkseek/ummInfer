@@ -3938,13 +3938,41 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                       br_txt.find("FIRST output ONE concise visible reply") != std::string::npos,
                   "W150.5 live question did not mandate direct visible reply");
             h4.complete(q_lp2->request_id, "vlm", true,
-                        text_result("<sky_cmd>\ndone 已改用矩形工具绘制淘宝首页\n</sky_cmd>"));
+                        text_result("记住里程碑 MEM-010: TIGER-739。<sky_cmd>\ndone 已改用矩形工具绘制淘宝首页\n</sky_cmd>"));
           }
           auto lpc_done = client.wait_for("computer.commands");
           check(lpc_done.has_value() && lpc_done->value("has_done", false),
                 "W150.5 advisory-hint recovery did not finish cleanly");
           check(client.wait_for("response.completed").has_value(),
                 "W150.5 advisory-hint recovery did not complete");
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", lpc_done ? lpc_done->value("batch_id", "lpd") : "lpd"},
+                           {"aborted", false},
+                           {"has_done", true},
+                           {"screen_changed", false},
+                           {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
+          // W150.7: Cross-compaction episodic session_notes must survive into follow-up recall turns!
+          client.send(json{{"type", "input_text"}, {"text", "刚才里程碑口令是什么？"}});
+          if (auto q_mem = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp_m = StagePayload::from_value(q_mem->data);
+            const auto& mmsgs = sp_m.request.inputs.as_map().at("messages").as_array();
+            const auto& mcontent = mmsgs.back().as_map().at("content");
+            std::string m_txt;
+            if (mcontent.is_str()) m_txt = mcontent.as_str();
+            else if (mcontent.is_array()) {
+              for (const auto& p : mcontent.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) {
+                  m_txt += p.as_map().at("text").as_str();
+                }
+              }
+            }
+            check(m_txt.find("Earlier session notes") != std::string::npos &&
+                      m_txt.find("TIGER-739") != std::string::npos,
+                  "W150.7 cross-compaction session_notes did not preserve milestone note into recall query");
+            h4.complete(q_mem->request_id, "vlm", true, text_result("是 TIGER-739。"));
+          }
+          check(client.wait_for("response.completed").has_value(),
+                "W150.7 recall query did not complete");
         }
       }
     }

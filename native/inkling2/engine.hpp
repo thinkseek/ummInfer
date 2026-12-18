@@ -212,6 +212,7 @@ class Engine {
     int budget_tokens = 4096;
     int sink_tokens = 8;
     int recent_window = 512;
+    int min_recent_visual_chunks = 0;
     float nonvis_scale = 0.0f;
     float vnorm_pow = 1.0f;
     float gate_pow = 1.0f;

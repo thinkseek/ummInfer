@@ -5074,6 +5074,7 @@ struct Engine::Impl {
     vcfg.budget_tokens = budget;
     vcfg.recent_window =
         std::min(cfg.recent_window, std::max(64, (budget - p_len) / 2));
+    vcfg.min_recent_visual_chunks = std::max(0, cfg.min_recent_visual_chunks);
     vcfg.prefix_tokens = p_len;
     vcfg.nonvis_scale = cfg.nonvis_scale;
     vcfg.sink_tokens = cfg.sink_tokens;
@@ -5311,7 +5312,7 @@ struct Engine::Impl {
     (void)prefill_slice(text_token_ids.data(), cur_pos_, m, track_mtp);
     const double prefill_ms = ms_since(t0);
 
-    (void)sess.ctrl->begin_chunk(text_token_ids);
+    (void)sess.ctrl->begin_chunk(text_token_ids, /*pin=*/true);
     const auto plans = sess.ctrl->step_evict(nullptr);
     if (!plans.empty() && plans[0].changed) {
       const auto& keep_cols = plans[0].keep_cols[0];
@@ -5601,7 +5602,7 @@ struct Engine::Impl {
         while (static_cast<int>(committed_ids.size()) < added) {
           committed_ids.push_back(kKvEndMessageId);
         }
-        (void)sess.ctrl->begin_chunk(committed_ids);
+        (void)sess.ctrl->begin_chunk(committed_ids, /*pin=*/true);
         const auto plans = sess.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];
@@ -6588,7 +6589,7 @@ struct Engine::FullTpCluster {
     });
     const double prefill_ms = ms_since(t0);
 
-    (void)sess0.ctrl->begin_chunk(text_token_ids);
+    (void)sess0.ctrl->begin_chunk(text_token_ids, /*pin=*/true);
     const auto plans = sess0.ctrl->step_evict(nullptr);
     if (!plans.empty() && plans[0].changed) {
       const auto& keep_cols = plans[0].keep_cols[0];
@@ -6832,7 +6833,7 @@ struct Engine::FullTpCluster {
         while (static_cast<int>(committed_ids.size()) < added) {
           committed_ids.push_back(kKvEndMessageId);
         }
-        (void)sess0.ctrl->begin_chunk(committed_ids);
+        (void)sess0.ctrl->begin_chunk(committed_ids, /*pin=*/true);
         const auto plans = sess0.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];

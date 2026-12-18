@@ -458,6 +458,7 @@ struct RealtimeSession {
     int nudge_count = 0;
     int retry_count = 0;
     std::vector<std::string> executed_steps;
+    std::vector<std::string> session_notes;
     std::vector<std::string> pending_live_utterances;
     std::string last_live_user_message;
 
@@ -3112,7 +3113,18 @@ class RealtimeApi::Impl {
     session->pending_safety_check_id.clear();
     session->pending_safety_response_id.clear();
     session->pending_safety_commands.clear();
-    start_response(wsi, session, text);
+    std::string user_prompt = text;
+    if (session->computer_use && !session->sky.session_notes.empty()) {
+      std::string notes_block =
+          "[Earlier session notes (preserved across 16K rolling visual KV compactions):\n";
+      for (const auto& n : session->sky.session_notes) {
+        if (notes_block.size() + n.size() + 4 > 1400) break;
+        notes_block += "- " + n + "\n";
+      }
+      notes_block += "]\n";
+      user_prompt = notes_block + text;
+    }
+    start_response(wsi, session, user_prompt);
   }
 
   static bool sky_needs_compact_thinking(const RealtimeSession* session,
@@ -3516,6 +3528,16 @@ class RealtimeApi::Impl {
     if (!advisory_hint.empty()) {
       obs["hint"] = advisory_hint;
       obs["warning"] = advisory_hint;
+    }
+    // Periodic ultra-long-horizon goal re-anchor (every 20 steps, 0 tokens on
+    // 19/20 steps): prevents the overarching mission from scrolling past the
+    // 16K rolling KV dialogue pin cap on 100-1000 step marathons.
+    if (session->computer_step_count > 0 &&
+        (session->computer_step_count % 20) == 0 &&
+        !session->sky.goal.empty()) {
+      std::string g_clip = session->sky.goal;
+      utf8_truncate_safe(g_clip, 260);
+      obs["active_goal"] = std::move(g_clip);
     }
     std::string live_msg;
     if (!session->sky.pending_live_utterances.empty()) {
@@ -4324,6 +4346,26 @@ class RealtimeApi::Impl {
                 if (!session->active_sky_user_text.empty()) {
                   append_hist("user", session->active_sky_user_text);
                   session->active_sky_user_text.clear();
+                }
+                {
+                  std::string vis_note =
+                      serve_detail::trim_ascii(session->response_text);
+                  if (vis_note.size() >= 4 &&
+                      session->sky.task_active) {
+                    std::replace(vis_note.begin(), vis_note.end(), '\n', ' ');
+                    utf8_truncate_safe(vis_note, 160);
+                    const std::string entry =
+                        "Step " + std::to_string(session->computer_step_count) +
+                        ": " + vis_note;
+                    if (session->sky.session_notes.empty() ||
+                        session->sky.session_notes.back() != entry) {
+                      session->sky.session_notes.push_back(entry);
+                      while (session->sky.session_notes.size() > 20) {
+                        session->sky.session_notes.erase(
+                            session->sky.session_notes.begin());
+                      }
+                    }
+                  }
                 }
                 std::string asst_mem = session->response_text;
                 if (!session->sky_filter.commands().empty()) {
