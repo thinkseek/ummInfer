@@ -60,6 +60,10 @@ struct VisualSharedConfig {
   std::vector<int> facl;
 
   static constexpr float kSinkScore = 1e6f;
+  // Score applied to pinned interactive dialogue chunks (user/tool/assistant
+  // turns) so PR #1 `nonvis_scale = 0.0` NEVER evicts conversation history when
+  // visual frames compact, while staying strictly below initial system sinks.
+  static constexpr float kDialoguePinScore = 5e5f;
 };
 
 struct VisualSharedStats {
@@ -200,6 +204,7 @@ class VisualSharedKvController {
     rtok_.clear();
     rchk_.clear();
     stream_token_ids_.clear();
+    stream_token_pinned_.clear();
     vc_.clear();
     for (int f : cfg_.facl) {
       if (f > 0) vc_[f] = 0;
@@ -212,12 +217,15 @@ class VisualSharedKvController {
   // Register a newly ingested streaming chunk of length `token_ids.size()`.
   // Call `accumulate_later_use()` for each active layer on the previous recent
   // tokens (indices [0, nprev_recent)), then call `step_evict()` to compact KV.
-  int begin_chunk(const std::vector<int>& token_ids) {
+  int begin_chunk(const std::vector<int>& token_ids, bool pin = false) {
     const int nprev = static_cast<int>(rtok_.size());
     const int chunk_id = next_chunk_id_++;
     const int L_new = static_cast<int>(token_ids.size());
     stream_token_ids_.insert(stream_token_ids_.end(), token_ids.begin(),
                              token_ids.end());
+    stream_token_pinned_.insert(stream_token_pinned_.end(),
+                                static_cast<size_t>(L_new),
+                                static_cast<uint8_t>(pin ? 1 : 0));
     for (int i = 0; i < L_new; ++i) {
       rtok_.push_back(next_stream_pos_++);
       rchk_.push_back(chunk_id);
@@ -345,6 +353,7 @@ class VisualSharedKvController {
       }
 
       std::vector<uint8_t> is_sink(static_cast<size_t>(nf), 0);
+      std::vector<uint8_t> is_dlg_pin(static_cast<size_t>(nf), 0);
       std::vector<uint8_t> is_nonvis(static_cast<size_t>(nf), 0);
       for (int i = 0; i < nf; ++i) {
         const int pos = rtok_[i];
@@ -352,7 +361,13 @@ class VisualSharedKvController {
           is_sink[i] = 1;
           ++stats_.sink_pinned;
         }
-        if (cfg_.visual_token_id >= 0 && cfg_.nonvis_scale != 1.0f &&
+        const bool pinned =
+            (pos >= 0 && pos < static_cast<int>(stream_token_pinned_.size()) &&
+             stream_token_pinned_[pos] != 0);
+        if (pinned) {
+          is_dlg_pin[i] = 1;
+        }
+        if (!pinned && cfg_.visual_token_id >= 0 && cfg_.nonvis_scale != 1.0f &&
             pos >= 0 && pos < static_cast<int>(stream_token_ids_.size())) {
           if (stream_token_ids_[pos] != cfg_.visual_token_id) {
             is_nonvis[i] = 1;
@@ -371,6 +386,10 @@ class VisualSharedKvController {
         }
         for (int i = 0; i < nf; ++i) {
           if (is_nonvis[i]) shared[i] *= cfg_.nonvis_scale;
+          if (is_dlg_pin[i]) {
+            shared[i] =
+                std::max(shared[i], VisualSharedConfig::kDialoguePinScore);
+          }
           if (is_sink[i]) shared[i] = std::max(shared[i], VisualSharedConfig::kSinkScore);
         }
         for (int j = 0; j < cfg_.num_full_layers; ++j) {
@@ -386,6 +405,9 @@ class VisualSharedKvController {
             for (int i = 0; i < nf; ++i) {
               float s = ruse_[j][h][i];
               if (is_nonvis[i]) s *= cfg_.nonvis_scale;
+              if (is_dlg_pin[i]) {
+                s = std::max(s, VisualSharedConfig::kDialoguePinScore);
+              }
               if (is_sink[i]) s = std::max(s, VisualSharedConfig::kSinkScore);
               ruse_[j][h][i] = s;
             }
@@ -442,12 +464,36 @@ class VisualSharedKvController {
         } else {
           if (nc > capj) {
             if (capj > 0) {
+              // Cap dialogue-pinned tokens at `capj / 2` (retaining the newest
+              // dialogue turns) so even a 500-step overnight session always
+              // keeps >=50% of the visual KV store dedicated to live frames.
+              const int max_dlg_pin = std::max(1, capj / 2);
+              std::vector<int> dlg_indices;
+              for (int i = 0; i < nc; ++i) {
+                if (cscr[i] == VisualSharedConfig::kDialoguePinScore) {
+                  dlg_indices.push_back(i);
+                }
+              }
+              if (static_cast<int>(dlg_indices.size()) > max_dlg_pin) {
+                std::nth_element(
+                    dlg_indices.begin(),
+                    dlg_indices.begin() + max_dlg_pin,
+                    dlg_indices.end(),
+                    [&](int a, int b) { return ctok[a] > ctok[b]; });
+                for (size_t k = static_cast<size_t>(max_dlg_pin);
+                     k < dlg_indices.size(); ++k) {
+                  cscr[dlg_indices[k]] = 0.0f;
+                }
+              }
               std::vector<int> order(nc);
               std::iota(order.begin(), order.end(), 0);
               std::partial_sort(
                   order.begin(), order.begin() + capj, order.end(),
                   [&](int a, int b) {
                     if (cscr[a] != cscr[b]) return cscr[a] > cscr[b];
+                    if (cscr[a] == VisualSharedConfig::kDialoguePinScore) {
+                      return ctok[a] > ctok[b];
+                    }
                     return ctok[a] < ctok[b];
                   });
               ki.assign(order.begin(), order.begin() + capj);
@@ -532,6 +578,7 @@ class VisualSharedKvController {
   std::vector<int> rtok_;
   std::vector<int> rchk_;
   std::vector<int> stream_token_ids_;
+  std::vector<uint8_t> stream_token_pinned_;
   std::unordered_map<int, int> vc_;
   int next_stream_pos_ = 0;
   int next_chunk_id_ = 0;

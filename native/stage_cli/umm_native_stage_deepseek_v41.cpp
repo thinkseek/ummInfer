@@ -991,8 +991,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         size_t start_idx = 0;
         if (stream_commit && prev_committed > 0) {
           start_idx = turns.size() - 1;
-        } else if (turns.size() > 12) {
-          start_idx = turns.size() - 12;
+        } else if (turns.size() > 32) {
+          start_idx = turns.size() - 32;
         }
 
         const std::string vs_meta = param_str("visual_frame_meta");

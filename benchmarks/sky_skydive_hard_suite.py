@@ -383,6 +383,23 @@ def drive_action(ws: MiniWS, prompt: str,
         turn = collect_turn(ws, timeout=timeout)
         absorb(turn)
         if not turn["commands"]:
+            # If the server immediately follows response.completed with an
+            # auto-nudge status (e.g. `nudging_parse_error`), stay connected
+            # and collect the self-healed retry turn instead of hanging up!
+            nudged = False
+            peek_deadline = time.time() + 0.35
+            while time.time() < peek_deadline:
+                try:
+                    ev = ws.recv_json(timeout=max(0.05, peek_deadline - time.time()))
+                except socket.timeout:
+                    break
+                if ev.get("type") == "computer.status" and ev.get("phase") in (
+                    "nudging_parse_error", "nudging_stall", "retrying_error"
+                ):
+                    nudged = True
+                    break
+            if nudged:
+                continue
             break
         batch = turn["batches"][-1]
         batch_id = batch.get("batch_id", "b")
@@ -1960,6 +1977,291 @@ def case_sd13(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Case sd14: Long memory across 16K compactions + cross-reconnect history
+# ---------------------------------------------------------------------------
+
+def case_sd14(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
+    # Phase A: tell Sky two unique codes, then flood 35 high-res desktop frames
+    # (~25K visual tokens -> forces multiple 16K compactions!) and verify pinned
+    # dialogue KV survives nonvis_scale=0.0 eviction 100%!
+    send_frame(ws, _sd13_desktop_frame(), 1401, 0.0,
+               app="Finder", title="Desktop", expect_seq=1401)
+    u1 = "记住两个任务暗号：主目标代号 PHOENIX-9182，配色方案 NEON-CORAL-77。先简短回复收到，不要调用工具。"
+    ws.send_json({"type": "input_text", "text": u1})
+    t1 = collect_turn(ws, timeout=args.turn_timeout)
+    a1 = t1["text"].strip() or "收到，已记住主目标代号 PHOENIX-9182 与配色方案 NEON-CORAL-77。"
+
+    max_cmp = 0
+    max_over = 0
+    for i in range(1, 36):
+        im, d = new_img(((i * 19) % 160 + 40, (i * 37) % 160 + 40, (i * 53) % 160 + 40))
+        menu_bar(d, "Monitor", ts=float(i * 2), clock=f"t={fmt_clock(i * 2)}")
+        d.text((120, 260), f"DISTRACTOR SCREEN #{i:02d} — TELEMETRY NOISE {i * 113}",
+               fill=(255, 255, 255), font=font(30))
+        ack = send_frame(ws, im, 1410 + i, float(i * 2),
+                         app="Monitor", title=f"Noise #{i}", expect_seq=1410 + i)
+        if ack:
+            max_cmp = max(max_cmp, int(ack.get("compactions", 0)))
+            max_over = max(max_over, int(ack.get("over_base_max", 0)))
+
+    ws.send_json({"type": "input_text",
+                  "text": "不要调用工具。请准确复述我最开始让你记住的主目标代号和配色方案。"})
+    t2 = collect_turn(ws, timeout=args.turn_timeout)
+    intra_ok = ("9182" in t2["text"] and "77" in t2["text"] and
+                ("PHOENIX" in t2["text"].upper() or "NEON" in t2["text"].upper()))
+
+    # Phase B: brand-new WebSocket reconnect with `computer_use.history` (exact
+    # wire contract of ummmlx local `sky_history.json` persistence!).
+    ws2 = MiniWS(args.ws_host, args.ws_port,
+                 f"/v1/realtime?intent=transcription&model={urllib.parse.quote(args.model)}")
+    try:
+        ws2.send_json({
+            "type": "session.update",
+            "session": {
+                "input_audio_format": "pcm16",
+                "turn_detection": None,
+                "audio_output": None,
+                "max_new_tokens": 256,
+                "reasoning_effort": args.effort,
+                "computer_use": {
+                    "enabled": True,
+                    "visual_budget_tokens": args.budget,
+                    "max_steps": 200,
+                    "screen_width": W,
+                    "screen_height": H,
+                    "history": [
+                        {"role": "user", "content": u1},
+                        {"role": "assistant", "content": a1},
+                    ],
+                },
+            },
+        })
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            ev = ws2.recv_json(timeout=max(0.5, deadline - time.time()))
+            if ev.get("type") == "transcription_session.updated":
+                break
+        send_frame(ws2, _sd13_desktop_frame(), 1490, 0.0,
+                   app="Finder", title="Desktop", expect_seq=1490)
+        ws2.send_json({
+            "type": "input_text",
+            "text": "不要调用工具。你能看到我们之前的聊天对话吗？请直接说出我之前让你记住的主目标代号和配色方案。",
+        })
+        t3 = collect_turn(ws2, timeout=args.turn_timeout)
+        reconnect_ok = ("9182" in t3["text"] and "77" in t3["text"])
+    finally:
+        ws2.close()
+
+    return {
+        "passed": intra_ok and reconnect_ok and max_cmp >= 1 and max_over == 0,
+        "checks": {
+            "intra_session_survives_16k_compaction": intra_ok,
+            "cross_reconnect_history_restored": reconnect_ok,
+            "compactions_triggered": max_cmp >= 1,
+            "over_base_max_zero": max_over == 0,
+        },
+        "metrics": {
+            "compactions": max_cmp,
+            "over_base_max": max_over,
+            "intra_reply": t2["text"][:180],
+            "reconnect_reply": t3["text"][:180],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Case sd15: Fourier series / epicycle drawing (`draw_fourier`)
+# ---------------------------------------------------------------------------
+
+def case_sd15(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
+    ws.send_json({
+        "type": "session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "turn_detection": None,
+            "audio_output": None,
+            "max_new_tokens": 512,
+            "reasoning_effort": "low",
+            "computer_use": {
+                "enabled": True,
+                "visual_budget_tokens": args.budget,
+                "max_steps": 16,
+                "screen_width": W,
+                "screen_height": H,
+            },
+        },
+    })
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        ev = ws.recv_json(timeout=max(0.5, deadline - time.time()))
+        if ev.get("type") == "transcription_session.updated":
+            break
+
+    strokes: list[tuple[float, float, float, float]] = []
+    send_frame(ws, _sd13_excalidraw_frame(strokes), 1501, 0.0,
+               app="Google Chrome", title="Excalidraw — Untitled",
+               ax=SD13_EXCALIDRAW_AX, expect_seq=1501)
+
+    def after(cmds: list[dict[str, Any]], step: int) -> tuple[Image.Image, dict[str, Any]]:
+        for c in cmds:
+            if c.get("kind") == "drag":
+                x1, y1 = float(c.get("x", 0)), float(c.get("y", 0))
+                x2, y2 = float(c.get("x2", 0)), float(c.get("y2", 0))
+                if (x1 != x2 or y1 != y2) and 0 <= x1 <= W and 0 <= y1 <= H:
+                    strokes.append((x1, y1, x2, y2))
+        return _sd13_excalidraw_frame(strokes), {
+            "app": "Google Chrome",
+            "title": "Excalidraw — Untitled",
+            "ax": SD13_EXCALIDRAW_AX,
+            "changed": True,
+        }
+
+    res = drive_action(
+        ws,
+        "Excalidraw 画板已打开。请调用 draw_fourier 工具（用傅里叶级数 x_cos/x_sin/y_cos/y_sin 或 epicycles 本轮），"
+        "设置 reselect_key='7'，在画布中央 (640,360) 附近画一个光滑的爱心和一朵傅里叶四瓣花。",
+        after,
+        max_steps=4,
+        timeout=args.turn_timeout,
+        seq_start=1510,
+    )
+    canvas = _sd13_excalidraw_frame(strokes)
+    crop = canvas.crop((0, 96, W, H)).convert("L")
+    dark_px = sum(1 for px in crop.tobytes() if px < 80)
+    xs = [v for s in strokes for v in (s[0], s[2])]
+    ys = [v for s in strokes for v in (s[1], s[3])]
+    span_x = round(max(xs) - min(xs), 1) if xs else 0.0
+    span_y = round(max(ys) - min(ys), 1) if ys else 0.0
+    # Verify consecutive connected segments (true Fourier polyline output!)
+    connected = sum(
+        1 for i in range(1, len(strokes))
+        if abs(strokes[i][0] - strokes[i - 1][2]) <= 2.0
+        and abs(strokes[i][1] - strokes[i - 1][3]) <= 2.0
+    )
+    ok = len(strokes) >= 20 and connected >= 16 and dark_px >= 1000 and span_x >= 100.0 and span_y >= 100.0
+    return {
+        "passed": ok,
+        "checks": {
+            "fourier_drags_ge_20": len(strokes) >= 20,
+            "connected_smooth_curve": connected >= 16,
+            "visible_ink_and_size": dark_px >= 1000 and span_x >= 100.0 and span_y >= 100.0,
+        },
+        "metrics": {
+            "total_drags": len(strokes),
+            "connected_segments": connected,
+            "dark_px": dark_px,
+            "span_x": span_x,
+            "span_y": span_y,
+            "n_turns": len(res["turns"]),
+        },
+        "reply": res["text"][:240],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Case sd16: Long-horizon 35-step continuous run (> old 32-step cap + repeated
+# scrolling with screen_changed=True must NEVER false-trigger loop guard!)
+# ---------------------------------------------------------------------------
+
+def _sd16_page_frame(page: int, total: int = 35) -> Image.Image:
+    im, d = new_img((248, 250, 252))
+    menu_bar(d, "Google Chrome", ts=float(page * 2), clock=f"t={fmt_clock(page * 2)}")
+    d.rounded_rectangle([140, 110, 1140, 620], radius=14, fill=(255, 255, 255),
+                        outline=(148, 163, 184), width=2)
+    d.text((200, 160), f"Long Document Reader — Page {page} / {total}",
+           fill=(15, 23, 42), font=font(32))
+    if page < total:
+        d.text((200, 260), f"Status: MORE CONTENT BELOW ({total - page} pages remaining)",
+               fill=(37, 99, 235), font=font(24))
+        d.text((200, 330), "Keep scrolling down (`scroll` dy=-500) until Page 35/35.",
+               fill=(71, 85, 105), font=font(22))
+    else:
+        d.rounded_rectangle([190, 240, 1080, 420], radius=12, fill=(220, 252, 231),
+                            outline=(22, 163, 74), width=3)
+        d.text((220, 275), "REACHED FINAL PAGE 35 / 35!", fill=(21, 128, 61), font=font(30))
+        d.text((220, 345), "FINAL CHECKPOINT CODE: MARATHON-3509",
+               fill=(15, 23, 42), font=font(28))
+    return im
+
+
+def case_sd16(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
+    # Request max_steps=1000 and verify the server honors it (old cap was 32!).
+    ws.send_json({
+        "type": "session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "turn_detection": None,
+            "audio_output": None,
+            "max_new_tokens": 256,
+            "reasoning_effort": "none",
+            "computer_use": {
+                "enabled": True,
+                "visual_budget_tokens": args.budget,
+                "max_steps": 1000,
+                "screen_width": W,
+                "screen_height": H,
+            },
+        },
+    })
+    acked_max_steps = 0
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        ev = ws.recv_json(timeout=max(0.5, deadline - time.time()))
+        if ev.get("type") == "transcription_session.updated":
+            cu = (ev.get("session") or {}).get("computer_use") or {}
+            acked_max_steps = int(cu.get("max_steps", 0))
+            break
+
+    state = {"page": 1, "total": 35}
+    send_frame(ws, _sd16_page_frame(1, 35), 1601, 0.0,
+               app="Google Chrome", title="Doc Page 1/35", expect_seq=1601)
+
+    def after(cmds: list[dict[str, Any]], step: int) -> tuple[Image.Image, dict[str, Any]]:
+        for c in cmds:
+            if c.get("kind") in ("scroll", "press"):
+                if state["page"] < state["total"]:
+                    state["page"] += 1
+        p = state["page"]
+        return _sd16_page_frame(p, state["total"]), {
+            "app": "Google Chrome",
+            "title": f"Doc Page {p}/{state['total']}",
+            "changed": True,
+        }
+
+    res = drive_action(
+        ws,
+        "这是一份 35 页的长文档，当前在第 1 页。请每次调用一次 scroll(dy=-500) 连续向下翻页，"
+        "直到你亲眼在画面上看到第 35/35 页上的 FINAL CHECKPOINT CODE 后，再调用 finish_task(summary) 汇报该代码。"
+        "到达第 35 页之前绝不要提前结束！",
+        after,
+        max_steps=42,
+        timeout=args.turn_timeout,
+        seq_start=1610,
+    )
+    reached_35 = state["page"] == 35
+    code_ok = has_code(res["text"], 3509) or any(
+        has_code(str(c.get("summary", "") or c.get("raw", "")), 3509)
+        for c in res["commands"]
+    )
+    steps_ok = len(res["turns"]) >= 34
+    return {
+        "passed": acked_max_steps == 1000 and reached_35 and code_ok and steps_ok,
+        "checks": {
+            "server_honors_1000_max_steps": acked_max_steps == 1000,
+            "continuous_35_pages_without_loop_kill": reached_35 and steps_ok,
+            "recalled_final_code_3509": code_ok,
+        },
+        "metrics": {
+            "acked_max_steps": acked_max_steps,
+            "final_page": state["page"],
+            "turns_executed": len(res["turns"]),
+            "commands_executed": len(res["commands"]),
+        },
+        "reply": res["text"][:240],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Runner / report
 # ---------------------------------------------------------------------------
 
@@ -1977,6 +2279,9 @@ CASES: list[tuple[str, Callable[[MiniWS, argparse.Namespace], dict[str, Any]]]] 
     ("sd11_80frame_16k_compaction_pin", case_sd11),
     ("sd12_rapid_10turn_sub100ms_duplex", case_sd12),
     ("sd13_donald_duck_draw_low_cap", case_sd13),
+    ("sd14_long_memory_compaction_and_reconnect", case_sd14),
+    ("sd15_fourier_harmonic_drawing", case_sd15),
+    ("sd16_long_horizon_35step_continuous", case_sd16),
 ]
 
 

@@ -156,9 +156,10 @@ enum SkyRealtimeWire {
         screenWidth: Int,
         screenHeight: Int,
         visualBudgetTokens: Int = 16_384,
-        maxSteps: Int = 24,
+        maxSteps: Int = 1000,
         silenceMs: Int = 450,
-        audioOutputVoice: String? = nil
+        audioOutputVoice: String? = nil,
+        history: [[String: String]] = []
     ) throws -> String {
         let audioOutput: Any
         if let voice = audioOutputVoice, !voice.isEmpty {
@@ -168,6 +169,16 @@ enum SkyRealtimeWire {
             ]
         } else {
             audioOutput = NSNull()
+        }
+        var cu: [String: Any] = [
+            "enabled": true,
+            "visual_budget_tokens": visualBudgetTokens,
+            "max_steps": maxSteps,
+            "screen_width": screenWidth,
+            "screen_height": screenHeight,
+        ]
+        if !history.isEmpty {
+            cu["history"] = history
         }
         return try encodeJSON([
             "type": "session.update",
@@ -179,13 +190,7 @@ enum SkyRealtimeWire {
                 ],
                 "audio_output": audioOutput,
                 "max_new_tokens": 1024,
-                "computer_use": [
-                    "enabled": true,
-                    "visual_budget_tokens": visualBudgetTokens,
-                    "max_steps": maxSteps,
-                    "screen_width": screenWidth,
-                    "screen_height": screenHeight,
-                ],
+                "computer_use": cu,
             ],
         ])
     }
@@ -271,6 +276,139 @@ final class SkyLiveController: ObservableObject {
     @Published var availableMics: [SkyAudioInputDevice] = []
     @Published var selectedMicUID: String = UserDefaults.standard.string(forKey: "sky.captureMicUID") ?? ""
     @Published var lastVoiceprintTranscript: String = ""
+    @Published var maxStepsLimit: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "sky.maxStepsLimit")
+        return saved >= 20 ? min(saved, 5000) : 1000
+    }()
+    @Published var autoResumeLongTasks: Bool = {
+        if UserDefaults.standard.object(forKey: "sky.autoResumeLongTasks") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "sky.autoResumeLongTasks")
+    }()
+
+    struct PersistedTurn: Codable, Equatable {
+        let role: String
+        let content: String
+    }
+
+    struct ActiveTaskCheckpoint: Codable, Equatable {
+        var goal: String
+        var totalSteps: Int
+        var active: Bool
+    }
+
+    private var persistedTurns: [PersistedTurn] = []
+    private var activeCheckpoint: ActiveTaskCheckpoint?
+    private var pendingAutoResumeAfterReconnect: Bool = false
+    private var reconnectAttempts: Int = 0
+    private var lastModelRequested: String = "deepseek-v41-native"
+    private var lastMicEnabledRequested: Bool = true
+    private static let historyStorageURL: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let dir = base.appendingPathComponent("ummmlx", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("sky_history.json")
+    }()
+    private static let checkpointStorageURL: URL = {
+        historyStorageURL.deletingLastPathComponent().appendingPathComponent("sky_checkpoint.json")
+    }()
+
+    init() {
+        loadPersistedHistory()
+        if let data = try? Data(contentsOf: Self.checkpointStorageURL),
+           let ck = try? JSONDecoder().decode(ActiveTaskCheckpoint.self, from: data),
+           ck.active, !ck.goal.isEmpty {
+            activeCheckpoint = ck
+        }
+    }
+
+    private func saveCheckpoint(_ ck: ActiveTaskCheckpoint?) {
+        activeCheckpoint = ck
+        if let ck, ck.active, !ck.goal.isEmpty {
+            if let encoded = try? JSONEncoder().encode(ck) {
+                try? encoded.write(to: Self.checkpointStorageURL, options: .atomic)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: Self.checkpointStorageURL)
+        }
+    }
+
+    func setAutoResumeLongTasks(_ enabled: Bool) {
+        autoResumeLongTasks = enabled
+        UserDefaults.standard.set(enabled, forKey: "sky.autoResumeLongTasks")
+        appendLog(.system, enabled ? "已开启满步/断连自动续跑" : "已关闭自动续跑（达步数上限将暂停）")
+    }
+
+    private func loadPersistedHistory() {
+        guard let data = try? Data(contentsOf: Self.historyStorageURL),
+              let decoded = try? JSONDecoder().decode([PersistedTurn].self, from: data),
+              !decoded.isEmpty else {
+            return
+        }
+        persistedTurns = Array(decoded.suffix(48))
+        if logs.isEmpty {
+            for t in persistedTurns.suffix(24) {
+                let role: SkyLogEntry.Role = (t.role == "user") ? .user : .assistant
+                logs.append(SkyLogEntry(role: role, text: t.content))
+            }
+        }
+    }
+
+    private func savePersistedTurn(role: String, content: String) {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, (role == "user" || role == "assistant") else { return }
+        let clipped = String(trimmed.prefix(1200))
+        if let last = persistedTurns.last, last.role == role && last.content == clipped {
+            return
+        }
+        persistedTurns.append(PersistedTurn(role: role, content: clipped))
+        if persistedTurns.count > 48 {
+            persistedTurns.removeFirst(persistedTurns.count - 48)
+        }
+        if let encoded = try? JSONEncoder().encode(persistedTurns) {
+            try? encoded.write(to: Self.historyStorageURL, options: .atomic)
+        }
+    }
+
+    private func persistedHistoryWirePayload() -> [[String: String]] {
+        persistedTurns.suffix(24).map { ["role": $0.role, "content": $0.content] }
+    }
+
+    func setMaxStepsLimit(_ steps: Int) {
+        let clamped = max(20, min(steps, 5000))
+        maxStepsLimit = clamped
+        UserDefaults.standard.set(clamped, forKey: "sky.maxStepsLimit")
+        appendLog(.system, "连续执行上限已切换为 \(clamped) 步")
+        guard isActive else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
+                screenWidth: self.activeScreenW,
+                screenHeight: self.activeScreenH,
+                maxSteps: self.maxStepsLimit,
+                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
+            ) {
+                try? await self.sendText(msg)
+            }
+        }
+    }
+
+    func clearHistory() {
+        persistedTurns.removeAll()
+        try? FileManager.default.removeItem(at: Self.historyStorageURL)
+        saveCheckpoint(nil)
+        pendingAutoResumeAfterReconnect = false
+        logs.removeAll()
+        appendLog(.system, "已清空历史记录，开始全新对话")
+        if isActive {
+            let ep = lastEndpoint
+            let mdl = resolvedModelName.isEmpty ? lastModelRequested : resolvedModelName
+            let mic = isMicEnabled
+            start(endpoint: ep, model: mdl, enableMic: mic)
+        }
+    }
 
     static let voiceprintSamplePrompt = "「今天天气很不错，帮我打开浏览器查一下最新消息，谢谢。」"
 
@@ -415,6 +553,9 @@ final class SkyLiveController: ObservableObject {
         self.activeScreenW = screenW
         self.activeScreenH = screenH
         self.lastEndpoint = endpoint
+        self.lastModelRequested = model
+        self.lastMicEnabledRequested = enableMic
+        self.reconnectAttempts = 0
         self.isActive = true
         self.status = "Discovering server model…"
 
@@ -466,13 +607,18 @@ final class SkyLiveController: ObservableObject {
             }
 
             do {
+                let histWire = self.persistedHistoryWirePayload()
                 let msg = try SkyRealtimeWire.encodeSessionUpdate(
                     screenWidth: screenW,
                     screenHeight: screenH,
-                    maxSteps: 24,
-                    audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
+                    maxSteps: self.maxStepsLimit,
+                    audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
+                    history: histWire
                 )
                 try await self.sendText(msg)
+                if !histWire.isEmpty {
+                    self.appendLog(.system, "已恢复最近 \(histWire.count) 条历史对话上下文")
+                }
                 self.status = "Watching screen · Ready"
                 self.startScreenWatcher()
                 if enableMic {
@@ -529,6 +675,7 @@ final class SkyLiveController: ObservableObject {
             if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
                 screenWidth: self.activeScreenW,
                 screenHeight: self.activeScreenH,
+                maxSteps: self.maxStepsLimit,
                 audioOutputVoice: enabled ? self.voiceName : nil
             ) {
                 try? await self.sendText(msg)
@@ -541,6 +688,8 @@ final class SkyLiveController: ObservableObject {
         guard !trimmed.isEmpty, isActive else { return }
         draftPrompt = ""
         appendLog(.user, trimmed)
+        savePersistedTurn(role: "user", content: trimmed)
+        saveCheckpoint(ActiveTaskCheckpoint(goal: trimmed, totalSteps: 0, active: true))
         activeAssistantLogID = nil
         Task { [weak self] in
             guard let self else { return }
@@ -597,6 +746,8 @@ final class SkyLiveController: ObservableObject {
         voiceprintProgress = 0.0
         enrollPCMBuffer.removeAll(keepingCapacity: false)
         pendingGuardian = nil
+        pendingAutoResumeAfterReconnect = false
+        saveCheckpoint(nil)
         status = "Paused (\(reason))"
         appendLog(.system, "Interrupted by user (\(reason)) — you have full control.")
         Task { [weak self] in
@@ -662,10 +813,26 @@ final class SkyLiveController: ObservableObject {
                 if !Task.isCancelled && isActive {
                     let msg = "Sky 连接断开：\(error.localizedDescription)"
                     lastError = msg
-                    status = "Disconnected"
-                    isActive = false
                     isExecutingActions = false
-                    appendLog(.guardian, "❌ \(msg)")
+                    if reconnectAttempts < 5 {
+                        reconnectAttempts += 1
+                        let attempt = reconnectAttempts
+                        let hadActiveTask = (activeCheckpoint?.active == true)
+                        pendingAutoResumeAfterReconnect = hadActiveTask && autoResumeLongTasks
+                        status = "Reconnecting (\(attempt)/5)…"
+                        appendLog(.system, "🔄 \(msg) — 2 秒后自动重连并恢复历史上下文（第 \(attempt)/5 次）")
+                        let ep = lastEndpoint
+                        let mdl = resolvedModelName.isEmpty ? lastModelRequested : resolvedModelName
+                        let mic = isMicEnabled || lastMicEnabledRequested
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        if isActive {
+                            start(endpoint: ep, model: mdl, enableMic: mic)
+                        }
+                    } else {
+                        status = "Disconnected"
+                        isActive = false
+                        appendLog(.guardian, "❌ \(msg)")
+                    }
                 }
                 break
             }
@@ -683,6 +850,22 @@ final class SkyLiveController: ObservableObject {
         case "transcription_session.updated":
             status = "Live · Watching screen"
             autoEnrollSavedVoiceprintIfPresent()
+            if pendingAutoResumeAfterReconnect, let ck = activeCheckpoint, ck.active, !ck.goal.isEmpty {
+                pendingAutoResumeAfterReconnect = false
+                appendLog(.system, "♻️ 断连已恢复，自动续跑原目标（已累计 \(ck.totalSteps) 步）：\(ck.goal)")
+                Task { [weak self] in
+                    guard let self, self.isActive else { return }
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    if self.hasScreenPermission,
+                       let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                        await self.sendScreenFrameNow(fresh, passive: false)
+                    }
+                    let resumePrompt = "[断点自动恢复] 网络重连已恢复上下文（已完成约 \(ck.totalSteps) 步）。请看最新屏幕，继续推进原目标：「\(ck.goal)」，直到完整达成再调用 finish_task。"
+                    if let msg = try? SkyRealtimeWire.encodeJSON(["type": "input_text", "text": resumePrompt]) {
+                        try? await self.sendText(msg)
+                    }
+                }
+            }
 
         case "speaker.enrolled":
             voiceprintEnrolled = true
@@ -742,6 +925,8 @@ final class SkyLiveController: ObservableObject {
                 if isFinal {
                     currentVoicePartialID = nil
                     activeAssistantLogID = nil
+                    savePersistedTurn(role: "user", content: segText)
+                    saveCheckpoint(ActiveTaskCheckpoint(goal: segText, totalSteps: 0, active: true))
                     status = "Thinking…"
                 }
                 syncOverlay()
@@ -779,6 +964,14 @@ final class SkyLiveController: ObservableObject {
 
         case "response.completed":
             let respID = (root["response_id"] as? String) ?? ""
+            if !respID.isEmpty,
+               let bubbleID = assistantBubbleByResponseID[respID],
+               let idx = logs.firstIndex(where: { $0.id == bubbleID }) {
+                savePersistedTurn(role: "assistant", content: logs[idx].text)
+            } else if let id = activeAssistantLogID,
+                      let idx = logs.firstIndex(where: { $0.id == id }) {
+                savePersistedTurn(role: "assistant", content: logs[idx].text)
+            }
             if respID.isEmpty || respID == activeAssistantResponseID {
                 activeAssistantLogID = nil
                 activeAssistantResponseID = nil
@@ -816,6 +1009,13 @@ final class SkyLiveController: ObservableObject {
             let rawCmds = (root["commands"] as? [[String: Any]]) ?? []
             let parsed = rawCmds.compactMap { SkyParsedCommand.parse(from: $0) }
             guard !parsed.isEmpty else { return }
+            let hasDone = (root["has_done"] as? Bool) ?? parsed.contains { $0.kind == "done" }
+            if hasDone {
+                saveCheckpoint(nil)
+            } else if var ck = activeCheckpoint {
+                ck.totalSteps += 1
+                saveCheckpoint(ck)
+            }
             let summary = parsed.map(\.raw).joined(separator: " → ")
             appendLog(.action, summary)
             runCommandBatch(batchID: batchID, commands: parsed)
@@ -910,14 +1110,35 @@ final class SkyLiveController: ObservableObject {
             isExecutingActions = false
             humanGuard.setAgentExecuting(false)
             pendingGuardian = nil
+            pendingAutoResumeAfterReconnect = false
+            saveCheckpoint(nil)
             status = "Live · Interrupted"
 
         case "computer.step_limit_reached":
             let reason = (root["reason"] as? String) ?? "step_limit"
             let steps = (root["steps"] as? NSNumber)?.intValue ?? 0
+            let goal = (root["goal"] as? String) ?? (activeCheckpoint?.goal ?? "")
             status = "Live · Watching screen"
             if reason == "duplicate_action_loop_guard" {
+                saveCheckpoint(nil)
                 appendLog(.system, "已停止重复动作循环（第 \(steps) 步），你可以直接告诉我下一步怎么操作。")
+            } else if autoResumeLongTasks && isActive && !goal.isEmpty {
+                let totalSoFar = max(steps, activeCheckpoint?.totalSteps ?? steps)
+                saveCheckpoint(ActiveTaskCheckpoint(goal: goal, totalSteps: totalSoFar, active: true))
+                appendLog(.system, "♻️ 已完成本轮 \(steps) 步检查点（累计 \(totalSoFar) 步），1 秒后自动续跑下一轮 \(maxStepsLimit) 步…（双击 Esc 可随时停止）")
+                status = "自动续跑中…"
+                Task { [weak self] in
+                    guard let self, self.isActive, self.autoResumeLongTasks else { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard self.isActive, self.autoResumeLongTasks else { return }
+                    if self.hasScreenPermission,
+                       let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                        await self.sendScreenFrameNow(fresh, passive: false)
+                    }
+                    if let msg = try? SkyRealtimeWire.encodeJSON(["type": "input_text", "text": "继续"]) {
+                        try? await self.sendText(msg)
+                    }
+                }
             } else {
                 appendLog(.system, "已达本轮最大操作步数（\(steps) 步），说「继续」可接着执行。")
             }
@@ -981,7 +1202,13 @@ final class SkyLiveController: ObservableObject {
 
             for r in outcome.results {
                 if r.kind == "done", let summary = r.output, !summary.isEmpty {
-                    self.appendLog(.assistant, summary)
+                    let alreadyShown = self.logs.last?.role == .assistant &&
+                        self.logs.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ==
+                        summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !alreadyShown {
+                        self.appendLog(.assistant, summary)
+                    }
+                    self.savePersistedTurn(role: "assistant", content: summary)
                 } else if let out = r.output, !out.isEmpty, r.kind != "done" {
                     let preview = String(out.prefix(240))
                     self.appendLog(.action, "[\(r.kind) ✓] \(preview)")
@@ -992,6 +1219,21 @@ final class SkyLiveController: ObservableObject {
 
             if outcome.aborted {
                 self.status = "Paused (user control)"
+                let abortPayload: [String: Any] = [
+                    "type": "computer.command.results",
+                    "batch_id": batchID,
+                    "aborted": true,
+                    "has_done": false,
+                    "results": outcome.results.map { r -> [String: Any] in
+                        var d: [String: Any] = ["index": r.index, "kind": r.kind, "ok": r.ok]
+                        if let out = r.output, !out.isEmpty { d["output"] = out }
+                        if let err = r.error { d["error"] = err }
+                        return d
+                    },
+                ]
+                if let json = try? SkyRealtimeWire.encodeJSON(abortPayload) {
+                    try? await self.sendText(json)
+                }
                 return
             }
 
@@ -1563,6 +1805,25 @@ struct SkyLivePanelView: View {
                     .tint(.purple)
                     .controlSize(.small)
                 }
+                Menu {
+                    Button("默认 1000 步") { sky.setMaxStepsLimit(1000) }
+                    Button("长程 2000 步") { sky.setMaxStepsLimit(2000) }
+                    Button("极限 5000 步") { sky.setMaxStepsLimit(5000) }
+                    Divider()
+                    Button(sky.autoResumeLongTasks ? "✓ 满步/断连自动续跑（已开启）" : "开启满步/断连自动续跑") {
+                        sky.setAutoResumeLongTasks(!sky.autoResumeLongTasks)
+                    }
+                    Divider()
+                    Button("清空历史 / 新对话", role: .destructive) { sky.clearHistory() }
+                } label: {
+                    Label(sky.autoResumeLongTasks ? "\(sky.maxStepsLimit)步·续" : "\(sky.maxStepsLimit)步",
+                          systemImage: "infinity")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .menuStyle(.borderedButton)
+                .tint(sky.autoResumeLongTasks ? .orange : .cyan)
+                .controlSize(.small)
+                .help("默认 1000 步且支持满步/断连自动续跑（通宵长程任务，双击 Esc 随时叫停），也可清空历史开始新对话")
                 Button("Stop (2×Esc)") {
                     sky.triggerHumanInterrupt(reason: "stop_button")
                 }
