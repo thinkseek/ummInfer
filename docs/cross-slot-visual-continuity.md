@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper SM90 H20,
+**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper (SM90) GPU,
 physical **GPU 7**, starting from official main
 `a4320e7678748a2336f74e3c2477c21b30805fb8`. Accepted Task #74 geometry work was
 merged before execution. The final merged runtime/live source is commit

@@ -28,7 +28,7 @@ threshold change (that would add recomputes and break the 5 s budget).
 
 ## Latency budget that constrains the fix
 
-From the Task #86 decomposition on the H20 SM90 box:
+From the Task #86 decomposition on the Hopper SM90 box:
 
 - uncached batched-CFG step ≈ 442 ms DiT (`8,838 ms / 20`);
 - cache-hit step ≈ 3.5 ms (skip 30 blocks, residual add + CFG combine);

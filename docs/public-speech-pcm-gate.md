@@ -13,7 +13,7 @@ Two timeout experiments were reverted after they did not prevent the resets;
 the final tree has no serving change. No scheduler rule, public schema, native
 kernel, or public PCM chunk size changes.
 
-The live topology is one isolated H20 (SM90) physical GPU 0, one loopback
+The live topology is one isolated Hopper (SM90) physical GPU 0, one loopback
 gateway, and serial native ASR/Qwen3.8-27B/Qwen3-TTS-1.7B-CustomVoice stage
 processes. HTTP chat uses only the VLM and TTS entries. The smaller realtime
 block uses ASR only to exercise the existing server playback-acknowledgement

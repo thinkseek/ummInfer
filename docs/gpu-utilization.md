@@ -1,7 +1,7 @@
 # GPU utilization of the native executors — SM90, 2026-11-17
 
 Baseline commit `31cf1fd`. Measurements and changes were made on GPUs 6 and 7
-of the shared H20 host; GPUs 0/1/3/4/5 were in use by other jobs and were not
+of the shared Hopper SM90 host; GPUs 0/1/3/4/5 were in use by other jobs and were not
 touched. Every run used for a reported number was gated on the GPU being
 exclusive (no other compute process resident).
 
@@ -9,7 +9,7 @@ exclusive (no other compute process resident).
 
 | Item | Value |
 | --- | --- |
-| GPU | NVIDIA H20, 97871 MiB |
+| GPU | NVIDIA Hopper (SM90) |
 | Driver / container | 535.161.08 / SM90 GPU container |
 | Toolchain | CUDA 12.4 (`nvcc`), CMake 3.31, arch `sm_90` |
 | SMs / clock / L2 | 78 / 1.98 GHz / 60 MiB (`cudaDeviceGetAttribute`) |
@@ -32,7 +32,7 @@ because the sampler does not support this GPU:
 
 ```
 Possible --gpu-metrics-device values are:
-Some GPUs are not supported: NVIDIA H20 PCI[0000:65:02.0] ...
+Some GPUs are not supported: NVIDIA Hopper SM90 PCI[...] ...
 ```
 
 So this document reports GPU busy fraction, idle gaps and launch counts from
@@ -66,7 +66,7 @@ as the decode GEMV sustained:
 | one warp per row, 16-byte lane loads | 3.24–3.28 TB/s |
 | flat grid-stride `uint4` read | 3.12 TB/s |
 
-The usable read bandwidth on this H20 is about **3.3 TB/s**, not the 4.0 TB/s
+The usable read bandwidth on this Hopper SM90 GPU is about **3.3 TB/s**, not the 4.0 TB/s
 paper number. Percentages of peak below use 3.3 TB/s.
 
 ## Baseline
@@ -239,7 +239,7 @@ Branch `task/tts-talker-async`, base commit `258803e`. Files changed:
 `native/tts/engine.cpp`, `native/tts/cuda_kernels.hpp`,
 `native/tts/cuda_kernels.cu`, `native/tts/CMakeLists.txt`.
 
-All runs on GPU 6 of the shared H20 host, exclusive (no other compute process
+All runs on GPU 6 of the shared Hopper SM90 host, exclusive (no other compute process
 resident), container `<gpu-container>`, model
 `/opt/umminfer/umm-mixed-output-20261116/models/qwen3-tts`, CUDA 12.4, arch `sm_90`,
 `CMAKE_BUILD_TYPE=Release`.
@@ -341,7 +341,7 @@ deleted. The dead unit-test targets were removed and `tts_tail_trim_test` was
 added to this build directory, so the command above configures and
 `ctest -R tts_tail_trim_test` runs.
 
-## H20 hardware features
+## Hopper SM90 hardware features
 
 | Feature | Status | Evidence |
 | --- | --- | --- |

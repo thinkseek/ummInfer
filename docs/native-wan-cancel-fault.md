@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-**CONTROLLED_LIVE / PASS** on one isolated NVIDIA H20 SM90, physical GPU 7,
+**CONTROLLED_LIVE / PASS** on one isolated NVIDIA Hopper SM90, physical GPU 7,
 using official Wave 91 main
 `ced4b145857e6d8d25e1fa56b2dd538ad2aa0e17`. The runtime fix and binary build
 are commit `c88e71c4d07343e2a77026139b59104ea5274bde`; the accepted producer

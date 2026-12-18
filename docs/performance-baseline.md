@@ -18,7 +18,7 @@ derived from them.
 | Item | Value |
 | --- | --- |
 | Control plane | Apple Silicon Mac, `umm-infer` built by `zig build` |
-| Accelerator host | NVIDIA Hopper (SM90) GPU, 8 × H20 97871 MiB, driver 535.161.08 |
+| Accelerator host | NVIDIA Hopper (SM90) multi-GPU host, driver 535.161.08 |
 | Container | SM90 GPU container (`$CONTAINER`) |
 | ASR backend | SGLang, `qwen3-asr`, GPU 1, `:31000`, PID 34134 |
 | VLM backend | SGLang, `qwen3-omni`, GPU 0, `:31001`, PID 35212 |
@@ -78,7 +78,7 @@ snapshot this baseline measured.
 
 ```
 client (test harness) -> HTTP/SSE -> umm-infer serve
-  -> Coordinator / UnifiedEngine -> ZeroMQ -> Python workers -> SGLang -> H20 GPU
+  -> Coordinator / UnifiedEngine -> ZeroMQ -> Python workers -> SGLang -> Hopper SM90 GPU
 ```
 
 * `omni-text`, `omni-image`: `serve --entry vlm` → `QwenOmniWorker` → SGLang.

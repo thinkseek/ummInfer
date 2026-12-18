@@ -68,7 +68,7 @@ zero-manual-control NS journey and is not used for NS-06/NS-08 promotion.
 ## Result and scope
 
 **ISOLATED_CANDIDATE_PASS** for the executed Web workflow on one explicitly idle
-NVIDIA H20 SM90 physical GPU 0. This is a safe candidate/readiness record only:
+NVIDIA Hopper SM90 physical GPU 0. This is a safe candidate/readiness record only:
 there was no deployment, resident-service contact or upgrade, and no claim of
 resident readiness.
 

@@ -114,7 +114,7 @@ python3 -m unittest -v tests/objective_mix_ablation_test.py
 
 ## 6. SM90 Live GPU Execution Record (`LIVE_GPU_OBJECTIVE_MIX / REAL_SM90_OPTIMIZER_GATE`) — 2026-11-26
 
-Executed on isolated SM90 **GPU 7** (`NVIDIA H20`, compute capability `(9, 0)`, PyTorch `2.6.0+cu124`, Transformers `5.6.0`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `torch.use_deterministic_algorithms(True)`) with local `Qwen2.5-0.5B-Instruct` (`model.safetensors` `988,097,824 B`, `weights_sha256=0d79ed57...`, 290 BF16 tensors; resident 5-GPU stack on GPUs 2–6 untouched):
+Executed on isolated SM90 **GPU 7** (`NVIDIA Hopper`, compute capability `(9, 0)`, PyTorch `2.6.0+cu124`, Transformers `5.6.0`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `torch.use_deterministic_algorithms(True)`) with local `Qwen2.5-0.5B-Instruct` (`model.safetensors` `988,097,824 B`, `weights_sha256=0d79ed57...`, 290 BF16 tensors; resident 5-GPU stack on GPUs 2–6 untouched):
 
 - **Isolation & Integrity**:
   - Pre-check GPU 7: `3.0 MiB / 0` compute processes (`exclusive_idle_verified=true`).

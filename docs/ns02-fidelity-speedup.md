@@ -2,7 +2,7 @@
 
 ## Result and promotion boundary
 
-**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA H20 SM90,
+**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA Hopper SM90,
 physical GPU 7, the frozen automatic boundary2 TeaCache candidate reduced every
 measured wide/tall/square public complete-artifact latency below 5 seconds and
 passed cancellation, malformed-input, recovery, terminal, and reproducibility

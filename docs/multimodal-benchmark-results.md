@@ -42,7 +42,7 @@ Both failures are intermittent; section 7 records the reproduction.
 
 | Item | Value |
 | --- | --- |
-| Host | SM90, 8 × H20 97871 MiB, driver 535.161.08 |
+| Host | NVIDIA Hopper (SM90) multi-GPU host, driver 535.161.08 |
 | Container | SM90 GPU container (`$CONTAINER`) |
 | GPUs used | 6 (ASR), 7 (Omni). GPU 0/1 untouched |
 | Service port | `<container-ip>:43301` (43300 untouched) |
@@ -1222,7 +1222,7 @@ checksum, and per-input checksum is recorded in `provenance.json`,
 `model-SHA256SUMS`, `binary-SHA256SUMS`, and `data-SHA256SUMS`. These are hashes
 of the **available local bytes**, not claims of an upstream revision ID.
 
-The run used NVIDIA H20 SM90, driver 535.161.08, ASR on explicitly idle
+The run used NVIDIA Hopper SM90, driver 535.161.08, ASR on explicitly idle
 physical GPU 1 and Qwen3.8 on explicitly idle physical GPU 7. The server bound
 `127.0.0.1` with `--port 0` and observed ephemeral port 44015. IPC paths,
 binaries, logs, cache, and evidence were isolated under `/tmp/umm-task25-real`.
@@ -1457,7 +1457,7 @@ from the new-run source. The harness changes are Python-only.
 
 ### 19.6 Cleanup and remaining limits
 
-The service used NVIDIA H20 SM90, driver 535.161.08, ASR on explicitly idle
+The service used NVIDIA Hopper SM90, driver 535.161.08, ASR on explicitly idle
 physical GPU 1, and Qwen3.8 on explicitly idle physical GPU 7. The server bound
 loopback with kernel-assigned port 49141. GPU 0 was reserved and unused. GPUs
 2–6 and the resident service were never contacted or restarted.

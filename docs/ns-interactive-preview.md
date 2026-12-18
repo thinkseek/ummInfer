@@ -2,7 +2,7 @@
 
 ## Result and promotion boundary
 
-**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA H20 SM90,
+**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA Hopper SM90,
 physical GPU 7, the frozen automatic TeaCache 0.25 candidate produced a real,
 repeatable multi-second Wan2.2-TI2V-5B speedup, but failed preregistered visual
 quality controls and the combined NS-01 hard thresholds. The candidate is absent

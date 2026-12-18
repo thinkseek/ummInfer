@@ -11,7 +11,7 @@ deployment described in [Environment](#environment). No number is estimated.
 | --- | --- |
 | Commit under test | `889b727c504db49c6acd64ac01be0b9fee487b7c` |
 | Host | SM90 GPU container |
-| GPU | 4 x NVIDIA H20, driver `535.161.08` |
+| GPU | 4 × NVIDIA Hopper (SM90), driver `535.161.08` |
 | GPU assignment | ASR 2, Qwen3.8-27B 3, Qwen-Image-2512 4, TTS 5 |
 | CPU / RAM | Xeon Platinum 8457C, 180 cores / 1928 GiB |
 | Kernel | `5.4.250-9-velinux1u2-amd64` |

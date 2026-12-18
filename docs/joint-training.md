@@ -811,7 +811,7 @@ are in [exported-token-sft-live](exported-token-sft-live.md).
 
 ### Historical legacy-only SM90 acceptance — 2026-11-26
 
-The final gate ran on explicitly idle physical GPU 7 (NVIDIA H20, SM90), with
+The final gate ran on explicitly idle physical GPU 7 (NVIDIA Hopper, SM90), with
 `CUDA_VISIBLE_DEVICES=7` and logical `cuda:0`.  No server, realtime stack, or
 network port was started.  Python 3.12.3, torch 2.6.0+cu124, transformers
 5.23.0, deterministic algorithms, and `CUBLAS_WORKSPACE_CONFIG=:4096:8` were
@@ -953,7 +953,7 @@ bounded GRPO gate is documented below.
 
 ### Measured SM90 DPO acceptance — 2026-11-26
 
-The gate ran on explicitly idle physical GPU 7 (NVIDIA H20, SM90), with
+The gate ran on explicitly idle physical GPU 7 (NVIDIA Hopper, SM90), with
 `CUDA_VISIBLE_DEVICES=7`, exactly one visible logical `cuda:0`, deterministic
 algorithms, and `CUBLAS_WORKSPACE_CONFIG=:4096:8`. Python 3.12.3, torch
 2.6.0+cu124, and Transformers 5.23.0 were recorded. No server or network port
@@ -1082,7 +1082,7 @@ marker and create neither a success manifest nor a checkpoint.
 
 ### Measured SM90 GRPO acceptance — 2026-11-26
 
-The gate ran on explicitly idle physical GPU 7 (NVIDIA H20, SM90), with
+The gate ran on explicitly idle physical GPU 7 (NVIDIA Hopper, SM90), with
 `CUDA_VISIBLE_DEVICES=7`, exactly one visible logical `cuda:0`, device capability
 `(9, 0)`, deterministic algorithms, and `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
 Python 3.12.3, torch 2.6.0+cu124, and Transformers 5.23.0 were recorded. No
