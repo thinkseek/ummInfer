@@ -193,6 +193,7 @@ struct SkyLiveTests {
         let raw = try SkyRealtimeWire.encodeSessionUpdate(screenWidth: 2560, screenHeight: 1440)
         let obj = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         let sess = try #require(obj["session"] as? [String: Any])
+        #expect(sess["max_new_tokens"] as? Int == 1024)
         let cu = try #require(sess["computer_use"] as? [String: Any])
         #expect(cu["visual_budget_tokens"] as? Int == 16384)
 

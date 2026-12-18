@@ -2448,6 +2448,28 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 "W148 <sky_cmd> ZMQ round-trip lost element_id on click/double_click/right_click");
         }
 
+        // W148.1 regression: in_structured_tag() stays true across partial
+        // `<｜DSML｜` opening prefix AND inside open DSML calls so low prose
+        // `max_new_tokens` (e.g. 256) never chops `draw_strokes` mid-JSON.
+        {
+          serve_detail::SkyTagStreamFilter cap_f;
+          (void)cap_f.feed("开始画唐老鸭。");
+          check(!cap_f.in_structured_tag(),
+                "W148.1 plain prose must not report in_structured_tag");
+          (void)cap_f.feed("<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C");
+          check(cap_f.in_structured_tag(),
+                "W148.1 partial DSML opening prefix must hold in_structured_tag");
+          (void)cap_f.feed(" calls>\n<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C invoke name=\"draw_strokes\">\n"
+                           "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter name=\"strokes\" string=\"false\">[[[400,300],[500,300]]]</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter>\n"
+                           "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C invoke>");
+          check(cap_f.in_structured_tag(),
+                "W148.1 open DSML calls block must keep in_structured_tag");
+          (void)cap_f.feed("\n</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>");
+          check(!cap_f.in_structured_tag() && cap_f.commands().size() == 1 &&
+                    cap_f.parse_errors().empty(),
+                "W148.1 closing DSML calls must clear in_structured_tag with parsed stroke");
+        }
+
         // Initial-in-thinking mode (prompt ended with <think>) + unclosed think safety.
         serve_detail::SkyTagStreamFilter init_think;
         init_think.set_initial_in_thinking(true);

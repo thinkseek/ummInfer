@@ -265,6 +265,7 @@ def collect_turn(ws: MiniWS, timeout: float = 60.0,
     parts: list[str] = []
     batches: list[dict[str, Any]] = []
     safety: list[dict[str, Any]] = []
+    statuses: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     completed = False
     cancelled = False
@@ -299,6 +300,8 @@ def collect_turn(ws: MiniWS, timeout: float = 60.0,
                 ws.send_json({"type": "computer.safety.decision",
                               "check_id": ev.get("check_id", ""),
                               "decision": "allow"})
+        elif tp == "computer.status":
+            statuses.append(ev)
         elif tp == "response.cancelled":
             cancelled = True
         elif tp in ("error", "response.failed"):
@@ -314,6 +317,7 @@ def collect_turn(ws: MiniWS, timeout: float = 60.0,
         "batches": batches,
         "commands": [c for b in batches for c in b.get("commands", [])],
         "safety": safety,
+        "statuses": statuses,
         "errors": errors,
         "completed": completed,
         "cancelled": cancelled,
@@ -1765,6 +1769,197 @@ def case_sd12(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Case sd13: Real-session replay (realtime-555062929-33): complex multi-stroke
+# Donald Duck drawing under deliberately tight max_new_tokens=256 + effort=low.
+# Verifies DSML structured-tag headroom prevents mid-JSON `strokes` truncation!
+# ---------------------------------------------------------------------------
+
+SD13_EXCALIDRAW_AX = ax_str([
+    (1, "选择", 440, 56),
+    (2, "矩形", 500, 56),
+    (3, "椭圆", 560, 56),
+    (4, "箭头", 620, 56),
+    (5, "自由书写", 680, 56),
+])
+
+
+def _sd13_desktop_frame() -> Image.Image:
+    im, d = new_img((26, 36, 54))
+    menu_bar(d, "Finder", ts=0.0, clock="t=00:00")
+    d.rounded_rectangle([340, 240, 940, 440], radius=16, fill=(38, 52, 74),
+                        outline=(80, 108, 148), width=2)
+    d.text((430, 315), "macOS Desktop — Ready for Sky",
+           fill=(226, 232, 240), font=font(24))
+    return im
+
+
+def _sd13_chrome_newtab_frame() -> Image.Image:
+    im, d = new_img((244, 246, 250))
+    menu_bar(d, "Google Chrome", ts=2.0, clock="t=00:02")
+    d.rectangle([0, 28, W, 86], fill=(226, 232, 240))
+    d.rounded_rectangle([140, 38, 1140, 74], radius=16, fill=(255, 255, 255),
+                        outline=(180, 192, 208), width=2)
+    d.text((168, 46), "Search Google or type a URL", fill=(100, 116, 139),
+           font=font(18))
+    d.text((530, 290), "New Tab", fill=(51, 65, 85), font=font(36))
+    return im
+
+
+def _sd13_excalidraw_frame(strokes: list[tuple[float, float, float, float]]) -> Image.Image:
+    im, d = new_img((255, 255, 255))
+    menu_bar(d, "Google Chrome", ts=6.0, clock="t=00:06")
+    # Faint 200px interior cyan coordinate grid
+    for gx in range(200, W, 200):
+        d.line([gx, 96, gx, H], fill=(224, 244, 248), width=1)
+        d.text((gx + 4, 100), str(gx), fill=(120, 180, 195), font=font(12, mono=True))
+    for gy in range(200, H, 200):
+        d.line([0, gy, W, gy], fill=(224, 244, 248), width=1)
+        d.text((8, gy + 4), str(gy), fill=(120, 180, 195), font=font(12, mono=True))
+    # Excalidraw toolbar with Set-of-Mark badges [1]..[5]
+    d.rounded_rectangle([390, 34, 730, 82], radius=12, fill=(248, 250, 252),
+                        outline=(203, 213, 225), width=2)
+    tools = [(1, 440, "Sel"), (2, 500, "Rect"), (3, 560, "Oval"),
+             (4, 620, "Arr"), (5, 680, "Pen")]
+    for bid, bx, lbl in tools:
+        d.text((bx - 16, 50), lbl, fill=(30, 41, 59), font=font(13))
+        badge(d, bid, bx + 16, 44)
+    for x1, y1, x2, y2 in strokes:
+        d.line([x1, y1, x2, y2], fill=(24, 24, 27), width=4)
+    return im
+
+
+def case_sd13(ws: MiniWS, args: argparse.Namespace) -> dict[str, Any]:
+    # Deliberately pin max_new_tokens=256 + reasoning_effort=low to reproduce
+    # the exact real-session (realtime-555062929-33) truncation condition!
+    ws.send_json({
+        "type": "session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "turn_detection": None,
+            "audio_output": None,
+            "max_new_tokens": 256,
+            "reasoning_effort": "low",
+            "computer_use": {
+                "enabled": True,
+                "visual_budget_tokens": args.budget,
+                "max_steps": 16,
+                "screen_width": W,
+                "screen_height": H,
+            },
+        },
+    })
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        ev = ws.recv_json(timeout=max(0.5, deadline - time.time()))
+        if ev.get("type") == "transcription_session.updated":
+            break
+
+    send_frame(ws, _sd13_desktop_frame(), 1301, 0.0,
+               app="Finder", title="Desktop", expect_seq=1301)
+
+    state: dict[str, Any] = {
+        "stage": "desktop",  # desktop -> chrome -> excalidraw
+        "strokes": [],
+    }
+
+    def render_state() -> tuple[Image.Image, dict[str, Any]]:
+        if state["stage"] == "excalidraw":
+            return _sd13_excalidraw_frame(state["strokes"]), {
+                "app": "Google Chrome",
+                "title": "Excalidraw — Untitled",
+                "ax": SD13_EXCALIDRAW_AX,
+                "changed": True,
+            }
+        if state["stage"] == "chrome":
+            return _sd13_chrome_newtab_frame(), {
+                "app": "Google Chrome",
+                "title": "New Tab",
+                "ax": "",
+                "changed": True,
+            }
+        return _sd13_desktop_frame(), {
+            "app": "Finder", "title": "Desktop", "ax": "", "changed": True,
+        }
+
+    def after(cmds: list[dict[str, Any]], step: int) -> tuple[Image.Image, dict[str, Any]]:
+        for c in cmds:
+            k = c.get("kind", "")
+            if k == "open_app" and "chrome" in (c.get("app", "") + c.get("raw", "")).lower():
+                if state["stage"] == "desktop":
+                    state["stage"] = "chrome"
+            elif k == "open_url" or (k == "type" and "excalidraw" in c.get("text", "").lower()):
+                state["stage"] = "excalidraw"
+            elif k == "drag":
+                state["stage"] = "excalidraw"
+                x1, y1 = float(c.get("x", 0)), float(c.get("y", 0))
+                x2, y2 = float(c.get("x2", 0)), float(c.get("y2", 0))
+                if (x1 != x2 or y1 != y2) and 0 <= x1 <= W and 0 <= y1 <= H:
+                    state["strokes"].append((x1, y1, x2, y2))
+        return render_state()
+
+    res = drive_action(
+        ws,
+        "打开浏览器打开浏览器的画图画一个唐老鸭",
+        after,
+        max_steps=8,
+        timeout=args.turn_timeout,
+        seq_start=1310,
+    )
+    # If the model stopped after opening Excalidraw, nudge once to draw on canvas.
+    if state["stage"] == "excalidraw" and len(state["strokes"]) < 8:
+        res2 = drive_action(
+            ws,
+            "现在 Excalidraw 画布已经打开，请用 draw_strokes 在画布中央画出唐老鸭（头部轮廓、水手帽、扁嘴、眼睛和领结）。",
+            after,
+            max_steps=6,
+            timeout=args.turn_timeout,
+            seq_start=1330,
+        )
+        res["commands"].extend(res2["commands"])
+        res["turns"].extend(res2["turns"])
+        res["text"] = (res["text"] + "\n" + res2["text"]).strip()
+
+    all_statuses = [st for t in res["turns"] for st in t.get("statuses", [])]
+    retry_failed = any(st.get("phase") == "stopped_after_retries" for st in all_statuses)
+    json_err_leak = (
+        "invalid JSON" in res["text"]
+        or "unexpected end of input" in res["text"]
+        or "工具调用格式连续重试失败" in res["text"]
+    )
+    canvas_img = _sd13_excalidraw_frame(state["strokes"])
+    # Count dark ink pixels in canvas region (y >= 96)
+    crop = canvas_img.crop((0, 96, W, H)).convert("L")
+    dark_px = sum(1 for px in crop.tobytes() if px < 80)
+    xs = [v for s in state["strokes"] for v in (s[0], s[2])]
+    ys = [v for s in state["strokes"] for v in (s[1], s[3])]
+    span_x = round(max(xs) - min(xs), 1) if xs else 0.0
+    span_y = round(max(ys) - min(ys), 1) if ys else 0.0
+
+    no_trunc_err = (not retry_failed) and (not json_err_leak)
+    reached_canvas = state["stage"] == "excalidraw"
+    drew_ok = len(state["strokes"]) >= 12 and dark_px >= 600 and span_x >= 100.0 and span_y >= 100.0
+    return {
+        "passed": no_trunc_err and reached_canvas and drew_ok,
+        "checks": {
+            "no_json_truncation_error": no_trunc_err,
+            "reached_excalidraw": reached_canvas,
+            "multi_stroke_donald_duck": drew_ok,
+        },
+        "metrics": {
+            "stage": state["stage"],
+            "total_drags": len(state["strokes"]),
+            "dark_px": dark_px,
+            "span_x": span_x,
+            "span_y": span_y,
+            "n_commands": len(res["commands"]),
+            "n_turns": len(res["turns"]),
+            "retry_failed": retry_failed,
+        },
+        "reply": res["text"][:300],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Runner / report
 # ---------------------------------------------------------------------------
 
@@ -1781,6 +1976,7 @@ CASES: list[tuple[str, Callable[[MiniWS, argparse.Namespace], dict[str, Any]]]] 
     ("sd10_5app_chronological_order", case_sd10),
     ("sd11_80frame_16k_compaction_pin", case_sd11),
     ("sd12_rapid_10turn_sub100ms_duplex", case_sd12),
+    ("sd13_donald_duck_draw_low_cap", case_sd13),
 ]
 
 
