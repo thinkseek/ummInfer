@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper SM90 H20,
+**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper (SM90) GPU,
 physical GPU 1, from official main
 `a4320e7678748a2336f74e3c2477c21b30805fb8`.
 

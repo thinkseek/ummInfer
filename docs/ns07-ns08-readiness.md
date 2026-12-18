@@ -200,7 +200,7 @@ without their required real hardware/deployment/human conditions remain
 
 ## Full six-way Before / After
 
-Both arms used the same physical H20 SM90 GPU 0, native binaries, exact model
+Both arms used the same physical Hopper SM90 GPU 0, native binaries, exact model
 file trees, frozen natural-footage/video and 16 kHz PCM16 speech inputs, seed
 `70080`, two ephemeral loopback listeners, and the same harness/preregistration.
 ASR+VLM were resident; FLUX/TTS/Wan were bounded to one leased output stage.

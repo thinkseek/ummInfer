@@ -123,7 +123,7 @@ When `--text-encoder-gpu` is set and differs from `--gpu`, the stage:
 
 Single-GPU deployments keep the previous automatic CPU-offload path unchanged.
 
-### SM90 measurements (H20, 97 GB per card; only GPUs 2–6 used)
+### SM90 measurements (Hopper SM90; only GPUs 2–6 used)
 
 Before (single card, automatic CPU offload, standalone showcase, same model and
 1024x1024 request): four cases took **99.8 / 107.8 / 114.9 / 106.2 s** with

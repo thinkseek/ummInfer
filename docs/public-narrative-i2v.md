@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA H20 SM90, physical GPU
+**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper SM90, physical GPU
 1, using official Wave 88 main
 `2b0403b455d713af2b1e3246106368ab3d6d8989`. That official base contains the
 accepted Task #62 native anchor validation and direct FLUX.2→Wan2.2 continuity

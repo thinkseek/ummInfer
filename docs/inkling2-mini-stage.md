@@ -220,7 +220,7 @@ the `inkling2-stage-test` step and picked up by
 All compile and test execution for this task ran on the remote SM90 host.
 Python contract and supervisor suites and `zig build test` ran in the shared
 development container at the synchronized repository tree; the model/venv
-probe ran in a separate container created with `--gpus device=<one free H20>`
+probe ran in a separate container created with `--gpus device=<one free SM90 GPU>`
 and a `/data01` mount, so only one physical GPU was visible inside it.
 Physical GPUs 0/1/7 (other tenants) were never touched.
 
@@ -262,7 +262,7 @@ Model and environment facts:
   `quantization_config={quant_method: modelopt, quant_algo: NVFP4}`.
 - The host driver is 535.161.08 (CUDA 12.2 API). The task venv
   `/data01/umm-inkling2-venv` (Python 3.12) has torch 2.6.0+cu124, and
-  `torch.cuda.is_available()` is True with the H20 visible inside the
+  `torch.cuda.is_available()` is True with the Hopper SM90 GPU visible inside the
   device-pinned probe container: the CUDA 12.4 wheel works on the 535 driver
   via CUDA minor-version compatibility. The shared development container's
   system Python has transformers 5.6.0, which does not contain

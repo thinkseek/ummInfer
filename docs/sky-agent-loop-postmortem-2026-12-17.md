@@ -1,7 +1,7 @@
 # Sky Real-Time Computer-Use Agent Loop Postmortem & Architectural Upgrade (`realtime-504795179-5`)
 
 **Date:** 2026-12-17  
-**Session Analyzed:** `realtime-504795179-5` (Hopper 7× H20 cluster + macOS native `ummmlx.app`)  
+**Session Analyzed:** `realtime-504795179-5` (Multi-GPU Hopper SM90 cluster + macOS native `ummmlx.app`)  
 **Models:** `FireRedASR2-LLM` (GPU 1) · `Fish ATD + CAM++` (GPU 2) · `Inkling-2-Mini` TP=4 + `DFlash2` + `--effort 0.25` (GPUs 3–6)
 
 ---
@@ -76,7 +76,7 @@ A 9.7-minute live desktop drawing & browsing session (`realtime-507338050-13`, 6
 
 ### 20-Case Complex Stress Suite Verification (`benchmarks/sky_agent_20case_suite.py`)
 
-Verified **20 / 20 PASS** in `150.1 s` against live Hopper 7× H20 (`inkling2-native`, TP=4 DFlash2, `407–495 tok/s`, `over_base_max=0`):
+Verified **20 / 20 PASS** in `150.1 s` against live multi-GPU Hopper SM90 (`inkling2-native`, TP=4 DFlash2, `407–495 tok/s`, `over_base_max=0`):
 - **Drawing & Anti-Hallucination (`01`, `02`, `07`)**: Excalidraw peach in 3 steps (`8.0 s`, 28 segments, `open_count=1`, `dark_px=2385`), zero hallucination on `screen_changed=false` blank canvas with full retry recovery (`7.9 s`), and symmetric 3-box architecture flowchart in 1 composite `draw_strokes` call (`6.8 s`, `span_x=1020 px`, `dark_px=4377`).
 - **UTF-8 / Search / Forms / Special Chars (`03`, `04`, `05`, `06`)**: Exact `https://zh.wikipedia.org/wiki/桃` (zero `%E6%A5%A8`), 3-product parallel `web_search` with exact `7999 + 8999 + 1899 = 18897` (`4.5 s`), 6/6 AX form fill with Submit held (`5.7 s`), exact `"桃子 & 苹果 (2026新款) #热销"` + Return (`3.4 s`).
 - **Agent Loop Resilience, Safety & Long-Horizon 8K Streaming (`08`–`20`)**: Tool error pivot, 5-step browser research, `"继续"` goal continuation, stubborn-window escape, Guardian `1Password` deny + `rm -rf` allow, 30× passive frame flood (0 leaks), 40-frame / 10-turn / 34-compaction 8K memory (`10/10` recall, `over_base_max=0`), mid-decode red alert at 8K ceiling (`RED-9942`), visual barge-in (`CYAN-7718`), physical interrupt reset, Chrome→Notes summary, 10/10 Q&A vs Action discrimination, and full-stack Voice ASR + CAM++ voiceprint → 25-command Excalidraw drawing (`10.2 s`).

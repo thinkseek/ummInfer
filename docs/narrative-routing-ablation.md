@@ -115,7 +115,7 @@ These manifest hashes identify the available local bytes; they are not claimed
 to be upstream revision IDs.
 
 `benchmarks/ablations/visual-form-controlled-sm90.json` is the distinct pinned
-single-H20 controlled manifest. It uses the human-labelled two-prompt dataset,
+single-SM90 controlled manifest. It uses the human-labelled two-prompt dataset,
 one warmup and three measured repetitions per arm, seeded interleaving, exactly
 GPU 0 with three recorded compute PIDs, real-media decode, per-step resource
 polling, and complete language/image/video executable and available-weight
@@ -734,7 +734,7 @@ The remaining visual-form gate ran against newest-main base
 `--require-controlled` and exited 0. The combined verdict is
 **CONTROLLED_LIVE / COMPLETED** with no eligibility refusal reasons.
 
-Only explicitly idle physical GPU 0 (NVIDIA H20, 97,871 MiB) was assigned. The
+Only explicitly idle physical GPU 0 (NVIDIA Hopper SM90) was assigned. The
 isolated stack used an ephemeral loopback endpoint, fresh IPC paths, Qwen3.8 and
 native Wan2.2 resident on GPU 0, and native Qwen-Image 2.1 with its existing
 transient per-component mode (`UMM_IMAGE_RESIDENT_CACHE=0`). Wan used

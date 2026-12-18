@@ -55,7 +55,7 @@ cmake --build native/omni/build -j
 ctest --test-dir native/omni/build
 ```
 
-GPU (the reference H20 host, CUDA 12.4, compute capability 9.0):
+GPU (the reference Hopper SM90 host, CUDA 12.4, compute capability 9.0):
 
 ```
 cmake -S native/omni -B build -DUMM_OMNI_CUDA=ON
@@ -99,7 +99,7 @@ are kept in fp32 and combined in the reference order -- ascending expert id,
 BF16 rounding after each add -- so the combination step is bit-identical to
 the previous per-expert accumulator chain.
 
-Measured instruction ceilings on the target H20 (78 SM, 1.98 GHz, 60 MB L2),
+Measured instruction ceilings on the target Hopper SM90 GPU,
 from a standalone probe: `mma.sync.m16n8k16` peak 95.1 TFLOPS (flat across
 warp/accumulator/occupancy configurations), HBM read 3.63 TB/s. The model
 needs 2.1 TFLOP and 62 GB of weight reads per image prefill, so the roofline

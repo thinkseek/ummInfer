@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper SM90 H20,
+**CONTROLLED_LIVE / PASS** on one explicitly idle NVIDIA Hopper (SM90) GPU,
 physical GPU 1, using official Wave 86 base
 `27c584e8da571e16434969e9c1a11f46aabc6e76` and execution commit
 `e5a1ed322391898442463d2981334b4a7012da64`.

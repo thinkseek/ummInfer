@@ -211,7 +211,7 @@ their model, optimizer, gradient, and update values still match the export path.
 
 Re-signed target-binding and partial-export processes each exited 2 before
 Torch import or planner/preflight/manifest/checkpoint creation. After all
-subprocesses exited, physical GPU 7 (NVIDIA H20, SM90) reported 3 MiB used, 0%
+subprocesses exited, physical GPU 7 (NVIDIA Hopper, SM90) reported 3 MiB used, 0%
 utilization, and no compute process. No task-owned process remained running.
 No other GPU was used, and GPUs 2–6 plus the resident service were not
 contacted or restarted.

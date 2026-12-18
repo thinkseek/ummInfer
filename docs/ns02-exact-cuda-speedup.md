@@ -2,7 +2,7 @@
 
 ## Result and promotion boundary
 
-**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA H20 SM90,
+**CONTROLLED_LIVE / NOT_PROMOTED.** On one explicitly idle NVIDIA Hopper SM90,
 physical GPU 0, the frozen fixed-algorithm cuBLASLt Wan DiT candidate reduced the
 median paired public complete-artifact latency by only **65.863169 ms
 (0.593504%)**. Three of 15 pairs regressed, every measured After artifact was at
