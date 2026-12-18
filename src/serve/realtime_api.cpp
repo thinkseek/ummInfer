@@ -427,11 +427,6 @@ struct RealtimeSession {
   // unclosed-tool-call KV tracking).
   struct SkyAgentLoop {
     enum class Phase { kIdle, kThinking, kWaitingTool, kWaitingSafety };
-    enum class DispatchAction {
-      kDispatch,
-      kRepeatBreakout,
-      kStopLoopGuard,
-    };
 
     Phase phase = Phase::kIdle;
     uint64_t run_epoch = 0;
@@ -450,13 +445,14 @@ struct RealtimeSession {
     std::deque<std::string> recent_sigs;
     std::unordered_set<std::string> drawn_stroke_sigs;
     std::string last_draw_region_summary;
+    std::string last_repeat_kind;
     bool last_batch_draw_or_clear = false;
     bool last_batch_was_alternating_cycle = false;
     bool last_batch_is_zoom_hotkey = false;
     bool last_batch_is_scroll = false;
+    bool last_batch_hit_excalidraw_panel = false;
     int canvas_clear_count = 0;
     int consecutive_repeat_batches = 0;
-    int repeat_breakout_count = 0;
     int consecutive_no_change_batches = 0;
     bool repeat_batch_warning_pending = false;
     int nudge_count = 0;
@@ -563,13 +559,14 @@ struct RealtimeSession {
       recent_sigs.clear();
       drawn_stroke_sigs.clear();
       last_draw_region_summary.clear();
+      last_repeat_kind.clear();
       last_batch_draw_or_clear = false;
       last_batch_was_alternating_cycle = false;
       last_batch_is_zoom_hotkey = false;
       last_batch_is_scroll = false;
+      last_batch_hit_excalidraw_panel = false;
       canvas_clear_count = 0;
       consecutive_repeat_batches = 0;
-      repeat_breakout_count = 0;
       consecutive_no_change_batches = 0;
       repeat_batch_warning_pending = false;
       nudge_count = 0;
@@ -622,14 +619,19 @@ struct RealtimeSession {
       }
     }
 
-    DispatchAction record_dispatched_batch(
+    // Non-blocking diagnostic telemetry tracker: NEVER blocks or kills valid
+    // model tool calls! Always dispatches and records factual repeat/occlusion
+    // observations so the model receives crisp hints and self-corrects.
+    void record_dispatched_batch(
         const std::string& sig, bool has_done, bool batch_draw_or_clear,
         bool batch_is_clear, bool batch_is_scroll = false,
         const std::vector<std::string>& stroke_fps = {},
-        const std::string& draw_region = "") {
+        const std::string& draw_region = "",
+        bool hit_excalidraw_panel = false) {
       last_batch_draw_or_clear = batch_draw_or_clear;
       last_batch_is_zoom_hotkey = sig_is_zoom_hotkey(sig);
       last_batch_is_scroll = batch_is_scroll;
+      last_batch_hit_excalidraw_panel = hit_excalidraw_panel;
       const bool second_clear_attempt =
           !has_done && batch_is_clear && canvas_clear_count >= 1;
       size_t dup_strokes = 0;
@@ -639,8 +641,6 @@ struct RealtimeSession {
           if (drawn_stroke_sigs.count(fp) > 0) ++dup_strokes;
         }
       }
-      // Catch intra-batch stroke loops (e.g. repeating the same 2-4 box edges
-      // 6x inside ONE turn even from raw `drag` commands or shifted coords!).
       size_t intra_dup_strokes = 0;
       if (!has_done && stroke_fps.size() >= 6) {
         std::unordered_set<std::string> seen_in_batch;
@@ -652,9 +652,6 @@ struct RealtimeSession {
       const bool intra_batch_stroke_loop =
           !has_done && stroke_fps.size() >= 6 &&
           (intra_dup_strokes * 2 >= stroke_fps.size());
-      // Catch signature-evasion redraws (e.g. omitting `cmd+a; delete` or
-      // wrapping identical strokes with `click; press 7`) when >=65% of strokes
-      // match geometry already drawn on the current canvas!
       const bool canonical_stroke_repeat =
           !stroke_fps.empty() &&
           (dup_strokes * 100 >= stroke_fps.size() * 65);
@@ -672,46 +669,23 @@ struct RealtimeSession {
           !has_done && is_alternating && !batch_is_scroll;
       if (is_repeat) {
         consecutive_repeat_batches += 1;
+        if (second_clear_attempt) {
+          last_repeat_kind = "repeated_canvas_clear";
+        } else if (intra_batch_stroke_loop) {
+          last_repeat_kind = "intra_batch_duplicate_strokes";
+        } else if (canonical_stroke_repeat) {
+          last_repeat_kind = "repeated_same_strokes";
+        } else if (is_alternating) {
+          last_repeat_kind = "alternating_action_cycle";
+        } else {
+          last_repeat_kind = "repeated_same_action";
+        }
       } else {
         consecutive_repeat_batches = 0;
-      }
-
-      if (batch_is_clear && canvas_clear_count >= 2) {
-        canvas_clear_count += 1;
-        phase = Phase::kIdle;
-        task_active = false;
-        if (!has_done) has_unclosed_tool_call = true;
-        return DispatchAction::kStopLoopGuard;
-      }
-      // Intercept duplicate draw/clear batches BEFORE executing a 2nd time:
-      // 1x warm min-p breakout retry per stuck spot, reset once a genuinely new
-      // batch advances the canvas; hard stop only if repeating consecutively.
-      if (is_repeat && batch_draw_or_clear) {
-        if (repeat_breakout_count < 1) {
-          repeat_breakout_count += 1;
-          phase = Phase::kThinking;
-          task_active = true;
-          return DispatchAction::kRepeatBreakout;
-        }
-        phase = Phase::kIdle;
-        task_active = false;
-        has_unclosed_tool_call = true;
-        return DispatchAction::kStopLoopGuard;
-      }
-      const int loop_limit = last_batch_is_zoom_hotkey ? 2 : 4;
-      if (consecutive_repeat_batches >= loop_limit) {
-        phase = Phase::kIdle;
-        task_active = false;
-        if (!has_done) has_unclosed_tool_call = true;
-        return DispatchAction::kStopLoopGuard;
-      }
-
-      // A genuinely new non-duplicate batch is advancing -> clear stuck-spot
-      // breakout counter and record executed strokes/clear on canvas.
-      if (!is_repeat) {
-        repeat_breakout_count = 0;
+        last_repeat_kind.clear();
         last_live_user_message.clear();
       }
+
       if (batch_is_clear) {
         canvas_clear_count += 1;
         drawn_stroke_sigs.clear();
@@ -740,9 +714,10 @@ struct RealtimeSession {
         has_unclosed_tool_call = false;
       }
       repeat_batch_warning_pending =
-          (consecutive_repeat_batches >= 1) ||
-          (batch_is_clear && canvas_clear_count >= 2);
-      return DispatchAction::kDispatch;
+          !has_done &&
+          ((is_repeat && !batch_is_scroll) ||
+           (is_repeat && batch_is_scroll && consecutive_repeat_batches >= 4) ||
+           hit_excalidraw_panel);
     }
   } sky;
 };
@@ -3140,29 +3115,6 @@ class RealtimeApi::Impl {
     start_response(wsi, session, text);
   }
 
-  static std::string build_repeat_breakout_prompt(const RealtimeSession* session) {
-    json body = {
-        {"intercepted", true},
-        {"reason", "duplicate_draw_or_clear_blocked"},
-        {"goal", session->sky.goal},
-        {"screen", format_screen_meta(session->screen_ctx, /*include_ax=*/false)},
-        {"warning",
-         "INTERCEPTED: You attempted to repeat strokes/boxes already on canvas "
-         "(or clear the canvas again), so it was NOT executed. NEVER clear or "
-         "redraw the same box/contours! Advance the goal with NEW distinct "
-         "elements at DIFFERENT coordinates (on Excalidraw: use "
-         "draw_strokes(reselect_key='2') single-diagonal drags for crisp UI/webpage "
-         "boxes + press_key('8')+click+type_text for labels, or draw_fourier/"
-         "draw_strokes for organic details), or call finish_task(summary) if complete."}};
-    if (!session->sky.last_draw_region_summary.empty()) {
-      body["already_drawn"] = session->sky.last_draw_region_summary;
-    }
-    if (!session->sky.last_live_user_message.empty()) {
-      body["live_user_message"] = session->sky.last_live_user_message;
-    }
-    return json_dump_safe(body);
-  }
-
   static bool sky_needs_compact_thinking(const RealtimeSession* session,
                                          const std::string& tool_name) {
     if (!session->computer_use) return false;
@@ -3171,8 +3123,10 @@ class RealtimeApi::Impl {
     if (serve_detail::lower_ascii(session->reasoning_effort) != "none") {
       return false;
     }
-    if (tool_name == "repeat_breakout" || tool_name == "tool_error" ||
-        session->sky.consecutive_no_change_batches >= 2) {
+    if (tool_name == "tool_error" ||
+        session->sky.consecutive_no_change_batches >= 1 ||
+        session->sky.consecutive_repeat_batches >= 1 ||
+        session->sky.last_batch_hit_excalidraw_panel) {
       return true;
     }
     if (!session->sky.task_active) return false;
@@ -3192,7 +3146,7 @@ class RealtimeApi::Impl {
     return false;
   }
 
-  RealtimeSession::SkyAgentLoop::DispatchAction emit_sky_commands(
+  void emit_sky_commands(
       lws* wsi, RealtimeSession* session, const std::string& response_id,
       const std::vector<serve_detail::SkyCommand>& cmds) {
     json arr = json::array();
@@ -3202,11 +3156,22 @@ class RealtimeApi::Impl {
     bool has_non_scroll = false;
     bool has_select_all = false;
     bool has_delete_key = false;
+    const bool on_excalidraw =
+        serve_detail::lower_ascii(session->screen_ctx.window_title)
+            .find("excalidraw") != std::string::npos;
+    const int safe_x = std::max(260, session->screen_ctx.width / 6);
+    const int safe_y = std::max(165, session->screen_ctx.height / 6);
+    bool hit_excalidraw_panel = false;
     std::string sig;
     for (const auto& c : cmds) {
       arr.push_back(serve_detail::sky_command_to_json(c));
       if (c.kind == serve_detail::SkyCommandKind::kDone) has_done = true;
-      if (c.kind == serve_detail::SkyCommandKind::kDrag) has_drag = true;
+      if (c.kind == serve_detail::SkyCommandKind::kDrag) {
+        has_drag = true;
+        if (on_excalidraw && (c.x < safe_x || c.y < safe_y)) {
+          hit_excalidraw_panel = true;
+        }
+      }
       if (c.kind == serve_detail::SkyCommandKind::kScroll) {
         has_scroll = true;
       } else {
@@ -3232,30 +3197,13 @@ class RealtimeApi::Impl {
       RealtimeSession::SkyAgentLoop::extract_stroke_fingerprints(
           cmds, stroke_fps, draw_region);
     }
-    const auto action = session->sky.record_dispatched_batch(
+    session->sky.record_dispatched_batch(
         sig, has_done, batch_draw_or_clear, batch_is_clear, batch_is_scroll,
-        stroke_fps, draw_region);
-    if (action == RealtimeSession::SkyAgentLoop::DispatchAction::kStopLoopGuard) {
-      std::cerr << "realtime sky_loop_guard sid=" << session->unified_session
-                << " repeated_sig=\"" << sig << "\" count="
-                << (session->sky.consecutive_repeat_batches + 1)
-                << " clears=" << session->sky.canvas_clear_count << "\n";
-      send(wsi, session,
-           {{"type", "computer.status"},
-            {"phase", "loop_guard_stopped"},
-            {"detail", "连续拦截到重复操作，已先停在这里，你可以告诉我下一步怎么做。"}});
-      send(wsi, session,
-           {{"type", "computer.step_limit_reached"},
-            {"steps", session->computer_step_count},
-            {"max_steps", session->max_computer_steps},
-            {"reason", "duplicate_action_loop_guard"}});
-      return action;
-    }
-    if (action == RealtimeSession::SkyAgentLoop::DispatchAction::kRepeatBreakout) {
-      std::cerr << "realtime sky_repeat_breakout sid=" << session->unified_session
-                << " intercepted_sig=\"" << sig << "\" attempt="
-                << session->sky.repeat_breakout_count << "\n";
-      return action;
+        stroke_fps, draw_region, hit_excalidraw_panel);
+    if (session->sky.consecutive_repeat_batches >= 1 && !batch_is_scroll) {
+      std::cerr << "realtime sky_repeat_hint sid=" << session->unified_session
+                << " kind=" << session->sky.last_repeat_kind
+                << " count=" << session->sky.consecutive_repeat_batches << "\n";
     }
     session->next_sky_batch_no += 1;
     session->computer_step_count += 1;
@@ -3276,7 +3224,6 @@ class RealtimeApi::Impl {
           {"max_steps", session->max_computer_steps},
           {"has_done", has_done},
           {"commands", arr}});
-    return action;
   }
 
   void handle_computer_results(lws* wsi, RealtimeSession* session,
@@ -3425,8 +3372,8 @@ class RealtimeApi::Impl {
         if (!ok) {
           item["error"] = r.value("error", std::string("failed"));
         }
-        if (keep_out && !merged_out.empty() && total_out_chars < 1200) {
-          const size_t avail = std::min<size_t>(800, 1200 - total_out_chars);
+        if (keep_out && !merged_out.empty() && total_out_chars < 2400) {
+          const size_t avail = std::min<size_t>(1400, 2400 - total_out_chars);
           utf8_truncate_safe(merged_out, avail);
           total_out_chars += merged_out.size();
           item["output"] = merged_out;
@@ -3525,25 +3472,50 @@ class RealtimeApi::Impl {
             {"step", session->computer_step_count},
             {"detail", "操作未引起屏幕像素变化，正在自动校准焦点/工具重试…"}});
     }
-    // Keep DSpark greedy 550-615 tok/s on ordinary recovery (where the updated
-    // screenshot + visual_warning already shifts the prompt). Only raise
-    // temperature (with kernel min_p=0.05 tail protection) on genuine repeat loops!
-    const bool need_temp_breakout =
-        (session->sky.repeat_batch_warning_pending &&
+    // Keep DSpark greedy 550-615 tok/s on normal turns and 1st repeat; gently
+    // raise exploration temperature (with kernel min_p=0.05) only after >=2
+    // consecutive non-scroll repeats or >=2 zero-pixel-change batches — NEVER
+    // forcefully blocking or killing the model's actions!
+    const bool need_temp_explore =
+        (session->sky.consecutive_repeat_batches >= 2 &&
          !session->sky.last_batch_is_scroll) ||
-        (session->sky.consecutive_no_change_batches >= 2 &&
-         session->sky.consecutive_repeat_batches >= 1);
+        (session->sky.consecutive_no_change_batches >= 2);
+    std::string advisory_hint;
+    if (session->sky.last_batch_hit_excalidraw_panel) {
+      const int safe_x = std::max(260, session->screen_ctx.width / 6);
+      const int safe_y = std::max(165, session->screen_ctx.height / 6);
+      advisory_hint +=
+          "DIAGNOSTIC: One or more drags started inside Excalidraw's floating LEFT "
+          "Properties panel (x<" + std::to_string(safe_x) + ") or TOP toolbar (y<" +
+          std::to_string(safe_y) + "), which swallows mouse-downs. Inspect the "
+          "updated screenshot — if any box/stroke did not appear, shift it into the "
+          "open canvas (x>=" + std::to_string(safe_x) + ", y>=" +
+          std::to_string(safe_y) + ")! ";
+    }
     if (session->sky.repeat_batch_warning_pending) {
       session->sky.repeat_batch_warning_pending = false;
-      obs["warning"] =
-          session->sky.last_batch_draw_or_clear
-              ? "STOP repeating the exact same drawing/clear batch! NEVER press "
-                "cmd+a+delete to erase and redraw what is already on canvas. "
-                "Either add NEW details at different coordinates (with reselect_key='7' "
-                "on Excalidraw) or call finish_task(summary) now."
-              : "You repeated a recent action or alternated between the same actions. "
-                "Check the updated screenshot/ruler/AX and try a different tool or "
-                "coordinates, or call finish_task if complete/blocked.";
+      if (session->sky.consecutive_repeat_batches >= 1) {
+        advisory_hint +=
+            "ADVISORY (non-blocking): You have executed a similar/repeated batch "
+            "(" + (session->sky.last_repeat_kind.empty()
+                       ? std::string("repeated_action")
+                       : session->sky.last_repeat_kind) +
+            ", count=" + std::to_string(session->sky.consecutive_repeat_batches) +
+            "). Repeating is completely allowed if it is visibly making real progress "
+            "(e.g. scrolling, stepping, or retrying after fixing focus/coordinates). "
+            "However, inspect the updated screenshot carefully right now: if you are "
+            "drifting off-track or repeating without progress, pivot immediately "
+            "(try different coordinates/tool, cmd+z undo, or call finish_task if complete).";
+        send(wsi, session,
+             {{"type", "computer.status"},
+              {"phase", "repeat_hint"},
+              {"count", session->sky.consecutive_repeat_batches},
+              {"detail", "检测到相似操作，已附带画面诊断提示由模型自主判断是否换方案…"}});
+      }
+    }
+    if (!advisory_hint.empty()) {
+      obs["hint"] = advisory_hint;
+      obs["warning"] = advisory_hint;
     }
     std::string live_msg;
     if (!session->sky.pending_live_utterances.empty()) {
@@ -3551,6 +3523,33 @@ class RealtimeApi::Impl {
       session->sky.pending_live_utterances.clear();
     }
     if (!live_msg.empty()) {
+      const std::string lm_low = serve_detail::lower_ascii(live_msg);
+      const bool live_switches_subject =
+          live_msg.find("换") != std::string::npos ||
+          live_msg.find("清空") != std::string::npos ||
+          live_msg.find("重新") != std::string::npos ||
+          live_msg.find("重画") != std::string::npos ||
+          live_msg.find("画") != std::string::npos ||
+          live_msg.find("改") != std::string::npos ||
+          lm_low.find("clear") != std::string::npos ||
+          lm_low.find("instead") != std::string::npos ||
+          lm_low.find("draw ") != std::string::npos;
+      if (live_switches_subject) {
+        session->sky.canvas_clear_count = 0;
+        session->sky.drawn_stroke_sigs.clear();
+        session->sky.consecutive_repeat_batches = 0;
+      }
+      const bool live_is_question =
+          live_msg.find("什么") != std::string::npos ||
+          live_msg.find("啥") != std::string::npos ||
+          live_msg.find("为什么") != std::string::npos ||
+          live_msg.find("在哪") != std::string::npos ||
+          live_msg.find("吗") != std::string::npos ||
+          live_msg.find("？") != std::string::npos ||
+          live_msg.find('?') != std::string::npos ||
+          lm_low.find("what") != std::string::npos ||
+          lm_low.find("why") != std::string::npos ||
+          lm_low.find("how") != std::string::npos;
       if (session->sky.goal.empty()) {
         session->sky.goal = live_msg;
       } else if (session->sky.goal.find(live_msg) == std::string::npos) {
@@ -3562,11 +3561,16 @@ class RealtimeApi::Impl {
       obs["live_user_message"] = live_msg;
       session->sky.last_live_user_message = live_msg;
       obs["next_instruction"] =
-          "The user just spoke/sent live input while you were executing: '" +
-          live_msg +
-          "'. Seamlessly incorporate their request (or answer them while "
-          "continuing) in your VERY NEXT tool call or reply — do NOT restart "
-          "from scratch!";
+          live_is_question
+              ? ("The user just asked you live while executing: '" + live_msg +
+                 "'. FIRST output ONE concise visible reply sentence directly "
+                 "answering their question BEFORE invoking your next tool call "
+                 "(do NOT stay silent!), then continue or adjust your actions.")
+              : ("The user just spoke/sent live input while you were executing: '" +
+                 live_msg +
+                 "'. Seamlessly incorporate their request (if they asked for a "
+                 "new subject, clear the canvas once and draw the new subject "
+                 "immediately) in your VERY NEXT tool call!");
     } else {
       obs["next_instruction"] =
           (has_visual_diff && ran_desktop_mutating && !screen_changed)
@@ -3578,7 +3582,7 @@ class RealtimeApi::Impl {
     }
     start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
                    primary_tool,
-                   /*temperature_override=*/need_temp_breakout ? 0.35 : 0.0);
+                   /*temperature_override=*/need_temp_explore ? 0.35 : 0.0);
   }
 
   void handle_safety_decision(lws* wsi, RealtimeSession* session,
@@ -3604,16 +3608,7 @@ class RealtimeApi::Impl {
           {"response_id", resp_id},
           {"outcome", allow ? "allowed" : "blocked"}});
     if (allow && !cmds.empty()) {
-      const auto action = emit_sky_commands(wsi, session, resp_id, cmds);
-      if (action ==
-          RealtimeSession::SkyAgentLoop::DispatchAction::kRepeatBreakout) {
-        send(wsi, session,
-             {{"type", "computer.status"},
-              {"phase", "repeat_breakout"},
-              {"detail", "拦截重复绘制/清屏批次，正在自动切换新步骤…"}});
-        start_response(wsi, session, build_repeat_breakout_prompt(session),
-                       /*role_override=*/"tool", "repeat_breakout", 0.35);
-      }
+      emit_sky_commands(wsi, session, resp_id, cmds);
     } else if (!allow) {
       session->sky.stop_task();
       send(wsi, session,
@@ -3748,7 +3743,7 @@ class RealtimeApi::Impl {
     // current canvas uncompressed right before <|Assistant|>!
     if (!attach_screen && session->computer_use &&
         !session->latest_screen_image_url.empty() &&
-        (role_override == "user" || tool_name == "repeat_breakout" ||
+        (role_override == "user" ||
          session->sky_turns_since_attached_img >= 2) &&
         (session->last_query_attached_frame_seq != session->screen_ctx.frame_seq ||
          session->sky_turns_since_attached_img >= 1)) {
@@ -3811,7 +3806,7 @@ class RealtimeApi::Impl {
       payload.request.params["min_p"] = Value(0.05);
       const int64_t retry_seed =
           static_cast<int64_t>(session->sky.nudge_count +
-                               session->sky.repeat_breakout_count) *
+                               session->sky.consecutive_repeat_batches) *
               7919 +
           static_cast<int64_t>(session->computer_step_count) * 131 + 17;
       payload.request.params["seed"] = Value(retry_seed);
@@ -4417,19 +4412,7 @@ class RealtimeApi::Impl {
                           {"risky_index", verdict.risky_command_index},
                           {"commands", arr}});
                   } else {
-                    const auto action =
-                        emit_sky_commands(wsi, session, event.request_id, cmds);
-                    if (action == RealtimeSession::SkyAgentLoop::
-                                      DispatchAction::kRepeatBreakout) {
-                      auto_nudge_tool = "repeat_breakout";
-                      auto_nudge_prompt = build_repeat_breakout_prompt(session);
-                    } else if (action == RealtimeSession::SkyAgentLoop::
-                                             DispatchAction::kStopLoopGuard &&
-                               !session->sky.pending_live_utterances.empty()) {
-                      deferred_live_input = sky_join_live_utterances(
-                          session->sky.pending_live_utterances);
-                      session->sky.pending_live_utterances.clear();
-                    }
+                    emit_sky_commands(wsi, session, event.request_id, cmds);
                   }
                 } else {
                   const bool has_parse_err = !perrs.empty();
@@ -4548,17 +4531,6 @@ class RealtimeApi::Impl {
                 disown_unified_response(event.request_id);
                 session->response_request_id.clear();
                 reset_response_tracking(session);
-                if (auto_nudge_tool == "repeat_breakout") {
-                  send(wsi, session,
-                       {{"type", "computer.status"},
-                        {"phase", "repeat_breakout"},
-                        {"attempt", session->sky.repeat_breakout_count},
-                        {"detail", "拦截重复绘制/清屏批次，正在自动切换新步骤…"}});
-                  start_response(wsi, session, auto_nudge_prompt,
-                                 /*role_override=*/"tool", auto_nudge_tool,
-                                 /*temperature_override=*/0.35);
-                  break;
-                }
                 session->sky.nudge_count += 1;
                 std::cerr << "realtime sky_nudge sid=" << session->unified_session
                           << " reason=" << auto_nudge_tool
