@@ -2470,6 +2470,35 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 "W148.1 closing DSML calls must clear in_structured_tag with parsed stroke");
         }
 
+        // W149 regression: `draw_fourier` compiles BOTH real Fourier harmonics
+        // and complex epicycles into connected canonical drag polylines.
+        {
+          serve_detail::SkyTagStreamFilter ff;
+          const std::string f_dsml =
+              "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>\n"
+              "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C invoke name=\"draw_fourier\">\n"
+              "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter name=\"reselect_key\" string=\"true\">7</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter>\n"
+              "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter name=\"clear_first\" string=\"false\">true</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter>\n"
+              "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter name=\"curves\" string=\"false\">"
+              "[{\"cx\":640,\"cy\":360,\"x_sin\":[120,0,-40],\"y_cos\":[-130,50,20,10],\"samples\":16},"
+              "{\"cx\":640,\"cy\":240,\"epicycles\":[[1,50,0],[2,15,90]],\"samples\":12}]"
+              "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C parameter>\n"
+              "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C invoke>\n"
+              "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C calls>";
+          (void)ff.feed(f_dsml);
+          (void)ff.finish();
+          int drags = 0, press7 = 0;
+          for (const auto& c : ff.commands()) {
+            if (c.kind == serve_detail::SkyCommandKind::kDrag) ++drags;
+            if (c.kind == serve_detail::SkyCommandKind::kPress && c.text == "7") ++press7;
+          }
+          check(ff.parse_errors().empty() && drags == 28 && press7 == 2 &&
+                    ff.commands()[0].kind == serve_detail::SkyCommandKind::kClick &&
+                    ff.commands()[1].kind == serve_detail::SkyCommandKind::kHotkey &&
+                    ff.commands()[2].kind == serve_detail::SkyCommandKind::kPress,
+                "W149 draw_fourier failed to compile real harmonics + epicycles to 28 drags");
+        }
+
         // Initial-in-thinking mode (prompt ended with <think>) + unclosed think safety.
         serve_detail::SkyTagStreamFilter init_think;
         init_think.set_initial_in_thinking(true);

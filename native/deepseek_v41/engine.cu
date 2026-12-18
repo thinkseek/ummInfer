@@ -3987,7 +3987,8 @@ struct Engine::Impl {
                              on_live_frame);
     } catch (const GenerationAborted&) {
       if (abort_cb && abort_cb()) external_aborted = true;
-      else throw;
+      // Non-external callback stop (e.g. thinking_capped / visible_cap_reached):
+      // commit written KV cleanly so ctrl stays in exact lockstep with cur_pos_.
     }
 
     if (commit_to_stream) {
@@ -4002,7 +4003,7 @@ struct Engine::Impl {
             std::min(gen_in_kv, static_cast<int>(res.ids.size()));
         committed.insert(committed.end(), res.ids.begin(),
                          res.ids.begin() + n_append);
-        (void)sess.ctrl->begin_chunk(committed);
+        (void)sess.ctrl->begin_chunk(committed, /*pin=*/true);
         const auto plans = sess.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];
@@ -5146,7 +5147,8 @@ struct Engine::FullTpCluster {
                          on_live_frame);
     } catch (const GenerationAborted&) {
       if (abort_cb && abort_cb()) external_aborted = true;
-      else throw;
+      // Non-external callback stop (e.g. thinking_capped / visible_cap_reached):
+      // commit written KV cleanly so ctrl stays in exact lockstep with cur_pos_.
     }
 
     if (commit_to_stream) {
@@ -5166,7 +5168,7 @@ struct Engine::FullTpCluster {
             std::min(gen_in_kv, static_cast<int>(res.ids.size()));
         committed.insert(committed.end(), res.ids.begin(),
                          res.ids.begin() + n_append);
-        (void)sess0.ctrl->begin_chunk(committed);
+        (void)sess0.ctrl->begin_chunk(committed, /*pin=*/true);
         const auto plans = sess0.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];

@@ -433,16 +433,16 @@ final class SkyDesktopExecutor {
         let start = points[0]
         await stepAsideIfOwnWindowCovers(start)
         _ = await ensureExternalAppFocused()
-        await smoothMove(to: start, speed: speed, overlay: overlay)
+        await smoothMove(to: start, speed: "fast", overlay: overlay)
         guard !isAborted else { return }
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1, dx: 0, dy: 0)
-        try? await Task.sleep(nanoseconds: 28_000_000)
+        try? await Task.sleep(nanoseconds: 16_000_000)
         var prev = start
         for seg in 0..<(points.count - 1) {
             if isAborted { break }
             let p0 = points[seg]
             let p1 = points[seg + 1]
-            let subSteps = max(3, min(8, Int(hypot(p1.x - p0.x, p1.y - p0.y) / 12.0)))
+            let subSteps = max(2, min(5, Int(hypot(p1.x - p0.x, p1.y - p0.y) / 18.0)))
             for i in 1...subSteps {
                 if isAborted { break }
                 let t = Double(i) / Double(subSteps)
@@ -450,12 +450,12 @@ final class SkyDesktopExecutor {
                 postMouse(.leftMouseDragged, at: pt, button: .left, clickState: 1, dx: pt.x - prev.x, dy: pt.y - prev.y)
                 overlay?.moveCursor(to: pt)
                 prev = pt
-                try? await Task.sleep(nanoseconds: 8_000_000)
+                try? await Task.sleep(nanoseconds: 3_500_000)
             }
         }
         let end = points.last!
         postMouse(.leftMouseUp, at: end, button: .left, clickState: 1, dx: end.x - prev.x, dy: end.y - prev.y)
-        try? await Task.sleep(nanoseconds: 35_000_000)
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
 
     private func executeOne(_ cmd: SkyParsedCommand, overlay: SkyOverlayController?) async throws -> String? {

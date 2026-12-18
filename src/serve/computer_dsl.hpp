@@ -853,6 +853,156 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     }
     return true;
   }
+  if (name == "draw_fourier" || name == "fourier_draw" ||
+      name == "draw_parametric") {
+    if (!args.contains("curves") || !args["curves"].is_array()) {
+      out_err = "draw_fourier requires array `curves` of {cx, cy, x_cos/x_sin/y_cos/y_sin or epicycles}";
+      return false;
+    }
+    const std::string reselect_key = lower_ascii(get_str({"reselect_key", "tool_key"}));
+    const bool clear_first =
+        args.contains("clear_first") && args["clear_first"].is_boolean() &&
+        args["clear_first"].get<bool>();
+    bool has_focus_pt = false;
+    double focus_x = 0.0, focus_y = 0.0;
+    if (args.contains("focus_point") && args["focus_point"].is_array() &&
+        args["focus_point"].size() >= 2 &&
+        json_to_double(args["focus_point"][0], focus_x) &&
+        json_to_double(args["focus_point"][1], focus_y)) {
+      has_focus_pt = true;
+    }
+    auto read_coeff_vec = [](const nlohmann::json& obj, const char* key) {
+      std::vector<double> v;
+      if (!obj.contains(key) || !obj[key].is_array()) return v;
+      for (const auto& el : obj[key]) {
+        double d = 0.0;
+        if (json_to_double(el, d)) v.push_back(d);
+        if (v.size() >= 16) break;
+      }
+      return v;
+    };
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kTwoPi = 2.0 * kPi;
+    constexpr int kMaxFourierSegments = 128;
+    std::vector<std::vector<SkyCommand>> parsed_curves;
+    double sum_x = 0.0, sum_y = 0.0;
+    int pt_cnt = 0;
+    int emitted = 0;
+    for (const auto& curve : args["curves"]) {
+      if (!curve.is_object() || emitted >= kMaxFourierSegments) continue;
+      double cx = 0.0, cy = 0.0;
+      if (!curve.contains("cx") || !curve.contains("cy") ||
+          !json_to_double(curve["cx"], cx) || !json_to_double(curve["cy"], cy)) {
+        continue;
+      }
+      const auto x_cos = read_coeff_vec(curve, "x_cos");
+      const auto x_sin = read_coeff_vec(curve, "x_sin");
+      const auto y_cos = read_coeff_vec(curve, "y_cos");
+      const auto y_sin = read_coeff_vec(curve, "y_sin");
+      struct Epicycle { double freq, radius, phase_rad; };
+      std::vector<Epicycle> epis;
+      if (curve.contains("epicycles") && curve["epicycles"].is_array()) {
+        for (const auto& ep : curve["epicycles"]) {
+          if (ep.is_array() && ep.size() >= 2) {
+            double f = 0.0, r = 0.0, pdeg = 0.0;
+            if (json_to_double(ep[0], f) && json_to_double(ep[1], r)) {
+              if (ep.size() >= 3) (void)json_to_double(ep[2], pdeg);
+              epis.push_back({f, r, pdeg * kPi / 180.0});
+            }
+          } else if (ep.is_object()) {
+            double f = 0.0, r = 0.0, pdeg = 0.0;
+            if (ep.contains("freq") && ep.contains("radius") &&
+                json_to_double(ep["freq"], f) && json_to_double(ep["radius"], r)) {
+              if (ep.contains("phase_deg")) (void)json_to_double(ep["phase_deg"], pdeg);
+              epis.push_back({f, r, pdeg * kPi / 180.0});
+            }
+          }
+          if (epis.size() >= 16) break;
+        }
+      }
+      if (x_cos.empty() && x_sin.empty() && y_cos.empty() && y_sin.empty() &&
+          epis.empty()) {
+        continue;
+      }
+      double t_start = 0.0;
+      double turns = 1.0;
+      if (curve.contains("t_start")) (void)json_to_double(curve["t_start"], t_start);
+      if (curve.contains("turns")) (void)json_to_double(curve["turns"], turns);
+      double t_end = t_start + std::clamp(turns, 0.05, 6.0) * kTwoPi;
+      if (curve.contains("t_end")) (void)json_to_double(curve["t_end"], t_end);
+      double samples_d = 24.0;
+      if (curve.contains("samples")) (void)json_to_double(curve["samples"], samples_d);
+      const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 6, 64);
+
+      auto eval_pt = [&](double t) -> std::pair<double, double> {
+        double px = cx, py = cy;
+        for (size_t k = 0; k < x_cos.size(); ++k) px += x_cos[k] * std::cos(static_cast<double>(k + 1) * t);
+        for (size_t k = 0; k < x_sin.size(); ++k) px += x_sin[k] * std::sin(static_cast<double>(k + 1) * t);
+        for (size_t k = 0; k < y_cos.size(); ++k) py += y_cos[k] * std::cos(static_cast<double>(k + 1) * t);
+        for (size_t k = 0; k < y_sin.size(); ++k) py += y_sin[k] * std::sin(static_cast<double>(k + 1) * t);
+        for (const auto& ep : epis) {
+          const double ang = ep.freq * t + ep.phase_rad;
+          px += ep.radius * std::cos(ang);
+          py += ep.radius * std::sin(ang);
+        }
+        return {std::round(px), std::round(py)};
+      };
+
+      std::vector<SkyCommand> curve_cmds;
+      auto prev = eval_pt(t_start);
+      for (int s = 1; s <= samples && emitted < kMaxFourierSegments; ++s) {
+        const double t = t_start + (t_end - t_start) * (static_cast<double>(s) / static_cast<double>(samples));
+        const auto cur = eval_pt(t);
+        if (cur.first == prev.first && cur.second == prev.second) continue;
+        SkyCommand c;
+        c.kind = SkyCommandKind::kDrag;
+        c.x = prev.first;
+        c.y = prev.second;
+        c.x2 = cur.first;
+        c.y2 = cur.second;
+        c.has_coords = true;
+        sum_x += c.x + c.x2;
+        sum_y += c.y + c.y2;
+        pt_cnt += 2;
+        curve_cmds.push_back(std::move(c));
+        prev = cur;
+        ++emitted;
+      }
+      if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
+    }
+    if (emitted == 0) {
+      out_err = "draw_fourier contained no valid Fourier curves";
+      return false;
+    }
+    if (has_focus_pt || clear_first) {
+      SkyCommand ck;
+      ck.kind = SkyCommandKind::kClick;
+      ck.x = has_focus_pt ? focus_x : (sum_x / std::max(1, pt_cnt));
+      ck.y = has_focus_pt ? focus_y : (sum_y / std::max(1, pt_cnt));
+      ck.has_coords = true;
+      push_cmd(std::move(ck));
+    }
+    if (clear_first) {
+      SkyCommand sel;
+      sel.kind = SkyCommandKind::kHotkey;
+      sel.text = "cmd+a";
+      push_cmd(std::move(sel));
+      SkyCommand del;
+      del.kind = SkyCommandKind::kPress;
+      del.text = "delete";
+      push_cmd(std::move(del));
+    }
+    for (auto& curve_cmds : parsed_curves) {
+      if (!reselect_key.empty()) {
+        SkyCommand pk;
+        pk.kind = SkyCommandKind::kPress;
+        pk.text = reselect_key;
+        push_cmd(std::move(pk));
+      }
+      for (auto& sc : curve_cmds) push_cmd(std::move(sc));
+    }
+    return true;
+  }
   if (name == "fill_fields" || name == "fill_form") {
     if (!args.contains("fields") || !args["fields"].is_array()) {
       out_err = "fill_fields requires array `fields` of {x, y, text}";
@@ -1349,6 +1499,12 @@ inline std::string sky_native_tool_specs_json() {
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
             {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
+        fn("draw_fourier", "Draw ultra-smooth curves, characters, hearts, peaches, flowers, or epicycles using Fourier series harmonics (x(t)=cx+sum(x_cos[k-1]*cos(kt)+x_sin[k-1]*sin(kt)), y(t)=cy+sum(y_cos[k-1]*cos(kt)+y_sin[k-1]*sin(kt))) OR complex epicycles=[[freq,radius,phase_deg],...]. Far smoother and 10x more compact than hand-listing polygon points!",
+           {{"clear_first", {{"type", "boolean"}}},
+            {"curves", {{"items", {{"properties", {{"cx", {{"type", "number"}}}, {"cy", {{"type", "number"}}}, {"epicycles", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"samples", {{"type", "integer"}}}, {"t_end", {{"type", "number"}}}, {"t_start", {{"type", "number"}}}, {"turns", {{"type", "number"}}}, {"x_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"x_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}}}, {"required", {"cx", "cy"}}, {"type", "object"}}}, {"type", "array"}}},
+            {"focus_point", {{"items", {{"type", "number"}}}, {"type", "array"}}},
+            {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH Fourier curve"}, {"type", "string"}}}},
+           {"curves"}),
         fn("fill_fields", "Click and type into one or more visible input/search/form fields in ONE single call using exact `element_id` (preferred) or logical (x,y) coordinates.",
            {{"fields", {{"items", {{"properties", {{"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}}},
            {"fields"}),
@@ -2168,18 +2324,24 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "comparison result clearly.\n"
       << "8. DECOY / AD DEFENSE: Inspect AX labels and page context before clicking; never click "
          "fake ad download buttons or type stale/ignored codes when a real target or newer value "
-         "exists.\n\n"
+         "exists.\n"
+      << "9. LONG-HORIZON CONTINUITY: For multi-step or complex tasks (dozens or hundreds of steps), "
+         "NEVER call `finish_task` after merely completing an intermediate setup step (e.g. opening "
+         "Chrome or Excalidraw). Keep calling the next tool(s) step by step until the ENTIRE end "
+         "goal is visibly verified on screen.\n\n"
       << "Task Skills Playbook:\n"
-      << "- [Drawing / Excalidraw Skill]: Open `https://excalidraw.com` ONCE (never re-open if "
-         "title already contains 'Excalidraw'). Draw everything in ONE call using "
-         "`draw_strokes(focus_point=[" << cx << "," << cy
-      << "], reselect_key='7', strokes=[...])` (add `clear_first=true` when redrawing). "
+      << "- [Drawing / Excalidraw & Fourier Skill]: Open `https://excalidraw.com` ONCE (never re-open if "
+         "title already contains 'Excalidraw'). For smooth organic shapes, curves, hearts, peaches, "
+         "flowers, stars, or cartoon characters (e.g. Donald Duck), prefer `draw_fourier(focus_point=["
+      << cx << "," << cy
+      << "], reselect_key='7', curves=[...])` using Fourier harmonics "
+         "`x(t)=cx+sum(x_cos*cos(kt)+x_sin*sin(kt))`, `y(t)=cy+sum(y_cos*cos(kt)+y_sin*sin(kt))` or "
+         "`epicycles=[[freq,radius,phase_deg]]` (e.g. smooth heart: `x_sin:[180,0,-60], y_cos:[-195,75,30,15]`, "
+         "oval head/eye: `x_cos:[rx], y_sin:[ry]`, arc: set `t_start`/`t_end`)! Combine with "
+         "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines/boxes/arrows. "
          "Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets after each stroke! "
-         "Even for multi-box diagrams/flowcharts, draw boxes as 5-point closed polylines + connecting "
-         "lines/arrows inside ONE `draw_strokes(reselect_key='7', ...)` call instead of slow 1-shape "
-         "turns! Use smooth polylines spanning ~25-50% of screen width centered around (" << cx << "," << cy
-      << ") with recognizable proportions (e.g. peach: tapered heart body + inner cleft + stem + leaf). "
-         "After drawing, inspect the real screenshot AND `screen_changed` before calling `finish_task`.\n"
+         "Split detailed multi-part illustrations into 2-4 clean passes (silhouette/head -> facial features -> "
+         "body/details), and visually verify the real screenshot AND `screen_changed` before calling `finish_task`.\n"
       << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "
          "call `web_search` (and `fetch_url` if needed) in parallel rather than clicking slowly "
          "through browser tabs, unless the user explicitly asks to browse a site on screen. Extract "

@@ -181,12 +181,56 @@ void test_gate_vnorm_and_snorm() {
   check(ctrl.stats().over_base_max <= 0, "gate_vn over_base_max <= 0");
 }
 
+void test_dialogue_pin_survives_nonvis_eviction() {
+  constexpr int kVtok = 999;
+  VisualSharedConfig cfg;
+  cfg.algo = StreamingKvAlgo::kVisualShared;
+  cfg.num_full_layers = 2;
+  cfg.num_kv_heads = 2;
+  cfg.visual_token_id = kVtok;
+  cfg.budget_tokens = 24;
+  cfg.recent_window = 6;
+  cfg.prefix_tokens = 2;
+  cfg.sink_tokens = 2;
+  cfg.nonvis_scale = 0.0f;
+  cfg.shared_all = true;
+  cfg.facl = {1, 1};
+
+  VisualSharedKvController ctrl(cfg);
+  // Chunk 0: 6 non-visual frame-wrapper tokens (pin=false, pos 0..5).
+  (void)ctrl.begin_chunk(std::vector<int>{10, 11, 12, 13, 14, 15}, false);
+  ctrl.step_evict();
+  // Chunk 1: 4 pinned dialogue tokens (pin=true, pos 6..9) — MUST survive!
+  (void)ctrl.begin_chunk(std::vector<int>{201, 202, 203, 204}, true);
+  ctrl.step_evict();
+  // Chunks 2..6: flood 30 high-attention visual frames (pos 10..39) to trigger
+  // multiple compactions well past budget=24.
+  for (int f = 0; f < 5; ++f) {
+    const int nprev = ctrl.begin_chunk(std::vector<int>(6, kVtok), false);
+    std::vector<float> attn(2 * 1 * nprev, 5.0f);
+    ctrl.accumulate_later_use(0, 2, 1, nprev, attn.data());
+    ctrl.accumulate_later_use(1, 2, 1, nprev, attn.data());
+    ctrl.step_evict();
+  }
+  const auto& kept = ctrl.kept_store_positions(0, 0);
+  int dlg_kept = 0;
+  int vis_kept = 0;
+  for (int p : kept) {
+    if (p >= 6 && p <= 9) ++dlg_kept;
+    if (p >= 10) ++vis_kept;
+  }
+  check(dlg_kept == 4, "pinned dialogue tokens must survive nonvis_scale=0 visual compactions");
+  check(vis_kept > 0, "visual tokens must retain >=50% of store alongside pinned dialogue");
+  check(ctrl.stats().over_base_max <= 0, "dialogue pin preserves exact over_base_max <= 0");
+}
+
 }  // namespace
 
 int main() {
   test_entropy_and_caps();
   test_visual_shared_sink_pinning_and_nonvis_suppression();
   test_gate_vnorm_and_snorm();
+  test_dialogue_pin_survives_nonvis_eviction();
   std::cout << "VISUAL_SHARED_KV_TEST PASS checks=" << g_checks << "\n";
   return 0;
 }

@@ -196,6 +196,23 @@ struct SkyLiveTests {
         #expect(sess["max_new_tokens"] as? Int == 1024)
         let cu = try #require(sess["computer_use"] as? [String: Any])
         #expect(cu["visual_budget_tokens"] as? Int == 16384)
+        #expect(cu["max_steps"] as? Int == 1000)
+
+        let rawLong = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: 2560,
+            screenHeight: 1440,
+            maxSteps: 5000,
+            history: [
+                ["role": "user", "content": "用傅里叶画一只唐老鸭"],
+                ["role": "assistant", "content": "好的，先打开 Excalidraw"],
+            ]
+        )
+        let longObj = try #require(JSONSerialization.jsonObject(with: Data(rawLong.utf8)) as? [String: Any])
+        let longSess = try #require(longObj["session"] as? [String: Any])
+        let longCU = try #require(longSess["computer_use"] as? [String: Any])
+        #expect(longCU["max_steps"] as? Int == 5000)
+        let hist = try #require(longCU["history"] as? [[String: String]])
+        #expect(hist.count == 2 && hist[0]["role"] == "user")
 
         let hud = SkyVisualMemoryHUD(framesIngested: 22, curTokens: 15850, budgetTokens: 16384, compactions: 4, overBaseMax: 0)
         #expect(hud.compactSummary.contains("15850/16K tok"))
@@ -269,7 +286,7 @@ struct SkyLiveTests {
         #expect(SkyDesktopExecutor.resolveAppName("Chrome") == "Google Chrome")
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "f5") != nil)
         #expect(SkyDesktopExecutor.virtualKeyCode(for: "home") != nil)
-        #expect(cu["max_steps"] as? Int == 24)
+        #expect(cu["max_steps"] as? Int == 1000)
     }
 
     @Test("UTF-8 URL normalization, RFC-3986 search encoding, and 128x72 action pixel-diff verification")

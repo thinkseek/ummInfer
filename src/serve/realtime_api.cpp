@@ -394,7 +394,7 @@ struct RealtimeSession {
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
   int visual_budget_tokens = 16384;
-  int max_computer_steps = 20;
+  int max_computer_steps = 1000;
   int computer_step_count = 0;
   serve_detail::ScreenContext screen_ctx;
   // Fallback clock for desktop clients that omit timestamp_sec: elapsed since
@@ -1754,7 +1754,30 @@ class RealtimeApi::Impl {
             throw ProtocolError("computer_use max_steps must be an integer");
           }
           max_computer_steps =
-              std::clamp(static_cast<int>(cu["max_steps"].get<int64_t>()), 1, 32);
+              std::clamp(static_cast<int>(cu["max_steps"].get<int64_t>()), 1, 5000);
+        }
+        if (cu.contains("history") && cu["history"].is_array() &&
+            session->sky_history.empty()) {
+          for (const auto& item : cu["history"]) {
+            if (!item.is_object()) continue;
+            const std::string role = item.value("role", std::string(""));
+            std::string content = item.value("content", std::string(""));
+            if ((role != "user" && role != "assistant") || content.empty()) {
+              continue;
+            }
+            utf8_truncate_safe(content, 1200);
+            session->sky_history.emplace_back(role, std::move(content));
+            while (session->sky_history.size() > 48) {
+              session->sky_history.erase(session->sky_history.begin());
+            }
+          }
+          for (auto it = session->sky_history.rbegin();
+               it != session->sky_history.rend(); ++it) {
+            if (it->first == "user" && !it->second.empty()) {
+              session->last_user_goal = it->second;
+              break;
+            }
+          }
         }
         if (cu.contains("screen_width") && cu["screen_width"].is_number_integer()) {
           screen_w = std::clamp(
@@ -2552,7 +2575,7 @@ class RealtimeApi::Impl {
       session->last_sky_batch_sig = sig;
       session->consecutive_repeat_batches = 0;
     }
-    if (session->consecutive_repeat_batches >= 2) {
+    if (session->consecutive_repeat_batches >= 4) {
       std::cerr << "realtime sky_loop_guard sid=" << session->unified_session
                 << " repeated_sig=\"" << sig << "\" count="
                 << (session->consecutive_repeat_batches + 1) << "\n";
@@ -2614,7 +2637,9 @@ class RealtimeApi::Impl {
       send(wsi, session,
            {{"type", "computer.step_limit_reached"},
             {"steps", session->computer_step_count},
-            {"max_steps", session->max_computer_steps}});
+            {"max_steps", session->max_computer_steps},
+            {"goal", session->last_user_goal},
+            {"completed_steps", session->executed_steps_summary}});
       return;
     }
     // Compact consecutive identical tool results (e.g. 24 `drag` segments from
@@ -2679,7 +2704,7 @@ class RealtimeApi::Impl {
     if (!step_brief.empty()) {
       session->executed_steps_summary.push_back(
           "#" + std::to_string(session->computer_step_count) + " " + step_brief);
-      if (session->executed_steps_summary.size() > 6) {
+      if (session->executed_steps_summary.size() > 16) {
         session->executed_steps_summary.erase(
             session->executed_steps_summary.begin());
       }
@@ -2692,6 +2717,10 @@ class RealtimeApi::Impl {
       session->consecutive_no_change_batches += 1;
     } else if (screen_changed) {
       session->consecutive_no_change_batches = 0;
+      // Genuine visual progress (e.g. scrolling down a long page 10 times in a
+      // row) is NOT a stuck duplicate loop — reset repeat counter!
+      session->consecutive_repeat_batches = 0;
+      session->repeat_batch_warning_pending = false;
     }
     json obs = {
         {"batch_id", event.value("batch_id", std::string(""))},
@@ -3379,9 +3408,9 @@ class RealtimeApi::Impl {
                     body.pop_back();
                   }
                   if (body.empty()) return;
-                  utf8_truncate_safe(body, 220);
+                  utf8_truncate_safe(body, 1200);
                   session->sky_history.emplace_back(role, std::move(body));
-                  while (session->sky_history.size() > 6) {
+                  while (session->sky_history.size() > 48) {
                     session->sky_history.erase(session->sky_history.begin());
                   }
                 };
