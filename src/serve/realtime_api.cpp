@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -109,6 +111,7 @@ class LiveVisualCtrlClient {
     int budget_tokens = 16384;
     int64_t frame_seq = 0;
     bool wait_idle = false;
+    std::string reasoning_effort;
   };
   using ReplyCallback = std::function<void(std::string session_id, json reply)>;
 
@@ -248,6 +251,9 @@ class LiveVisualCtrlClient {
             {"frame_seq", job.frame_seq},
             {"wait_idle", job.wait_idle},
         };
+        if (!job.reasoning_effort.empty()) {
+          req["reasoning_effort"] = job.reasoning_effort;
+        }
         body = json_dump_safe(req);
       } catch (const std::exception& e) {
         std::cerr << "realtime LiveVisualCtrlClient serialize error: " << e.what() << "\n";
@@ -391,6 +397,10 @@ struct RealtimeSession {
   int max_computer_steps = 20;
   int computer_step_count = 0;
   serve_detail::ScreenContext screen_ctx;
+  // Fallback clock for desktop clients that omit timestamp_sec: elapsed since
+  // the first screen frame of this session.
+  Clock::time_point visual_clock_start{};
+  bool visual_clock_started = false;
   std::string latest_screen_image_url;
   bool latest_screen_dirty = false;
   std::string visual_ingest_request_id;
@@ -2223,11 +2233,42 @@ class RealtimeApi::Impl {
     }
   }
 
+  // Compact temporal tag: explicit PTS -> t=MM:SS or t=H:MM:SS; server live
+  // elapsed -> t=+MM:SS.d (t=+H:MM:SS.d past one hour). One decimal digit.
+  static std::string format_timestamp_tag(double sec, bool live) {
+    if (!std::isfinite(sec) || sec < 0.0) return {};
+    const long long tenths =
+        static_cast<long long>(std::floor(std::max(0.0, sec) * 10.0 + 0.5));
+    const long long frac = tenths % 10;
+    const long long total_sec = tenths / 10;
+    const long long hours = total_sec / 3600;
+    const long long mins = (total_sec % 3600) / 60;
+    const long long secs = total_sec % 60;
+    std::ostringstream t;
+    t << (live ? "+" : "");
+    if (hours > 0) {
+      t << hours << ":" << std::setw(2) << std::setfill('0') << mins << ":"
+        << std::setw(2) << secs;
+    } else {
+      t << std::setw(2) << std::setfill('0') << mins << ":" << std::setw(2)
+        << secs;
+    }
+    if (live) t << "." << frac;
+    return t.str();
+  }
+
   static std::string format_screen_meta(const serve_detail::ScreenContext& ctx) {
     std::ostringstream oss;
-    oss << "[CURRENT SCREEN Frame #" << ctx.frame_seq << " " << ctx.width << "x"
-        << ctx.height << " cursor=(" << static_cast<int>(ctx.cursor_x) << ","
-        << static_cast<int>(ctx.cursor_y) << ")";
+    oss << "[Frame #" << ctx.frame_seq;
+    if (ctx.timestamp_sec >= 0.0 && std::isfinite(ctx.timestamp_sec)) {
+      oss << " t=" << format_timestamp_tag(ctx.timestamp_sec, ctx.timestamp_live);
+    }
+    oss << " " << ctx.width << "x" << ctx.height;
+    // Zero cursor is the common untracked case; drop the token pair entirely.
+    if (ctx.cursor_x != 0.0 || ctx.cursor_y != 0.0) {
+      oss << " cursor=(" << static_cast<int>(ctx.cursor_x) << ","
+          << static_cast<int>(ctx.cursor_y) << ")";
+    }
     if (!ctx.front_app.empty()) oss << " app=" << ctx.front_app;
     if (!ctx.window_title.empty()) oss << " title=\"" << ctx.window_title << "\"";
     if (!ctx.focused_role.empty()) oss << " focus=" << ctx.focused_role;
@@ -2246,8 +2287,18 @@ class RealtimeApi::Impl {
     return "data:" + mime + ";base64," + raw;
   }
 
-  static void update_screen_context_from_json(serve_detail::ScreenContext& ctx,
+  // Returns true when the event carried a valid explicit video timestamp.
+  static bool update_screen_context_from_json(serve_detail::ScreenContext& ctx,
                                               const json& event) {
+    bool explicit_timestamp = false;
+    if (event.contains("timestamp_sec") && event["timestamp_sec"].is_number()) {
+      const double ts = event["timestamp_sec"].get<double>();
+      if (std::isfinite(ts) && ts >= 0.0) {
+        ctx.timestamp_sec = ts;
+        ctx.timestamp_live = false;
+        explicit_timestamp = true;
+      }
+    }
     if (event.contains("width") && event["width"].is_number_integer()) {
       ctx.width = std::clamp(static_cast<int>(event["width"].get<int64_t>()),
                              1, 16384);
@@ -2285,6 +2336,23 @@ class RealtimeApi::Impl {
     } else {
       ctx.frame_seq += 1;
     }
+    return explicit_timestamp;
+  }
+
+  // Apply the server-side live clock when the client did not supply an
+  // explicit video PTS. The clock starts at the first frame of the session.
+  static void apply_frame_timestamp(RealtimeSession* session,
+                                     bool explicit_timestamp) {
+    auto& ctx = session->screen_ctx;
+    if (explicit_timestamp) return;
+    const auto now = Clock::now();
+    if (!session->visual_clock_started) {
+      session->visual_clock_start = now;
+      session->visual_clock_started = true;
+    }
+    ctx.timestamp_sec =
+        std::chrono::duration<double>(now - session->visual_clock_start).count();
+    ctx.timestamp_live = true;
   }
 
   void drain_live_visual_replies() {
@@ -2392,7 +2460,9 @@ class RealtimeApi::Impl {
     if (data_url.empty()) {
       throw ProtocolError("input_screen_frame requires a non-empty image");
     }
-    update_screen_context_from_json(session->screen_ctx, event);
+    const bool explicit_ts =
+        update_screen_context_from_json(session->screen_ctx, event);
+    apply_frame_timestamp(session, explicit_ts);
     session->latest_screen_image_url = data_url;
     session->latest_screen_dirty = true;
     const bool want_interrupt = event.value("interrupt", false);
@@ -2419,6 +2489,7 @@ class RealtimeApi::Impl {
           session->visual_budget_tokens <= 4096 ? 16384 : session->visual_budget_tokens;
       job.frame_seq = session->screen_ctx.frame_seq;
       job.wait_idle = want_interrupt;
+      job.reasoning_effort = session->reasoning_effort;
       live_visual_ctrl_.enqueue(std::move(job));
       session->visual_memory_active = true;
       return;
@@ -2525,7 +2596,9 @@ class RealtimeApi::Impl {
     }
     const std::string fresh_img = normalize_image_data_url(event);
     if (!fresh_img.empty()) {
-      update_screen_context_from_json(session->screen_ctx, event);
+      const bool explicit_ts =
+          update_screen_context_from_json(session->screen_ctx, event);
+      apply_frame_timestamp(session, explicit_ts);
       session->latest_screen_image_url = fresh_img;
       session->latest_screen_dirty = true;
     }
@@ -3351,6 +3424,21 @@ class RealtimeApi::Impl {
                   const bool has_done = session->sky_filter.has_done_command();
                   session->agent_task_active = !has_done;
                   session->agent_waiting_tools = !has_done;
+                  if (has_done &&
+                      serve_detail::trim_ascii(session->response_text).empty()) {
+                    for (const auto& c : cmds) {
+                      if (c.kind == serve_detail::SkyCommandKind::kDone &&
+                          !c.text.empty()) {
+                        session->response_text = c.text;
+                        send(wsi, session,
+                             {{"type", "response.text.delta"},
+                              {"response_id", event.request_id},
+                              {"segment_id", segment},
+                              {"text", c.text}});
+                        break;
+                      }
+                    }
+                  }
                   const auto verdict = serve_detail::evaluate_sky_batch_safety(
                       cmds, session->screen_ctx, session->response_text);
                   if (verdict.decision ==
@@ -3510,6 +3598,7 @@ class RealtimeApi::Impl {
                                           ? 16384
                                           : session->visual_budget_tokens;
                   job.frame_seq = session->screen_ctx.frame_seq;
+                  job.reasoning_effort = session->reasoning_effort;
                   live_visual_ctrl_.enqueue(std::move(job));
                 } else {
                   submit_background_visual_ingest(session);
