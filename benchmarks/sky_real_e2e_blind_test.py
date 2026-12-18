@@ -26,7 +26,8 @@ WS_URL = os.environ.get(
     "SKY_WS_URL",
     "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native",
 )
-W, H = 1722, 966
+W = int(os.environ.get("SKY_W", "1722"))
+H = int(os.environ.get("SKY_H", "966"))
 OUT_DIR = Path(
     os.environ.get(
         "SKY_BLIND_OUT",
@@ -705,8 +706,11 @@ async def main():
                 None,
                 None,
                 lambda s: (
-                    s["steps"] >= 1 and s["breakouts"] == 0,
-                    f"steps={s['steps']} max_cmds={s['max_cmds']} breakouts={s['breakouts']}",
+                    s["steps"] >= 1
+                    and s["max_cmds"] >= 10
+                    and s["breakouts"] == 0
+                    and any("drag " in r for st in s["step_logs"] for r in st["raw"]),
+                    f"steps={s['steps']} max_cmds={s['max_cmds']} breakouts={s['breakouts']} drew={any('drag ' in r for st in s['step_logs'] for r in st['raw'])}",
                 ),
             ),
             (

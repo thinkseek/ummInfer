@@ -4,31 +4,37 @@
 
 `ummInfer` is engineered from the metal up for **true full-duplex multi-modal interaction** — combining continuous screen/camera watching (16K rolling `visual_shared` KV with lossless tail retention), non-interrupting voice steering and instant barge-in, autonomous desktop control & Fourier drawing, ultra-fast streaming reasoning, and modular audio/image/video generation. Every flagship model runs in native C++20/CUDA over ZeroMQ + MessagePack + POSIX shared memory with **zero Python, PyTorch, Diffusers, vLLM, or SGLang in the serving path**.
 
-## Live Demo (Captured on Multi-GPU Hopper SM90)
+## Live Demo (Captured on Hopper SM90 + Real Google Chrome)
 
-> Real end-to-end capture from our live Hopper SM90 cluster + native macOS `ummmlx` Sky app: **`DeepSeek-V4.1-Flash-1214`** (`TP=4` NVSwitch + `DSpark k=5` + 203 GB Host-RAM Engram + 16K rolling `visual_shared` with monotonic `rope_offset_` & last-2-frame 4,608 lossless tail + TP4 `min_p=0.05` sampling, **`631.6 tok/s`** reflex / **`448–475 tok/s`** 3-pass autonomous Fourier drawing in `8.27 s`) + **8.3B `FireRedASR2-LLM`** (`0.0% CER`, `82–246 ms`) + **`Fish ATD` / `GTCRN` / `CAM++`** full-duplex front-end — alongside **`Inkling-2-Mini` + `DFlash2`** (`1,048.5 tok/s` peak @ 1M context).
+> Real end-to-end captures from our live Hopper SM90 cluster driving **real Google Chrome (`https://excalidraw.com` + live interactive web apps)** and native macOS `ummmlx` Sky app: **`DeepSeek-V4.1-Flash-1214`** (`TP=4` NVSwitch + `DSpark k=5` + 203 GB Host-RAM Engram + 16K rolling `visual_shared` with monotonic `rope_offset_`, last-2-frame `4,608` lossless tail, periodic `active_goal` re-anchor & `session_notes`, **`450/450` unbroken steps across `976` compactions / `647K` tokens at `5.15 px` click MAE & `7.39 ms` prefill**) alongside **single-GPU 19.5 GB `Inkling-2-Mini`** (`1:1 vision_grid`, **`10/10` real-Chrome blind E2E** + **`150/150` marathon steps across `321` compactions**), **8.3B `FireRedASR2-LLM`** (`0.0% CER`), and **`Fish ATD` / `GTCRN` / `CAM++`**.
 
 [![ummInfer Multi-Modal Realtime Demo](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
 
-*Click the preview above (or open [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4)) for the full 1280×720 H.264/AAC demo video. Hero poster: [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png).*
+*Click the preview above (or open [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4)) for the full 1280×720 30 fps H.264 showcase video. Hero poster: [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png).*
 
 ---
 
 ## Visual Showcase
 
-### 1. Native macOS Sky App & Floating Danmaku Overlay (True Full-Duplex Execution)
+### 1. Real Google Chrome Blind E2E (`10/10 PASS` on Both Flagship TP=4 & 1-GPU Small Model)
 
-Real capture of autonomous 3-pass Fourier Donald Duck drawing (`draw_fourier` + `draw_strokes`, **259 segments in `8.27 s`**, **`448–475 tok/s`**, `7.36 ms` prefill, `parse_errs=0`) while mid-execution voice steering (`"顺便给它加上水手领和蝴蝶结领结"`) queues lock-free without aborting in-progress strokes and merges seamlessly into Pass 3:
+Zero mocked canvases: both **`DeepSeek-V4.1-Flash-1214` (TP=4, `1722×966`, `cell=42`)** and **single-GPU 19.5 GB `Inkling-2-Mini` (`1680×960`, `cell=40`)** pass **10/10** visually audited real-Chrome tasks via hint-driven non-blocking self-correction, Excalidraw safe open-canvas bounds, C++20 `draw_fourier`, and atomic multi-label `fill_fields`:
+
+[![Real Google Chrome Blind E2E Showcase](docs/media/sky_blind_e2e_showcase.png)](docs/media/sky_blind_e2e_showcase.png)
+
+### 2. 450-Step Real-Chrome Ultra-Long-Horizon Visual Stability & Memory Proof
+
+Unbroken 450-step continuous marathon ([benchmarks/sky_450step_marathon.py](benchmarks/sky_450step_marathon.py)) under strict 16K rolling `visual_shared` KV (`over_base_max = 0`): **976 real compactions (`646,962` cumulative tokens)** with **O(1) flat latency (`1,252 → 1,248 → 1,249 ms/step`, `7.32–7.47 ms` prefill)**, **zero visual drift (`4.46 → 5.81 → 5.18 px` non-grid `<canvas>` MAE)**, **18/18 planted obstacle recoveries**, **`5/5 = 100%` Frame N-1 lossless tail recall up to Step 445**, and **`2/2 = 100%` cross-compaction milestone recall** via `session_notes` — plus **`150/150` unbroken steps (`321` compactions, `0` rescues, `10.9–16.2 px` MAE)** on single-GPU 19.5 GB `Inkling-2-Mini`:
+
+[![450-Step Real-Chrome Ultra-Long-Horizon Visual Stability & Memory Proof](docs/media/sky_450step_marathon.png)](docs/media/sky_450step_marathon.png)
+
+### 3. Native macOS Sky App & Floating Danmaku Overlay (True Full-Duplex Execution)
+
+Native SwiftUI `ummmlx` Sky client with live 16K ScreenCaptureKit streaming, adaptive `vision_grid` 1:1 coordinate mapping, non-interrupting voice steering, `197 ms` explicit stop, and interactive floating danmaku overlay:
 
 | Native macOS SwiftUI `ummmlx` Sky Client | Live Excalidraw Canvas + Interactive Danmaku Overlay |
 | :---: | :---: |
 | [![Native macOS ummmlx Sky Client](docs/media/sky_macos_app.png)](docs/media/sky_macos_app.png) | [![Interactive Floating Danmaku Overlay](docs/media/sky_overlay_danmaku.png)](docs/media/sky_overlay_danmaku.png) |
-
-### 2. Post-16K-Compaction Lossless Vision (Zero Blindness Across 10× Compactions)
-
-Empirical `DeepSeek-V4.1-Flash-1214` (TP=4 Hopper SM90) proof after streaming 25 frames past the 16,384-token rolling visual KV cap (**10 real compactions**, monotonic `rope_off = 5,194`, `over_base_max = 0`): decoupling physical KV slots from logical RoPE (`rope_offset_`) + pinning the last 2 full frames in a `4,608`-token lossless tail achieves **100% verbatim recall** of both Frame #26 (`CODE: ORBIT-8492`) and Frame #27 (`CODE: NOVA-3175`) at **`7.36 ms` prefill / `510.6 tok/s` decode**:
-
-[![Post-16K-Compaction Lossless Vision Proof](docs/media/sky_compaction_vision.png)](docs/media/sky_compaction_vision.png)
 
 ---
 
@@ -95,6 +101,9 @@ All numbers below are empirically measured on live NVIDIA Hopper (SM90) multi-GP
 | **30-Turn Full-Duplex Vision + Voice Stress** | **TTFT `p50=42.2 ms` / `p90=43.0 ms` / `max=43.2 ms`** · Decode **`p50=652.2` / peak `763.3 tok/s`** · Cancel `5.1 ms` · Visual Recall `20/20` | **PASS** |
 | **Sky Reflex Desktop Control (`thinking=0`)** | Incremental visual prefill **`7.22 ms`** · Sustained decode **`613–631.6 tok/s`** · Multi-step scroll `4.08 s` | **PASS** |
 | **3-Pass Autonomous Fourier Drawing (`W150.3`)** | Adaptive `192`-tok thinking · **`8.27 s`** end-to-end (259 segs: head/hat/eyes/bill/collar/bow) · **`448–475 tok/s`** · `7.33–7.36 ms` prefill · `parse_errs=0` | **PASS** |
+| **Real-Chrome 10-Case Blind E2E (`DeepSeek-V4.1` TP=4)** | **`10 / 10 PASS`** (visually audited): live Excalidraw Taobao/WeChat/Cat/Arch/Mid-task Heart, Form Guardian, Scroll, Live Web Docs, VQA, `197 ms` Stop | **10/10** |
+| **450-Step Real-Chrome Visual Marathon (`DeepSeek-V4.1`)** | **`450 / 450`** in `631.6 s` · **`976` compactions** (`rope_off=646,962`, `over_base_max=0`) · **MAE `4.46 → 5.81 → 5.18 px`** · `7.32–7.47 ms` prefill · **`18/18`** obstacles · **`5/5`** Frame N-1 tail recall · **`2/2`** episodic milestone recall (`session_notes`) | **450/450** |
+| **Small 1-GPU VLM (`Inkling-2-Mini`, 19.5 GB) Blind & Long** | **`10 / 10 PASS`** Real-Chrome Blind E2E (`cell=40`, `1680×960`) + **`150 / 150`** marathon steps (`321` compactions, `over_base_max=0`, `0` rescues, MAE `10.9–16.2 px`, `6/6` obstacles, Frame N-1 `CYAN-8314` exact) | **10/10** |
 | **20-Case Sky Agent Regression Suite** | **`20 / 20 PASS`** in `135.2 s` · Median **`470.4 tok/s`** · P90 **`563.6 tok/s`** · Peak **`627.2 tok/s`** · `parse_errs=0` | **20/20** |
 | **16K Rolling Compaction Vision Proof (`W150.2`)** | 25 frames → **10 real compactions** (`rope_off=5,194`, `over_base_max=0`) · 100% verbatim 2-frame tail recall (`ORBIT-8492` + `NOVA-3175`) · `7.36 ms` prefill · `510.6 tok/s` | **PASS** |
 | **Long-Horizon Live 16K Session Continuity** | **131 turns / 255K+ cumulative tokens** sustained under strict 16K rolling window (`over_base_max=0`) + 35-step autonomous marathon (`sd16`) | **PASS** |
@@ -295,7 +304,7 @@ native/
   stage_cli/               unified ZMQ stage binaries (deepseek-v41, inkling2, asr, atd, tts, h3) + P3b kernel_reload_server
 web/                       Realtime Web Studio (live.html) + classic multimodal workbench (index.html)
 clients/ummmlx/            native macOS SwiftUI Sky realtime interaction & desktop control client
-benchmarks/                Sky 20-case agent suite, Skydive hard cases, LVBench/MLVU/StreamingBench & complex agent benchmarks
+benchmarks/                10-case real-Chrome blind E2E, 450-step visual stability marathon, 20-case Sky agent suite, Skydive hard cases & LVBench/MLVU/StreamingBench
 tools/                     FireRedASR2 weight converter, P3b kernel iterator, feature-map & offline test runners
 docs/                      architecture, media showcase, feature map, model support, and operational runbooks
 ```
@@ -304,7 +313,7 @@ docs/                      architecture, media showcase, feature map, model supp
 
 ## Documentation
 
-- **Demo Media & Visual Showcase**: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · [docs/media/umminfer_realtime_demo.gif](docs/media/umminfer_realtime_demo.gif) · [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png) · [docs/media/sky_macos_app.png](docs/media/sky_macos_app.png) · [docs/media/sky_overlay_danmaku.png](docs/media/sky_overlay_danmaku.png) · [docs/media/sky_compaction_vision.png](docs/media/sky_compaction_vision.png)
+- **Demo Media & Visual Showcase**: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · [docs/media/umminfer_realtime_demo.gif](docs/media/umminfer_realtime_demo.gif) · [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png) · [docs/media/sky_blind_e2e_showcase.png](docs/media/sky_blind_e2e_showcase.png) · [docs/media/sky_450step_marathon.png](docs/media/sky_450step_marathon.png) · [docs/media/sky_macos_app.png](docs/media/sky_macos_app.png) · [docs/media/sky_overlay_danmaku.png](docs/media/sky_overlay_danmaku.png)
 - **Architecture & Hot-Reload**: [docs/architecture.md](docs/architecture.md) · [docs/hot-reload-architecture.md](docs/hot-reload-architecture.md) · [docs/feature-map.md](docs/feature-map.md) · [docs/model-support.md](docs/model-support.md)
 - **Realtime & Protocols**: [docs/full-duplex.md](docs/full-duplex.md) · [docs/mixed-output-contract.md](docs/mixed-output-contract.md) · [native/STAGE_NATIVE.md](native/STAGE_NATIVE.md)
 - **Operations & Clients**: [docs/native-service.md](docs/native-service.md) · [docs/observability.md](docs/observability.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
