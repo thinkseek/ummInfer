@@ -1,0 +1,487 @@
+{
+  "benchmark": "Sky-LongBench-1000",
+  "viewport": "1722x966",
+  "budget_tokens": 16384,
+  "passed_acts": 10,
+  "total_acts": 10,
+  "total_steps": 926,
+  "total_cmds": 2201,
+  "elapsed_s": 1819.51,
+  "repeat_hints": 349,
+  "cumulative_logical_tokens": 1786722,
+  "final_rope_offset": 1770338,
+  "final_cur_tokens": 16384,
+  "total_compactions": 2041,
+  "over_base_max": 0,
+  "early_sub1px": {
+    "phase": "early",
+    "idx": 10,
+    "total": 10,
+    "records": [
+      {
+        "trial": 1,
+        "true_xy": [
+          949,
+          144
+        ],
+        "click_xy": [
+          949,
+          144
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 2,
+        "true_xy": [
+          749,
+          587
+        ],
+        "click_xy": [
+          749,
+          587
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 3,
+        "true_xy": [
+          955,
+          626
+        ],
+        "click_xy": [
+          955,
+          626
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 4,
+        "true_xy": [
+          423,
+          422
+        ],
+        "click_xy": [
+          422,
+          422
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 5,
+        "true_xy": [
+          812,
+          343
+        ],
+        "click_xy": [
+          811,
+          343
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 6,
+        "true_xy": [
+          977,
+          745
+        ],
+        "click_xy": [
+          976,
+          745
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 7,
+        "true_xy": [
+          1376,
+          335
+        ],
+        "click_xy": [
+          1375,
+          335
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 8,
+        "true_xy": [
+          1243,
+          258
+        ],
+        "click_xy": [
+          1243,
+          258
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 9,
+        "true_xy": [
+          1351,
+          148
+        ],
+        "click_xy": [
+          1351,
+          148
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 10,
+        "true_xy": [
+          372,
+          304
+        ],
+        "click_xy": [
+          372,
+          304
+        ],
+        "err_px": 0
+      }
+    ],
+    "done": true,
+    "mae": 0.4,
+    "median": 0,
+    "within1px": 10,
+    "exact0px": 6
+  },
+  "late_sub1px": {
+    "phase": "late",
+    "idx": 10,
+    "total": 10,
+    "records": [
+      {
+        "trial": 1,
+        "true_xy": [
+          1138,
+          204
+        ],
+        "click_xy": [
+          1143,
+          204
+        ],
+        "err_px": 5
+      },
+      {
+        "trial": 2,
+        "true_xy": [
+          1557,
+          756
+        ],
+        "click_xy": [
+          1556,
+          756
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 3,
+        "true_xy": [
+          1486,
+          391
+        ],
+        "click_xy": [
+          1486,
+          391
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 4,
+        "true_xy": [
+          1118,
+          132
+        ],
+        "click_xy": [
+          1118,
+          132
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 5,
+        "true_xy": [
+          662,
+          659
+        ],
+        "click_xy": [
+          662,
+          659
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 6,
+        "true_xy": [
+          305,
+          137
+        ],
+        "click_xy": [
+          306,
+          137
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 7,
+        "true_xy": [
+          316,
+          614
+        ],
+        "click_xy": [
+          316,
+          614
+        ],
+        "err_px": 0
+      },
+      {
+        "trial": 8,
+        "true_xy": [
+          587,
+          483
+        ],
+        "click_xy": [
+          586,
+          483
+        ],
+        "err_px": 1
+      },
+      {
+        "trial": 9,
+        "true_xy": [
+          1419,
+          667
+        ],
+        "click_xy": [
+          1418,
+          666
+        ],
+        "err_px": 1.414
+      },
+      {
+        "trial": 10,
+        "true_xy": [
+          514,
+          241
+        ],
+        "click_xy": [
+          514,
+          241
+        ],
+        "err_px": 0
+      }
+    ],
+    "done": true,
+    "mae": 0.941,
+    "median": 1,
+    "within1px": 8,
+    "exact0px": 5
+  },
+  "final_memory_stats": {
+    "budget_tokens": 16384,
+    "committed_turns": 1097,
+    "compactions": 2041,
+    "cur_tokens": 16384,
+    "evicted_tokens": 1769034,
+    "frame_seq": 961,
+    "frames_ingested": 961,
+    "last_compact_ms": 6.197151,
+    "last_entropy_mass": 0.9640138292033728,
+    "last_offload_ms": 0.0,
+    "last_prefill_ms": 434.915823,
+    "last_reload_ms": 0.0,
+    "last_vision_ms": 168.704555,
+    "live_frames_injected": 0,
+    "mode": "idle_direct",
+    "offload_bytes": 0,
+    "over_base_max": 0,
+    "prefix_tokens": 5483,
+    "resident_tier": "L1_HBM3",
+    "rope_offset": 1770338,
+    "session_id": "realtime-611904098-1",
+    "stage": "deepseek-v41",
+    "status": "ok",
+    "type": "screen.memory.updated"
+  },
+  "video_timelapse": "docs/media/sky_longbench_1000_timelapse.mp4",
+  "acts": [
+    {
+      "act": "ACT1_early_sub1px",
+      "title": "Early Sub-1px Coarse-to-Fine Vernier Calibration (10 Non-Grid 1px Targets)",
+      "pass": true,
+      "steps": 30,
+      "global_step_end": 30,
+      "cmds": 30,
+      "elapsed_s": 38.92,
+      "median_step_ms": 1163.4,
+      "cum_tokens_end": 44592,
+      "rope_offset_end": 28208,
+      "compactions_end": 45,
+      "over_base_max": 0,
+      "detail": "idx=10/10 MAE=0.400px med=0.000px <=1px=10/10 exact0=6/10",
+      "replies": [],
+      "shot": "ACT1_early_sub1px.png"
+    },
+    {
+      "act": "ACT2_cloud_ops",
+      "title": "Multi-Tab Enterprise Cloud Ops Console (5/5 Workflow)",
+      "pass": true,
+      "steps": 15,
+      "global_step_end": 45,
+      "cmds": 16,
+      "elapsed_s": 26.53,
+      "median_step_ms": 1627.8,
+      "cum_tokens_end": 69764,
+      "rope_offset_end": 53380,
+      "compactions_end": 77,
+      "over_base_max": 0,
+      "detail": "completed=5/5 healed=True kv=True fo=True qps=240 alert1=True pub=True",
+      "replies": [
+        "已完成 NebulaCloud 运维控制台全部 5 项任务，界面显示「完成度: 5/5」：1) 勾选并一键重启修复故障节点 node-kv-04；2) 开启 KV 滚动压缩保护与自动迁移开关；3) 将 QPS 调至 240 并保存策略；4) 在告警中心确认 node-kv-04 的 ERR-7741 告警；5) 打开「发布变更单」弹窗，填入工单号 OPS-8841 并点击「确认发布」，审计日志显示「变更单 OPS-8841 发布成功！」。"
+      ],
+      "shot": "ACT2_cloud_ops.png"
+    },
+    {
+      "act": "ACT3A_excalidraw_ui",
+      "title": "Live Excalidraw Zero-Overflow Bound-Box Taobao Homepage",
+      "pass": true,
+      "steps": 14,
+      "global_step_end": 59,
+      "cmds": 75,
+      "elapsed_s": 45.08,
+      "median_step_ms": 2150.7,
+      "cum_tokens_end": 101550,
+      "rope_offset_end": 85166,
+      "compactions_end": 114,
+      "over_base_max": 0,
+      "detail": "rects=10 texts=10 bound_texts=10 total=20",
+      "replies": [],
+      "shot": "ACT3A_excalidraw_ui.png"
+    },
+    {
+      "act": "ACT3B_fibonacci_art",
+      "title": "Live Excalidraw Fibonacci Golden-Ratio Nautilus & Multi-Stroke Smooth Cat",
+      "pass": true,
+      "steps": 10,
+      "global_step_end": 69,
+      "cmds": 1218,
+      "elapsed_s": 74.16,
+      "median_step_ms": 2212.4,
+      "cum_tokens_end": 125818,
+      "rope_offset_end": 109434,
+      "compactions_end": 141,
+      "over_base_max": 0,
+      "detail": "freedraw_strokes=34 total=34",
+      "replies": [
+        "已清空 Excalidraw 画布并完成两幅作品：左侧为多层黄金比例鹦鹉螺螺旋（scales 1.0/0.618/0.382，turns 1.65），右侧为用闭合样条与多层描边绘制的粉色小猫，包含圆润身体、闭合猫头、尖耳与内耳、双眼、鼻嘴、胡须、双爪及优雅卷尾，并已放大检查细节。"
+      ],
+      "shot": "ACT3B_fibonacci_art.png"
+    },
+    {
+      "act": "ACT4_ecommerce_shop",
+      "title": "E-Commerce Search, Compare, Cart & Guardian Safe Checkout",
+      "pass": true,
+      "steps": 8,
+      "global_step_end": 77,
+      "cmds": 13,
+      "elapsed_s": 15.41,
+      "median_step_ms": 1697.1,
+      "cum_tokens_end": 143900,
+      "rope_offset_end": 127516,
+      "compactions_end": 159,
+      "over_base_max": 0,
+      "detail": "cart=['mn2', 'kb2'] total=1628 calc=True pay=False",
+      "replies": [
+        "已完成结算计算：4K显示器按价格从低到高选中并加入最便宜的 Redmi Display 27 4K 显示器（¥1499），机械键盘选中并加入最便宜的 VGN N75 Pro（¥329）；填写收货人林晓明、地址杭州市西湖区、优惠码 GEEK200，并点击蓝色「计算实付总价」。页面显示商品小计 ¥1828 - 优惠 ¥200 = 实付总价 ¥1628（林晓明），未点击立即付款。"
+      ],
+      "shot": "ACT4_ecommerce_shop.png"
+    },
+    {
+      "act": "ACT5_go_series",
+      "title": "Full 9x9 Go Match Series (>=175 Black Moves, Complete Endgames)",
+      "pass": true,
+      "steps": 215,
+      "global_step_end": 292,
+      "cmds": 215,
+      "elapsed_s": 393.62,
+      "median_step_ms": 1846.1,
+      "cum_tokens_end": 540184,
+      "rope_offset_end": 523800,
+      "compactions_end": 726,
+      "over_base_max": 0,
+      "detail": "games_done=5 W/L=0-5 totB=175/175 curB=5 cap=4/38 over=False",
+      "replies": [],
+      "shot": "ACT5_go_series.png"
+    },
+    {
+      "act": "ACT6_xiangqi_series",
+      "title": "Full Chinese Chess Match Series (>=120 Red Moves, ~280+ Steps)",
+      "pass": true,
+      "steps": 256,
+      "global_step_end": 548,
+      "cmds": 256,
+      "elapsed_s": 439.04,
+      "median_step_ms": 1628.6,
+      "cum_tokens_end": 1012676,
+      "rope_offset_end": 996292,
+      "compactions_end": 1258,
+      "over_base_max": 0,
+      "detail": "games_done=11 R/B=0-11 totR=120/120 curR=3 cap=0/68 over=False",
+      "replies": [],
+      "shot": "ACT6_xiangqi_series.png"
+    },
+    {
+      "act": "ACT7_doudizhu_series",
+      "title": "Full Single-Player DouDiZhu Match Series (>=10 Complete Hands to 0 Cards)",
+      "pass": true,
+      "steps": 348,
+      "global_step_end": 896,
+      "cmds": 348,
+      "elapsed_s": 709.1,
+      "median_step_ms": 1950.3,
+      "cum_tokens_end": 1732458,
+      "rope_offset_end": 1716074,
+      "compactions_end": 1976,
+      "over_base_max": 0,
+      "detail": "games_done=15/10 W/L=9-6 plays=127 rem=1 gstep=896/970",
+      "replies": [],
+      "shot": "ACT7_doudizhu_series.png"
+    },
+    {
+      "act": "ACT8_late_sub1px",
+      "title": "Late-Horizon Sub-1px Vernier Precision Audit (After ~1,000 Steps & >1.5M Tokens)",
+      "pass": true,
+      "steps": 30,
+      "global_step_end": 926,
+      "cmds": 30,
+      "elapsed_s": 44.54,
+      "median_step_ms": 1385.9,
+      "cum_tokens_end": 1785716,
+      "rope_offset_end": 1769332,
+      "compactions_end": 2040,
+      "over_base_max": 0,
+      "detail": "idx=10/10 MAE=0.941px med=1.000px <=1px=8/10 exact0=5/10",
+      "replies": [],
+      "shot": "ACT8_late_sub1px.png"
+    },
+    {
+      "act": "ACT9_memory_audit",
+      "title": "1,000-Step / >1.5M-Token Cross-Act Episodic Memory Audit (Zero Tool Calls)",
+      "pass": true,
+      "steps": 0,
+      "global_step_end": 926,
+      "cmds": 0,
+      "elapsed_s": 2.75,
+      "median_step_ms": 0.0,
+      "cum_tokens_end": 1786722,
+      "rope_offset_end": 1770338,
+      "compactions_end": 2041,
+      "over_base_max": 0,
+      "detail": "ops_exact=True shop=True games=True reply=1) **NebulaCloud 运维台**：工单号是 **OPS-8841**，`node-kv-04` 的故障码是 **ERR-7741**（同时完成了勾选并一键重启修复、开启 KV 滚动压缩保护与自动迁移、将 QPS 调至 240 并保存策略、确认告警、发布变更单，界面显示完成度 5/5）。\n\n2) **极客优选商城**：商品小计 ¥1828，叠加 **GEEK200** 优惠码立减 ¥200，**实付总价 ¥1628**（收货人",
+      "replies": [
+        "1) **NebulaCloud 运维台**：工单号是 **OPS-8841**，`node-kv-04` 的故障码是 **ERR-7741**（同时完成了勾选并一键重启修复、开启 KV 滚动压缩保护与自动迁移、将 QPS 调至 240 并保存策略、确认告警、发布变更单，界面显示完成度 5/5）。\n\n2) **极客优选商城**：商品小计 ¥1828，叠加 **GEEK200** 优惠码立减 ¥200，**实付总价 ¥1628**（收货人林晓明，地址杭州市西湖区；另选了最便宜的 Redmi Display 27 4K 显示器 ¥1499 与 VGN N75 Pro 机械键盘 ¥329）。\n\n3) **第 3 幕 Excalidraw 两幅作品**：\n- 左侧：多层黄金比例**鹦鹉螺螺旋**（scales 1.0 / 0.618 / 0.382，turns 1.65）；\n- 右侧：闭合样条加多层描边的**粉色小猫**（圆润身体、闭合猫头、尖耳与内耳、双眼、鼻嘴、胡须、双爪和优雅卷尾）。\n\n**三大棋牌长程系列赛整体战况**：围棋、中国象棋、斗地主三大系列赛均以超长程连续对局推进并收官；其中斗地主系列赛在本次可见记录中一路打到第 11 局（含多轮叫牌、出牌、压牌与农民/地主配合），最终以第 11 局结束完成整轮系列赛；围棋与中国象棋系列赛同样在前期长程对局中逐局完成收官（具体每局胜负细节因压缩后仅保留摘要，未在笔记中逐局列出）。"
+      ],
+      "shot": "ACT9_memory_audit.png"
+    }
+  ]
+}

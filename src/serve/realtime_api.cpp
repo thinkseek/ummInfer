@@ -3117,8 +3117,16 @@ class RealtimeApi::Impl {
     if (session->computer_use && !session->sky.session_notes.empty()) {
       std::string notes_block =
           "[Earlier session notes (preserved across 16K rolling visual KV compactions):\n";
+      // Always prioritize [DONE] task-completion milestones first so 1,000+ step
+      // runs never lose earlier act outcomes, then append recent mid-task notes.
       for (const auto& n : session->sky.session_notes) {
-        if (notes_block.size() + n.size() + 4 > 3600) break;
+        if (n.rfind("[DONE] ", 0) != 0) continue;
+        if (notes_block.size() + n.size() + 4 > 4000) break;
+        notes_block += "- " + n + "\n";
+      }
+      for (const auto& n : session->sky.session_notes) {
+        if (n.rfind("[DONE] ", 0) == 0) continue;
+        if (notes_block.size() + n.size() + 4 > 4000) break;
         notes_block += "- " + n + "\n";
       }
       notes_block += "]\n";
@@ -4354,31 +4362,52 @@ class RealtimeApi::Impl {
                   session->active_sky_user_text.clear();
                 }
                 {
+                  const bool is_done_turn = session->sky_filter.has_done_command();
                   std::string vis_note =
                       serve_detail::trim_ascii(session->response_text);
-                  if (vis_note.size() < 4) {
+                  if (vis_note.size() < 4 || is_done_turn) {
                     for (const auto& c : session->sky_filter.commands()) {
                       if (c.kind == serve_detail::SkyCommandKind::kDone &&
                           !c.text.empty()) {
-                        vis_note = serve_detail::trim_ascii(c.text);
+                        const std::string done_txt =
+                            serve_detail::trim_ascii(c.text);
+                        if (vis_note.size() < 4) {
+                          vis_note = done_txt;
+                        } else if (!done_txt.empty() &&
+                                   vis_note.find(done_txt) == std::string::npos &&
+                                   done_txt.find(vis_note) == std::string::npos) {
+                          vis_note += " | " + done_txt;
+                        } else if (done_txt.size() > vis_note.size()) {
+                          vis_note = done_txt;
+                        }
                         break;
                       }
                     }
                   }
                   if (vis_note.size() >= 4 &&
-                      (session->sky.task_active ||
-                       session->sky_filter.has_done_command())) {
+                      (session->sky.task_active || is_done_turn)) {
                     std::replace(vis_note.begin(), vis_note.end(), '\n', ' ');
                     utf8_truncate_safe(vis_note, 480);
                     const std::string entry =
-                        "Step " + std::to_string(session->computer_step_count) +
-                        ": " + vis_note;
+                        (is_done_turn ? "[DONE] Step " : "Step ") +
+                        std::to_string(session->computer_step_count) + ": " +
+                        vis_note;
                     if (session->sky.session_notes.empty() ||
                         session->sky.session_notes.back() != entry) {
                       session->sky.session_notes.push_back(entry);
                       while (session->sky.session_notes.size() > 24) {
-                        session->sky.session_notes.erase(
-                            session->sky.session_notes.begin());
+                        auto evict_it = std::find_if(
+                            session->sky.session_notes.begin(),
+                            session->sky.session_notes.end(),
+                            [](const std::string& s) {
+                              return s.rfind("[DONE] ", 0) != 0;
+                            });
+                        if (evict_it != session->sky.session_notes.end()) {
+                          session->sky.session_notes.erase(evict_it);
+                        } else {
+                          session->sky.session_notes.erase(
+                              session->sky.session_notes.begin());
+                        }
                       }
                     }
                   }

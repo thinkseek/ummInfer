@@ -671,6 +671,10 @@ struct Engine::Impl {
   int tp_rank_ = 0;
   int tp_world_ = 1;
   int max_seq_ = 16384;
+  // Logical RoPE table length decoupled from physical KV `max_seq_` so rolling
+  // `visual_shared` sessions can run 1,000–3,000+ steps (>4M cumulative tokens)
+  // with strictly monotonic `cur_pos_ + rope_offset_` while physical KV stays bounded.
+  int rope_max_pos_ = 16384;
   bool enable_dspark_ = true;
   bool use_cuda_graph_ = true;
 
@@ -889,6 +893,8 @@ struct Engine::Impl {
         tp_rank_(tp_ctx.rank),
         tp_world_(tp_ctx.world),
         max_seq_(std::max(256, max_seq)),
+        rope_max_pos_(max_seq >= 131072 ? std::max(max_seq, 4 * 1024 * 1024)
+                                        : std::max(256, max_seq)),
         enable_dspark_(enable_dspark),
         use_cuda_graph_(use_cuda_graph),
         mbox_(tp_ctx.mbox),
@@ -1051,15 +1057,16 @@ struct Engine::Impl {
 
   void allocate_static_caches() {
     // Base RoPE (theta=10000, no YaRN) and YaRN RoPE (theta=160000, factor=16).
-    const size_t rope_bytes = static_cast<size_t>(max_seq_ + 64) * kRopeDim * sizeof(float);
+    const size_t rope_bytes =
+        static_cast<size_t>(rope_max_pos_ + 64) * kRopeDim * sizeof(float);
     DSV41_CUDA_CHECK(cudaMalloc(&cos_sin_base_, rope_bytes));
     DSV41_CUDA_CHECK(cudaMalloc(&cos_sin_yarn_, rope_bytes));
     K::launch_dsv41_build_rope_table(
-        cos_sin_base_, max_seq_ + 64, kRopeDim,
+        cos_sin_base_, rope_max_pos_ + 64, kRopeDim,
         static_cast<float>(cfg_.text_config.rope_theta), 0, 1.0f, 32.0f, 1.0f,
         stream_);
     K::launch_dsv41_build_rope_table(
-        cos_sin_yarn_, max_seq_ + 64, kRopeDim,
+        cos_sin_yarn_, rope_max_pos_ + 64, kRopeDim,
         static_cast<float>(cfg_.text_config.compress_rope_theta),
         cfg_.text_config.rope_scaling.original_max_position_embeddings,
         static_cast<float>(cfg_.text_config.rope_scaling.factor),
@@ -2962,7 +2969,8 @@ struct Engine::Impl {
 
     const auto t_dec = std::chrono::steady_clock::now();
     bool draft_ready = false;
-    if (can_dspark && cur_pos_ + rope_offset_ + kDsparkVerifyWidth < max_seq_) {
+    if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_ &&
+        cur_pos_ + rope_offset_ + kDsparkVerifyWidth < rope_max_pos_) {
       run_dspark_draft(cur_tok, cur_pos_, sampling, /*copy_to_host=*/true,
                        /*sync_host=*/true);
       draft_ready = true;
@@ -2972,7 +2980,10 @@ struct Engine::Impl {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during decode");
       }
-      if (cur_pos_ + rope_offset_ + kDsparkVerifyWidth >= max_seq_) break;
+      if (cur_pos_ + kDsparkVerifyWidth >= max_seq_ ||
+          cur_pos_ + rope_offset_ + kDsparkVerifyWidth >= rope_max_pos_) {
+        break;
+      }
 
       // Full-duplex mid-decode live video frame injection!
       if (live_sid != nullptr && res.decode_steps >= 1 &&
@@ -2995,8 +3006,8 @@ struct Engine::Impl {
             if (on_token && !on_token(cur_tok)) {
               throw GenerationAborted("aborted by callback after live frame");
             }
-            if (can_dspark &&
-                cur_pos_ + rope_offset_ + kDsparkVerifyWidth < max_seq_) {
+            if (can_dspark && cur_pos_ + kDsparkVerifyWidth < max_seq_ &&
+                cur_pos_ + rope_offset_ + kDsparkVerifyWidth < rope_max_pos_) {
               run_dspark_draft(cur_tok, cur_pos_, sampling, true, true);
               draft_ready = true;
             }
@@ -3685,9 +3696,10 @@ struct Engine::Impl {
     const std::vector<ImageInput> imgs{frame_image};
     const PreparedVision pv = prepare_vision_inputs(frame_token_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (cur_pos_ + rope_offset_ + m + 32 > max_seq_) {
+    if (cur_pos_ + m + 32 > max_seq_ ||
+        cur_pos_ + rope_offset_ + m + 32 > rope_max_pos_) {
       throw std::runtime_error(
-          "stream_visual_append_frame: frame exceeds max_seq headroom");
+          "stream_visual_append_frame: frame exceeds max_seq/rope headroom");
     }
 
     const int store_len_before = sess.ctrl->store_len(0);
@@ -3742,9 +3754,10 @@ struct Engine::Impl {
     ensure_visual_session_resident(session_id);
 
     const int m = static_cast<int>(text_token_ids.size());
-    if (cur_pos_ + rope_offset_ + m + 64 > max_seq_) {
+    if (cur_pos_ + m + 64 > max_seq_ ||
+        cur_pos_ + rope_offset_ + m + 64 > rope_max_pos_) {
       throw std::runtime_error(
-          "stream_visual_append_text: tokens exceed max_seq headroom");
+          "stream_visual_append_text: tokens exceed max_seq/rope headroom");
     }
     const auto t0 = std::chrono::steady_clock::now();
     prefill_slice(text_token_ids.data(), nullptr, nullptr, cur_pos_, m,
@@ -3791,7 +3804,10 @@ struct Engine::Impl {
     const std::vector<ImageInput> imgs{live_f.image};
     const PreparedVision pv = prepare_vision_inputs(bridge_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (cur_pos_ + rope_offset_ + m + 32 > max_seq_) return false;
+    if (cur_pos_ + m + 32 > max_seq_ ||
+        cur_pos_ + rope_offset_ + m + 32 > rope_max_pos_) {
+      return false;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     prefill_slice(pv.expanded_ids.data(), pv.is_image_mask.data(),
@@ -4107,12 +4123,16 @@ struct Engine::Impl {
       save_rollback_tail(run_ds);
     }
     const int q_len = static_cast<int>(query_token_ids.size());
-    if (base_len + rope_offset_ + q_len + max_new_tokens + kDsparkVerifyWidth >
-        max_seq_) {
-      const int avail = static_cast<int>(
-          std::max<int64_t>(1, max_seq_ - base_len - rope_offset_ - q_len -
-                                   kDsparkVerifyWidth));
-      max_new_tokens = std::min(max_new_tokens, avail);
+    {
+      const int64_t phys_avail =
+          static_cast<int64_t>(max_seq_) - base_len - q_len - kDsparkVerifyWidth;
+      const int64_t rope_avail =
+          static_cast<int64_t>(rope_max_pos_) - base_len - rope_offset_ - q_len -
+          kDsparkVerifyWidth;
+      const int64_t avail = std::max<int64_t>(1, std::min(phys_avail, rope_avail));
+      if (max_new_tokens > avail) {
+        max_new_tokens = static_cast<int>(avail);
+      }
     }
 
     GenResult res;
@@ -4495,8 +4515,9 @@ struct Engine::FullTpCluster {
     const auto t_dec = std::chrono::steady_clock::now();
     bool draft_ready = false;
     if (can_dspark &&
+        ranks[0]->cur_pos_ + kDsparkVerifyWidth < ranks[0]->max_seq_ &&
         ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + kDsparkVerifyWidth <
-            ranks[0]->max_seq_) {
+            ranks[0]->rope_max_pos_) {
       const int init_pos = ranks[0]->cur_pos_;
       run_parallel([&](int r) {
         ranks[static_cast<size_t>(r)]->run_dspark_draft(
@@ -4510,8 +4531,9 @@ struct Engine::FullTpCluster {
       if (abort_cb && abort_cb()) {
         throw GenerationAborted("aborted during TP decode");
       }
-      if (ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + kDsparkVerifyWidth >=
-          ranks[0]->max_seq_) {
+      if (ranks[0]->cur_pos_ + kDsparkVerifyWidth >= ranks[0]->max_seq_ ||
+          ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + kDsparkVerifyWidth >=
+              ranks[0]->rope_max_pos_) {
         break;
       }
 
@@ -4542,16 +4564,18 @@ struct Engine::FullTpCluster {
               auto* impl = ranks[static_cast<size_t>(r)];
               impl->init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
               if (can_dspark &&
+                  new_pos + kDsparkVerifyWidth < impl->max_seq_ &&
                   new_pos + impl->rope_offset_ + kDsparkVerifyWidth <
-                      impl->max_seq_) {
+                      impl->rope_max_pos_) {
                 impl->run_dspark_draft(cur_tok, new_pos, sampling, (r == 0),
                                        (r == 0));
               }
             });
             draft_ready =
                 (can_dspark &&
+                 new_pos + kDsparkVerifyWidth < ranks[0]->max_seq_ &&
                  new_pos + ranks[0]->rope_offset_ + kDsparkVerifyWidth <
-                     ranks[0]->max_seq_);
+                     ranks[0]->rope_max_pos_);
             continue;
           }
           fast_spin.store(true, std::memory_order_release);
@@ -5070,9 +5094,10 @@ struct Engine::FullTpCluster {
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
       impl->ensure_visual_session_resident(session_id);
-      if (impl->cur_pos_ + impl->rope_offset_ + m + 32 > impl->max_seq_) {
+      if (impl->cur_pos_ + m + 32 > impl->max_seq_ ||
+          impl->cur_pos_ + impl->rope_offset_ + m + 32 > impl->rope_max_pos_) {
         throw std::runtime_error(
-            "stream_visual_append_frame: frame exceeds max_seq headroom");
+            "stream_visual_append_frame: frame exceeds max_seq/rope headroom");
       }
       impl->prefill_slice(
           pv.expanded_ids.data(), pv.is_image_mask.data(), pv.engram_mask.data(),
@@ -5136,9 +5161,10 @@ struct Engine::FullTpCluster {
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
       impl->ensure_visual_session_resident(session_id);
-      if (impl->cur_pos_ + impl->rope_offset_ + m + 64 > impl->max_seq_) {
+      if (impl->cur_pos_ + m + 64 > impl->max_seq_ ||
+          impl->cur_pos_ + impl->rope_offset_ + m + 64 > impl->rope_max_pos_) {
         throw std::runtime_error(
-            "stream_visual_append_text: tokens exceed max_seq headroom");
+            "stream_visual_append_text: tokens exceed max_seq/rope headroom");
       }
       impl->prefill_slice(text_token_ids.data(), nullptr, nullptr,
                           impl->cur_pos_, m, sess0.track_dspark,
@@ -5214,8 +5240,9 @@ struct Engine::FullTpCluster {
     const std::vector<ImageInput> imgs{live_f.image};
     const PreparedVision pv = ranks[0]->prepare_vision_inputs(bridge_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
-    if (ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + m + 32 >
-        ranks[0]->max_seq_) {
+    if (ranks[0]->cur_pos_ + m + 32 > ranks[0]->max_seq_ ||
+        ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + m + 32 >
+            ranks[0]->rope_max_pos_) {
       return false;
     }
     broadcast_vision_from_rank0(pv.num_vision_tokens);
@@ -5316,12 +5343,16 @@ struct Engine::FullTpCluster {
     const int initial_live_frames = sess0.stats.live_frames_injected;
     const int q_len = static_cast<int>(query_token_ids.size());
     int clamped_max_new = max_new_tokens;
-    if (base_len + base_rope_off + q_len + clamped_max_new +
-            kDsparkVerifyWidth >
-        ranks[0]->max_seq_) {
-      clamped_max_new = static_cast<int>(std::max<int64_t>(
-          1, ranks[0]->max_seq_ - base_len - base_rope_off - q_len -
-                 kDsparkVerifyWidth));
+    {
+      const int64_t phys_avail = static_cast<int64_t>(ranks[0]->max_seq_) -
+                                 base_len - q_len - kDsparkVerifyWidth;
+      const int64_t rope_avail = static_cast<int64_t>(ranks[0]->rope_max_pos_) -
+                                 base_len - base_rope_off - q_len -
+                                 kDsparkVerifyWidth;
+      const int64_t avail = std::max<int64_t>(1, std::min(phys_avail, rope_avail));
+      if (clamped_max_new > avail) {
+        clamped_max_new = static_cast<int>(avail);
+      }
     }
 
     GenResult res;

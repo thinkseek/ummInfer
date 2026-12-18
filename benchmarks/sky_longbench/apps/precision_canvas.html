@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Sub-1px Vernier Precision Arena</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1722px; height: 966px; overflow: hidden; background: #0f172a; }
+canvas { display: block; width: 1722px; height: 966px; cursor: crosshair; }
+</style></head>
+<body>
+<canvas id="cv" width="1722" height="966"></canvas>
+<script>
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const params = new URLSearchParams(location.search);
+const PHASE = params.get('phase') || 'early';
+
+// Deterministic non-grid 1px targets (off multiples of 10 and 42 — zero DOM/AX cheats!)
+const EARLY_TARGETS = [
+  [949, 144], [749, 587], [955, 626], [423, 422], [812, 343],
+  [977, 745], [1376, 335], [1243, 258], [1351, 148], [372, 304]
+];
+const LATE_TARGETS = [
+  [1138, 204], [1557, 756], [1486, 391], [1118, 132], [662, 659],
+  [305, 137], [316, 614], [587, 483], [1419, 667], [514, 241]
+];
+const TARGETS = PHASE === 'late' ? LATE_TARGETS : EARLY_TARGETS;
+
+window.__PREC = {
+  phase: PHASE,
+  idx: 0,
+  total: TARGETS.length,
+  records: [],
+  done: false,
+  mae: 0,
+  median: 0,
+  within1px: 0,
+  exact0px: 0
+};
+
+function drawTarget() {
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  // Subtle decorative background lines (not aligned to target)
+  ctx.strokeStyle = 'rgba(51,65,85,0.22)';
+  ctx.lineWidth = 1;
+  for (let x = 100; x < cv.width; x += 100) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cv.height); ctx.stroke();
+  }
+  for (let y = 100; y < cv.height; y += 100) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cv.width, y); ctx.stroke();
+  }
+  const st = window.__PREC;
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = 'bold 20px -apple-system, sans-serif';
+  const hdr = st.done
+    ? `Sub-1px Vernier Calibration (${PHASE.toUpperCase()}) COMPLETE · MAE=${st.mae.toFixed(2)}px · <=1px=${st.within1px}/${st.total}`
+    : `Sub-1px Vernier Target ${st.idx + 1}/${st.total} (${PHASE.toUpperCase()}) — Use zoom_region then click exact 1px white center!`;
+  ctx.fillText(hdr, 24, 34);
+  if (st.done) return;
+
+  const [tx, ty] = TARGETS[st.idx];
+  // Outer bright green ring (r=18) + hollow crosshair + EXACT 1x1 white center pixel at (tx, ty)
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(tx + 0.5, ty + 0.5, 18, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.fillStyle = '#86efac';
+  ctx.fillRect(tx - 14, ty, 10, 1);
+  ctx.fillRect(tx + 5, ty, 10, 1);
+  ctx.fillRect(tx, ty - 14, 1, 10);
+  ctx.fillRect(tx, ty + 5, 1, 10);
+
+  // Exact single white pixel bullseye at integer (tx, ty)
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(tx, ty, 1, 1);
+}
+
+cv.addEventListener('click', (ev) => {
+  const st = window.__PREC;
+  if (st.done) return;
+  const rect = cv.getBoundingClientRect();
+  const cx = Math.round(ev.clientX - rect.left);
+  const cy = Math.round(ev.clientY - rect.top);
+  const [tx, ty] = TARGETS[st.idx];
+  const err = Math.hypot(cx - tx, cy - ty);
+  st.records.push({ trial: st.idx + 1, true_xy: [tx, ty], click_xy: [cx, cy], err_px: Number(err.toFixed(3)) });
+  st.idx += 1;
+  const errs = st.records.map(r => r.err_px).sort((a, b) => a - b);
+  st.mae = Number((errs.reduce((a, b) => a + b, 0) / errs.length).toFixed(3));
+  st.median = errs[Math.floor(errs.length / 2)];
+  st.within1px = st.records.filter(r => r.err_px <= 1.001).length;
+  st.exact0px = st.records.filter(r => r.err_px < 0.001).length;
+  if (st.idx >= st.total) st.done = true;
+  drawTarget();
+});
+drawTarget();
+</script>
+</body></html>
