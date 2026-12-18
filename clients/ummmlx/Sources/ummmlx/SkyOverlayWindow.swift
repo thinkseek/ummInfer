@@ -35,6 +35,8 @@ final class SkyOverlayState: ObservableObject {
     @Published var latestSummary: String = ""
     @Published var latestIsAction: Bool = false
     @Published var isPillVisible: Bool = false
+    @Published var pillPulse: Bool = false
+    @Published var liveNotice: String = ""
 }
 
 /// Tiny 4-bar voice level meter (~14pt wide) shared by the composer, caption pill,
@@ -83,7 +85,7 @@ private struct SkyOverlayCanvasView: View {
     }
 
     private var hasPillContent: Bool {
-        showVoice || state.isThinking || !state.latestSummary.isEmpty || !state.statusBadge.isEmpty
+        showVoice || !state.liveNotice.isEmpty || state.isThinking || !state.latestSummary.isEmpty || !state.statusBadge.isEmpty
     }
 
     var body: some View {
@@ -201,6 +203,15 @@ private struct SkyOverlayCanvasView: View {
                 .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(1)
                 .truncationMode(.head)
+            } else if !state.liveNotice.isEmpty {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.25, green: 0.85, blue: 0.65))
+                Text(state.liveNotice)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             } else if state.isThinking {
                 Image(systemName: "sparkles")
                     .font(.system(size: 10.5, weight: .medium))
@@ -236,9 +247,16 @@ private struct SkyOverlayCanvasView: View {
                 .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.84))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        .stroke(
+                            state.pillPulse
+                                ? Color(red: 0.25, green: 0.85, blue: 0.65).opacity(0.65)
+                                : Color.white.opacity(0.14),
+                            lineWidth: state.pillPulse ? 1.5 : 1
+                        )
                 )
         )
+        .scaleEffect(state.pillPulse ? 1.03 : 1.0)
+        .animation(.spring(response: 0.24, dampingFraction: 0.65), value: state.pillPulse)
         .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 4)
     }
 }
@@ -249,6 +267,7 @@ final class SkyOverlayController {
     private var window: NSWindow?
     private var clearCursorTask: Task<Void, Never>?
     private var idleFadeTask: Task<Void, Never>?
+    private var pulseNoticeTask: Task<Void, Never>?
     private var lastContentSignature: String = ""
 
     func show() {
@@ -286,6 +305,8 @@ final class SkyOverlayController {
         clearCursorTask = nil
         idleFadeTask?.cancel()
         idleFadeTask = nil
+        pulseNoticeTask?.cancel()
+        pulseNoticeTask = nil
         lastContentSignature = ""
         state.cursorPosition = nil
         state.annotations.removeAll()
@@ -300,6 +321,8 @@ final class SkyOverlayController {
         state.latestSummary = ""
         state.latestIsAction = false
         state.isPillVisible = false
+        state.pillPulse = false
+        state.liveNotice = ""
         window?.orderOut(nil)
         window = nil
     }
@@ -375,6 +398,29 @@ final class SkyOverlayController {
         }
     }
 
+    func pulseLiveInputNotice(_ notice: String) {
+        if window == nil { show() }
+        idleFadeTask?.cancel()
+        idleFadeTask = nil
+        state.liveNotice = notice
+        state.pillPulse = true
+        state.isPillVisible = true
+        pulseNoticeTask?.cancel()
+        pulseNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.state.pillPulse = false
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            self.state.liveNotice = ""
+            if !self.state.isExecuting && !self.state.isThinking &&
+                !self.state.isHearingSound && !self.state.isUserSpeaking &&
+                self.state.livePartialCaption.isEmpty {
+                self.scheduleIdleFade()
+            }
+        }
+    }
+
     private func scheduleIdleFade() {
         idleFadeTask?.cancel()
         idleFadeTask = Task { @MainActor [weak self] in
@@ -383,7 +429,8 @@ final class SkyOverlayController {
             self.idleFadeTask = nil
             if !self.state.isExecuting && !self.state.isThinking &&
                 !self.state.isHearingSound && !self.state.isUserSpeaking &&
-                self.state.livePartialCaption.isEmpty {
+                self.state.livePartialCaption.isEmpty &&
+                self.state.liveNotice.isEmpty {
                 self.state.isPillVisible = false
             }
         }

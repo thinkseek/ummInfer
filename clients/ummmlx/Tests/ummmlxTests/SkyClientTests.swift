@@ -690,4 +690,158 @@ struct SkyLiveTests {
         #expect(sky.logs[0].role == .user)
         #expect(sky.logs[0].text == "帮我打开备忘录")
     }
+
+    @Test("Full-duplex speech_started non_interrupting and live_input_queued preserve execution and checkpoint")
+    @MainActor
+    func fullDuplexNonInterruptingSpeechAndLiveInputQueued() throws {
+        let suiteName = "dev.umminfer.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sky = SkyLiveController(userDefaults: defaults, persistenceEnabled: false)
+        sky.isActive = true
+        sky.isMicEnabled = true
+
+        // Arm an active multi-step execution batch with checkpoint.
+        let initialGoal = try SkyRealtimeWire.encodeJSON([
+            "type": "transcription.segment",
+            "text": "画一只小猫",
+            "is_final": true,
+        ])
+        sky.handleServerJSON(initialGoal)
+        let batch = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.commands",
+            "batch_id": "batch_fd_1",
+            "has_done": false,
+            "commands": [["kind": "wait", "raw": "wait 250", "ms": 250]],
+        ])
+        sky.handleServerJSON(batch)
+        #expect(sky.isExecutingActions == true)
+        #expect(sky.isBusy == true)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+        let genBefore = sky.currentTurnGeneration
+        let statusBefore = sky.status
+
+        // 1. Non-interrupting speech_started MUST light up voice UI without aborting execution.
+        let speechStarted = try SkyRealtimeWire.encodeJSON([
+            "type": "input_audio_buffer.speech_started",
+            "non_interrupting": true,
+        ])
+        sky.handleServerJSON(speechStarted)
+        #expect(sky.isUserSpeaking == true)
+        #expect(sky.isHearingSound == true)
+        #expect(sky.isExecutingActions == true)
+        #expect(sky.status == statusBefore)
+        #expect(sky.currentTurnGeneration == genBefore)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+
+        // 2. computer.live_input_queued sets transientNotice ("已融入：...") without touching execution/checkpoint.
+        let queued = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.live_input_queued",
+            "text": "把耳朵画大一点并加上蝴蝶结装饰",
+        ])
+        sky.handleServerJSON(queued)
+        #expect(sky.transientNotice == "已融入：把耳朵画大一点并加上蝴蝶结装饰")
+        #expect(sky.isExecutingActions == true)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+
+        // Truncates smoothly at 16 characters for longer queued prompts.
+        let queuedLong = try SkyRealtimeWire.encodeJSON([
+            "type": "computer.live_input_queued",
+            "text": "一二三四五六七八九十十一十二十三十四十五",
+        ])
+        sky.handleServerJSON(queuedLong)
+        #expect(sky.transientNotice == "已融入：一二三四五六七八九十十一十二十三")
+        #expect(sky.isExecutingActions == true)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+
+        // 3. Full-duplex typed prompt while busy appends user bubble without bumping turnGeneration or stopping actions.
+        sky.draftPrompt = "眼睛画亮一点"
+        sky.sendTypedPrompt()
+        #expect(sky.draftPrompt.isEmpty)
+        #expect(sky.isExecutingActions == true)
+        #expect(sky.currentTurnGeneration == genBefore)
+        #expect(sky.activeCheckpointSnapshot?.active == true)
+        #expect(sky.transientNotice == "已融入下一步")
+        #expect(sky.logs.last?.role == .user)
+        #expect(sky.logs.last?.text == "眼睛画亮一点")
+
+        // 4. Explicit typed stop word while busy immediately interrupts instead of queuing.
+        sky.draftPrompt = "别画了"
+        sky.sendTypedPrompt()
+        #expect(sky.isExecutingActions == false)
+        #expect(sky.isUserSpeaking == false)
+        #expect(sky.isHearingSound == false)
+        #expect(sky.livePartialCaption.isEmpty)
+        #expect(sky.status == "已停止")
+        #expect(sky.isBusy == false)
+        #expect(sky.activeCheckpointSnapshot == nil)
+        #expect(sky.currentTurnGeneration > genBefore)
+
+        sky.stop()
+    }
+
+    @Test("Stop button when idle disconnects cleanly, isBusy covers all active phases, and 2xEsc stops idle session")
+    @MainActor
+    func stopWhenIdleAndBusyPhasesAndDoubleEsc() throws {
+        let suiteName = "dev.umminfer.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sky = SkyLiveController(userDefaults: defaults, persistenceEnabled: false)
+
+        // 1. Verify isBusy covers every active phase.
+        sky.isActive = true
+        for busyStatus in ["Thinking…", "Executing (2 actions)…", "Speaking…", "Live · Observing result…", "思考中…"] {
+            sky.status = busyStatus
+            #expect(sky.isBusy == true)
+        }
+        sky.status = "Live · Watching screen"
+        #expect(sky.isBusy == false)
+        sky.status = "已停止"
+        #expect(sky.isBusy == false)
+        #expect(sky.shortStatusLabel == "已停止")
+
+        // 2. triggerHumanInterrupt(reason: "stop_button") clears voice & task state cleanly.
+        sky.isExecutingActions = true
+        sky.isUserSpeaking = true
+        sky.isHearingSound = true
+        sky.livePartialCaption = "测试字幕"
+        sky.triggerHumanInterrupt(reason: "stop_button")
+        #expect(sky.isActive == true)
+        #expect(sky.isExecutingActions == false)
+        #expect(sky.isUserSpeaking == false)
+        #expect(sky.isHearingSound == false)
+        #expect(sky.livePartialCaption.isEmpty)
+        #expect(sky.status == "已停止")
+        #expect(sky.isBusy == false)
+
+        // 3. stop() when idle cleanly flips isActive, isMicEnabled, isExecutingActions to false.
+        sky.isMicEnabled = true
+        sky.isExecutingActions = false
+        sky.stop()
+        #expect(sky.isActive == false)
+        #expect(sky.isMicEnabled == false)
+        #expect(sky.isExecutingActions == false)
+        #expect(sky.status == "Idle")
+
+        // 4. 2xEsc ("double_esc" and "double_escape") when idle stops Sky completely.
+        for escReason in ["double_esc", "double_escape"] {
+            sky.isActive = true
+            sky.isMicEnabled = true
+            sky.status = "Live · Watching screen"
+            #expect(sky.isBusy == false)
+            sky.triggerHumanInterrupt(reason: escReason)
+            #expect(sky.isActive == false)
+            #expect(sky.isMicEnabled == false)
+            #expect(sky.isExecutingActions == false)
+        }
+
+        // 5. Explicit stop word detection covers Chinese & English keywords cleanly.
+        for word in ["停", "停下", "停止", "别画了", "取消", "stop", "STOP!", "cancel", "pause", "halt"] {
+            #expect(SkyLiveController.isExplicitStopCommand(word) == true)
+        }
+        #expect(SkyLiveController.isExplicitStopCommand("画大一点") == false)
+        #expect(SkyLiveController.isExplicitStopCommand("不要停止继续画") == false)
+    }
 }

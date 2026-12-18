@@ -46,6 +46,10 @@ struct VisualSharedConfig {
   int budget_tokens = 4096;  // Target per-layer average KV budget (e.g. 2K/4K/8K)
   int recent_window = 512;   // WN: protected recent streaming tokens
   int prefix_tokens = 0;     // P: fixed text prefix kept before store
+  // Minimum number of newest complete visual frames kept 100% UNCOMPRESSED in
+  // the recent tail (`rtok_`) and never pushed into the lossy evicted store
+  // (subject to strict budget safety so `over_base_max <= 0` always holds).
+  int min_recent_visual_chunks = 0;
 
   // visual_shared hyperparameters (PR #1 verified defaults).
   float nonvis_scale = 0.0f;  // Suppress mid-stream non-visual sinks
@@ -203,6 +207,7 @@ class VisualSharedKvController {
     ruse_.assign(L, std::vector<std::vector<float>>(H));
     rtok_.clear();
     rchk_.clear();
+    chunk_has_visual_.clear();
     stream_token_ids_.clear();
     stream_token_pinned_.clear();
     vc_.clear();
@@ -221,6 +226,16 @@ class VisualSharedKvController {
     const int nprev = static_cast<int>(rtok_.size());
     const int chunk_id = next_chunk_id_++;
     const int L_new = static_cast<int>(token_ids.size());
+    bool has_visual = false;
+    if (cfg_.visual_token_id >= 0) {
+      for (int tid : token_ids) {
+        if (tid == cfg_.visual_token_id) {
+          has_visual = true;
+          break;
+        }
+      }
+    }
+    chunk_has_visual_[chunk_id] = has_visual ? 1 : 0;
     stream_token_ids_.insert(stream_token_ids_.end(), token_ids.begin(),
                              token_ids.end());
     stream_token_pinned_.insert(stream_token_pinned_.end(),
@@ -299,6 +314,21 @@ class VisualSharedKvController {
   // Compute the exact number of oldest recent-window tokens that will leave
   // into the score-ranked store on the next `step_evict()` call.
   int peek_leaving_count() const noexcept {
+    int total_vis_chunks = 0;
+    if (cfg_.min_recent_visual_chunks > 0) {
+      int last_c = -1;
+      for (int c : rchk_) {
+        if (c != last_c) {
+          last_c = c;
+          auto it = chunk_has_visual_.find(c);
+          if (it != chunk_has_visual_.end() && it->second != 0) {
+            ++total_vis_chunks;
+          }
+        }
+      }
+    }
+    const int max_safe_rec =
+        std::max(cfg_.recent_window, cfg_.budget_tokens - cfg_.prefix_tokens - 512);
     int nf = 0;
     while (true) {
       const int rem = static_cast<int>(rchk_.size()) - nf;
@@ -312,7 +342,17 @@ class VisualSharedKvController {
         }
       }
       if (!has_other_chunk) break;
+      bool min_is_visual = false;
+      if (cfg_.min_recent_visual_chunks > 0) {
+        auto it = chunk_has_visual_.find(min_chk);
+        min_is_visual = (it != chunk_has_visual_.end() && it->second != 0);
+        if (min_is_visual && total_vis_chunks <= cfg_.min_recent_visual_chunks &&
+            rem <= max_safe_rec) {
+          break;
+        }
+      }
       while (nf < static_cast<int>(rchk_.size()) && rchk_[nf] == min_chk) ++nf;
+      if (min_is_visual) --total_vis_chunks;
     }
     return nf;
   }
@@ -544,6 +584,9 @@ class VisualSharedKvController {
           P + nrec + (f > 0 ? std::min(f * base, vc_[f]) : 0);
     }
 
+    for (int i = 0; i < nf; ++i) {
+      chunk_has_visual_.erase(rchk_[i]);
+    }
     rtok_.erase(rtok_.begin(), rtok_.begin() + nf);
     rchk_.erase(rchk_.begin(), rchk_.begin() + nf);
 
@@ -577,6 +620,7 @@ class VisualSharedKvController {
   std::vector<std::vector<std::vector<float>>> ruse_;  // [L][H][nrec]
   std::vector<int> rtok_;
   std::vector<int> rchk_;
+  std::unordered_map<int, uint8_t> chunk_has_visual_;
   std::vector<int> stream_token_ids_;
   std::vector<uint8_t> stream_token_pinned_;
   std::unordered_map<int, int> vc_;

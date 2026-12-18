@@ -976,9 +976,17 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       name == "draw_parametric") {
     nlohmann::json curves_arr;
     if (!get_array(args, "curves", curves_arr) &&
-        !get_array(args, "shapes", curves_arr)) {
-      // Also allow a single top-level curve object `{cx, cy, x_cos/epicycles...}`.
-      if (args.contains("cx") || args.contains("x0") || args.contains("center")) {
+        !get_array(args, "shapes", curves_arr) &&
+        !get_array(args, "contours", curves_arr) &&
+        !get_array(args, "paths", curves_arr) &&
+        !get_array(args, "strokes", curves_arr) &&
+        !get_array(args, "parts", curves_arr) &&
+        !get_array(args, "elements", curves_arr)) {
+      // Also allow a single top-level curve object (`{cx, cy, ...}` or `{points:...}`).
+      if (args.contains("cx") || args.contains("x0") || args.contains("center") ||
+          args.contains("points") || args.contains("epicycles") ||
+          args.contains("x_cos") || args.contains("y_sin") ||
+          args.contains("rx") || args.contains("radius")) {
         curves_arr = nlohmann::json::array({args});
       } else {
         out_err = "draw_fourier requires array `curves` of {cx, cy, x_cos/x_sin/y_cos/y_sin or epicycles}";
@@ -1028,10 +1036,14 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (curve.contains("samples")) (void)json_to_double(curve["samples"], samples_d);
       const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 8, 64);
 
-      // Mode 1: Direct contour `points: [[x,y],...]` -> Exact C++20 Complex
-      // Discrete Fourier Transform (DFT) + top-H epicycle smooth reconstruction!
+      // Mode 1: Direct contour `points: [[x,y],...]` (or `[{x,y},...]`) ->
+      // Exact C++20 Complex Discrete Fourier Transform (DFT) + smooth curve
+      // reconstruction (or direct drag for 2-point line segments).
       nlohmann::json pts_arr;
-      if (get_array(curve, "points", pts_arr) && pts_arr.size() >= 3) {
+      if ((get_array(curve, "points", pts_arr) ||
+           get_array(curve, "pts", pts_arr) ||
+           get_array(curve, "polyline", pts_arr)) &&
+          pts_arr.size() >= 2) {
         std::vector<std::pair<double, double>> raw_pts;
         raw_pts.reserve(pts_arr.size());
         for (const auto& p : pts_arr) {
@@ -1039,7 +1051,25 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           if (p.is_array() && p.size() >= 2 &&
               json_to_double(p[0], px) && json_to_double(p[1], py)) {
             raw_pts.emplace_back(px, py);
+          } else if (p.is_object() && p.contains("x") && p.contains("y") &&
+                     json_to_double(p["x"], px) && json_to_double(p["y"], py)) {
+            raw_pts.emplace_back(px, py);
           }
+        }
+        if (raw_pts.size() == 2) {
+          SkyCommand c;
+          c.kind = SkyCommandKind::kDrag;
+          c.x = std::round(raw_pts[0].first);
+          c.y = std::round(raw_pts[0].second);
+          c.x2 = std::round(raw_pts[1].first);
+          c.y2 = std::round(raw_pts[1].second);
+          c.has_coords = true;
+          sum_x += c.x + c.x2;
+          sum_y += c.y + c.y2;
+          pt_cnt += 2;
+          parsed_curves.push_back({std::move(c)});
+          ++emitted;
+          continue;
         }
         if (raw_pts.size() >= 3) {
           const bool closed = curve.contains("closed") ? get_bool(curve, "closed") : true;
@@ -1688,10 +1718,14 @@ inline bool parse_dsv41_dsml_calls(
         pcur = inv_body.size();
       }
       if (pname_it == pattrs.end() || pname_it->second.empty()) {
-        if (parse_errors) {
-          parse_errors->push_back("DSML parameter missing name attribute");
+        // Ignore a stray/truncated trailing parameter tag if this invocation
+        // already parsed valid arguments so a 38-stroke drawing isn't tainted.
+        if (args.empty()) {
+          if (parse_errors) {
+            parse_errors->push_back("DSML parameter missing name attribute");
+          }
+          param_err = true;
         }
-        param_err = true;
         continue;
       }
       const std::string& pname = pname_it->second;

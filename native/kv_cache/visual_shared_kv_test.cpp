@@ -224,6 +224,62 @@ void test_dialogue_pin_survives_nonvis_eviction() {
   check(ctrl.stats().over_base_max <= 0, "dialogue pin preserves exact over_base_max <= 0");
 }
 
+void test_min_recent_visual_chunks_tail_protection() {
+  constexpr int kVtok = 129264;
+  VisualSharedConfig cfg;
+  cfg.algo = StreamingKvAlgo::kVisualShared;
+  cfg.num_full_layers = 4;
+  cfg.num_kv_heads = 1;
+  cfg.visual_token_id = kVtok;
+  cfg.budget_tokens = 16384;
+  cfg.recent_window = 4608;
+  cfg.min_recent_visual_chunks = 2;
+  cfg.prefix_tokens = 1700;
+  cfg.sink_tokens = 8;
+  cfg.nonvis_scale = 1.0f;
+  cfg.shared_all = true;
+  cfg.facl = {1, 1, 1, 1};
+
+  VisualSharedKvController ctrl(cfg);
+  for (int f = 0; f < 30; ++f) {
+    // 1048-token frame chunk (visual patches + metadata tokens)
+    std::vector<int> frame(1048, kVtok);
+    for (int i = 0; i < 40; ++i) frame[i] = 100 + i;
+    const int nprev = ctrl.begin_chunk(frame, false);
+    if (nprev > 0) {
+      std::vector<float> attn(static_cast<size_t>(nprev), 1.0f / nprev);
+      for (int L = 0; L < 4; ++L) ctrl.accumulate_later_use_kv(L, nprev, attn.data());
+    }
+    const auto plans = ctrl.step_evict();
+    check(ctrl.stats().over_base_max <= 0, "min_recent_visual_chunks over_base_max <= 0");
+    if (f >= 1) {
+      check(ctrl.recent_len() >= 2 * 1048,
+            "at least 2 newest complete visual frames must remain uncompressed in recent tail");
+      // Verify the trailing 2*1048 columns are strictly contiguous (zero eviction holes!).
+      const auto& cols = plans[0].keep_cols[0];
+      const int tail_n = 2 * 1048;
+      check(static_cast<int>(cols.size()) >= tail_n, "keep_cols covers protected visual tail");
+      for (int k = 1; k < tail_n; ++k) {
+        const int a = cols[cols.size() - static_cast<size_t>(tail_n) + static_cast<size_t>(k) - 1];
+        const int b = cols[cols.size() - static_cast<size_t>(tail_n) + static_cast<size_t>(k)];
+        if (b != a + 1) {
+          check(false, "newest 2 visual frames must stay strictly contiguous without eviction");
+          break;
+        }
+      }
+    }
+    // Interleave a 650-token pinned assistant drawing turn!
+    std::vector<int> asst(650, 500 + f);
+    (void)ctrl.begin_chunk(asst, true);
+    (void)ctrl.step_evict();
+    check(ctrl.stats().over_base_max <= 0, "post-assistant eviction over_base_max <= 0");
+    if (f >= 1) {
+      check(ctrl.recent_len() >= 2 * 1048 + 650,
+            "interleaved assistant turn must NOT evict the newest 2 complete visual frames");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -231,6 +287,7 @@ int main() {
   test_visual_shared_sink_pinning_and_nonvis_suppression();
   test_gate_vnorm_and_snorm();
   test_dialogue_pin_survives_nonvis_eviction();
+  test_min_recent_visual_chunks_tail_protection();
   std::cout << "VISUAL_SHARED_KV_TEST PASS checks=" << g_checks << "\n";
   return 0;
 }
