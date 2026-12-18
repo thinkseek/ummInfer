@@ -3118,7 +3118,7 @@ class RealtimeApi::Impl {
       std::string notes_block =
           "[Earlier session notes (preserved across 16K rolling visual KV compactions):\n";
       for (const auto& n : session->sky.session_notes) {
-        if (notes_block.size() + n.size() + 4 > 1400) break;
+        if (notes_block.size() + n.size() + 4 > 3600) break;
         notes_block += "- " + n + "\n";
       }
       notes_block += "]\n";
@@ -3314,7 +3314,7 @@ class RealtimeApi::Impl {
 
     auto is_info_tool = [](const std::string& kind) {
       return kind == "web_search" || kind == "fetch_url" || kind == "shell" ||
-             kind == "open_url" || kind == "open_app";
+             kind == "open_url" || kind == "open_app" || kind == "zoom_region";
     };
 
     // Keep tool-turn context lean (~150 tokens instead of ~3,000):
@@ -3593,6 +3593,12 @@ class RealtimeApi::Impl {
                  "'. Seamlessly incorporate their request (if they asked for a "
                  "new subject, clear the canvas once and draw the new subject "
                  "immediately) in your VERY NEXT tool call!");
+    } else if (primary_tool == "zoom_region" && failed_cmds == 0) {
+      obs["next_instruction"] =
+          "The latest frame is your MAGNIFIED vernier zoom crop with exact 1px/5px/10px "
+          "full-screen coordinate rulers! Read the exact full-screen (x,y) straight off the "
+          "numbered ticks (sub-1px accuracy) and execute your precise click/drag/fill_fields "
+          "immediately (or call zoom_region with smaller radius=28 if you need 20x micro-zoom).";
     } else {
       obs["next_instruction"] =
           (has_visual_diff && ran_desktop_mutating && !screen_changed)
@@ -4350,17 +4356,27 @@ class RealtimeApi::Impl {
                 {
                   std::string vis_note =
                       serve_detail::trim_ascii(session->response_text);
+                  if (vis_note.size() < 4) {
+                    for (const auto& c : session->sky_filter.commands()) {
+                      if (c.kind == serve_detail::SkyCommandKind::kDone &&
+                          !c.text.empty()) {
+                        vis_note = serve_detail::trim_ascii(c.text);
+                        break;
+                      }
+                    }
+                  }
                   if (vis_note.size() >= 4 &&
-                      session->sky.task_active) {
+                      (session->sky.task_active ||
+                       session->sky_filter.has_done_command())) {
                     std::replace(vis_note.begin(), vis_note.end(), '\n', ' ');
-                    utf8_truncate_safe(vis_note, 160);
+                    utf8_truncate_safe(vis_note, 480);
                     const std::string entry =
                         "Step " + std::to_string(session->computer_step_count) +
                         ": " + vis_note;
                     if (session->sky.session_notes.empty() ||
                         session->sky.session_notes.back() != entry) {
                       session->sky.session_notes.push_back(entry);
-                      while (session->sky.session_notes.size() > 20) {
+                      while (session->sky.session_notes.size() > 24) {
                         session->sky.session_notes.erase(
                             session->sky.session_notes.begin());
                       }
@@ -4495,12 +4511,11 @@ class RealtimeApi::Impl {
                                                              /*include_ax=*/false)},
                                {"next_instruction",
                                 "Invoke a valid declared tool now (e.g. open_app, "
-                                "open_url, click, drag, draw_fourier, draw_strokes, "
+                                "open_url, click, zoom_region, drag, draw_fourier, draw_strokes, "
                                 "fill_fields, type_text, hotkey, press_key, web_search, "
                                 "finish_task). NEVER emit all-zero arrays like [0,0,0,...]! "
-                                "For draw_fourier pass short non-zero harmonics (rx/ry or "
-                                "1-3 x_cos/y_sin terms) OR contour points:[[x,y],...] for "
-                                "automatic C++ DFT, or use draw_strokes."}});
+                                "For draw_fourier pass fibonacci_spiral, spline/DFT points, or "
+                                "short non-zero harmonics (rx/ry, x_cos/y_sin, scales/passes)."}});
                     } else if (mid_task_stall || action_prose_stall) {
                       auto_nudge_tool = "agent_loop";
                       auto_nudge_prompt = json_dump_safe(

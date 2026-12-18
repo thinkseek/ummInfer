@@ -738,6 +738,11 @@ final class SkyDesktopExecutor {
                 overlay.addAnnotation(.label(point: resolveGlobalPoint(x: x, y: y), text: lbl))
             }
 
+        case "zoom_region":
+            // Read-only foveated vernier loupe crop handled directly by SkyLiveController
+            // + SkyScreenCapture without moving the OS pointer.
+            return nil
+
         default:
             break
         }

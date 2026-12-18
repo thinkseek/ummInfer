@@ -152,6 +152,7 @@ enum class SkyCommandKind {
   kPress,
   kWait,
   kAnnotate,
+  kZoomRegion,
   kWebSearch,
   kFetchUrl,
   kOpenUrl,
@@ -194,6 +195,7 @@ inline const char* sky_command_kind_name(SkyCommandKind k) noexcept {
     case SkyCommandKind::kPress: return "press";
     case SkyCommandKind::kWait: return "wait";
     case SkyCommandKind::kAnnotate: return "annotate";
+    case SkyCommandKind::kZoomRegion: return "zoom_region";
     case SkyCommandKind::kWebSearch: return "web_search";
     case SkyCommandKind::kFetchUrl: return "fetch_url";
     case SkyCommandKind::kOpenUrl: return "open_url";
@@ -264,6 +266,12 @@ inline nlohmann::json sky_command_to_json(const SkyCommand& cmd) {
         j["height"] = cmd.height;
       }
       if (!cmd.label.empty()) j["label"] = cmd.label;
+      break;
+    case SkyCommandKind::kZoomRegion:
+      j["x"] = cmd.x;
+      j["y"] = cmd.y;
+      j["radius"] = cmd.radius;
+      if (!cmd.label.empty()) j["note"] = cmd.label;
       break;
     case SkyCommandKind::kWebSearch:
       j["query"] = cmd.text;
@@ -513,6 +521,9 @@ inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
                cmd.label;
       }
       return "annotate clear";
+    case SkyCommandKind::kZoomRegion:
+      return "zoom_region " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + "," +
+             fmt_num(cmd.radius);
     case SkyCommandKind::kWebSearch:
       return "web_search " + cmd.text;
     case SkyCommandKind::kFetchUrl:
@@ -1198,7 +1209,8 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     return true;
   }
   if (name == "draw_fourier" || name == "fourier_draw" ||
-      name == "draw_parametric") {
+      name == "draw_parametric" || name == "draw_fibonacci" ||
+      name == "draw_curves") {
     nlohmann::json curves_arr;
     if (!get_array(args, "curves", curves_arr) &&
         !get_array(args, "shapes", curves_arr) &&
@@ -1211,10 +1223,11 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (args.contains("cx") || args.contains("x0") || args.contains("center") ||
           args.contains("points") || args.contains("epicycles") ||
           args.contains("x_cos") || args.contains("y_sin") ||
-          args.contains("rx") || args.contains("radius")) {
+          args.contains("rx") || args.contains("radius") ||
+          args.contains("start_radius") || args.contains("mode")) {
         curves_arr = nlohmann::json::array({args});
       } else {
-        out_err = "draw_fourier requires array `curves` of {cx, cy, x_cos/x_sin/y_cos/y_sin or epicycles}";
+        out_err = "draw_fourier requires array `curves` of {points/mode/cx,cy,x_cos/y_sin/epicycles/fibonacci_spiral}";
         return false;
       }
     }
@@ -1247,23 +1260,197 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       }
       return v;
     };
+    auto read_curve_center = [&](const nlohmann::json& curve, double& cx,
+                                 double& cy) -> bool {
+      if (curve.contains("cx") && curve.contains("cy") &&
+          json_to_double(curve["cx"], cx) && json_to_double(curve["cy"], cy)) {
+        return true;
+      }
+      if (curve.contains("x0") && curve.contains("y0") &&
+          json_to_double(curve["x0"], cx) && json_to_double(curve["y0"], cy)) {
+        return true;
+      }
+      nlohmann::json ctr;
+      if (get_array(curve, "center", ctr) && ctr.size() >= 2 &&
+          json_to_double(ctr[0], cx) && json_to_double(ctr[1], cy)) {
+        return true;
+      }
+      return false;
+    };
     constexpr double kPi = 3.14159265358979323846;
     constexpr double kTwoPi = 2.0 * kPi;
-    constexpr int kMaxFourierSegments = 128;
+    constexpr double kPhi = 1.6180339887498948482;
+    constexpr int kMaxFourierSegments = 512;
     std::vector<std::vector<SkyCommand>> parsed_curves;
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
     bool saw_zero_only_curve = false;
+
+    // Emit one or more scaled/offset multi-stroke passes from a sampled curve.
+    // Supports Fibonacci golden-scale layering (`scales:[1.0, 0.618, 0.382]`),
+    // multi-stroke parallel offsets (`offsets:[[0,0],[3,2]]`), or sketch `passes:2..3`.
+    auto emit_layered_polyline =
+        [&](const std::vector<std::pair<double, double>>& base_pts, bool closed,
+            const nlohmann::json& curve, bool has_pivot, double piv_x,
+            double piv_y) {
+          if (base_pts.size() < 2) return;
+          if (!has_pivot) {
+            double sx = 0.0, sy = 0.0;
+            for (const auto& pt : base_pts) {
+              sx += pt.first;
+              sy += pt.second;
+            }
+            piv_x = sx / static_cast<double>(base_pts.size());
+            piv_y = sy / static_cast<double>(base_pts.size());
+          }
+          std::vector<double> scales;
+          nlohmann::json sc_arr;
+          if (get_array(curve, "scales", sc_arr)) {
+            for (const auto& el : sc_arr) {
+              double s = 1.0;
+              if (json_to_double(el, s) && s >= 0.05 && s <= 4.0) {
+                scales.push_back(s);
+              }
+              if (scales.size() >= 5) break;
+            }
+          }
+          if (scales.empty()) scales.push_back(1.0);
+
+          std::vector<std::pair<double, double>> offsets;
+          nlohmann::json off_arr;
+          if (get_array(curve, "offsets", off_arr)) {
+            for (const auto& el : off_arr) {
+              double ox = 0.0, oy = 0.0;
+              if (el.is_array() && el.size() >= 2 &&
+                  json_to_double(el[0], ox) && json_to_double(el[1], oy)) {
+                offsets.emplace_back(std::clamp(ox, -200.0, 200.0),
+                                     std::clamp(oy, -200.0, 200.0));
+              }
+              if (offsets.size() >= 4) break;
+            }
+          } else if (curve.contains("passes")) {
+            double p_d = 1.0;
+            if (json_to_double(curve["passes"], p_d)) {
+              const int passes = std::clamp(static_cast<int>(std::llround(p_d)), 1, 3);
+              offsets.emplace_back(0.0, 0.0);
+              if (passes >= 2) offsets.emplace_back(2.0, 1.5);
+              if (passes >= 3) offsets.emplace_back(-1.5, 2.0);
+            }
+          }
+          if (offsets.empty()) offsets.emplace_back(0.0, 0.0);
+
+          for (double sc : scales) {
+            for (const auto& off : offsets) {
+              if (emitted >= kMaxFourierSegments) return;
+              std::vector<std::pair<double, double>> pts;
+              pts.reserve(base_pts.size() + 2);
+              for (const auto& pt : base_pts) {
+                const double nx = std::round(piv_x + (pt.first - piv_x) * sc + off.first);
+                const double ny = std::round(piv_y + (pt.second - piv_y) * sc + off.second);
+                if (pts.empty() || nx != pts.back().first || ny != pts.back().second) {
+                  pts.emplace_back(nx, ny);
+                }
+              }
+              if (closed && pts.size() >= 3) {
+                if (pts.back().first != pts.front().first ||
+                    pts.back().second != pts.front().second) {
+                  pts.push_back(pts.front());
+                }
+                // Subtle closure overlap prevents Excalidraw freedraw start-gap.
+                const double ov_x = std::round(pts[0].first + (pts[1].first - pts[0].first) * 0.35);
+                const double ov_y = std::round(pts[0].second + (pts[1].second - pts[0].second) * 0.35);
+                if (ov_x != pts.back().first || ov_y != pts.back().second) {
+                  pts.emplace_back(ov_x, ov_y);
+                }
+              }
+              if (pts.size() < 2) continue;
+              std::vector<SkyCommand> curve_cmds;
+              curve_cmds.reserve(pts.size() - 1);
+              for (size_t k = 1; k < pts.size() && emitted < kMaxFourierSegments; ++k) {
+                SkyCommand c;
+                c.kind = SkyCommandKind::kDrag;
+                c.x = pts[k - 1].first;
+                c.y = pts[k - 1].second;
+                c.x2 = pts[k].first;
+                c.y2 = pts[k].second;
+                c.has_coords = true;
+                sum_x += c.x + c.x2;
+                sum_y += c.y + c.y2;
+                pt_cnt += 2;
+                curve_cmds.push_back(std::move(c));
+                ++emitted;
+              }
+              if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
+            }
+          }
+        };
+
     for (const auto& curve : curves_arr) {
       if (!curve.is_object() || emitted >= kMaxFourierSegments) continue;
-      double samples_d = 24.0;
+      double samples_d = 28.0;
       if (curve.contains("samples")) (void)json_to_double(curve["samples"], samples_d);
-      const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 8, 64);
+      const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 8, 96);
+      std::string mode;
+      if (curve.contains("mode") && curve["mode"].is_string()) {
+        mode = lower_ascii(curve["mode"].get_ref<const std::string&>());
+      } else if (curve.contains("fit") && curve["fit"].is_string()) {
+        mode = lower_ascii(curve["fit"].get_ref<const std::string&>());
+      } else if (curve.contains("type") && curve["type"].is_string()) {
+        mode = lower_ascii(curve["type"].get_ref<const std::string&>());
+      }
+
+      // Mode 0A: Native Fibonacci / Golden-Ratio Logarithmic Spiral:
+      // r(theta) = a * phi^(2 * theta / pi), phi = (1 + sqrt(5)) / 2.
+      if (mode == "fibonacci_spiral" || mode == "golden_spiral" ||
+          mode == "fibonacci" || get_bool(curve, "fibonacci_spiral")) {
+        double cx = 0.0, cy = 0.0;
+        if (read_curve_center(curve, cx, cy)) {
+          double a = 10.0;
+          if (curve.contains("start_radius")) (void)json_to_double(curve["start_radius"], a);
+          else if (curve.contains("a")) (void)json_to_double(curve["a"], a);
+          else if (curve.contains("r0")) (void)json_to_double(curve["r0"], a);
+          a = std::clamp(a, 1.0, 400.0);
+          double turns = 1.25;
+          if (curve.contains("turns")) (void)json_to_double(curve["turns"], turns);
+          if (curve.contains("end_radius")) {
+            double er = 0.0;
+            if (json_to_double(curve["end_radius"], er) && er > a * 1.05) {
+              turns = std::log(er / a) / (4.0 * std::log(kPhi));
+            }
+          }
+          turns = std::clamp(turns, 0.15, 3.5);
+          double start_deg = 0.0;
+          if (curve.contains("start_angle_deg")) (void)json_to_double(curve["start_angle_deg"], start_deg);
+          else if (curve.contains("angle_deg")) (void)json_to_double(curve["angle_deg"], start_deg);
+          double dir = 1.0;
+          if (curve.contains("direction")) (void)json_to_double(curve["direction"], dir);
+          dir = (dir < 0.0) ? -1.0 : 1.0;
+          double aspect = 1.0;
+          if (curve.contains("aspect")) (void)json_to_double(curve["aspect"], aspect);
+          aspect = std::clamp(aspect, 0.25, 3.0);
+          const int sp_samples = std::clamp(samples < 24 ? 36 : samples, 16, 96);
+          const double th0 = start_deg * kPi / 180.0;
+          const double max_th = turns * kTwoPi;
+          const double growth_k = (2.0 * std::log(kPhi)) / kPi;
+          std::vector<std::pair<double, double>> sp_pts;
+          sp_pts.reserve(static_cast<size_t>(sp_samples + 1));
+          for (int s = 0; s <= sp_samples; ++s) {
+            const double th = max_th * (static_cast<double>(s) / static_cast<double>(sp_samples));
+            const double r = a * std::exp(growth_k * th);
+            const double ang = th0 + dir * th;
+            sp_pts.emplace_back(cx + r * std::cos(ang), cy + r * std::sin(ang) * aspect);
+          }
+          emit_layered_polyline(sp_pts, /*closed=*/false, curve, /*has_pivot=*/true, cx, cy);
+          continue;
+        }
+      }
 
       // Mode 1: Direct contour `points: [[x,y],...]` (or `[{x,y},...]`) ->
-      // Exact C++20 Complex Discrete Fourier Transform (DFT) + smooth curve
-      // reconstruction (or direct drag for 2-point line segments).
+      // (a) Centripetal Catmull-Rom smooth spline (zero Gibbs overshoot, exact
+      //     interpolation through every waypoint — default for `mode=spline` /
+      //     `fibonacci_spline` / open curves without explicit `dft`), OR
+      // (b) Exact C++20 Complex Discrete Fourier Transform (DFT) reconstruction.
       nlohmann::json pts_arr;
       if ((get_array(curve, "points", pts_arr) ||
            get_array(curve, "pts", pts_arr) ||
@@ -1282,22 +1469,72 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           }
         }
         if (raw_pts.size() == 2) {
-          SkyCommand c;
-          c.kind = SkyCommandKind::kDrag;
-          c.x = std::round(raw_pts[0].first);
-          c.y = std::round(raw_pts[0].second);
-          c.x2 = std::round(raw_pts[1].first);
-          c.y2 = std::round(raw_pts[1].second);
-          c.has_coords = true;
-          sum_x += c.x + c.x2;
-          sum_y += c.y + c.y2;
-          pt_cnt += 2;
-          parsed_curves.push_back({std::move(c)});
-          ++emitted;
+          emit_layered_polyline(raw_pts, /*closed=*/false, curve, false, 0.0, 0.0);
           continue;
         }
         if (raw_pts.size() >= 3) {
           const bool closed = curve.contains("closed") ? get_bool(curve, "closed") : true;
+          const bool use_spline =
+              (mode == "spline" || mode == "fibonacci_spline" ||
+               mode == "catmull_rom" || mode == "smooth" ||
+               (!closed && mode != "dft" && !curve.contains("harmonics")));
+          if (use_spline) {
+            std::vector<std::pair<double, double>> ctrl = raw_pts;
+            if (closed && std::hypot(ctrl.front().first - ctrl.back().first,
+                                     ctrl.front().second - ctrl.back().second) < 1.5 &&
+                ctrl.size() > 3) {
+              ctrl.pop_back();
+            }
+            const int n = static_cast<int>(ctrl.size());
+            const int segs = closed ? n : (n - 1);
+            const int per_seg = std::clamp(samples / std::max(1, segs), 3, 16);
+            auto get_pt = [&](int idx) -> std::pair<double, double> {
+              if (closed) {
+                int m = ((idx % n) + n) % n;
+                return ctrl[static_cast<size_t>(m)];
+              }
+              if (idx < 0) {
+                return {2.0 * ctrl[0].first - ctrl[1].first,
+                        2.0 * ctrl[0].second - ctrl[1].second};
+              }
+              if (idx >= n) {
+                return {2.0 * ctrl[n - 1].first - ctrl[n - 2].first,
+                        2.0 * ctrl[n - 1].second - ctrl[n - 2].second};
+              }
+              return ctrl[static_cast<size_t>(idx)];
+            };
+            auto lerp2 = [](std::pair<double, double> a, std::pair<double, double> b,
+                            double ta, double tb, double t) -> std::pair<double, double> {
+              const double denom = std::max(1e-6, tb - ta);
+              const double w1 = (tb - t) / denom;
+              const double w2 = (t - ta) / denom;
+              return {a.first * w1 + b.first * w2, a.second * w1 + b.second * w2};
+            };
+            std::vector<std::pair<double, double>> sp_pts;
+            sp_pts.reserve(static_cast<size_t>(segs * per_seg + 2));
+            for (int i = 0; i < segs; ++i) {
+              const auto p0 = get_pt(i - 1);
+              const auto p1 = get_pt(i);
+              const auto p2 = get_pt(i + 1);
+              const auto p3 = get_pt(i + 2);
+              const double t0 = 0.0;
+              const double t1 = t0 + std::pow(std::max(1e-4, std::hypot(p1.first - p0.first, p1.second - p0.second)), 0.5);
+              const double t2 = t1 + std::pow(std::max(1e-4, std::hypot(p2.first - p1.first, p2.second - p1.second)), 0.5);
+              const double t3 = t2 + std::pow(std::max(1e-4, std::hypot(p3.first - p2.first, p3.second - p2.second)), 0.5);
+              for (int k = 0; k < per_seg; ++k) {
+                const double t = t1 + (t2 - t1) * (static_cast<double>(k) / static_cast<double>(per_seg));
+                const auto a1 = lerp2(p0, p1, t0, t1, t);
+                const auto a2 = lerp2(p1, p2, t1, t2, t);
+                const auto a3 = lerp2(p2, p3, t2, t3, t);
+                const auto b1 = lerp2(a1, a2, t0, t2, t);
+                const auto b2 = lerp2(a2, a3, t1, t3, t);
+                sp_pts.push_back(lerp2(b1, b2, t1, t2, t));
+              }
+            }
+            sp_pts.push_back(closed ? ctrl.front() : ctrl.back());
+            emit_layered_polyline(sp_pts, closed, curve, false, 0.0, 0.0);
+            continue;
+          }
           double harm_d = 8.0;
           if (curve.contains("harmonics")) (void)json_to_double(curve["harmonics"], harm_d);
           const int H = std::clamp(static_cast<int>(std::llround(harm_d)), 2, 16);
@@ -1357,30 +1594,16 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
                 rx_out += cf.re * c - cf.im * s;
                 ry_out += cf.re * s + cf.im * c;
               }
-              return {std::round(rx_out), std::round(ry_out)};
+              return {rx_out, ry_out};
             };
             const double t_span = closed ? kTwoPi : kPi;
-            std::vector<SkyCommand> curve_cmds;
-            auto prev = eval_dft(0.0);
-            for (int s = 1; s <= samples && emitted < kMaxFourierSegments; ++s) {
+            std::vector<std::pair<double, double>> dft_pts;
+            dft_pts.reserve(static_cast<size_t>(samples + 1));
+            for (int s = 0; s <= samples; ++s) {
               const double t = t_span * (static_cast<double>(s) / static_cast<double>(samples));
-              const auto cur = eval_dft(t);
-              if (cur.first == prev.first && cur.second == prev.second) continue;
-              SkyCommand c;
-              c.kind = SkyCommandKind::kDrag;
-              c.x = prev.first;
-              c.y = prev.second;
-              c.x2 = cur.first;
-              c.y2 = cur.second;
-              c.has_coords = true;
-              sum_x += c.x + c.x2;
-              sum_y += c.y + c.y2;
-              pt_cnt += 2;
-              curve_cmds.push_back(std::move(c));
-              prev = cur;
-              ++emitted;
+              dft_pts.push_back(eval_dft(t));
             }
-            if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
+            emit_layered_polyline(dft_pts, closed, curve, false, 0.0, 0.0);
             continue;
           }
         }
@@ -1389,21 +1612,7 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       // Mode 2: Explicit Fourier harmonics (`x_cos/x_sin/y_cos/y_sin`), complex
       // `epicycles`, or 1st-harmonic ellipse shorthand (`rx`/`ry`/`r`/`radius`).
       double cx = 0.0, cy = 0.0;
-      bool has_center = false;
-      if (curve.contains("cx") && curve.contains("cy") &&
-          json_to_double(curve["cx"], cx) && json_to_double(curve["cy"], cy)) {
-        has_center = true;
-      } else if (curve.contains("x0") && curve.contains("y0") &&
-                 json_to_double(curve["x0"], cx) && json_to_double(curve["y0"], cy)) {
-        has_center = true;
-      } else {
-        nlohmann::json ctr;
-        if (get_array(curve, "center", ctr) && ctr.size() >= 2 &&
-            json_to_double(ctr[0], cx) && json_to_double(ctr[1], cy)) {
-          has_center = true;
-        }
-      }
-      if (!has_center) continue;
+      if (!read_curve_center(curve, cx, cy)) continue;
       auto x_cos = read_coeff_vec(curve, {"x_cos", "cos_x", "ax", "a_x"});
       auto x_sin = read_coeff_vec(curve, {"x_sin", "sin_x", "bx", "b_x"});
       auto y_cos = read_coeff_vec(curve, {"y_cos", "cos_y", "ay", "a_y"});
@@ -1472,6 +1681,8 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (curve.contains("turns")) (void)json_to_double(curve["turns"], turns);
       double t_end = t_start + std::clamp(turns, 0.05, 6.0) * kTwoPi;
       if (curve.contains("t_end")) (void)json_to_double(curve["t_end"], t_end);
+      const bool full_loop = (std::fabs((t_end - t_start) - kTwoPi) < 0.05) &&
+                             (!curve.contains("closed") || get_bool(curve, "closed"));
 
       auto eval_pt = [&](double t) -> std::pair<double, double> {
         double px = cx, py = cy;
@@ -1484,30 +1695,16 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           px += ep.radius * std::cos(ang);
           py += ep.radius * std::sin(ang);
         }
-        return {std::round(px), std::round(py)};
+        return {px, py};
       };
 
-      std::vector<SkyCommand> curve_cmds;
-      auto prev = eval_pt(t_start);
-      for (int s = 1; s <= samples && emitted < kMaxFourierSegments; ++s) {
+      std::vector<std::pair<double, double>> h_pts;
+      h_pts.reserve(static_cast<size_t>(samples + 1));
+      for (int s = 0; s <= samples; ++s) {
         const double t = t_start + (t_end - t_start) * (static_cast<double>(s) / static_cast<double>(samples));
-        const auto cur = eval_pt(t);
-        if (cur.first == prev.first && cur.second == prev.second) continue;
-        SkyCommand c;
-        c.kind = SkyCommandKind::kDrag;
-        c.x = prev.first;
-        c.y = prev.second;
-        c.x2 = cur.first;
-        c.y2 = cur.second;
-        c.has_coords = true;
-        sum_x += c.x + c.x2;
-        sum_y += c.y + c.y2;
-        pt_cnt += 2;
-        curve_cmds.push_back(std::move(c));
-        prev = cur;
-        ++emitted;
+        h_pts.push_back(eval_pt(t));
       }
-      if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
+      emit_layered_polyline(h_pts, full_loop, curve, /*has_pivot=*/true, cx, cy);
     }
     if (emitted == 0) {
       out_err = saw_zero_only_curve
@@ -1556,9 +1753,10 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
         lower_ascii(get_str({"tool_key", "reselect_key", "prefix_key"}));
     const std::string finish_key =
         lower_ascii(get_str({"finish_key", "suffix_key"}));
+    const bool global_bind = get_bool(args, "bind_box") || get_bool(args, "double_click");
     int emitted = 0;
     for (const auto& item : fields_arr) {
-      if (!item.is_object() || emitted >= 12) continue;
+      if (!item.is_object() || emitted >= 20) continue;
       double fx = 0, fy = 0;
       int elem_id = 0;
       const bool has_xy = item.contains("x") && item.contains("y") &&
@@ -1573,14 +1771,18 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (!item.contains("text") || !item["text"].is_string()) continue;
       const std::string val = trim_ascii(item["text"].get_ref<const std::string&>());
       if (val.empty()) continue;
-      if (!tool_key.empty()) {
+      const bool use_bind =
+          global_bind || get_bool(item, "bind_box") || get_bool(item, "double_click");
+      const std::string eff_tool = !tool_key.empty() ? tool_key : (use_bind ? "1" : "");
+      const std::string eff_finish = !finish_key.empty() ? finish_key : (use_bind ? "escape" : "");
+      if (!eff_tool.empty()) {
         SkyCommand pk;
         pk.kind = SkyCommandKind::kPress;
-        pk.text = tool_key;
+        pk.text = eff_tool;
         push_cmd(std::move(pk));
       }
       SkyCommand ck;
-      ck.kind = SkyCommandKind::kClick;
+      ck.kind = use_bind ? SkyCommandKind::kDoubleClick : SkyCommandKind::kClick;
       if (has_xy) {
         ck.x = fx;
         ck.y = fy;
@@ -1599,10 +1801,10 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
         ent.kind = SkyCommandKind::kPress;
         ent.text = "return";
         push_cmd(std::move(ent));
-      } else if (!finish_key.empty()) {
+      } else if (!eff_finish.empty()) {
         SkyCommand fk;
         fk.kind = SkyCommandKind::kPress;
-        fk.text = finish_key;
+        fk.text = eff_finish;
         push_cmd(std::move(fk));
       }
       ++emitted;
@@ -1708,6 +1910,27 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     SkyCommand c;
     c.kind = SkyCommandKind::kFetchUrl;
     c.text = url;
+    push_cmd(std::move(c));
+    return true;
+  }
+  if (name == "zoom_region" || name == "foveate" || name == "inspect_region" ||
+      name == "loupe" || name == "zoom_in") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kZoomRegion;
+    if (!get_xy("x", "y", c.x, c.y)) {
+      out_err = "zoom_region requires numeric `x` and `y`";
+      return false;
+    }
+    c.has_coords = true;
+    double rad = 84.0;
+    if (args.contains("radius") && json_to_double(args["radius"], rad)) {
+      c.radius = std::clamp(rad, 18.0, 260.0);
+    } else if (args.contains("size") && json_to_double(args["size"], rad)) {
+      c.radius = std::clamp(rad * 0.5, 18.0, 260.0);
+    } else {
+      c.radius = 84.0;
+    }
+    c.label = get_str({"note", "label", "target"});
     push_cmd(std::move(c));
     return true;
   }
@@ -2058,6 +2281,12 @@ inline std::string sky_native_tool_specs_json() {
             {"x", {{"description", "Logical X coordinate (0..screen_width) when clicking unbadged canvas/area"}, {"type", "number"}}},
             {"y", {{"description", "Logical Y coordinate (0..screen_height) when clicking unbadged canvas/area"}, {"type", "number"}}}},
            nlohmann::json::array()),
+        fn("zoom_region", "Coarse-to-fine precision loupe! Magnifies a local crop centered at full-screen (x,y) with a 1px/5px/10px vernier coordinate ruler (default radius=84 -> ~8x zoom; pass radius=28 for ~20x micro-zoom) so you can read exact sub-1px (<1px) full-screen coordinates! Read-only (does not click). Follow with click/drag/fill_fields using the exact full-screen (x,y) read from the ruler.",
+           {{"note", {{"description", "Optional short label of what target you are inspecting"}, {"type", "string"}}},
+            {"radius", {{"description", "Half-width in screen pixels (default 84 for 8x zoom; 24-36 for 20x micro-zoom; 120-200 for wide check)"}, {"type", "number"}}},
+            {"x", {{"description", "Coarse full-screen X center"}, {"type", "number"}}},
+            {"y", {{"description", "Coarse full-screen Y center"}, {"type", "number"}}}},
+           {"x", "y"}),
         fn("drag", "Click and drag smoothly from (x1,y1) to (x2,y2) (for single shapes, sliders, or dragging UI).",
            {{"x1", {{"type", "number"}}},
             {"x2", {{"type", "number"}}},
@@ -2070,16 +2299,17 @@ inline std::string sky_native_tool_specs_json() {
             {"reselect_key", {{"description", "Single Excalidraw tool key pressed before EACH stroke: '2'=Rectangle (1 diagonal drag), '4'=Ellipse, '5'=Arrow, '6'=Line, '7'=Pencil"}, {"type", "string"}}},
             {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
-        fn("draw_fourier", "Draw ultra-smooth curves, characters, hearts, peaches, flowers, or epicycles via Fourier Transform! Three compact ways per curve (NEVER emit [0,0,0,...] zero arrays!): (1) Auto-DFT from contour waypoints `{\"points\":[[x1,y1],...],\"harmonics\":6,\"closed\":true,\"samples\":24}` (C++ computes exact complex DFT & smooth Fourier reconstruction!), (2) Short 1-4 non-zero harmonics `{\"cx\":1280,\"cy\":500,\"x_cos\":[140],\"y_sin\":[120],\"samples\":24}` or ellipse `{\"cx\":1280,\"cy\":500,\"rx\":140,\"ry\":120}`, (3) Complex `epicycles:[[freq,radius,phase_deg],...]`. Always omit zero arrays!",
+        fn("draw_fourier", "Draw ultra-smooth mathematical curves via Fibonacci/Golden Spiral, Centripetal Catmull-Rom Spline, or Complex Fourier Transform with multi-stroke/multi-scale layering! Modes per curve: (1) Fibonacci Spiral `{\"mode\":\"fibonacci_spiral\",\"cx\":860,\"cy\":480,\"start_radius\":12,\"end_radius\":180,\"turns\":1.5,\"samples\":48}`, (2) Smooth Spline or Auto-DFT from waypoints `{\"points\":[[x1,y1],...],\"mode\":\"spline\"|\"dft\",\"closed\":false|true,\"samples\":32}`, (3) Fourier harmonics/ellipse `{\"cx\":860,\"cy\":480,\"rx\":140,\"ry\":110}` or `epicycles`. Add `scales:[1.0,0.618,0.382]` or `passes:2` or `offsets:[[0,0],[3,2]]` for rich multi-stroke layered sketching!",
            {{"clear_first", {{"type", "boolean"}}},
-            {"curves", {{"items", {{"properties", {{"closed", {{"type", "boolean"}}}, {"cx", {{"type", "number"}}}, {"cy", {{"type", "number"}}}, {"epicycles", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"harmonics", {{"type", "integer"}}}, {"points", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"rx", {{"type", "number"}}}, {"ry", {{"type", "number"}}}, {"samples", {{"type", "integer"}}}, {"t_end", {{"type", "number"}}}, {"t_start", {{"type", "number"}}}, {"turns", {{"type", "number"}}}, {"x_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"x_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}}}, {"type", "object"}}}, {"type", "array"}}},
+            {"curves", {{"items", {{"properties", {{"aspect", {{"type", "number"}}}, {"closed", {{"type", "boolean"}}}, {"cx", {{"type", "number"}}}, {"cy", {{"type", "number"}}}, {"direction", {{"type", "number"}}}, {"end_radius", {{"type", "number"}}}, {"epicycles", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"harmonics", {{"type", "integer"}}}, {"mode", {{"enum", {"dft", "spline", "fibonacci_spiral"}}, {"type", "string"}}}, {"offsets", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"passes", {{"type", "integer"}}}, {"points", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"rx", {{"type", "number"}}}, {"ry", {{"type", "number"}}}, {"samples", {{"type", "integer"}}}, {"scales", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"start_angle_deg", {{"type", "number"}}}, {"start_radius", {{"type", "number"}}}, {"t_end", {{"type", "number"}}}, {"t_start", {{"type", "number"}}}, {"turns", {{"type", "number"}}}, {"x_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"x_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}}}, {"type", "object"}}}, {"type", "array"}}},
             {"focus_point", {{"items", {{"type", "number"}}}, {"type", "array"}}},
-            {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH Fourier curve"}, {"type", "string"}}}},
+            {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH curve"}, {"type", "string"}}}},
            {"curves"}),
-        fn("fill_fields", "Click and type into one or more visible input/search/form fields OR place multiple Excalidraw text labels in ONE atomic call! For Excalidraw labels pass tool_key='8' and finish_key='escape' with fields=[{x,y,text}, ...].",
-           {{"fields", {{"items", {{"properties", {{"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}},
-            {"finish_key", {{"description", "Optional key pressed after each item (e.g. 'escape' for Excalidraw text labels)"}, {"type", "string"}}},
-            {"tool_key", {{"description", "Optional key pressed before each item (e.g. '8' for Excalidraw Text tool)"}, {"type", "string"}}}},
+        fn("fill_fields", "Click and type into visible input/search/form fields OR bind centered text inside Excalidraw boxes in ONE atomic call! CRITICAL FOR EXCALIDRAW: pass `bind_box=true` with each rectangle's center `(x,y)` (auto-presses '1' + double-clicks inside box + pastes multi-line text + Escape) so text is MATHEMATICALLY CENTERED & AUTO-WRAPPED strictly inside every box with ZERO overflow! For free standalone text use `tool_key='8', finish_key='escape'`.",
+           {{"bind_box", {{"description", "If true (PREFERRED for Excalidraw box labels!), presses '1' + double-clicks box center (x,y) so Excalidraw binds, auto-centers & wraps text strictly inside each box with ZERO overflow"}, {"type", "boolean"}}},
+            {"fields", {{"items", {{"properties", {{"bind_box", {{"type", "boolean"}}}, {"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}},
+            {"finish_key", {{"description", "Optional key pressed after each item (default 'escape' when bind_box=true)"}, {"type", "string"}}},
+            {"tool_key", {{"description", "Optional key pressed before each item (default '1' when bind_box=true; '8' for free text)"}, {"type", "string"}}}},
            {"fields"}),
         fn("type_text", "Type Unicode/Chinese/English text into the currently focused input field.",
            {{"press_enter", {{"description", "Press Return immediately after typing"}, {"type", "boolean"}}},
@@ -2399,6 +2629,24 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
     } catch (...) {
       return false;
     }
+  }
+  if (verb == "zoom_region" || verb == "foveate" || verb == "loupe") {
+    out.kind = SkyCommandKind::kZoomRegion;
+    std::string norm = rest;
+    for (char& ch : norm) {
+      if (ch == ',') ch = ' ';
+    }
+    std::istringstream zss(norm);
+    double zx = 0.0, zy = 0.0, zr = 84.0;
+    if (!(zss >> zx >> zy)) return false;
+    if (zss >> zr) {
+      zr = std::clamp(zr, 18.0, 260.0);
+    }
+    out.x = zx;
+    out.y = zy;
+    out.radius = zr;
+    out.has_coords = true;
+    return true;
   }
   if (verb == "annotate") {
     out.kind = SkyCommandKind::kAnnotate;
@@ -3018,8 +3266,8 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "  2) Faint cyan 200px interior coordinate grid with `(x,y)` intersection pills every 400x200 px + top/left 200px rulers.\n"
          "  3) A bright magenta `LAST(x,y)` crosshair on post-action frames showing where your last click actually landed.\n"
       << "- Grounding priority: (1) ALWAYS call `click(element_id=N)` (or use the exact `(x,y)` from `AX=[...]`) for ANY badged toolbar/button/color/input — NEVER guess UI coordinates by eye! "
-         "(2) For unlabeled canvas/board/drawing regions, read exact 1:1 image-pixel `(x,y)` directly from the screenshot & 200px cyan grid. "
-         "(3) If `LAST(x,y)` landed off-target, measure the exact pixel delta and self-correct immediately. "
+         "(2) For high-precision unbadged targets (tiny crosshairs, Go/Xiangqi intersections, small icons, box edges, or any target requiring <=1px accuracy), use **Coarse-to-Fine Tracking (`zoom_region`)**: call `zoom_region(x, y, radius=84)` (or `radius=28` for 20x micro-zoom) to inspect magnified with exact 1px/5px/10px full-screen vernier rulers, read the exact pixel `(x,y)` off the ticks, and click/drag with sub-1px precision! "
+         "(3) If `LAST(x,y)` landed off-target, measure the exact pixel delta (or zoom in) and self-correct immediately. "
          "(4) Never click macOS traffic-light close/minimize buttons (x<" << tl_x << ", y<" << tl_y << ") unless asked.\n\n"
       << "Core Operating Laws:\n"
       << "1. ACT IMMEDIATELY WITH TOOLS: Whenever the user asks to perform ANY task "
@@ -3078,25 +3326,28 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
       << ", y=" << ex_safe_y0 << ".." << ex_safe_y1
       << "` (4-8 distinct non-overlapping boxes per pass; NEVER draw 15 tiny unlabeled boxes in a row! "
          "Pass 1 = main containers/header/search or diagram boxes; Pass 2 = sub-panels/cards OR "
-         "`reselect_key='5'` arrows connecting boxes; Pass 3 = place 3-8 crisp text labels in ONE "
-         "atomic call via `fill_fields(tool_key='8', finish_key='escape', fields=[{x,y,text}, ...])` "
-         "— NEVER waste 4 separate 1-key turns per label!).\n"
-         "  * Organic Art / Characters / Curves (e.g. Donald Duck, heart, peach, flowers, stars): "
-         "prefer `draw_fourier(focus_point=["
+         "`reselect_key='5'` arrows connecting boxes; Pass 3 = **ZERO-OVERFLOW BOX TEXT**: ALWAYS "
+         "call `fill_fields(bind_box=true, fields=[{x:box_cx, y:box_cy, text:'Line1\\nLine2'}, ...])` "
+         "using each rectangle's exact center `(box_cx, box_cy)`! `bind_box=true` presses '1' + "
+         "double-clicks inside each box so Excalidraw NATIVELY binds, auto-centers, and wraps text "
+         "strictly inside the rectangle with ZERO overflow (NEVER place floating tool-8 text on box "
+         "borders!). Use `tool_key='8', finish_key='escape'` ONLY for free captions outside boxes.\n"
+         "  * Organic Art / Fibonacci & Fourier Curves (e.g. golden spiral, nautilus, waves, cats, "
+         "flowers, characters): use `draw_fourier(focus_point=["
       << cx << "," << cy
-      << "], reselect_key='7', curves=[...])` with `samples=16..20` (fast & smooth!) — NEVER emit "
-         "all-zero arrays like `[0,0,0,...]`! Use short non-zero harmonics (oval: `{\"cx\":" << cx
-      << ",\"cy\":" << (cy - 140) << ",\"rx\":120,\"ry\":105,\"samples\":18}`; smooth heart: `{\"cx\":"
-      << cx << ",\"cy\":" << cy
-      << ",\"x_sin\":[180,0,-60],\"y_cos\":[-195,75,30,15],\"samples\":24}`; flower: `epicycles:[[1,110,0],[5,40,0]]`), "
-         "OR pass rough contour `{\"points\":[[x1,y1],[x2,y2],...],\"harmonics\":6,\"closed\":true,\"samples\":18}` "
-         "and C++ computes the exact complex DFT automatically! Combine with "
-         "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines, beaks, hats, collars, "
-         "and accents. Setting `reselect_key='7'` is CRITICAL on Excalidraw for Pencil because tools "
+      << "], reselect_key='7', curves=[...])` with three native C++ mathematical engines: "
+         "(a) **Fibonacci Golden Spiral**: `{\"mode\":\"fibonacci_spiral\",\"cx\":" << cx
+      << ",\"cy\":" << cy
+      << ",\"start_radius\":12,\"end_radius\":180,\"samples\":48,\"scales\":[1.0,0.618]}`; "
+         "(b) **Smooth Centripetal Spline or Auto-DFT**: `{\"points\":[[x1,y1],...],\"mode\":\"spline\"|\"dft\",\"closed\":false|true,\"samples\":32}`; "
+         "(c) **Fourier Harmonics/Epicycles**: `{\"cx\":" << cx << ",\"cy\":" << (cy - 140)
+      << ",\"rx\":120,\"ry\":105,\"samples\":28}`. **Multi-Stroke & Golden-Scale Layering**: if one "
+         "thin line looks bare, layer multiple complementary strokes via `scales:[1.0, 0.618, 0.382]` "
+         "or `passes:2` or `offsets:[[0,0],[3,2]]`, AND refine across 2-3 visual passes! "
+         "Setting `reselect_key='7'` is CRITICAL on Excalidraw for Pencil because tools "
          "reset after each stroke. NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task, "
-         "NEVER repeat identical strokes/boxes, and NEVER draw generic 3 stacked snowman ovals! Design "
-         "recognizable anatomy/layout in 2-3 DISTINCT non-overlapping passes and visually verify the "
-         "real screenshot AND `screen_changed` before calling `finish_task`.\n"
+         "NEVER repeat identical strokes/boxes, and NEVER draw generic 3 stacked snowman ovals! Inspect "
+         "the real rendered screenshot (and use `zoom_region` if checking alignment) before calling `finish_task`.\n"
       << "- [Scrolling Skill]: Pass target pane coordinates `(x, y)` directly to `scroll(dy=-500, x=..., y=...)` "
          "so the wheel event lands inside the right scrollable region in ONE turn without a wasted focus click.\n"
       << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "
