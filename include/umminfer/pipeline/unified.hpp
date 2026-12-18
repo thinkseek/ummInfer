@@ -101,10 +101,11 @@ inline constexpr size_t kMaxStreamedTtsLegs = 32;
 // and starts at 0, so a consumer verifies ordering directly.
 struct UnifiedEvent {
   enum class Kind {
-    kAsrPartial,  // streaming ASR transcript, is_final == false
-    kAsrFinal,    // terminal ASR transcript, is_final == true
-    kVlmDelta,    // streaming VLM token
-    kVisualSlot,  // one narrative visual marker closed mid-stream
+    kAsrPartial,        // streaming ASR transcript, is_final == false
+    kAsrFinal,          // terminal ASR transcript, is_final == true
+    kVlmDelta,          // streaming VLM token
+    kVlmThinkingDelta,  // streaming VLM reasoning/thinking token
+    kVisualSlot,        // one narrative visual marker closed mid-stream
     kArtifact,    // one generated image/audio/video chunk (see artifact fields)
     kLegError,    // an optional output leg failed; the request still completes
     kComplete,    // terminal success

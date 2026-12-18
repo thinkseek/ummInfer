@@ -159,6 +159,7 @@ const char* to_string(UnifiedEvent::Kind kind) {
     case UnifiedEvent::Kind::kAsrPartial: return "asr_partial";
     case UnifiedEvent::Kind::kAsrFinal: return "asr_final";
     case UnifiedEvent::Kind::kVlmDelta: return "vlm_delta";
+    case UnifiedEvent::Kind::kVlmThinkingDelta: return "vlm_thinking_delta";
     case UnifiedEvent::Kind::kVisualSlot: return "visual_slot";
     case UnifiedEvent::Kind::kArtifact: return "artifact";
     case UnifiedEvent::Kind::kLegError: return "leg_error";
@@ -462,72 +463,89 @@ void UnifiedEngine::handle_stream(const StreamMessage& msg) {
       const std::string& unified_id = record_it->first;
       if (msg.from_stage == config_.vlm_stage) {
         if (record.phase == Phase::kVlm) {
+          const std::string_view thinking =
+              unified_detail::chunk_thinking(msg.chunk);
+          if (!thinking.empty()) {
+            UnifiedEvent think_event;
+            think_event.request_id = unified_id;
+            think_event.session_id = record.session_id;
+            think_event.stage_id = kVlmStageId;
+            think_event.kind = UnifiedEvent::Kind::kVlmThinkingDelta;
+            think_event.seq = record.next_seq++;
+            think_event.text.assign(thinking.data(), thinking.size());
+            dispatch_queue_.push_back(std::move(think_event));
+          }
           const std::string raw(unified_detail::chunk_text(msg.chunk));
-          std::string delta = raw;
-          std::vector<NarrativeDirective> directives;
-          if (record.narrative_enabled && record.narrative_parser) {
-            record.vlm_stream_seen = true;
-            delta = record.narrative_parser->feed(raw, directives);
-          }
-          record.vlm_text += delta;
-          if (record.tts_stream && !record.tts_failed) {
-            if (record.strip_sky_cmd_for_tts) {
-              record.tts_sky_fed = true;
-              const std::string spoken = record.sky_tts_stripper.feed(delta);
-              if (!spoken.empty()) record.sentence_buf += spoken;
-            } else {
-              record.sentence_buf += delta;
+          // Pure thinking-only chunks carry no visible prose and must never
+          // pollute vlm_text, TTS sentence buffers, narrative parser, or emit
+          // an empty kVlmDelta.
+          if (thinking.empty() || !raw.empty()) {
+            std::string delta = raw;
+            std::vector<NarrativeDirective> directives;
+            if (record.narrative_enabled && record.narrative_parser) {
+              record.vlm_stream_seen = true;
+              delta = record.narrative_parser->feed(raw, directives);
             }
-            try {
-              drain_sentences_locked(unified_id, record);
-            } catch (const std::exception& error) {
-              record.tts_failed = true;
-              if (record.tts_error.empty()) record.tts_error = error.what();
-              record.sentence_buf.clear();
-              collect_tts_aborts_locked(record, "vlm_failure", deferred_aborts);
-              UnifiedEvent leg_error;
-              leg_error.request_id = unified_id;
-              leg_error.session_id = record.session_id;
-              leg_error.stage_id = kTtsStageId;
-              leg_error.kind = UnifiedEvent::Kind::kLegError;
-              leg_error.seq = record.next_seq++;
-              leg_error.error = record.tts_error;
-              dispatch_queue_.push_back(std::move(leg_error));
+            record.vlm_text += delta;
+            if (record.tts_stream && !record.tts_failed) {
+              if (record.strip_sky_cmd_for_tts) {
+                record.tts_sky_fed = true;
+                const std::string spoken = record.sky_tts_stripper.feed(delta);
+                if (!spoken.empty()) record.sentence_buf += spoken;
+              } else {
+                record.sentence_buf += delta;
+              }
+              try {
+                drain_sentences_locked(unified_id, record);
+              } catch (const std::exception& error) {
+                record.tts_failed = true;
+                if (record.tts_error.empty()) record.tts_error = error.what();
+                record.sentence_buf.clear();
+                collect_tts_aborts_locked(record, "vlm_failure", deferred_aborts);
+                UnifiedEvent leg_error;
+                leg_error.request_id = unified_id;
+                leg_error.session_id = record.session_id;
+                leg_error.stage_id = kTtsStageId;
+                leg_error.kind = UnifiedEvent::Kind::kLegError;
+                leg_error.seq = record.next_seq++;
+                leg_error.error = record.tts_error;
+                dispatch_queue_.push_back(std::move(leg_error));
+              }
             }
+            if (!delta.empty() || !record.narrative_enabled) {
+              UnifiedEvent event;
+              event.request_id = unified_id;
+              event.session_id = record.session_id;
+              event.stage_id = kVlmStageId;
+              event.kind = UnifiedEvent::Kind::kVlmDelta;
+              event.seq = record.next_seq++;
+              event.text = delta;
+              dispatch_queue_.push_back(std::move(event));
+            }
+            // A directive closes after the prose that precedes it: dispatch each
+            // slot immediately, still inside the VLM stream. The W2 semantic
+            // calibration may suppress a marker that contradicts the explicit
+            // user modality route (the tag is already stripped from prose).
+            for (const NarrativeDirective& directive : directives) {
+              const std::string mapped =
+                  slot_kind_locked(record, directive.kind);
+              if (mapped.empty()) continue;
+              const std::string kind = calibrate_narrative_directive_locked(
+                  record, directive.kind, mapped);
+              if (kind.empty()) continue;
+              dispatch_narrative_slot_locked(unified_id, record, kind,
+                                             directive.prompt,
+                                             directive.prose_offset,
+                                             directive.source_slot,
+                                             directive.reference_error);
+            }
+            // W6: the stream-time semantic hook is deliberately a no-op in the
+            // policy (plan_semantic_visual_fallback returns nullopt unless
+            // at_eof). The VLM's own closed directives above are the only
+            // mid-stream slot source; semantic recovery runs once at EOF. The
+            // call site stays wired so the stream/EOF split is explicit.
+            maybe_semantic_visual_slot_locked(unified_id, record, false);
           }
-          if (!delta.empty() || !record.narrative_enabled) {
-            UnifiedEvent event;
-            event.request_id = unified_id;
-            event.session_id = record.session_id;
-            event.stage_id = kVlmStageId;
-            event.kind = UnifiedEvent::Kind::kVlmDelta;
-            event.seq = record.next_seq++;
-            event.text = delta;
-            dispatch_queue_.push_back(std::move(event));
-          }
-          // A directive closes after the prose that precedes it: dispatch each
-          // slot immediately, still inside the VLM stream. The W2 semantic
-          // calibration may suppress a marker that contradicts the explicit
-          // user modality route (the tag is already stripped from prose).
-          for (const NarrativeDirective& directive : directives) {
-            const std::string mapped =
-                slot_kind_locked(record, directive.kind);
-            if (mapped.empty()) continue;
-            const std::string kind = calibrate_narrative_directive_locked(
-                record, directive.kind, mapped);
-            if (kind.empty()) continue;
-            dispatch_narrative_slot_locked(unified_id, record, kind,
-                                           directive.prompt,
-                                           directive.prose_offset,
-                                           directive.source_slot,
-                                           directive.reference_error);
-          }
-          // W6: the stream-time semantic hook is deliberately a no-op in the
-          // policy (plan_semantic_visual_fallback returns nullopt unless
-          // at_eof). The VLM's own closed directives above are the only
-          // mid-stream slot source; semantic recovery runs once at EOF. The
-          // call site stays wired so the stream/EOF split is explicit.
-          maybe_semantic_visual_slot_locked(unified_id, record, false);
         }
       } else if (msg.from_stage == config_.tts_stage && record.tts_enabled) {
         if (record.tts_stream) {

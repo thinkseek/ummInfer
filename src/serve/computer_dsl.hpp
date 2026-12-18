@@ -1021,8 +1021,118 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
+    bool saw_zero_only_curve = false;
     for (const auto& curve : curves_arr) {
       if (!curve.is_object() || emitted >= kMaxFourierSegments) continue;
+      double samples_d = 24.0;
+      if (curve.contains("samples")) (void)json_to_double(curve["samples"], samples_d);
+      const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 8, 64);
+
+      // Mode 1: Direct contour `points: [[x,y],...]` -> Exact C++20 Complex
+      // Discrete Fourier Transform (DFT) + top-H epicycle smooth reconstruction!
+      nlohmann::json pts_arr;
+      if (get_array(curve, "points", pts_arr) && pts_arr.size() >= 3) {
+        std::vector<std::pair<double, double>> raw_pts;
+        raw_pts.reserve(pts_arr.size());
+        for (const auto& p : pts_arr) {
+          double px = 0.0, py = 0.0;
+          if (p.is_array() && p.size() >= 2 &&
+              json_to_double(p[0], px) && json_to_double(p[1], py)) {
+            raw_pts.emplace_back(px, py);
+          }
+        }
+        if (raw_pts.size() >= 3) {
+          const bool closed = curve.contains("closed") ? get_bool(curve, "closed") : true;
+          double harm_d = 8.0;
+          if (curve.contains("harmonics")) (void)json_to_double(curve["harmonics"], harm_d);
+          const int H = std::clamp(static_cast<int>(std::llround(harm_d)), 2, 16);
+
+          // Build periodic contour (for open curves, mirror-reflect back so DFT
+          // reconstructs cleanly without Gibbs jump at the endpoints!).
+          std::vector<std::pair<double, double>> poly = raw_pts;
+          if (closed) {
+            if (std::hypot(poly.front().first - poly.back().first,
+                           poly.front().second - poly.back().second) > 1.0) {
+              poly.push_back(poly.front());
+            }
+          } else {
+            for (int ri = static_cast<int>(raw_pts.size()) - 2; ri >= 1; --ri) {
+              poly.push_back(raw_pts[static_cast<size_t>(ri)]);
+            }
+            poly.push_back(raw_pts.front());
+          }
+          // Uniform arc-length resampling to M=64 periodic samples.
+          std::vector<double> cum(poly.size(), 0.0);
+          for (size_t i = 1; i < poly.size(); ++i) {
+            cum[i] = cum[i - 1] + std::hypot(poly[i].first - poly[i - 1].first,
+                                             poly[i].second - poly[i - 1].second);
+          }
+          const double total_len = cum.back();
+          if (total_len >= 4.0) {
+            constexpr int M = 64;
+            std::vector<double> sx(M, 0.0), sy(M, 0.0);
+            size_t seg = 0;
+            for (int m = 0; m < M; ++m) {
+              const double target = total_len * (static_cast<double>(m) / static_cast<double>(M));
+              while (seg + 2 < poly.size() && cum[seg + 1] < target) ++seg;
+              const double seg_len = std::max(1e-9, cum[seg + 1] - cum[seg]);
+              const double u = std::clamp((target - cum[seg]) / seg_len, 0.0, 1.0);
+              sx[m] = poly[seg].first + (poly[seg + 1].first - poly[seg].first) * u;
+              sy[m] = poly[seg].second + (poly[seg + 1].second - poly[seg].second) * u;
+            }
+            // Exact complex DFT: X[k] = (1/M) * sum_{n=0}^{M-1} (sx[n] + i*sy[n]) * e^{-i 2pi k n / M}
+            struct DftCoeff { int k; double re, im; };
+            std::vector<DftCoeff> coeffs;
+            coeffs.reserve(static_cast<size_t>(2 * H + 1));
+            for (int k = -H; k <= H; ++k) {
+              double re = 0.0, im = 0.0;
+              for (int n = 0; n < M; ++n) {
+                const double ang = -kTwoPi * static_cast<double>(k * n) / static_cast<double>(M);
+                const double c = std::cos(ang), s = std::sin(ang);
+                re += sx[n] * c - sy[n] * s;
+                im += sx[n] * s + sy[n] * c;
+              }
+              coeffs.push_back({k, re / M, im / M});
+            }
+            auto eval_dft = [&](double t) -> std::pair<double, double> {
+              double rx_out = 0.0, ry_out = 0.0;
+              for (const auto& cf : coeffs) {
+                const double ang = static_cast<double>(cf.k) * t;
+                const double c = std::cos(ang), s = std::sin(ang);
+                rx_out += cf.re * c - cf.im * s;
+                ry_out += cf.re * s + cf.im * c;
+              }
+              return {std::round(rx_out), std::round(ry_out)};
+            };
+            const double t_span = closed ? kTwoPi : kPi;
+            std::vector<SkyCommand> curve_cmds;
+            auto prev = eval_dft(0.0);
+            for (int s = 1; s <= samples && emitted < kMaxFourierSegments; ++s) {
+              const double t = t_span * (static_cast<double>(s) / static_cast<double>(samples));
+              const auto cur = eval_dft(t);
+              if (cur.first == prev.first && cur.second == prev.second) continue;
+              SkyCommand c;
+              c.kind = SkyCommandKind::kDrag;
+              c.x = prev.first;
+              c.y = prev.second;
+              c.x2 = cur.first;
+              c.y2 = cur.second;
+              c.has_coords = true;
+              sum_x += c.x + c.x2;
+              sum_y += c.y + c.y2;
+              pt_cnt += 2;
+              curve_cmds.push_back(std::move(c));
+              prev = cur;
+              ++emitted;
+            }
+            if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
+            continue;
+          }
+        }
+      }
+
+      // Mode 2: Explicit Fourier harmonics (`x_cos/x_sin/y_cos/y_sin`), complex
+      // `epicycles`, or 1st-harmonic ellipse shorthand (`rx`/`ry`/`r`/`radius`).
       double cx = 0.0, cy = 0.0;
       bool has_center = false;
       if (curve.contains("cx") && curve.contains("cy") &&
@@ -1039,10 +1149,10 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
         }
       }
       if (!has_center) continue;
-      const auto x_cos = read_coeff_vec(curve, {"x_cos", "cos_x", "ax", "a_x"});
-      const auto x_sin = read_coeff_vec(curve, {"x_sin", "sin_x", "bx", "b_x"});
-      const auto y_cos = read_coeff_vec(curve, {"y_cos", "cos_y", "ay", "a_y"});
-      const auto y_sin = read_coeff_vec(curve, {"y_sin", "sin_y", "by", "b_y"});
+      auto x_cos = read_coeff_vec(curve, {"x_cos", "cos_x", "ax", "a_x"});
+      auto x_sin = read_coeff_vec(curve, {"x_sin", "sin_x", "bx", "b_x"});
+      auto y_cos = read_coeff_vec(curve, {"y_cos", "cos_y", "ay", "a_y"});
+      auto y_sin = read_coeff_vec(curve, {"y_sin", "sin_y", "by", "b_y"});
       struct Epicycle { double freq, radius, phase_rad; };
       std::vector<Epicycle> epis;
       nlohmann::json ep_arr;
@@ -1075,6 +1185,30 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       }
       if (x_cos.empty() && x_sin.empty() && y_cos.empty() && y_sin.empty() &&
           epis.empty()) {
+        double rx_sh = 0.0, ry_sh = 0.0;
+        if (curve.contains("rx") && json_to_double(curve["rx"], rx_sh)) {
+          ry_sh = rx_sh;
+          if (curve.contains("ry")) (void)json_to_double(curve["ry"], ry_sh);
+        } else if (curve.contains("radius") && json_to_double(curve["radius"], rx_sh)) {
+          ry_sh = rx_sh;
+        } else if (curve.contains("r") && json_to_double(curve["r"], rx_sh)) {
+          ry_sh = rx_sh;
+        }
+        if (std::abs(rx_sh) > 0.5 || std::abs(ry_sh) > 0.5) {
+          x_cos.push_back(rx_sh);
+          y_sin.push_back(ry_sh);
+        } else {
+          continue;
+        }
+      }
+      double max_amp = 0.0;
+      for (double v : x_cos) max_amp = std::max(max_amp, std::abs(v));
+      for (double v : x_sin) max_amp = std::max(max_amp, std::abs(v));
+      for (double v : y_cos) max_amp = std::max(max_amp, std::abs(v));
+      for (double v : y_sin) max_amp = std::max(max_amp, std::abs(v));
+      for (const auto& ep : epis) max_amp = std::max(max_amp, std::abs(ep.radius));
+      if (max_amp < 1.0) {
+        saw_zero_only_curve = true;
         continue;
       }
       double t_start = 0.0;
@@ -1083,9 +1217,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (curve.contains("turns")) (void)json_to_double(curve["turns"], turns);
       double t_end = t_start + std::clamp(turns, 0.05, 6.0) * kTwoPi;
       if (curve.contains("t_end")) (void)json_to_double(curve["t_end"], t_end);
-      double samples_d = 24.0;
-      if (curve.contains("samples")) (void)json_to_double(curve["samples"], samples_d);
-      const int samples = std::clamp(static_cast<int>(std::llround(samples_d)), 6, 64);
 
       auto eval_pt = [&](double t) -> std::pair<double, double> {
         double px = cx, py = cy;
@@ -1124,7 +1255,11 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (!curve_cmds.empty()) parsed_curves.push_back(std::move(curve_cmds));
     }
     if (emitted == 0) {
-      out_err = "draw_fourier contained no valid Fourier curves";
+      out_err = saw_zero_only_curve
+                    ? "draw_fourier had all-zero coefficients — NEVER pass [0,0,0,...]! "
+                      "Pass 1-3 non-zero harmonics (e.g. {\"cx\":1280,\"cy\":500,\"x_cos\":[140],\"y_sin\":[120]}) "
+                      "OR pass `points:[[x1,y1],...]` so C++ computes the exact DFT automatically."
+                    : "draw_fourier contained no valid Fourier curves";
       return false;
     }
     if (has_focus_pt || clear_first) {
@@ -1658,9 +1793,9 @@ inline std::string sky_native_tool_specs_json() {
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH stroke"}, {"type", "string"}}},
             {"strokes", {{"items", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"type", "array"}}}},
            {"strokes"}),
-        fn("draw_fourier", "Draw ultra-smooth curves, characters, hearts, peaches, flowers, or epicycles using Fourier series harmonics (x(t)=cx+sum(x_cos[k-1]*cos(kt)+x_sin[k-1]*sin(kt)), y(t)=cy+sum(y_cos[k-1]*cos(kt)+y_sin[k-1]*sin(kt))) OR complex epicycles=[[freq,radius,phase_deg],...]. Far smoother and 10x more compact than hand-listing polygon points!",
+        fn("draw_fourier", "Draw ultra-smooth curves, characters, hearts, peaches, flowers, or epicycles via Fourier Transform! Three compact ways per curve (NEVER emit [0,0,0,...] zero arrays!): (1) Auto-DFT from contour waypoints `{\"points\":[[x1,y1],...],\"harmonics\":6,\"closed\":true,\"samples\":24}` (C++ computes exact complex DFT & smooth Fourier reconstruction!), (2) Short 1-4 non-zero harmonics `{\"cx\":1280,\"cy\":500,\"x_cos\":[140],\"y_sin\":[120],\"samples\":24}` or ellipse `{\"cx\":1280,\"cy\":500,\"rx\":140,\"ry\":120}`, (3) Complex `epicycles:[[freq,radius,phase_deg],...]`. Always omit zero arrays!",
            {{"clear_first", {{"type", "boolean"}}},
-            {"curves", {{"items", {{"properties", {{"cx", {{"type", "number"}}}, {"cy", {{"type", "number"}}}, {"epicycles", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"samples", {{"type", "integer"}}}, {"t_end", {{"type", "number"}}}, {"t_start", {{"type", "number"}}}, {"turns", {{"type", "number"}}}, {"x_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"x_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}}}, {"required", {"cx", "cy"}}, {"type", "object"}}}, {"type", "array"}}},
+            {"curves", {{"items", {{"properties", {{"closed", {{"type", "boolean"}}}, {"cx", {{"type", "number"}}}, {"cy", {{"type", "number"}}}, {"epicycles", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"harmonics", {{"type", "integer"}}}, {"points", {{"items", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"type", "array"}}}, {"rx", {{"type", "number"}}}, {"ry", {{"type", "number"}}}, {"samples", {{"type", "integer"}}}, {"t_end", {{"type", "number"}}}, {"t_start", {{"type", "number"}}}, {"turns", {{"type", "number"}}}, {"x_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"x_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_cos", {{"items", {{"type", "number"}}}, {"type", "array"}}}, {"y_sin", {{"items", {{"type", "number"}}}, {"type", "array"}}}}}, {"type", "object"}}}, {"type", "array"}}},
             {"focus_point", {{"items", {{"type", "number"}}}, {"type", "array"}}},
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH Fourier curve"}, {"type", "string"}}}},
            {"curves"}),
@@ -2144,6 +2279,10 @@ class SkyTagStreamFilter {
       "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "function_calls>";
   static constexpr std::string_view kDsmlFnCallsCompactClose =
       "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C" "function_calls>";
+  static constexpr std::string_view kDsmlClosePrefix =
+      "</\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+  static constexpr std::string_view kDsmlOpenPrefix =
+      "<\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
   static constexpr std::string_view kRefOpenTag =
       "<\xEF\xBD\x9C" "ref" "\xEF\xBD\x9C>";
   static constexpr std::string_view kRefCloseTag =
@@ -2166,6 +2305,7 @@ class SkyTagStreamFilter {
     pending_.clear();
     cmd_buf_.clear();
     thinking_.clear();
+    thinking_need_sep_ = false;
     last_ref_label_.clear();
     commands_.clear();
     groundings_.clear();
@@ -2186,10 +2326,24 @@ class SkyTagStreamFilter {
   }
 
   // Feed next streamed text chunk; returns clean visible prose safe to emit
-  // immediately via `response.text.delta`.
-  std::string feed(std::string_view chunk) {
+  // immediately via `response.text.delta`. If `thinking_delta_out` is non-null,
+  // appends any newly parsed `<think>...</think>` bytes incrementally.
+  std::string feed(std::string_view chunk,
+                   std::string* thinking_delta_out = nullptr) {
     pending_.append(chunk);
     std::string visible;
+    auto append_thinking = [&](std::string_view seg) {
+      if (seg.empty()) return;
+      if (thinking_need_sep_) {
+        if (!thinking_.empty()) {
+          thinking_.push_back('\n');
+          if (thinking_delta_out) thinking_delta_out->push_back('\n');
+        }
+        thinking_need_sep_ = false;
+      }
+      thinking_.append(seg);
+      if (thinking_delta_out) thinking_delta_out->append(seg);
+    };
     auto append_visible = [&](std::string_view seg) {
       if (seg.empty()) return;
       visible.append(seg);
@@ -2229,6 +2383,23 @@ class SkyTagStreamFilter {
         consider(kDsmlCallsCompactOpen, TagKind::kDsmlCallsCompact);
         consider(kDsmlFnCallsOpen, TagKind::kDsmlFnCalls);
         consider(kDsmlFnCallsCompactOpen, TagKind::kDsmlFnCallsCompact);
+        // Strip any stray/orphan `</｜DSML｜ ...>` closing tags that appear
+        // outside an active DSML block so raw markup never leaks to chat UI.
+        size_t orphan_dsml_pos = pending_.find(kDsmlClosePrefix);
+        if (orphan_dsml_pos != std::string::npos && orphan_dsml_pos < best_pos) {
+          const size_t gt = pending_.find('>', orphan_dsml_pos + kDsmlClosePrefix.size());
+          if (gt != std::string::npos) {
+            best_pos = orphan_dsml_pos;
+            best_kind = TagKind::kNone;
+            best_len = gt - orphan_dsml_pos + 1;
+            best_is_orphan_close_think = true;
+          } else {
+            // Incomplete orphan closing tag: emit prose before it and wait for '>'.
+            append_visible(std::string_view(pending_).substr(0, orphan_dsml_pos));
+            pending_.erase(0, orphan_dsml_pos);
+            break;
+          }
+        }
         consider(kRefOpenTag, TagKind::kRef);
         consider(kPointOpenTag, TagKind::kPoint);
         consider(kBoxOpenTag, TagKind::kBox);
@@ -2239,6 +2410,9 @@ class SkyTagStreamFilter {
           if (!best_is_orphan_close_think) {
             in_tag_ = best_kind;
             cmd_buf_.clear();
+            if (best_kind == TagKind::kThink && !thinking_.empty()) {
+              thinking_need_sep_ = true;
+            }
           }
           continue;
         }
@@ -2254,6 +2428,7 @@ class SkyTagStreamFilter {
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlCallsCompactOpen));
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlFnCallsOpen));
         keep = std::max(keep, partial_suffix_len(pending_, kDsmlFnCallsCompactOpen));
+        keep = std::max(keep, partial_suffix_len(pending_, kDsmlClosePrefix));
         keep = std::max(keep, partial_suffix_len(pending_, kRefOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kPointOpenTag));
         keep = std::max(keep, partial_suffix_len(pending_, kBoxOpenTag));
@@ -2268,7 +2443,12 @@ class SkyTagStreamFilter {
         const std::string_view close_tag = close_tag_for(in_tag_);
         const size_t close_pos = pending_.find(close_tag);
         if (close_pos != std::string::npos) {
-          cmd_buf_.append(pending_, 0, close_pos);
+          const std::string_view seg(pending_.data(), close_pos);
+          if (in_tag_ == TagKind::kThink) {
+            append_thinking(seg);
+          } else {
+            cmd_buf_.append(seg);
+          }
           pending_.erase(0, close_pos + close_tag.size());
           flush_current_block(visible);
           in_tag_ = TagKind::kNone;
@@ -2277,7 +2457,12 @@ class SkyTagStreamFilter {
         const size_t keep = partial_suffix_len(pending_, close_tag);
         const size_t take = pending_.size() - keep;
         if (take > 0) {
-          cmd_buf_.append(pending_, 0, take);
+          const std::string_view seg(pending_.data(), take);
+          if (in_tag_ == TagKind::kThink) {
+            append_thinking(seg);
+          } else {
+            cmd_buf_.append(seg);
+          }
           pending_.erase(0, take);
         }
         break;
@@ -2287,11 +2472,26 @@ class SkyTagStreamFilter {
   }
 
   // Flush any buffered remainder at end of generation.
-  std::string finish() {
+  std::string finish(std::string* thinking_delta_out = nullptr) {
     std::string visible;
     if (in_tag_ == TagKind::kNone) {
       visible = std::move(pending_);
       pending_.clear();
+    } else if (in_tag_ == TagKind::kThink) {
+      if (!pending_.empty()) {
+        if (thinking_need_sep_) {
+          if (!thinking_.empty()) {
+            thinking_.push_back('\n');
+            if (thinking_delta_out) thinking_delta_out->push_back('\n');
+          }
+          thinking_need_sep_ = false;
+        }
+        thinking_.append(pending_);
+        if (thinking_delta_out) thinking_delta_out->append(pending_);
+        pending_.clear();
+      }
+      cmd_buf_.clear();
+      in_tag_ = TagKind::kNone;
     } else {
       cmd_buf_.append(pending_);
       pending_.clear();
@@ -2361,8 +2561,8 @@ class SkyTagStreamFilter {
         break;
       }
       case TagKind::kThink: {
-        if (!thinking_.empty() && !cmd_buf_.empty()) thinking_.push_back('\n');
-        thinking_.append(cmd_buf_);
+        // Streamed incrementally into `thinking_` (and optional
+        // `thinking_delta_out`) inside `feed()` / `finish()`.
         break;
       }
       case TagKind::kBudget:
@@ -2422,6 +2622,7 @@ class SkyTagStreamFilter {
   std::string pending_;
   std::string cmd_buf_;
   std::string thinking_;
+  bool thinking_need_sep_ = false;
   std::string last_ref_label_;
   std::vector<SkyCommand> commands_;
   std::vector<SkyGroundingHit> groundings_;
@@ -2493,12 +2694,16 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "title already contains 'Excalidraw'). For smooth organic shapes, curves, hearts, peaches, "
          "flowers, stars, or cartoon characters (e.g. Donald Duck), prefer `draw_fourier(focus_point=["
       << cx << "," << cy
-      << "], reselect_key='7', curves=[...])` using Fourier harmonics "
-         "`x(t)=cx+sum(x_cos*cos(kt)+x_sin*sin(kt))`, `y(t)=cy+sum(y_cos*cos(kt)+y_sin*sin(kt))` or "
-         "`epicycles=[[freq,radius,phase_deg]]` (e.g. smooth heart: `x_sin:[180,0,-60], y_cos:[-195,75,30,15]`, "
-         "oval head/eye: `x_cos:[rx], y_sin:[ry]`, arc: set `t_start`/`t_end`)! Combine with "
+      << "], reselect_key='7', curves=[...])` — NEVER emit all-zero arrays like `[0,0,0,...]`! "
+         "Use short non-zero harmonics (oval head/eye: `{\"cx\":" << cx << ",\"cy\":" << (cy - 140)
+      << ",\"rx\":120,\"ry\":105,\"samples\":24}`; smooth heart: `{\"cx\":" << cx << ",\"cy\":" << cy
+      << ",\"x_sin\":[180,0,-60],\"y_cos\":[-195,75,30,15],\"samples\":32}`; flower: `epicycles:[[1,110,0],[5,40,0]]`), "
+         "OR pass rough contour `{\"points\":[[x1,y1],[x2,y2],...],\"harmonics\":6,\"closed\":true,\"samples\":24}` "
+         "and C++ computes the exact complex DFT automatically! Combine with "
          "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines/boxes/arrows. "
          "Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets after each stroke! "
+         "NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task — refine drawings by "
+         "adding new strokes on top instead of erasing and restarting. "
          "Split detailed multi-part illustrations into 2-4 clean passes (silhouette/head -> facial features -> "
          "body/details), and visually verify the real screenshot AND `screen_changed` before calling `finish_task`.\n"
       << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "
