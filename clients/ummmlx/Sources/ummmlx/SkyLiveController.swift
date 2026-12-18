@@ -2965,7 +2965,8 @@ struct SkyLivePanelView: View {
     }
 }
 
-/// Sleek collapsible thinking card for streamed model reasoning (`response.thinking.delta`).
+/// Compact 1-line thinking pill (collapsed by default even while streaming —
+/// never pops a tall thinking card; click to inspect full text on demand).
 struct SkyThinkingCardView: View {
     let thinking: String
     let isActive: Bool
@@ -2978,92 +2979,27 @@ struct SkyThinkingCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if isActive {
-                streamingCard
-            } else {
-                collapsedOrExpandedCard
-            }
-        }
-        .onChange(of: isActive) { wasActive, nowActive in
-            if wasActive && !nowActive {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExpanded = false
-                }
-            }
-        }
-    }
-
-    private var streamingCard: some View {
-        HStack(alignment: .top, spacing: 9) {
-            RoundedRectangle(cornerRadius: 1.5)
-                .fill(theme.accent.opacity(0.65))
-                .frame(width: 2)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(theme.accent)
-                        .symbolEffect(.pulse, isActive: isActive)
-                    Text("思考中…")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.secondary)
-                    if charCount > 0 {
-                        Text("· \(charCount) 字")
-                            .font(.system(size: 11))
-                            .foregroundStyle(theme.tertiary)
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        Text(thinking)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.secondary)
-                            .lineSpacing(2.5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .id("thinking-stream-end")
-                    }
-                    .frame(maxHeight: 68)
-                    .onChange(of: thinking.count) { _, _ in
-                        proxy.scrollTo("thinking-stream-end", anchor: .bottom)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(theme.surface.opacity(0.85))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(theme.line, lineWidth: 1)
-        )
-    }
-
-    private var collapsedOrExpandedCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
+                withAnimation(.easeInOut(duration: 0.16)) {
                     isExpanded.toggle()
                 }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(theme.tertiary)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     Image(systemName: "sparkles")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(theme.accent.opacity(0.8))
-                    Text("思考过程 · \(charCount) 字")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.accent.opacity(isActive ? 1.0 : 0.78))
+                        .symbolEffect(.pulse, isActive: isActive)
+                    Text(isActive ? "思考中 · \(charCount) 字" : "思考 · \(charCount) 字")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.secondary)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.vertical, 3.5)
                 .background(theme.surface.opacity(isExpanded ? 0.9 : 0.55))
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(theme.line, lineWidth: 1))
@@ -3071,7 +3007,7 @@ struct SkyThinkingCardView: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                HStack(alignment: .top, spacing: 9) {
+                HStack(alignment: .top, spacing: 8) {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(theme.accent.opacity(0.45))
                         .frame(width: 2)
@@ -3084,17 +3020,24 @@ struct SkyThinkingCardView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 220)
+                    .frame(maxHeight: 160)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                .padding(.vertical, 7)
                 .background(theme.surface.opacity(0.75))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .stroke(theme.line, lineWidth: 1)
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .onChange(of: isActive) { wasActive, nowActive in
+            if wasActive && !nowActive && isExpanded {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded = false
+                }
             }
         }
     }
