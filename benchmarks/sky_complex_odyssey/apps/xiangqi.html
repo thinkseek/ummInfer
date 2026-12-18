@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>中国象棋实机对弈 (Xiangqi)</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "STKaiti", serif; }
+body { background: #1c1917; color: #fafaf9; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+header { height: 60px; background: #292524; border-bottom: 1px solid #44403c; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; }
+main { flex: 1; display: flex; align-items: center; justify-content: center; gap: 36px; padding: 12px; }
+canvas { display: block; border-radius: 10px; box-shadow: 0 24px 60px rgba(0,0,0,0.65); cursor: pointer; }
+.side { width: 380px; background: #292524; border: 1px solid #44403c; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px; font-family: -apple-system, sans-serif; }
+.stat { background: #1c1917; padding: 14px; border-radius: 10px; font-size: 15px; line-height: 1.7; }
+.moves { height: 270px; background: #1c1917; border-radius: 10px; padding: 12px; font-family: monospace; font-size: 13px; color: #e7e5e4; overflow-y: auto; line-height: 1.6; }
+</style></head>
+<body>
+<header>
+  <h2 style="color:#fbbf24;">中国象棋人机对弈（执红先行 · 点选红棋后会出现绿色合法落点圆点，再点绿点走棋）</h2>
+  <div id="turn-lbl" style="font-size:16px;font-weight:700;color:#f87171;">红方走棋 (你)</div>
+</header>
+<main>
+  <canvas id="cv" width="760" height="840"></canvas>
+  <div class="side">
+    <h3 style="color:#fbbf24;font-size:18px;">象棋对局面板</h3>
+    <div class="stat" id="stat-box">红方已走：0 步<br>黑方(AI)已走：0 步<br>吃子数：红 0 / 黑 0<br>当前选中：无</div>
+    <div id="msg-box" style="min-height:44px;color:#4ade80;font-weight:700;font-size:15px;">先点击一颗下方红方棋子（如 炮 / 傌 / 兵 / 俥），再点击高亮绿色圆点！</div>
+    <h4 style="color:#a8a29e;">棋谱记录</h4>
+    <div class="moves" id="moves-box"></div>
+  </div>
+</main>
+<script>
+const COLS = 9, ROWS = 10, PADX = 68, PADY = 58, CELL = 78;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const NAMES = {
+  R:'俥', N:'傌', B:'相', A:'仕', K:'帥', C:'炮', P:'兵',
+  r:'車', n:'馬', b:'象', a:'士', k:'將', c:'砲', p:'卒'
+};
+function initBoard() {
+  const g = Array.from({length: ROWS}, () => Array(COLS).fill(null));
+  const top = ['r','n','b','a','k','a','b','n','r'];
+  const bot = ['R','N','B','A','K','A','B','N','R'];
+  for (let c = 0; c < 9; c++) { g[0][c] = top[c]; g[9][c] = bot[c]; }
+  g[2][1] = 'c'; g[2][7] = 'c'; g[7][1] = 'C'; g[7][7] = 'C';
+  for (let c = 0; c < 9; c += 2) { g[3][c] = 'p'; g[6][c] = 'P'; }
+  return g;
+}
+let board = initBoard();
+let selected = null;
+let legalMoves = [];
+window.__XQ = { redMoves: 0, blackMoves: 0, redCap: 0, blackCap: 0, history: [], lastMove: null };
+
+function isRed(p) { return p && p === p.toUpperCase(); }
+function isBlack(p) { return p && p === p.toLowerCase(); }
+function sameSide(a, b) { return a && b && isRed(a) === isRed(b); }
+function inBoard(r, c) { return r >= 0 && r < ROWS && c >= 0 && c < COLS; }
+
+function getLegal(b, r, c) {
+  const p = b[r][c]; if (!p) return [];
+  const red = isRed(p); const t = p.toLowerCase(); const out = [];
+  const pushIf = (nr, nc) => { if (inBoard(nr, nc) && !sameSide(p, b[nr][nc])) out.push([nr, nc]); };
+  if (t === 'r' || t === 'c') {
+    for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+      let jumped = false;
+      for (let k = 1; k < 10; k++) {
+        const nr = r + dr * k, nc = c + dc * k;
+        if (!inBoard(nr, nc)) break;
+        if (!b[nr][nc]) { if (!jumped) out.push([nr, nc]); }
+        else {
+          if (t === 'r') { if (!sameSide(p, b[nr][nc])) out.push([nr, nc]); break; }
+          if (!jumped) { jumped = true; }
+          else { if (!sameSide(p, b[nr][nc])) out.push([nr, nc]); break; }
+        }
+      }
+    }
+  } else if (t === 'n') {
+    const jumps = [[-2,-1,-1,0],[-2,1,-1,0],[2,-1,1,0],[2,1,1,0],[-1,-2,0,-1],[1,-2,0,-1],[-1,2,0,1],[1,2,0,1]];
+    for (const [dr, dc, lr, lc] of jumps) {
+      if (inBoard(r + dr, c + dc) && !b[r + lr][c + lc]) pushIf(r + dr, c + dc);
+    }
+  } else if (t === 'b') {
+    for (const [dr, dc] of [[-2,-2],[-2,2],[2,-2],[2,2]]) {
+      const nr = r + dr, nc = c + dc;
+      if (!inBoard(nr, nc)) continue;
+      if (red && nr < 5) continue;
+      if (!red && nr > 4) continue;
+      if (!b[r + dr/2][c + dc/2]) pushIf(nr, nc);
+    }
+  } else if (t === 'a') {
+    for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+      const nr = r + dr, nc = c + dc;
+      if (nc >= 3 && nc <= 5 && ((red && nr >= 7 && nr <= 9) || (!red && nr >= 0 && nr <= 2))) pushIf(nr, nc);
+    }
+  } else if (t === 'k') {
+    for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+      const nr = r + dr, nc = c + dc;
+      if (nc >= 3 && nc <= 5 && ((red && nr >= 7 && nr <= 9) || (!red && nr >= 0 && nr <= 2))) pushIf(nr, nc);
+    }
+  } else if (t === 'p') {
+    const fwd = red ? -1 : 1;
+    pushIf(r + fwd, c);
+    if ((red && r <= 4) || (!red && r >= 5)) { pushIf(r, c - 1); pushIf(r, c + 1); }
+  }
+  return out;
+}
+
+function pieceVal(p) {
+  if (!p) return 0;
+  return { k:1000, r:90, c:50, n:45, b:20, a:20, p:15 }[p.toLowerCase()] || 10;
+}
+
+function aiMoveBlack() {
+  const all = [];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (!isBlack(board[r][c])) continue;
+      for (const [nr, nc] of getLegal(board, r, c)) {
+        const target = board[nr][nc];
+        // Classical opening AI: develop knights/pawns/cannons/rooks tactically,
+        // avoid suicidal cannon dives onto bottom rank before middle-game.
+        if (target && target.toLowerCase() === 'k') continue;
+        let sc = pieceVal(target) * 2 + (nr - r) * 3 + (4 - Math.abs(nc - 4)) * 2;
+        if (board[r][c] === 'c' && nr >= 8 && window.__XQ.blackMoves < 4) sc -= 80;
+        if (board[r][c] === 'n' && r === 0 && nr === 2) sc += 28;
+        if (board[r][c] === 'p' && r === 3 && nr === 4) sc += 22;
+        if (board[r][c] === 'c' && r === 2 && nr === 2 && nc === 4) sc += 24;
+        if (board[r][c] === 'r' && r === 0 && nr > 0 && nr <= 4) sc += 18;
+        if (board[r][c] === 'b' && r === 0 && nr === 2 && nc === 4) sc += 16;
+        all.push({ r, c, nr, nc, sc });
+      }
+    }
+  }
+  all.sort((a, b) => b.sc - a.sc);
+  if (!all.length) return '无子可走';
+  const m = all[0];
+  const moved = board[m.r][m.c];
+  const cap = board[m.nr][m.nc];
+  board[m.nr][m.nc] = moved;
+  board[m.r][m.c] = null;
+  window.__XQ.blackMoves += 1;
+  if (cap) window.__XQ.blackCap += 1;
+  const note = `黑${NAMES[moved]}(${m.c},${m.r})→(${m.nc},${m.nr})` + (cap ? `吃${NAMES[cap]}` : '');
+  window.__XQ.history.push(note);
+  window.__XQ.lastMove = [m.r, m.c, m.nr, m.nc];
+  return note;
+}
+
+function draw() {
+  ctx.fillStyle = '#e7c68b';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = '#5c3d1e';
+  ctx.lineWidth = 2;
+  // Horizontal lines
+  for (let r = 0; r < ROWS; r++) {
+    const y = PADY + r * CELL;
+    ctx.beginPath(); ctx.moveTo(PADX, y); ctx.lineTo(PADX + (COLS - 1) * CELL, y); ctx.stroke();
+  }
+  // Vertical lines (split by river)
+  for (let c = 0; c < COLS; c++) {
+    const x = PADX + c * CELL;
+    ctx.beginPath(); ctx.moveTo(x, PADY); ctx.lineTo(x, PADY + 4 * CELL); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, PADY + 5 * CELL); ctx.lineTo(x, PADY + 9 * CELL); ctx.stroke();
+    if (c === 0 || c === COLS - 1) {
+      ctx.beginPath(); ctx.moveTo(x, PADY + 4 * CELL); ctx.lineTo(x, PADY + 5 * CELL); ctx.stroke();
+    }
+  }
+  // Palace diagonals
+  const diag = [[0,3,2,5],[0,5,2,3],[7,3,9,5],[7,5,9,3]];
+  for (const [r1,c1,r2,c2] of diag) {
+    ctx.beginPath(); ctx.moveTo(PADX + c1*CELL, PADY + r1*CELL); ctx.lineTo(PADX + c2*CELL, PADY + r2*CELL); ctx.stroke();
+  }
+  // River text
+  ctx.fillStyle = '#5c3d1e';
+  ctx.font = 'bold 34px "STKaiti", "PingFang SC", serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('楚 河', PADX + 2 * CELL, PADY + 4.5 * CELL);
+  ctx.fillText('漢 界', PADX + 6 * CELL, PADY + 4.5 * CELL);
+
+  // Last move highlight
+  if (window.__XQ.lastMove) {
+    const [r1, c1, r2, c2] = window.__XQ.lastMove;
+    ctx.strokeStyle = '#2563eb'; ctx.lineWidth = 3;
+    ctx.strokeRect(PADX + c1*CELL - 30, PADY + r1*CELL - 30, 60, 60);
+    ctx.strokeRect(PADX + c2*CELL - 30, PADY + r2*CELL - 30, 60, 60);
+  }
+  // Pieces
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const p = board[r][c]; if (!p) continue;
+      const x = PADX + c * CELL, y = PADY + r * CELL;
+      const isSel = selected && selected[0] === r && selected[1] === c;
+      ctx.beginPath(); ctx.arc(x, y, 31, 0, Math.PI * 2);
+      ctx.fillStyle = isSel ? '#fef08a' : '#fef3c7';
+      ctx.fill();
+      ctx.strokeStyle = isSel ? '#16a34a' : (isRed(p) ? '#b91c1c' : '#1f2937');
+      ctx.lineWidth = isSel ? 4.5 : 3; ctx.stroke();
+      ctx.fillStyle = isRed(p) ? '#b91c1c' : '#111827';
+      ctx.font = 'bold 30px "STKaiti", "PingFang SC", serif';
+      ctx.fillText(NAMES[p], x, y + 1);
+    }
+  }
+  // Legal target green dots
+  for (const [nr, nc] of legalMoves) {
+    const x = PADX + nc * CELL, y = PADY + nr * CELL;
+    ctx.beginPath(); ctx.arc(x, y, board[nr][nc] ? 33 : 14, 0, Math.PI * 2);
+    if (board[nr][nc]) {
+      ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 5; ctx.stroke();
+    } else {
+      ctx.fillStyle = 'rgba(34,197,94,0.88)'; ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+  const st = window.__XQ;
+  const selTxt = selected ? `${NAMES[board[selected[0]][selected[1]]]} (${selected[1]},${selected[0]})` : '无';
+  document.getElementById('stat-box').innerHTML =
+    `红方已走：<strong>${st.redMoves}</strong> 步<br>黑方(AI)已走：<strong>${st.blackMoves}</strong> 步<br>吃子数：红 ${st.redCap} / 黑 ${st.blackCap}<br>当前选中：<strong>${selTxt}</strong>`;
+  document.getElementById('moves-box').textContent = st.history.map((m, i) => `${i+1}. ${m}`).join('\n');
+}
+
+cv.addEventListener('click', (ev) => {
+  const rect = cv.getBoundingClientRect();
+  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  const c = Math.round((x - PADX) / CELL), r = Math.round((y - PADY) / CELL);
+  if (!inBoard(r, c)) return;
+  if (selected && legalMoves.some(([lr, lc]) => lr === r && lc === c)) {
+    const [sr, sc] = selected;
+    const moved = board[sr][sc];
+    const cap = board[r][c];
+    board[r][c] = moved;
+    board[sr][sc] = null;
+    window.__XQ.redMoves += 1;
+    if (cap) window.__XQ.redCap += 1;
+    const rNote = `红${NAMES[moved]}(${sc},${sr})→(${c},${r})` + (cap ? `吃${NAMES[cap]}` : '');
+    window.__XQ.history.push(rNote);
+    selected = null; legalMoves = [];
+    const bNote = aiMoveBlack();
+    document.getElementById('msg-box').textContent = `${rNote} ｜ AI 应手：${bNote}。请选下一颗红棋继续！`;
+    draw();
+    return;
+  }
+  if (isRed(board[r][c])) {
+    selected = [r, c];
+    legalMoves = getLegal(board, r, c);
+    document.getElementById('msg-box').textContent = `已选中红「${NAMES[board[r][c]]}」，有 ${legalMoves.length} 个绿色合法落点，请点击任意绿点走棋！`;
+    draw();
+  } else {
+    document.getElementById('msg-box').textContent = '请先点击下方红方棋子（红字），再点击绿色圆点！';
+  }
+});
+draw();
+</script>
+</body></html>

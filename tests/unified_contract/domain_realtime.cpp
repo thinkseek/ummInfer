@@ -2872,11 +2872,11 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             if (c.kind == serve_detail::SkyCommandKind::kDrag) ++drags;
             if (c.kind == serve_detail::SkyCommandKind::kPress && c.text == "7") ++press7;
           }
-          check(ff.parse_errors().empty() && drags == 28 && press7 == 2 &&
+          check(ff.parse_errors().empty() && drags == 30 && press7 == 2 &&
                     ff.commands()[0].kind == serve_detail::SkyCommandKind::kClick &&
                     ff.commands()[1].kind == serve_detail::SkyCommandKind::kHotkey &&
                     ff.commands()[2].kind == serve_detail::SkyCommandKind::kPress,
-                "W149 draw_fourier failed to compile real harmonics + epicycles to 28 drags");
+                "W149 draw_fourier failed to compile real harmonics + epicycles to 30 drags (incl. closed-loop overlap)");
         }
 
         // Initial-in-thinking mode (prompt ended with <think>) + unclosed think safety.
@@ -2971,7 +2971,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         for (const auto& c : salvage_f.commands()) {
           if (c.kind == serve_detail::SkyCommandKind::kDrag) ++salvaged_drags;
         }
-        check(salvage_f.parse_errors().empty() && salvaged_drags == 20,
+        check(salvage_f.parse_errors().empty() && salvaged_drags == 22,
               "W149.1 DSML stringified/truncated array salvage & 2D stroke wrap failed");
 
         // W149.2: Real C++20 complex DFT from `points`, `rx/ry` shorthand, and
@@ -2991,7 +2991,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         for (const auto& c : dft_f.commands()) {
           if (c.kind == serve_detail::SkyCommandKind::kDrag) ++dft_drags;
         }
-        check(dft_f.parse_errors().empty() && dft_drags == 28,
+        check(dft_f.parse_errors().empty() && dft_drags == 30,
               "W149.2 draw_fourier C++20 DFT points & rx/ry shorthand failed");
 
         serve_detail::SkyTagStreamFilter zero_f;
@@ -3881,6 +3881,50 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                     lcmds[10].kind == serve_detail::SkyCommandKind::kType && lcmds[10].text == "购物车" &&
                     lcmds[11].kind == serve_detail::SkyCommandKind::kPress && lcmds[11].text == "escape",
                 "W150.5 fill_fields(tool_key='8', finish_key='escape') atomic Excalidraw label expansion failed");
+
+          // 3c) Wave 150.8: zoom_region coarse-to-fine tracking (JSON + canonical DSL round-trip),
+          //     fill_fields(bind_box=true) centered box-bound text, and Fibonacci/Spline multi-scale curves!
+          {
+            lcmds.clear();
+            lerr.clear();
+            const std::string zjson = R"({"name":"zoom_region","args":{"x":949,"y":144,"radius":24}})";
+            check(serve_detail::parse_sky_tool_call_json("zoom_region", zjson, lcmds, lerr) &&
+                      lcmds.size() == 1 &&
+                      lcmds[0].kind == serve_detail::SkyCommandKind::kZoomRegion &&
+                      lcmds[0].x == 949.0 && lcmds[0].y == 144.0 && lcmds[0].radius == 24.0,
+                  "W150.8 zoom_region JSON parse failed");
+            serve_detail::SkyCommand zdsl;
+            check(serve_detail::parse_sky_command_line(lcmds[0].raw, zdsl) &&
+                      zdsl.kind == serve_detail::SkyCommandKind::kZoomRegion &&
+                      zdsl.x == 949.0 && zdsl.y == 144.0 && zdsl.radius == 24.0,
+                  "W150.8 zoom_region canonical DSL round-trip failed");
+
+            lcmds.clear();
+            lerr.clear();
+            const std::string bjson =
+                R"({"name":"fill_fields","args":{"bind_box":true,"fields":[{"x":600,"y":340,"text":"双11 狂欢节"}]}})";
+            check(serve_detail::parse_sky_tool_call_json("fill_fields", bjson, lcmds, lerr) &&
+                      lcmds.size() == 4 &&
+                      lcmds[0].kind == serve_detail::SkyCommandKind::kPress && lcmds[0].text == "1" &&
+                      lcmds[1].kind == serve_detail::SkyCommandKind::kDoubleClick && lcmds[1].x == 600.0 &&
+                      lcmds[2].kind == serve_detail::SkyCommandKind::kType && lcmds[2].text == "双11 狂欢节" &&
+                      lcmds[3].kind == serve_detail::SkyCommandKind::kPress && lcmds[3].text == "escape",
+                  "W150.8 fill_fields(bind_box=true) expansion failed");
+
+            lcmds.clear();
+            lerr.clear();
+            const std::string fjson =
+                R"({"name":"draw_fourier","args":{"reselect_key":"7","curves":[{"mode":"fibonacci_spiral","cx":640,"cy":500,"start_radius":12,"end_radius":180,"samples":32,"scales":[1.0,0.618]},{"mode":"spline","closed":false,"points":[[300,400],[500,320],[700,420],[900,340]],"samples":24,"passes":2}]}})";
+            int f_drags = 0, f_press7 = 0;
+            check(serve_detail::parse_sky_tool_call_json("draw_fourier", fjson, lcmds, lerr),
+                  "W150.8 draw_fourier Fibonacci spiral + spline multi-pass failed");
+            for (const auto& fc : lcmds) {
+              if (fc.kind == serve_detail::SkyCommandKind::kDrag) ++f_drags;
+              if (fc.kind == serve_detail::SkyCommandKind::kPress && fc.text == "7") ++f_press7;
+            }
+            check(f_press7 == 4 && f_drags >= 90,
+                  "W150.8 draw_fourier did not expand 2 golden scales + 2 spline passes into 4 layered strokes");
+          }
 
           // 4) Gateway detects Excalidraw left-panel occlusion + live voice steering:
           //    dispatches without blocking, injects DIAGNOSTIC panel hint + live reply mandate!

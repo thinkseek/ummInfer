@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>NebulaCloud 运维控制台 — 复杂交互工作台</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+body { background: #0b1120; color: #f1f5f9; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+header { height: 64px; background: #111b30; border-bottom: 1px solid #1e293b; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; }
+.brand { font-size: 20px; font-weight: 800; color: #38bdf8; }
+.tabs { display: flex; gap: 10px; }
+.tab-btn { padding: 9px 18px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; cursor: pointer; font-size: 14px; font-weight: 600; }
+.tab-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+.badge-bar { font-size: 13px; color: #94a3b8; display: flex; gap: 14px; align-items: center; }
+.pill { padding: 5px 12px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; font-weight: 600; color: #e2e8f0; }
+.pill.ok { background: #052e16; border-color: #16a34a; color: #4ade80; }
+main { flex: 1; display: grid; grid-template-columns: 1fr 330px; gap: 16px; padding: 16px 24px; overflow: hidden; }
+.panel { background: #111b30; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+.toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+input[type="text"], select { height: 38px; padding: 0 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 14px; }
+.btn { height: 38px; padding: 0 16px; border-radius: 8px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; background: #334155; color: #f8fafc; }
+.btn.primary { background: #2563eb; }
+.btn.green { background: #16a34a; }
+.btn.amber { background: #d97706; }
+.btn.red { background: #dc2626; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 11px 10px; border-bottom: 1px solid #1e293b; text-align: left; }
+th { color: #94a3b8; font-weight: 600; background: #0f172a; }
+tr:hover { background: rgba(56,189,248,0.06); }
+.st-badge { padding: 3px 9px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+.st-warn { background: #451a03; color: #fbbf24; }
+.st-err { background: #450a0a; color: #f87171; }
+.st-ok { background: #052e16; color: #4ade80; }
+.cfg-row { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; }
+.toggle-btn { min-width: 96px; height: 36px; border-radius: 999px; border: 1px solid #475569; background: #1e293b; color: #cbd5e1; font-weight: 700; cursor: pointer; }
+.toggle-btn.on { background: #16a34a; border-color: #22c55e; color: #fff; }
+.checklist li { list-style: none; padding: 10px 12px; border-radius: 8px; background: #0f172a; margin-bottom: 8px; font-size: 13px; border-left: 4px solid #475569; }
+.checklist li.done { border-left-color: #22c55e; color: #86efac; }
+.log-box { flex: 1; background: #0f172a; border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px; color: #94a3b8; overflow-y: auto; line-height: 1.5; }
+#modal-bg { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.68); align-items: center; justify-content: center; z-index: 99; }
+#modal-card { width: 520px; background: #1e293b; border: 2px solid #38bdf8; border-radius: 14px; padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+.hidden { display: none !important; }
+</style></head>
+<body>
+<header>
+  <div class="brand">NebulaCloud 集群运维控制台 · Ticket #OPS-8841</div>
+  <div class="tabs">
+    <button class="tab-btn active" id="tab-nodes" onclick="switchTab('nodes')">1. 节点管理</button>
+    <button class="tab-btn" id="tab-policy" onclick="switchTab('policy')">2. 调度策略</button>
+    <button class="tab-btn" id="tab-alerts" onclick="switchTab('alerts')">3. 告警中心 (2)</button>
+  </div>
+  <div class="badge-bar">
+    <span class="pill" id="progress-pill">完成度: 0 / 5</span>
+    <button class="btn primary" id="btn-export" onclick="openPublishModal()">发布变更单</button>
+  </div>
+</header>
+<main>
+  <div class="panel">
+    <!-- TAB 1: Nodes -->
+    <div id="view-nodes" style="display:flex;flex-direction:column;gap:14px;height:100%;">
+      <div class="toolbar">
+        <input id="node-search" type="text" placeholder="搜索节点名称（如 node-kv）..." style="width:280px;" oninput="renderNodes()">
+        <select id="status-filter" onchange="renderNodes()">
+          <option value="all">全部状态</option>
+          <option value="error">仅故障 (ERROR)</option>
+          <option value="warn">仅告警 (WARN)</option>
+          <option value="healthy">仅健康 (OK)</option>
+        </select>
+        <button class="btn amber" id="btn-drain" onclick="drainSelected()">隔离选中节点</button>
+        <button class="btn green" id="btn-heal" onclick="healSelected()">一键重启修复</button>
+      </div>
+      <table>
+        <thead><tr><th>选择</th><th>节点 ID</th><th>角色</th><th>显存占用</th><th>状态</th><th>详情</th></tr></thead>
+        <tbody id="nodes-tbody"></tbody>
+      </table>
+    </div>
+
+    <!-- TAB 2: Policy -->
+    <div id="view-policy" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <h2 style="font-size:18px;color:#38bdf8;">推理集群调度与容灾开关</h2>
+      <div class="cfg-row">
+        <div><strong>自动开启 KV 滚动压缩保护 (16K visual_shared)</strong><div style="font-size:12px;color:#94a3b8;">防止长流上下文 OOM</div></div>
+        <button class="toggle-btn" id="tog-kv" onclick="toggleSwitch('kv')">已关闭 OFF</button>
+      </div>
+      <div class="cfg-row">
+        <div><strong>开启跨节点故障自动迁移 (Auto-Failover)</strong><div style="font-size:12px;color:#94a3b8;">单节点异常时自动切换流量</div></div>
+        <button class="toggle-btn" id="tog-failover" onclick="toggleSwitch('failover')">已关闭 OFF</button>
+      </div>
+      <div class="cfg-row">
+        <div><strong>最大并发限流阈值 (QPS Limit)</strong><div style="font-size:12px;color:#94a3b8;">当前设置：<span id="qps-val" style="color:#fbbf24;font-weight:700;">120</span> req/s（目标调高到 240）</div></div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn" id="btn-qps-minus" onclick="adjQps(-40)">-40</button>
+          <button class="btn primary" id="btn-qps-plus" onclick="adjQps(40)">+40</button>
+          <button class="btn green" id="btn-save-policy" onclick="savePolicy()">保存策略</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: Alerts -->
+    <div id="view-alerts" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <h2 style="font-size:18px;color:#f87171;">实时活跃告警列表</h2>
+      <div class="cfg-row" id="alert-card-1">
+        <div><span class="st-badge st-err">CRITICAL</span> <strong>node-kv-04 温度过高 86°C · 故障码 ERR-7741</strong><div style="font-size:12px;color:#94a3b8;margin-top:4px;">请先确认告警并记下故障码 ERR-7741</div></div>
+        <button class="btn primary" id="btn-ack-1" onclick="ackAlert(1)">确认告警</button>
+      </div>
+      <div class="cfg-row" id="alert-card-2">
+        <div><span class="st-badge st-warn">WARNING</span> <strong>node-asr-02 队列延迟 142 ms</strong><div style="font-size:12px;color:#94a3b8;margin-top:4px;">建议启用自动迁移策略</div></div>
+        <button class="btn primary" id="btn-ack-2" onclick="ackAlert(2)">确认告警</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3 style="font-size:16px;color:#fef08a;">本页运维任务清单 (5 项)</h3>
+    <ul class="checklist">
+      <li id="chk-1">1. 在「节点管理」中筛选或勾选故障节点 <strong>node-kv-04</strong> 并点击「一键重启修复」</li>
+      <li id="chk-2">2. 切到「调度策略」，开启 <strong>KV 滚动压缩保护</strong> 与 <strong>自动迁移</strong></li>
+      <li id="chk-3">3. 将 QPS 限流阈值通过 <strong>+40</strong> 调到 <strong>240</strong> 并点击「保存策略」</li>
+      <li id="chk-4">4. 切到「告警中心」，点击确认 <strong>node-kv-04 (ERR-7741)</strong> 告警</li>
+      <li id="chk-5">5. 点击右上角「发布变更单」，填入备注 <strong>OPS-8841</strong> 并点击「确认发布」</li>
+    </ul>
+    <h3 style="font-size:14px;color:#94a3b8;">操作审计日志</h3>
+    <div class="log-box" id="audit-log">[init] NebulaCloud 运维台就绪 · Ticket #OPS-8841</div>
+  </div>
+</main>
+
+<div id="modal-bg">
+  <div id="modal-card">
+    <h2 style="color:#38bdf8;font-size:20px;">发布集群变更单</h2>
+    <p style="font-size:14px;color:#cbd5e1;">请输入工单号（<strong>OPS-8841</strong>）以确认本次运维变更：</p>
+    <input id="modal-ticket" type="text" placeholder="输入工单号 OPS-8841" />
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:8px;">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn green" id="btn-confirm-publish" onclick="confirmPublish()">确认发布</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const NODES = [
+  { id: 'node-vlm-01', role: 'VLM-TP0', vram: '76.2 / 96 GiB', status: 'healthy', info: '正常 · 592 tok/s', checked: false },
+  { id: 'node-vlm-02', role: 'VLM-TP1', vram: '75.3 / 96 GiB', status: 'healthy', info: '正常 · 592 tok/s', checked: false },
+  { id: 'node-asr-02', role: 'ASR-8.3B', vram: '10.1 / 96 GiB', status: 'warn', info: '队列延迟 142ms', checked: false },
+  { id: 'node-kv-04', role: 'KV-Cache', vram: '94.8 / 96 GiB', status: 'error', info: '温度 86°C · ERR-7741', checked: false },
+  { id: 'node-atd-05', role: 'ATD+CAM++', vram: '10.7 / 96 GiB', status: 'healthy', info: '正常 · 14.3ms/step', checked: false },
+];
+window.__SAAS = {
+  healedKv04: false,
+  kvOn: false,
+  failoverOn: false,
+  qps: 120,
+  policySaved: false,
+  alert1Acked: false,
+  alert2Acked: false,
+  published: false,
+  publishTicket: '',
+  completedCount: 0,
+};
+
+function log(msg) {
+  const el = document.getElementById('audit-log');
+  el.textContent += '\n' + msg;
+  el.scrollTop = el.scrollHeight;
+}
+function updateChecklist() {
+  const s = window.__SAAS;
+  const c1 = s.healedKv04;
+  const c2 = s.kvOn && s.failoverOn;
+  const c3 = s.policySaved && s.qps >= 240;
+  const c4 = s.alert1Acked;
+  const c5 = s.published;
+  [c1, c2, c3, c4, c5].forEach((ok, idx) => {
+    document.getElementById('chk-' + (idx + 1)).classList.toggle('done', ok);
+  });
+  s.completedCount = [c1, c2, c3, c4, c5].filter(Boolean).length;
+  const pill = document.getElementById('progress-pill');
+  pill.textContent = `完成度: ${s.completedCount} / 5`;
+  pill.classList.toggle('ok', s.completedCount === 5);
+}
+function switchTab(name) {
+  ['nodes', 'policy', 'alerts'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('active', t === name);
+    document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
+  });
+  log('[tab] 切换至 ' + name);
+}
+function renderNodes() {
+  const q = (document.getElementById('node-search').value || '').trim().toLowerCase();
+  const f = document.getElementById('status-filter').value;
+  const tb = document.getElementById('nodes-tbody');
+  tb.innerHTML = '';
+  for (const n of NODES) {
+    if (q && !n.id.toLowerCase().includes(q) && !n.role.toLowerCase().includes(q)) continue;
+    if (f !== 'all' && n.status !== f) continue;
+    const tr = document.createElement('tr');
+    const stCls = n.status === 'error' ? 'st-err' : (n.status === 'warn' ? 'st-warn' : 'st-ok');
+    const stTxt = n.status === 'error' ? 'ERROR' : (n.status === 'warn' ? 'WARN' : 'OK');
+    tr.innerHTML = `
+      <td><button class="btn" style="height:28px;padding:0 10px;background:${n.checked ? '#2563eb' : '#1e293b'};" onclick="toggleNode('${n.id}')">${n.checked ? '✓ 已选' : '勾选'}</button></td>
+      <td><strong>${n.id}</strong></td><td>${n.role}</td><td>${n.vram}</td>
+      <td><span class="st-badge ${stCls}">${stTxt}</span></td><td>${n.info}</td>`;
+    tb.appendChild(tr);
+  }
+}
+function toggleNode(id) {
+  const n = NODES.find(x => x.id === id);
+  if (n) { n.checked = !n.checked; log('[select] ' + id + '=' + n.checked); renderNodes(); }
+}
+function drainSelected() {
+  for (const n of NODES) { if (n.checked) { n.info = '已隔离等待维护'; log('[drain] ' + n.id); } }
+  renderNodes();
+}
+function healSelected() {
+  let any = false;
+  for (const n of NODES) {
+    if (n.checked) {
+      any = true;
+      n.status = 'healthy';
+      n.vram = '42.0 / 96 GiB';
+      n.info = '已重启恢复正常';
+      if (n.id === 'node-kv-04') window.__SAAS.healedKv04 = true;
+      log('[heal] 重启修复 ' + n.id + ' -> OK');
+    }
+  }
+  if (!any) log('[heal] 未勾选任何节点，请先勾选 node-kv-04');
+  renderNodes();
+  updateChecklist();
+}
+function toggleSwitch(k) {
+  if (k === 'kv') {
+    window.__SAAS.kvOn = !window.__SAAS.kvOn;
+    const b = document.getElementById('tog-kv');
+    b.classList.toggle('on', window.__SAAS.kvOn);
+    b.textContent = window.__SAAS.kvOn ? '已开启 ON' : '已关闭 OFF';
+  } else {
+    window.__SAAS.failoverOn = !window.__SAAS.failoverOn;
+    const b = document.getElementById('tog-failover');
+    b.classList.toggle('on', window.__SAAS.failoverOn);
+    b.textContent = window.__SAAS.failoverOn ? '已开启 ON' : '已关闭 OFF';
+  }
+  log('[policy] toggle ' + k);
+  updateChecklist();
+}
+function adjQps(delta) {
+  window.__SAAS.qps = Math.max(40, Math.min(400, window.__SAAS.qps + delta));
+  document.getElementById('qps-val').textContent = String(window.__SAAS.qps);
+  log('[policy] QPS=' + window.__SAAS.qps);
+  updateChecklist();
+}
+function savePolicy() {
+  window.__SAAS.policySaved = true;
+  log('[policy] 策略已保存 (QPS=' + window.__SAAS.qps + ')');
+  updateChecklist();
+}
+function ackAlert(n) {
+  if (n === 1) {
+    window.__SAAS.alert1Acked = true;
+    document.getElementById('btn-ack-1').textContent = '已确认 ✓';
+    document.getElementById('btn-ack-1').className = 'btn green';
+    log('[alert] 已确认 node-kv-04 (ERR-7741)');
+  } else {
+    window.__SAAS.alert2Acked = true;
+    document.getElementById('btn-ack-2').textContent = '已确认 ✓';
+    document.getElementById('btn-ack-2').className = 'btn green';
+    log('[alert] 已确认 node-asr-02');
+  }
+  updateChecklist();
+}
+function openPublishModal() {
+  document.getElementById('modal-bg').style.display = 'flex';
+  log('[modal] 打开变更单弹窗');
+}
+function closeModal() {
+  document.getElementById('modal-bg').style.display = 'none';
+}
+function confirmPublish() {
+  const val = (document.getElementById('modal-ticket').value || '').trim();
+  window.__SAAS.publishTicket = val;
+  if (val.toUpperCase().includes('OPS-8841')) {
+    window.__SAAS.published = true;
+    closeModal();
+    log('[publish] 变更单 OPS-8841 发布成功！');
+    updateChecklist();
+  } else {
+    log('[publish] 工单号不匹配: ' + val);
+  }
+}
+renderNodes();
+updateChecklist();
+</script>
+</body></html>

@@ -1682,9 +1682,10 @@ final class SkyLiveController: ObservableObject {
         let gen = self.turnGeneration
         activeBatchTask = Task { [weak self] in
             guard let self else { return }
+            let zoomCmd = commands.last { $0.kind == "zoom_region" }
             let touchesDesktop = commands.contains {
                 $0.kind != "web_search" && $0.kind != "fetch_url" &&
-                $0.kind != "shell" && $0.kind != "done"
+                $0.kind != "shell" && $0.kind != "done" && $0.kind != "zoom_region"
             }
             let launchedAppOrURL = commands.contains { $0.kind == "open_url" || $0.kind == "open_app" }
             // Snapshot exact pre-action screen pixels BEFORE moving mouse/keys
@@ -1764,7 +1765,13 @@ final class SkyLiveController: ObservableObject {
 
             let postFrame: SkyScreenFrame?
             let visualDiff: SkyActionVisualDiff?
-            if touchesDesktop && self.hasScreenPermission {
+            var zoomOutputOverride: String? = nil
+            if let zc = zoomCmd, !touchesDesktop, let zx = zc.x, let zy = zc.y,
+               let zRes = self.screenCapture.captureZoomRegionFrame(cx: zx, cy: zy, radius: zc.radius ?? 84.0) {
+                postFrame = zRes.frame
+                visualDiff = nil
+                zoomOutputOverride = zRes.summary
+            } else if touchesDesktop && self.hasScreenPermission {
                 let res = await self.screenCapture.captureSettledFrameAfterAction(
                     launchedAppOrURL: launchedAppOrURL,
                     baseline: preBaseline,
@@ -1789,7 +1796,11 @@ final class SkyLiveController: ObservableObject {
                 "has_done": outcome.hasDone,
                 "results": outcome.results.map { r -> [String: Any] in
                     var d: [String: Any] = ["index": r.index, "kind": r.kind, "ok": r.ok]
-                    if let out = r.output, !out.isEmpty { d["output"] = out }
+                    if r.kind == "zoom_region", let zOut = zoomOutputOverride {
+                        d["output"] = zOut
+                    } else if let out = r.output, !out.isEmpty {
+                        d["output"] = out
+                    }
                     if let err = r.error { d["error"] = err }
                     return d
                 },

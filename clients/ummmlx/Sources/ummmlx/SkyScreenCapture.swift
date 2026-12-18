@@ -354,6 +354,8 @@ final class SkyScreenCapture {
     private var frameSeq: Int = 0
     private var lastLumaGrid: [UInt8] = []
     private var lastFineLumaGrid: [UInt8] = []
+    private var lastRawCGImage: CGImage?
+    private var lastGeometry: SkyDisplayGeometry = SkyDisplayGeometry.mainDisplay(spec: .default)
     private var lastFrontApp: String = ""
     private var lastWindowTitle: String = ""
     private var lastSentAt: Date = .distantPast
@@ -532,6 +534,8 @@ final class SkyScreenCapture {
 
         lastLumaGrid = luma
         lastFineLumaGrid = fineLuma
+        lastRawCGImage = cgImage
+        lastGeometry = geometry
         lastFrontApp = meta.frontApp
         lastWindowTitle = meta.windowTitle
         lastSentAt = now
@@ -945,6 +949,147 @@ final class SkyScreenCapture {
 
         NSGraphicsContext.restoreGraphicsState()
         return ctx.makeImage()
+    }
+
+    /// Coarse-to-fine sub-1px vernier loupe crop for `zoom_region(x, y, radius)`.
+    /// Crops straight from the cached native screenshot (zero OS latency), scales
+    /// with nearest-neighbor magnification (8x..24x), and draws exact full-screen
+    /// 1px/5px/10px vernier rulers + hollow coarse reticle.
+    func captureZoomRegionFrame(
+        cx: Double,
+        cy: Double,
+        radius: Double = 84.0,
+        jpegQuality: CGFloat = 0.84
+    ) -> (frame: SkyScreenFrame, summary: String)? {
+        guard let src = lastRawCGImage else { return nil }
+        let fullW = src.width
+        let fullH = src.height
+        guard fullW >= 320, fullH >= 180 else { return nil }
+        let outW = 1344
+        let outH = 840
+        let r = min(260.0, max(18.0, radius))
+        let halfW = max(18, Int(r.rounded()))
+        let halfH = max(12, Int((r * Double(outH) / Double(outW)).rounded()))
+        let cw = min(fullW, halfW * 2)
+        let ch = min(fullH, halfH * 2)
+        let x0 = max(0, min(fullW - cw, Int(cx.rounded()) - cw / 2))
+        let y0 = max(0, min(fullH - ch, Int(cy.rounded()) - ch / 2))
+        let x1 = x0 + cw
+        let y1 = y0 + ch
+        guard let cropped = src.cropping(to: CGRect(x: x0, y: y0, width: cw, height: ch)) else {
+            return nil
+        }
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: outW, height: outH, bitsPerComponent: 8,
+            bytesPerRow: outW * 4, space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+
+        let sx = CGFloat(outW) / CGFloat(cw)
+        let sy = CGFloat(outH) / CGFloat(ch)
+        let mag = ((Double(sx) + Double(sy)) * 0.5 * 10.0).rounded() / 10.0
+        func tx(_ px: Double) -> CGFloat { (CGFloat(px) - CGFloat(x0) + 0.5) * sx }
+        func ty(_ py: Double) -> CGFloat { CGFloat(outH) - (CGFloat(py) - CGFloat(y0) + 0.5) * sy }
+
+        let majorStep = cw <= 70 ? 5 : (cw <= 190 ? 10 : 20)
+        let minorStep = cw <= 70 ? 1 : (cw <= 190 ? 5 : 10)
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        // Minor hairlines
+        ctx.setStrokeColor(CGColor(red: 0.0, green: 0.82, blue: 1.0, alpha: minorStep == 1 ? 0.16 : 0.28))
+        ctx.setLineWidth(1.0)
+        var gx = ((x0 + minorStep - 1) / minorStep) * minorStep
+        while gx < x1 {
+            if gx % majorStep != 0 {
+                let ix = tx(Double(gx))
+                ctx.move(to: CGPoint(x: ix, y: 0)); ctx.addLine(to: CGPoint(x: ix, y: CGFloat(outH)))
+            }
+            gx += minorStep
+        }
+        var gy = ((y0 + minorStep - 1) / minorStep) * minorStep
+        while gy < y1 {
+            if gy % majorStep != 0 {
+                let iy = ty(Double(gy))
+                ctx.move(to: CGPoint(x: 0, y: iy)); ctx.addLine(to: CGPoint(x: CGFloat(outW), y: iy))
+            }
+            gy += minorStep
+        }
+        ctx.strokePath()
+
+        // Major labeled full-screen lines + edge pills
+        let lblAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+            .foregroundColor: NSColor(calibratedRed: 0.98, green: 0.94, blue: 0.50, alpha: 1.0),
+        ]
+        ctx.setStrokeColor(CGColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.56))
+        ctx.setLineWidth(1.0)
+        gx = ((x0 + majorStep - 1) / majorStep) * majorStep
+        while gx < x1 {
+            let ix = tx(Double(gx))
+            ctx.move(to: CGPoint(x: ix, y: 0)); ctx.addLine(to: CGPoint(x: ix, y: CGFloat(outH)))
+            ctx.strokePath()
+            let s = NSString(string: "\(gx)")
+            let sz = s.size(withAttributes: lblAttrs)
+            let bx = max(2, min(CGFloat(outW) - sz.width - 10, ix - sz.width * 0.5 - 4))
+            ctx.setFillColor(CGColor(red: 0.04, green: 0.07, blue: 0.13, alpha: 0.86))
+            ctx.fill(CGRect(x: bx, y: CGFloat(outH) - sz.height - 16, width: sz.width + 8, height: sz.height + 3))
+            s.draw(at: NSPoint(x: bx + 4, y: CGFloat(outH) - sz.height - 15), withAttributes: lblAttrs)
+            gx += majorStep
+        }
+        gy = ((y0 + majorStep - 1) / majorStep) * majorStep
+        while gy < y1 {
+            let iy = ty(Double(gy))
+            ctx.move(to: CGPoint(x: 0, y: iy)); ctx.addLine(to: CGPoint(x: CGFloat(outW), y: iy))
+            ctx.strokePath()
+            let s = NSString(string: "\(gy)")
+            let sz = s.size(withAttributes: lblAttrs)
+            let by = max(28, min(CGFloat(outH) - 44, iy - sz.height * 0.5))
+            ctx.setFillColor(CGColor(red: 0.04, green: 0.07, blue: 0.13, alpha: 0.86))
+            ctx.fill(CGRect(x: 14, y: by - 1, width: sz.width + 8, height: sz.height + 3))
+            s.draw(at: NSPoint(x: 18, y: by), withAttributes: lblAttrs)
+            gy += majorStep
+        }
+
+        // Hollow coarse crosshair
+        let icx = tx(cx), icy = ty(cy)
+        let gap = max(10.0, sx * 1.4), arm = max(24.0, sx * 4.5)
+        ctx.setStrokeColor(CGColor(red: 0.96, green: 0.25, blue: 0.37, alpha: 0.92))
+        ctx.setLineWidth(2.0)
+        ctx.strokeEllipse(in: CGRect(x: icx - gap, y: icy - gap, width: gap * 2, height: gap * 2))
+        ctx.move(to: CGPoint(x: icx - arm, y: icy)); ctx.addLine(to: CGPoint(x: icx - gap, y: icy))
+        ctx.move(to: CGPoint(x: icx + gap, y: icy)); ctx.addLine(to: CGPoint(x: icx + arm, y: icy))
+        ctx.move(to: CGPoint(x: icx, y: icy - arm)); ctx.addLine(to: CGPoint(x: icx, y: icy - gap))
+        ctx.move(to: CGPoint(x: icx, y: icy + gap)); ctx.addLine(to: CGPoint(x: icx, y: icy + arm))
+        ctx.strokePath()
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let outImg = ctx.makeImage(),
+              let jpeg = NSBitmapImageRep(cgImage: outImg).representation(
+                using: .jpeg, properties: [.compressionFactor: jpegQuality]
+              ) else { return nil }
+        frameSeq += 1
+        let frame = SkyScreenFrame(
+            jpegData: jpeg,
+            logicalWidth: lastGeometry.logicalWidth,
+            logicalHeight: lastGeometry.logicalHeight,
+            geometry: lastGeometry,
+            cursorX: cx, cursorY: cy,
+            frontApp: lastFrontApp,
+            windowTitle: lastWindowTitle,
+            focusedRole: "",
+            axElements: "",
+            axBoxes: [],
+            secureInput: false,
+            frameSeq: frameSeq
+        )
+        let summary = "ZOOM \(mag)x crop of FULL-SCREEN X=[\(x0)..\(x1 - 1)], Y=[\(y0)..\(y1 - 1)] (coarse=(\(Int(cx.rounded())),\(Int(cy.rounded())))). Major lines every \(majorStep)px, minor every \(minorStep)px. Read exact full-screen (x,y) off ticks and act!"
+        return (frame, summary)
     }
 
     private struct SystemContext {

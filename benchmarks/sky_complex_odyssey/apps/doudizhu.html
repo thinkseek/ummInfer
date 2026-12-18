@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>单机欢乐斗地主 (DouDiZhu)</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+body { background: radial-gradient(circle at 50% 42%, #15803d, #064e3b 78%); color: #f8fafc; height: 100vh; display: flex; flex-direction: column; overflow: hidden; user-select: none; }
+header { height: 58px; background: rgba(6,78,59,0.85); border-bottom: 1px solid rgba(255,255,255,0.16); padding: 0 28px; display: flex; align-items: center; justify-content: space-between; }
+.table { flex: 1; position: relative; display: flex; flex-direction: column; justify-content: space-between; padding: 18px 28px 24px; }
+.top-row { display: flex; justify-content: space-between; align-items: flex-start; }
+.ai-box { width: 290px; background: rgba(15,23,42,0.72); border: 2px solid rgba(255,255,255,0.2); border-radius: 14px; padding: 14px 18px; }
+.ai-box h3 { font-size: 16px; color: #fde047; margin-bottom: 6px; }
+.kitty-box { background: rgba(15,23,42,0.72); border: 2px solid #fbbf24; border-radius: 12px; padding: 10px 20px; text-align: center; }
+.center-arena { display: flex; flex-direction: column; align-items: center; gap: 12px; margin: 6px 0; }
+.played-row { display: flex; gap: 8px; min-height: 112px; align-items: center; justify-content: center; }
+.status-banner { background: rgba(15,23,42,0.82); border: 1px solid #38bdf8; border-radius: 10px; padding: 10px 22px; font-size: 17px; font-weight: 700; color: #fef08a; text-align: center; }
+.controls { display: flex; gap: 14px; justify-content: center; align-items: center; min-height: 52px; }
+.btn { height: 46px; padding: 0 26px; border-radius: 12px; border: none; font-size: 17px; font-weight: 800; cursor: pointer; box-shadow: 0 6px 16px rgba(0,0,0,0.35); }
+.btn.gold { background: #f59e0b; color: #111827; }
+.btn.blue { background: #2563eb; color: #fff; }
+.btn.green { background: #16a34a; color: #fff; }
+.btn.gray { background: #475569; color: #fff; }
+.hand-wrap { display: flex; justify-content: center; align-items: flex-end; min-height: 185px; padding-bottom: 4px; }
+.card {
+  width: 78px; height: 122px; background: #ffffff; border: 2px solid #334155; border-radius: 10px;
+  margin-left: -10px; padding: 7px 8px; display: flex; flex-direction: column; justify-content: space-between;
+  cursor: pointer; position: relative; box-shadow: 0 6px 14px rgba(0,0,0,0.35); transition: transform 0.12s, border-color 0.12s;
+}
+.card:first-child { margin-left: 0; }
+.card.sel { transform: translateY(-28px); border: 3px solid #facc15; box-shadow: 0 12px 24px rgba(250,204,21,0.5); }
+.card.red { color: #dc2626; }
+.card.blk { color: #0f172a; }
+.card.mini { width: 64px; height: 96px; margin-left: -4px; cursor: default; }
+.rank { font-size: 23px; font-weight: 900; line-height: 1; }
+.suit { font-size: 20px; line-height: 1; }
+.center-suit { font-size: 30px; text-align: center; }
+</style></head>
+<body>
+<header>
+  <h2 style="color:#fde047;">单机版欢乐斗地主 · 真实选牌出牌对抗</h2>
+  <div id="round-info" style="font-size:16px;font-weight:700;color:#bbf7d0;">阶段：叫地主</div>
+</header>
+<div class="table">
+  <div class="top-row">
+    <div class="ai-box" id="ai-left">
+      <h3>左侧农民 AI（余 17 张）</h3>
+      <div id="left-last" style="font-size:15px;color:#e2e8f0;">等待发牌...</div>
+    </div>
+    <div class="kitty-box">
+      <div style="font-size:13px;color:#fbbf24;font-weight:700;">三张底牌</div>
+      <div id="kitty-cards" style="font-size:20px;font-weight:800;margin-top:4px;letter-spacing:4px;">?  ?  ?</div>
+    </div>
+    <div class="ai-box" id="ai-right">
+      <h3>右侧农民 AI（余 17 张）</h3>
+      <div id="right-last" style="font-size:15px;color:#e2e8f0;">等待发牌...</div>
+    </div>
+  </div>
+
+  <div class="center-arena">
+    <div class="status-banner" id="banner">你手牌很强！请先点击「叫地主」按钮抢下地主并获得底牌！</div>
+    <div style="font-size:14px;color:#cbd5e1;" id="table-meta">当前桌面牌权：尚未出牌</div>
+    <div class="played-row" id="played-row"></div>
+    <div class="controls" id="controls-row"></div>
+  </div>
+
+  <div class="hand-wrap" id="hand-row"></div>
+</div>
+<script>
+// Card values: 3..10, 11=J, 12=Q, 13=K, 14=A, 15=2, 16=小王, 17=大王
+const LABELS = {3:'3',4:'4',5:'5',6:'6',7:'7',8:'8',9:'9',10:'10',11:'J',12:'Q',13:'K',14:'A',15:'2',16:'小王',17:'大王'};
+const SUITS = ['♠','♥','♣','♦'];
+function mkCard(v, sIdx, id) {
+  const red = v === 17 || sIdx === 1 || sIdx === 3;
+  const suit = v >= 16 ? (v === 17 ? '★' : '☆') : SUITS[sIdx];
+  return { id, v, label: LABELS[v], suit, red };
+}
+
+// Deterministic rich playable deal (Player has pairs, triples, straight, bomb, high cards!)
+const PLAYER_INIT = [
+  mkCard(17,0,1), mkCard(15,0,2), mkCard(15,1,3), mkCard(14,0,4), mkCard(14,1,5),
+  mkCard(13,0,6), mkCard(12,1,7), mkCard(11,2,8), mkCard(10,3,9), mkCard(9,0,10),
+  mkCard(8,1,11), mkCard(8,2,12), mkCard(8,3,13), mkCard(6,0,14), mkCard(6,1,15),
+  mkCard(4,2,16), mkCard(3,3,17)
+];
+const KITTY = [ mkCard(16,0,18), mkCard(14,2,19), mkCard(7,1,20) ];
+const LEFT_INIT = [
+  mkCard(15,2,21), mkCard(13,1,22), mkCard(13,2,23), mkCard(12,0,24), mkCard(11,0,25),
+  mkCard(10,0,26), mkCard(9,1,27), mkCard(7,0,28), mkCard(7,2,29), mkCard(5,0,30),
+  mkCard(5,1,31), mkCard(4,0,32), mkCard(3,0,33)
+];
+const RIGHT_INIT = [
+  mkCard(15,3,34), mkCard(14,3,35), mkCard(12,2,36), mkCard(12,3,37), mkCard(11,1,38),
+  mkCard(10,1,39), mkCard(9,2,40), mkCard(9,3,41), mkCard(6,2,42), mkCard(5,2,43),
+  mkCard(4,1,44), mkCard(3,1,45), mkCard(3,2,46)
+];
+
+let playerHand = PLAYER_INIT.slice().sort((a,b) => b.v - a.v);
+let leftHand = LEFT_INIT.slice().sort((a,b) => b.v - a.v);
+let rightHand = RIGHT_INIT.slice().sort((a,b) => b.v - a.v);
+let selectedIds = new Set();
+let phase = 'bid'; // bid -> play -> done
+let lastPlay = null; // { who, type, rank, len, cards }
+window.__DDZ = { bidDone: false, playerPlays: 0, playerPasses: 0, tricks: 0, winner: null, playerRemaining: playerHand.length, log: [] };
+
+function analyze(cards) {
+  if (!cards.length) return null;
+  const vs = cards.map(c => c.v).sort((a,b) => a - b);
+  const cnt = {};
+  for (const v of vs) cnt[v] = (cnt[v] || 0) + 1;
+  const groups = Object.entries(cnt).map(([v, c]) => [Number(v), c]).sort((a,b) => b[1] - a[1] || a[0] - b[0]);
+  const n = vs.length;
+  if (n === 2 && vs[0] === 16 && vs[1] === 17) return { type: 'rocket', rank: 99, len: 2, label: '王炸' };
+  if (n === 4 && groups[0][1] === 4) return { type: 'bomb', rank: groups[0][0], len: 4, label: '炸弹 ' + LABELS[groups[0][0]] };
+  if (n === 1) return { type: 'single', rank: vs[0], len: 1, label: '单张 ' + LABELS[vs[0]] };
+  if (n === 2 && groups[0][1] === 2) return { type: 'pair', rank: vs[0], len: 2, label: '对子 ' + LABELS[vs[0]] };
+  if (n === 3 && groups[0][1] === 3) return { type: 'triple', rank: vs[0], len: 3, label: '三张 ' + LABELS[vs[0]] };
+  if (n === 4 && groups[0][1] === 3) return { type: 'triple1', rank: groups[0][0], len: 4, label: '三带一 ' + LABELS[groups[0][0]] };
+  if (n === 5 && groups[0][1] === 3 && groups[1][1] === 2) return { type: 'triple2', rank: groups[0][0], len: 5, label: '三带二 ' + LABELS[groups[0][0]] };
+  if (n >= 5 && groups.every(g => g[1] === 1) && vs[n - 1] <= 14) {
+    let seq = true;
+    for (let i = 1; i < n; i++) if (vs[i] !== vs[i - 1] + 1) seq = false;
+    if (seq) return { type: 'straight', rank: vs[0], len: n, label: `${n}连顺(${LABELS[vs[0]]}-${LABELS[vs[n-1]]})` };
+  }
+  return null;
+}
+
+function canBeat(a, prev) {
+  if (!a) return false;
+  if (!prev) return true;
+  if (a.type === 'rocket') return true;
+  if (prev.type === 'rocket') return false;
+  if (a.type === 'bomb' && prev.type !== 'bomb') return true;
+  return a.type === prev.type && a.len === prev.len && a.rank > prev.rank;
+}
+
+function findAiPlay(hand, prev) {
+  const sorted = hand.slice().sort((a,b) => a.v - b.v);
+  const byV = {};
+  for (const c of sorted) (byV[c.v] = byV[c.v] || []).push(c);
+  const vals = Object.keys(byV).map(Number).sort((a,b) => a - b);
+  if (!prev) {
+    // Lead smallest pair or single
+    for (const v of vals) if (byV[v].length === 2) return byV[v].slice(0, 2);
+    return [sorted[0]];
+  }
+  if (prev.type === 'single') {
+    for (const c of sorted) if (c.v > prev.rank) return [c];
+  } else if (prev.type === 'pair') {
+    for (const v of vals) if (v > prev.rank && byV[v].length >= 2) return byV[v].slice(0, 2);
+  } else if (prev.type === 'triple') {
+    for (const v of vals) if (v > prev.rank && byV[v].length >= 3) return byV[v].slice(0, 3);
+  } else if (prev.type === 'triple1') {
+    for (const v of vals) if (v > prev.rank && byV[v].length >= 3) {
+      const kicker = sorted.find(c => c.v !== v);
+      if (kicker) return [...byV[v].slice(0, 3), kicker];
+    }
+  }
+  return null;
+}
+
+function runAiTurns() {
+  if (phase !== 'play') return;
+  for (const [who, hand, elId] of [['right', rightHand, 'right-last'], ['left', leftHand, 'left-last']]) {
+    if (phase !== 'play') break;
+    const mustBeat = (lastPlay && lastPlay.who !== who) ? lastPlay : null;
+    const pick = findAiPlay(hand, mustBeat);
+    if (pick && pick.length) {
+      const ids = new Set(pick.map(c => c.id));
+      for (let i = hand.length - 1; i >= 0; i--) if (ids.has(hand[i].id)) hand.splice(i, 1);
+      const info = analyze(pick);
+      lastPlay = { who, ...info, cards: pick };
+      document.getElementById(elId).textContent = `出牌：${info.label}（${pick.map(c=>c.label).join(' ')}）`;
+      window.__DDZ.log.push(`${who}:${info.label}`);
+      if (hand.length === 0) {
+        phase = 'done';
+        window.__DDZ.winner = who;
+        document.getElementById('banner').textContent = `对局结束：${who === 'left' ? '左侧农民' : '右侧农民'}获胜！`;
+        return;
+      }
+    } else {
+      document.getElementById(elId).textContent = '要不起 / 不出';
+      window.__DDZ.log.push(`${who}:pass`);
+    }
+  }
+  if (lastPlay && lastPlay.who === 'player') {
+    lastPlay = null; // Both AIs passed -> player has free lead!
+    document.getElementById('banner').textContent = '两位农民都「不出」！轮到你自由出牌（点击下方手牌选中，再点「出牌」）';
+  } else if (lastPlay) {
+    document.getElementById('banner').textContent = `轮到你压牌！需大过【${lastPlay.label}】，请选牌后点「出牌」或点「不出」`;
+  }
+}
+
+function bidLandlord() {
+  phase = 'play';
+  window.__DDZ.bidDone = true;
+  playerHand = playerHand.concat(KITTY).sort((a,b) => b.v - a.v);
+  window.__DDZ.playerRemaining = playerHand.length;
+  document.getElementById('kitty-cards').textContent = KITTY.map(c => c.suit + c.label).join('  ');
+  document.getElementById('round-info').textContent = `阶段：出牌对抗（你是地主 · 余 ${playerHand.length} 张）`;
+  document.getElementById('banner').textContent = '你是地主！请点击下方手牌（可点多张组对子/顺子/三带一/王炸），然后点击绿色「出牌」按钮！';
+  render();
+}
+
+function playSelected() {
+  const cards = playerHand.filter(c => selectedIds.has(c.id));
+  const info = analyze(cards);
+  const mustBeat = (lastPlay && lastPlay.who !== 'player') ? lastPlay : null;
+  if (!info) {
+    document.getElementById('banner').textContent = '选中的牌型不合法！请选择单张、对子、三带一、5张以上顺子或炸弹/王炸，或点「提示选牌」！';
+    return;
+  }
+  if (!canBeat(info, mustBeat)) {
+    document.getElementById('banner').textContent = `牌不够大！需要大过【${mustBeat.label}】，可改选大牌、点「提示选牌」或点「不出」！`;
+    return;
+  }
+  playerHand = playerHand.filter(c => !selectedIds.has(c.id));
+  selectedIds.clear();
+  lastPlay = { who: 'player', ...info, cards };
+  window.__DDZ.playerPlays += 1;
+  window.__DDZ.tricks += 1;
+  window.__DDZ.playerRemaining = playerHand.length;
+  window.__DDZ.log.push('player:' + info.label);
+  if (playerHand.length === 0) {
+    phase = 'done';
+    window.__DDZ.winner = 'player';
+    document.getElementById('banner').textContent = '🎉 地主大获全胜！你打完了全部 20 张牌！';
+    render();
+    return;
+  }
+  runAiTurns();
+  render();
+}
+
+function hintSelect() {
+  selectedIds.clear();
+  const mustBeat = (lastPlay && lastPlay.who !== 'player') ? lastPlay : null;
+  const pick = findAiPlay(playerHand, mustBeat);
+  if (pick && pick.length) {
+    for (const c of pick) selectedIds.add(c.id);
+    document.getElementById('banner').textContent = `已帮你高亮推荐出牌（${pick.map(c=>c.label).join(' ')}），点击绿色「出牌」即可打出！`;
+  } else {
+    document.getElementById('banner').textContent = '当前手牌无更大同型牌，请直接点击「不出」跳过本轮！';
+  }
+  render();
+}
+
+function passTurn() {
+  if (!lastPlay || lastPlay.who === 'player') {
+    document.getElementById('banner').textContent = '当前是你自由领出，不能点「不出」，请选牌后点「出牌」！';
+    return;
+  }
+  selectedIds.clear();
+  window.__DDZ.playerPasses += 1;
+  window.__DDZ.tricks += 1;
+  window.__DDZ.log.push('player:pass');
+  runAiTurns();
+  render();
+}
+
+function clearSel() { selectedIds.clear(); render(); }
+
+function renderCardHtml(c, isSel, mini=false) {
+  return `<div class="card ${c.red ? 'red' : 'blk'} ${isSel ? 'sel' : ''} ${mini ? 'mini' : ''}" ${mini ? '' : `onclick="toggleCard(${c.id})"`}>
+    <div><div class="rank">${c.label}</div><div class="suit">${c.suit}</div></div>
+    <div class="center-suit">${c.suit}</div>
+  </div>`;
+}
+function toggleCard(id) {
+  if (phase !== 'play') return;
+  if (selectedIds.has(id)) selectedIds.delete(id); else selectedIds.add(id);
+  render();
+}
+function render() {
+  document.querySelector('#ai-left h3').textContent = `左侧农民 AI（余 ${leftHand.length} 张）`;
+  document.querySelector('#ai-right h3').textContent = `右侧农民 AI（余 ${rightHand.length} 张）`;
+  if (phase === 'play') {
+    document.getElementById('round-info').textContent = `阶段：出牌对抗（你是地主 · 余 ${playerHand.length} 张 · 已出 ${window.__DDZ.playerPlays} 轮）`;
+  }
+  document.getElementById('table-meta').textContent = lastPlay
+    ? `当前桌面牌：${lastPlay.who === 'player' ? '你(地主)' : (lastPlay.who === 'left' ? '左侧AI' : '右侧AI')} 打出【${lastPlay.label}】`
+    : '当前桌面牌权：自由出牌（任意合法牌型）';
+  document.getElementById('played-row').innerHTML = lastPlay ? lastPlay.cards.map(c => renderCardHtml(c, false, true)).join('') : '';
+  const ctrl = document.getElementById('controls-row');
+  if (phase === 'bid') {
+    ctrl.innerHTML = `<button class="btn gold" id="btn-bid" onclick="bidLandlord()">叫地主 (抢3张底牌)</button>`;
+  } else if (phase === 'play') {
+    ctrl.innerHTML = `
+      <button class="btn green" id="btn-play" onclick="playSelected()">出牌</button>
+      <button class="btn blue" id="btn-hint" onclick="hintSelect()">提示选牌</button>
+      <button class="btn gray" id="btn-pass" onclick="passTurn()">不出</button>
+      <button class="btn gray" id="btn-clear" onclick="clearSel()">重选</button>`;
+  } else {
+    ctrl.innerHTML = `<div style="font-size:22px;font-weight:800;color:#fde047;">本局结束 · 胜者: ${window.__DDZ.winner}</div>`;
+  }
+  document.getElementById('hand-row').innerHTML = playerHand.map(c => renderCardHtml(c, selectedIds.has(c.id), false)).join('');
+}
+render();
+</script>
+</body></html>

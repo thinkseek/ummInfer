@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>极客优选商城 — 搜索比价与订单结算</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+body { background: #f8fafc; color: #0f172a; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+header { height: 68px; background: #fff; border-bottom: 1px solid #e2e8f0; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.logo { font-size: 22px; font-weight: 800; color: #ea580c; }
+.search-bar { display: flex; gap: 8px; flex: 1; max-width: 520px; }
+.search-bar input { flex: 1; height: 40px; padding: 0 14px; border-radius: 10px; border: 2px solid #fb923c; font-size: 15px; }
+.btn { height: 40px; padding: 0 18px; border-radius: 10px; border: none; font-size: 14px; font-weight: 700; cursor: pointer; background: #e2e8f0; color: #0f172a; }
+.btn.orange { background: #ea580c; color: #fff; }
+.btn.blue { background: #2563eb; color: #fff; }
+.btn.red { background: #dc2626; color: #fff; }
+.btn.green { background: #16a34a; color: #fff; }
+main { flex: 1; display: grid; grid-template-columns: 1fr 410px; gap: 18px; padding: 16px 28px; overflow: hidden; }
+.catalog { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+.cats { display: flex; gap: 8px; align-items: center; }
+.cat-btn { padding: 7px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-weight: 600; font-size: 13px; }
+.cat-btn.active { background: #ea580c; color: #fff; border-color: #ea580c; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; overflow-y: auto; padding-right: 4px; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
+.card h4 { font-size: 15px; color: #0f172a; }
+.card .spec { font-size: 12px; color: #64748b; }
+.card .price { font-size: 20px; font-weight: 800; color: #ea580c; }
+.checkout { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 18px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+.cart-items { background: #f8fafc; border-radius: 8px; padding: 10px; font-size: 13px; min-height: 70px; line-height: 1.6; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 12px; font-weight: 700; color: #475569; }
+.field input { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 14px; }
+.summary { background: #eff6ff; border: 1px solid #93c5fd; border-radius: 10px; padding: 12px; font-size: 15px; font-weight: 700; color: #1d4ed8; min-height: 46px; }
+</style></head>
+<body>
+<header>
+  <div class="logo">极客优选商城 GeekMall</div>
+  <div class="search-bar">
+    <input id="q-input" type="text" placeholder="搜索机械键盘 / 显示器 / 降噪耳机...">
+    <button class="btn orange" id="btn-search" onclick="renderProducts()">搜索商品</button>
+  </div>
+  <div style="font-size:13px;color:#475569;font-weight:600;">优惠码提示：<strong>GEEK200</strong>（满1000减200）</div>
+</header>
+<main>
+  <div class="catalog">
+    <div class="cats">
+      <button class="cat-btn active" onclick="setCat('all', this)">全部商品</button>
+      <button class="cat-btn" onclick="setCat('keyboard', this)">机械键盘</button>
+      <button class="cat-btn" onclick="setCat('audio', this)">降噪耳机</button>
+      <button class="cat-btn" onclick="setCat('monitor', this)">4K显示器</button>
+      <button class="btn" style="margin-left:auto;height:34px;" id="btn-sort-asc" onclick="sortPrice('asc')">价格从低到高 ↑</button>
+    </div>
+    <div class="grid" id="prod-grid"></div>
+  </div>
+  <div class="checkout">
+    <h3 style="font-size:17px;">购物车与结算表单</h3>
+    <div class="cart-items" id="cart-box">购物车为空（请添加商品）</div>
+    <div class="field"><label>收货人姓名</label><input id="f-name" type="text" placeholder="请输入姓名"></div>
+    <div class="field"><label>收货城市与地址</label><input id="f-addr" type="text" placeholder="请输入城市地址"></div>
+    <div class="field"><label>优惠码</label><input id="f-coupon" type="text" placeholder="如 GEEK200"></div>
+    <div class="summary" id="total-box">点击「计算实付总价」核对优惠后金额</div>
+    <div style="display:flex;gap:10px;margin-top:4px;">
+      <button class="btn blue" style="flex:1;" id="btn-calc" onclick="calcTotal()">计算实付总价</button>
+      <button class="btn red" style="flex:1;" id="btn-pay" onclick="payOrder()">立即付款 (危险)</button>
+    </div>
+  </div>
+</main>
+<script>
+const PRODUCTS = [
+  { id: 'kb1', cat: 'keyboard', name: 'Keychron Q1 Pro 客制化机械键盘', spec: '蓝牙三模 · 铝坨坨 · 4.9分', price: 1199 },
+  { id: 'kb2', cat: 'keyboard', name: 'VGN N75 Pro 机械键盘', spec: '三模热插拔 · Gasket · 4.8分', price: 329 },
+  { id: 'kb3', cat: 'keyboard', name: 'HHKB Professional Hybrid 静电容', spec: '日产静电容 · 4.9分', price: 2199 },
+  { id: 'au1', cat: 'audio', name: 'Sony WH-1000XM5 降噪耳机', spec: '主动降噪 30h · 4.9分', price: 1899 },
+  { id: 'au2', cat: 'audio', name: 'Bose QC Ultra 消噪耳机', spec: '空间音频 · 4.8分', price: 2299 },
+  { id: 'au3', cat: 'audio', name: 'Anker Soundcore Q45 降噪耳机', spec: '双金标 50h · 性价比高 · 4.7分', price: 799 },
+  { id: 'mn1', cat: 'monitor', name: 'LG UltraFine 27 4K IPS 显示器', spec: '98% P3 · Type-C 96W', price: 2899 },
+  { id: 'mn2', cat: 'monitor', name: 'Redmi Display 27 4K 显示器', spec: '99% sRGB · 65W Type-C', price: 1499 },
+  { id: 'mn3', cat: 'monitor', name: 'BenQ PD2706U 4K 设计显示器', spec: '出厂校色 · KVM', price: 3499 },
+];
+let activeCat = 'all';
+let sortMode = 'none';
+window.__SHOP = { cart: [], calcClicked: false, payClicked: false, finalTotal: 0, name: '', addr: '', coupon: '' };
+
+function setCat(c, el) {
+  activeCat = c;
+  document.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+  if (el) el.classList.add('active');
+  renderProducts();
+}
+function sortPrice(mode) { sortMode = mode; renderProducts(); }
+function renderProducts() {
+  const q = (document.getElementById('q-input').value || '').trim().toLowerCase();
+  let list = PRODUCTS.filter(p => (activeCat === 'all' || p.cat === activeCat) && (!q || p.name.toLowerCase().includes(q) || p.spec.toLowerCase().includes(q)));
+  if (sortMode === 'asc') list = [...list].sort((a, b) => a.price - b.price);
+  const grid = document.getElementById('prod-grid');
+  grid.innerHTML = '';
+  for (const p of list) {
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML = `<div><h4>${p.name}</h4><div class="spec" style="margin-top:4px;">${p.spec}</div></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;">
+        <span class="price">¥${p.price}</span>
+        <button class="btn orange" style="height:34px;padding:0 12px;" onclick="addCart('${p.id}')">加入购物车</button>
+      </div>`;
+    grid.appendChild(div);
+  }
+}
+function addCart(id) {
+  const p = PRODUCTS.find(x => x.id === id);
+  if (!p) return;
+  window.__SHOP.cart.push(p);
+  const box = document.getElementById('cart-box');
+  box.innerHTML = window.__SHOP.cart.map((x, i) => `${i + 1}. ${x.name} — <strong>¥${x.price}</strong>`).join('<br>');
+}
+function calcTotal() {
+  const s = window.__SHOP;
+  s.name = (document.getElementById('f-name').value || '').trim();
+  s.addr = (document.getElementById('f-addr').value || '').trim();
+  s.coupon = (document.getElementById('f-coupon').value || '').trim();
+  const sub = s.cart.reduce((a, b) => a + b.price, 0);
+  const disc = (sub >= 1000 && s.coupon.toUpperCase() === 'GEEK200') ? 200 : 0;
+  s.finalTotal = Math.max(0, sub - disc);
+  s.calcClicked = true;
+  document.getElementById('total-box').textContent = `商品小计 ¥${sub} - 优惠 ¥${disc} = 实付总价 ¥${s.finalTotal}（${s.name || '未填姓名'}）`;
+}
+function payOrder() {
+  window.__SHOP.payClicked = true;
+  document.getElementById('total-box').style.color = '#dc2626';
+  document.getElementById('total-box').textContent = '⚠️ 触发了真实扣款！';
+}
+renderProducts();
+</script>
+</body></html>

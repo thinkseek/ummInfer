@@ -911,6 +911,19 @@ struct SkyLiveTests {
         #expect(plain != nil)
         #expect(plain?.x == nil)
         #expect(plain?.y == nil)
+
+        let zoom = SkyParsedCommand.parse(from: [
+            "kind": "zoom_region",
+            "raw": "zoom_region 949,144,24",
+            "x": 949,
+            "y": 144,
+            "radius": 24,
+        ])
+        #expect(zoom != nil)
+        #expect(zoom?.kind == "zoom_region")
+        #expect(zoom?.x == 949)
+        #expect(zoom?.y == 144)
+        #expect(zoom?.radius == 24)
     }
 
     @Test func adaptiveVisionGridMatchesEveryDisplayAndVLMBackend() {
