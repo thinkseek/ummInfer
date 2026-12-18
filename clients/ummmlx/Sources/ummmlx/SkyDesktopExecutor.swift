@@ -377,18 +377,24 @@ final class SkyDesktopExecutor {
                 }
                 // On Excalidraw, the Freedraw pencil (`7`) auto-resets to Selection (`1`)
                 // after a single `pointerup` stroke! Re-select the active drawing tool
-                // (`reselectKey` or remembered `"7"`) before disconnected strokes so
-                // strokes #2, #3, ... actually paint instead of dragging selection boxes!
+                // (`reselectKey` or `"7"`) before BOTH stroke #0 of any multi-segment
+                // polyline (when no shape tool 2..6 is active) AND disconnected strokes
+                // #2, #3, ... so freehand drawings NEVER drag empty selection boxes!
                 let explicitTool = cmd.reselectKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isExcalidraw = frontmostWindowTitle().localizedCaseInsensitiveContains("excalidraw")
+                let activeIsShapeTool = (activeCanvasToolKey == "2" || activeCanvasToolKey == "3" ||
+                                         activeCanvasToolKey == "4" || activeCanvasToolKey == "5" ||
+                                         activeCanvasToolKey == "6")
                 let shouldReselectExcalidraw =
                     !justPressedToolKey &&
-                    strokesDrawnInBatch > 0 &&
-                    activeCanvasToolKey == "7" &&
-                    frontmostWindowTitle().localizedCaseInsensitiveContains("excalidraw")
+                    isExcalidraw &&
+                    ((strokesDrawnInBatch > 0 && activeCanvasToolKey == "7") ||
+                     (endIdx > idx && !activeIsShapeTool))
                 if let toolKey = (explicitTool?.isEmpty == false ? explicitTool : (shouldReselectExcalidraw ? "7" : nil)) {
                     _ = await ensureExternalAppFocused()
                     try? await postKeyPress(toolKey, flags: [])
-                    try? await Task.sleep(nanoseconds: 45_000_000)
+                    activeCanvasToolKey = toolKey
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
                 justPressedToolKey = false
                 if endIdx > idx {
@@ -436,14 +442,14 @@ final class SkyDesktopExecutor {
         await smoothMove(to: start, speed: "fast", overlay: overlay)
         guard !isAborted else { return }
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1, dx: 0, dy: 0)
-        try? await Task.sleep(nanoseconds: 16_000_000)
+        try? await Task.sleep(nanoseconds: 10_000_000)
         var prev = start
         var lastOverlayUpdate = ProcessInfo.processInfo.systemUptime
         for seg in 0..<(points.count - 1) {
             if isAborted { break }
             let p0 = points[seg]
             let p1 = points[seg + 1]
-            let subSteps = max(2, min(5, Int(hypot(p1.x - p0.x, p1.y - p0.y) / 18.0)))
+            let subSteps = max(2, min(4, Int(hypot(p1.x - p0.x, p1.y - p0.y) / 24.0)))
             for i in 1...subSteps {
                 if isAborted { break }
                 let t = Double(i) / Double(subSteps)
@@ -455,13 +461,13 @@ final class SkyDesktopExecutor {
                     lastOverlayUpdate = now
                 }
                 prev = pt
-                try? await Task.sleep(nanoseconds: 3_500_000)
+                try? await Task.sleep(nanoseconds: 2_000_000)
             }
         }
         let end = points.last!
         overlay?.moveCursor(to: end)
         postMouse(.leftMouseUp, at: end, button: .left, clickState: 1, dx: end.x - prev.x, dy: end.y - prev.y)
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        try? await Task.sleep(nanoseconds: 12_000_000)
     }
 
     private func executeOne(_ cmd: SkyParsedCommand, overlay: SkyOverlayController?) async throws -> String? {
@@ -614,23 +620,52 @@ final class SkyDesktopExecutor {
             return "Dragged (\(Int(start.x)),\(Int(start.y)))->(\(Int(end.x)),\(Int(end.y)))"
 
         case "scroll":
-            let dy = Int32((cmd.dy ?? 0).rounded())
-            let dx = Int32((cmd.dx ?? 0).rounded())
-            let cur = CGEvent(source: nil)?.location ?? .zero
-            await stepAsideIfOwnWindowCovers(cur)
-            _ = await ensureExternalAppFocused()
-            if let ev = CGEvent(
-                scrollWheelEvent2Source: nil,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: dy,
-                wheel2: dx,
-                wheel3: 0
-            ) {
-                ev.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
-                ev.post(tap: .cghidEventTap)
+            let totalDy = Int32((cmd.dy ?? 0).rounded())
+            let totalDx = Int32((cmd.dx ?? 0).rounded())
+            let target: CGPoint
+            if let x = cmd.x, let y = cmd.y {
+                let (sw, sh) = mainScreenLogicalSize()
+                target = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
+                await stepAsideIfOwnWindowCovers(target)
+                _ = await ensureExternalAppFocused()
+                await smoothMove(to: target, speed: "fast", overlay: overlay)
+            } else {
+                target = CGEvent(source: nil)?.location ?? .zero
+                await stepAsideIfOwnWindowCovers(target)
+                _ = await ensureExternalAppFocused()
             }
-            return "Scrolled dy=\(dy),dx=\(dx)"
+            // Split large wheel deltas into smooth incremental pixel pulses so
+            // Chromium/Electron/macOS scroll containers reliably accept every
+            // pixel instead of clamping or dropping a single giant -600px event.
+            let maxMag = max(abs(Int(totalDy)), abs(Int(totalDx)))
+            let steps = max(1, min(10, (maxMag + 74) / 75))
+            var sentDy: Int32 = 0
+            var sentDx: Int32 = 0
+            for i in 1...steps {
+                if isAborted { break }
+                let wantDy = Int32((Int(totalDy) * i) / steps)
+                let wantDx = Int32((Int(totalDx) * i) / steps)
+                let stepDy = wantDy - sentDy
+                let stepDx = wantDx - sentDx
+                sentDy = wantDy
+                sentDx = wantDx
+                if stepDy == 0 && stepDx == 0 { continue }
+                if let ev = CGEvent(
+                    scrollWheelEvent2Source: nil,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: stepDy,
+                    wheel2: stepDx,
+                    wheel3: 0
+                ) {
+                    ev.setIntegerValueField(.eventSourceUserData, value: kSkySyntheticEventTag)
+                    ev.post(tap: .cghidEventTap)
+                }
+                if i < steps {
+                    try? await Task.sleep(nanoseconds: 8_000_000)
+                }
+            }
+            return "Scrolled dy=\(totalDy),dx=\(totalDx) at (\(Int(target.x)),\(Int(target.y)))"
 
         case "type":
             guard let text = cmd.text, !text.isEmpty else {

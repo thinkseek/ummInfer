@@ -114,6 +114,10 @@ inline nlohmann::json sky_command_to_json(const SkyCommand& cmd) {
     case SkyCommandKind::kScroll:
       j["dy"] = cmd.dy;
       j["dx"] = cmd.dx;
+      if (cmd.has_coords) {
+        j["x"] = cmd.x;
+        j["y"] = cmd.y;
+      }
       break;
     case SkyCommandKind::kType:
       j["text"] = cmd.text;
@@ -354,7 +358,9 @@ inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
       return "drag " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + "->" +
              fmt_num(cmd.x2) + "," + fmt_num(cmd.y2);
     case SkyCommandKind::kScroll:
-      return "scroll " + fmt_num(cmd.dy) + "," + fmt_num(cmd.dx);
+      return "scroll " + fmt_num(cmd.dy) + "," + fmt_num(cmd.dx) +
+             (cmd.has_coords ? (" @" + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
+                             : "");
     case SkyCommandKind::kType: {
       std::string clean = cmd.text;
       std::replace(clean.begin(), clean.end(), '\n', ' ');
@@ -882,17 +888,33 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     nlohmann::json strokes_arr;
     if (!get_array(args, "strokes", strokes_arr) &&
         !get_array(args, "points", strokes_arr) &&
-        !get_array(args, "paths", strokes_arr)) {
+        !get_array(args, "paths", strokes_arr) &&
+        !get_array(args, "lines", strokes_arr) &&
+        !get_array(args, "curves", strokes_arr) &&
+        !get_array(args, "contours", strokes_arr)) {
       out_err = "draw_strokes requires array `strokes` of point lists [[x,y],...]";
       return false;
     }
-    // Auto-wrap a 2D single-stroke polyline `[[x1,y1],[x2,y2],...]` into 3D.
-    if (!strokes_arr.empty() && strokes_arr[0].is_array() &&
-        strokes_arr[0].size() >= 2 &&
-        (strokes_arr[0][0].is_number() || strokes_arr[0][0].is_string())) {
-      nlohmann::json wrapped = nlohmann::json::array();
-      wrapped.push_back(std::move(strokes_arr));
-      strokes_arr = std::move(wrapped);
+    auto parse_pt = [](const nlohmann::json& p, double& px, double& py) -> bool {
+      if (p.is_array() && p.size() >= 2 && json_to_double(p[0], px) &&
+          json_to_double(p[1], py)) {
+        return true;
+      }
+      if (p.is_object() && p.contains("x") && p.contains("y") &&
+          json_to_double(p["x"], px) && json_to_double(p["y"], py)) {
+        return true;
+      }
+      return false;
+    };
+    // Auto-wrap a 2D single-stroke polyline `[[x1,y1],[x2,y2],...]` or
+    // `[{"x":x1,"y":y1},...]` into 3D.
+    if (!strokes_arr.empty()) {
+      double tx = 0.0, ty = 0.0;
+      if (parse_pt(strokes_arr[0], tx, ty)) {
+        nlohmann::json wrapped = nlohmann::json::array();
+        wrapped.push_back(std::move(strokes_arr));
+        strokes_arr = std::move(wrapped);
+      }
     }
     const std::string reselect_key = lower_ascii(get_str({"reselect_key", "tool_key"}));
     const bool clear_first = get_bool(args, "clear_first");
@@ -904,21 +926,53 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
         json_to_double(focus_arr[1], focus_y)) {
       has_focus_pt = true;
     }
+    constexpr int kMaxStrokeSegments = 96;
     std::vector<std::vector<SkyCommand>> parsed_strokes;
     double sum_x = 0.0, sum_y = 0.0;
     int pt_cnt = 0;
     int emitted = 0;
-    for (const auto& stroke : strokes_arr) {
-      if (!stroke.is_array() || stroke.size() < 2) continue;
-      if (emitted >= 64) break;
-      std::vector<SkyCommand> stroke_cmds;
-      for (size_t i = 0; i + 1 < stroke.size() && emitted < 64; ++i) {
-        const auto& p0 = stroke[i];
-        const auto& p1 = stroke[i + 1];
+    for (const auto& stroke_item : strokes_arr) {
+      if (emitted >= kMaxStrokeSegments) break;
+      // Allow segment object `{"x1":..,"y1":..,"x2":..,"y2":..}`.
+      if (stroke_item.is_object() && stroke_item.contains("x1") &&
+          stroke_item.contains("y1") && stroke_item.contains("x2") &&
+          stroke_item.contains("y2")) {
         double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        if (p0.is_array() && p0.size() >= 2 && p1.is_array() && p1.size() >= 2 &&
-            json_to_double(p0[0], x1) && json_to_double(p0[1], y1) &&
-            json_to_double(p1[0], x2) && json_to_double(p1[1], y2)) {
+        if (json_to_double(stroke_item["x1"], x1) &&
+            json_to_double(stroke_item["y1"], y1) &&
+            json_to_double(stroke_item["x2"], x2) &&
+            json_to_double(stroke_item["y2"], y2)) {
+          SkyCommand c;
+          c.kind = SkyCommandKind::kDrag;
+          c.x = x1; c.y = y1; c.x2 = x2; c.y2 = y2;
+          c.has_coords = true;
+          sum_x += x1 + x2;
+          sum_y += y1 + y2;
+          pt_cnt += 2;
+          parsed_strokes.push_back({std::move(c)});
+          ++emitted;
+        }
+        continue;
+      }
+      // Allow stroke wrapper object `{"points":[...]}` / `{"path":[...]}` / `{"coords":[...]}`.
+      nlohmann::json pts_arr;
+      if (stroke_item.is_array()) {
+        pts_arr = stroke_item;
+      } else if (stroke_item.is_object()) {
+        if (!get_array(stroke_item, "points", pts_arr) &&
+            !get_array(stroke_item, "path", pts_arr) &&
+            !get_array(stroke_item, "coords", pts_arr) &&
+            !get_array(stroke_item, "stroke", pts_arr)) {
+          continue;
+        }
+      } else {
+        continue;
+      }
+      if (!pts_arr.is_array() || pts_arr.size() < 2) continue;
+      std::vector<SkyCommand> stroke_cmds;
+      for (size_t i = 0; i + 1 < pts_arr.size() && emitted < kMaxStrokeSegments; ++i) {
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (parse_pt(pts_arr[i], x1, y1) && parse_pt(pts_arr[i + 1], x2, y2)) {
           SkyCommand c;
           c.kind = SkyCommandKind::kDrag;
           c.x = x1;
@@ -1429,6 +1483,9 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     }
     c.dy = dy;
     c.dx = dx;
+    if (get_xy("x", "y", c.x, c.y)) {
+      c.has_coords = true;
+    }
     push_cmd(std::move(c));
     return true;
   }
@@ -1846,8 +1903,11 @@ inline std::string sky_native_tool_specs_json() {
         fn("press_key", "Press a single key such as return, escape, tab, delete, up, down, left, right, or a tool digit 1..9.",
            {{"key", {{"type", "string"}}}},
            {"key"}),
-        fn("scroll", "Scroll at the current pointer location (negative dy scrolls down, positive scrolls up).",
-           {{"dx", {{"type", "number"}}}, {"dy", {{"type", "number"}}}},
+        fn("scroll", "Scroll smoothly at optional logical coordinates (x,y) inside the target scrollable pane, or at current pointer (negative dy scrolls down, positive scrolls up).",
+           {{"dx", {{"type", "number"}}},
+            {"dy", {{"type", "number"}}},
+            {"x", {{"description", "Optional logical X inside the scrollable pane"}, {"type", "number"}}},
+            {"y", {{"description", "Optional logical Y inside the scrollable pane"}, {"type", "number"}}}},
            {"dy"}),
         fn("wait", "Wait briefly ONLY when a page is visibly loading (100-2000 ms). Avoid unnecessary waits.",
            {{"ms", {{"type", "integer"}}}},
@@ -2054,8 +2114,16 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
   if (verb == "scroll") {
     out.kind = SkyCommandKind::kScroll;
     if (rest.empty()) return false;
-    if (parse_xy_pair(rest, out.dy, out.dx)) return true;
-    if (parse_double_strict(rest, out.dy)) {
+    std::string delta_part = rest;
+    if (const size_t at = rest.find('@'); at != std::string::npos) {
+      const std::string coord_part = trim_ascii(std::string_view(rest).substr(at + 1));
+      if (parse_xy_pair(coord_part, out.x, out.y)) {
+        out.has_coords = true;
+      }
+      delta_part = trim_ascii(std::string_view(rest).substr(0, at));
+    }
+    if (parse_xy_pair(delta_part, out.dy, out.dx)) return true;
+    if (parse_double_strict(delta_part, out.dy)) {
       out.dx = 0.0;
       return true;
     }
@@ -2434,6 +2502,44 @@ class SkyTagStreamFilter {
             break;
           }
         }
+        // Catch malformed `<｜DSML｜...` tags that diverged from every valid
+        // DSML opening tag (e.g. `<｜DSML｜ calls也有着`) before they leak into
+        // visible prose or chat history.
+        size_t malformed_dsml_pos = pending_.find(kDsmlOpenPrefix);
+        if (malformed_dsml_pos != std::string::npos &&
+            malformed_dsml_pos < best_pos) {
+          const std::string_view rem =
+              std::string_view(pending_).substr(malformed_dsml_pos);
+          auto could_be_valid = [&](std::string_view tag) {
+            const size_t cmp_n = std::min(rem.size(), tag.size());
+            return rem.compare(0, cmp_n, tag.substr(0, cmp_n)) == 0;
+          };
+          const bool still_valid_prefix =
+              could_be_valid(kDsmlBudgetOpen) ||
+              could_be_valid(kDsmlCallsOpen) ||
+              could_be_valid(kDsmlCallsCompactOpen) ||
+              could_be_valid(kDsmlFnCallsOpen) ||
+              could_be_valid(kDsmlFnCallsCompactOpen);
+          if (still_valid_prefix) {
+            append_visible(std::string_view(pending_).substr(0, malformed_dsml_pos));
+            pending_.erase(0, malformed_dsml_pos);
+            break;
+          }
+          // Definitely malformed DSML markup: drop up to '>' or '\n' (or all).
+          append_visible(std::string_view(pending_).substr(0, malformed_dsml_pos));
+          const size_t end_gt = pending_.find('>', malformed_dsml_pos + kDsmlOpenPrefix.size());
+          const size_t end_nl = pending_.find('\n', malformed_dsml_pos + kDsmlOpenPrefix.size());
+          const size_t drop_end = std::min(end_gt, end_nl);
+          if (drop_end != std::string::npos) {
+            pending_.erase(0, drop_end + 1);
+          } else {
+            pending_.clear();
+          }
+          if (parse_errors_.empty()) {
+            parse_errors_.push_back("Malformed DSML tool tag syntax");
+          }
+          continue;
+        }
         consider(kRefOpenTag, TagKind::kRef);
         consider(kPointOpenTag, TagKind::kPoint);
         consider(kBoxOpenTag, TagKind::kBox);
@@ -2509,7 +2615,7 @@ class SkyTagStreamFilter {
   std::string finish(std::string* thinking_delta_out = nullptr) {
     std::string visible;
     if (in_tag_ == TagKind::kNone) {
-      visible = std::move(pending_);
+      visible = sanitize_visible_tail(pending_);
       pending_.clear();
     } else if (in_tag_ == TagKind::kThink) {
       if (!pending_.empty()) {
@@ -2531,6 +2637,14 @@ class SkyTagStreamFilter {
       pending_.clear();
       flush_current_block(visible);
       in_tag_ = TagKind::kNone;
+    }
+    // Strip any dangling broken markup suffix (e.g. `</ന്ത` or `<｜DSML｜...`)
+    // from `done` summaries so raw corrupted tags never reach chat UI/history.
+    for (auto& c : commands_) {
+      if (c.kind == SkyCommandKind::kDone && !c.text.empty()) {
+        c.text = sanitize_visible_tail(c.text);
+        c.raw = sky_command_to_canonical_dsl(c);
+      }
     }
     return visible;
   }
@@ -2644,6 +2758,29 @@ class SkyTagStreamFilter {
     cmd_buf_.clear();
   }
 
+  static std::string sanitize_visible_tail(std::string s) {
+    // Strip malformed/unclosed DSML prefixes (e.g. `<｜DSML｜ calls...` without `>`)
+    // and dangling trailing `</...` closing tag fragments (e.g. `</ന്ത`).
+    if (const size_t p = s.find(kDsmlOpenPrefix); p != std::string::npos) {
+      s.resize(p);
+    }
+    if (const size_t p = s.find(kDsmlClosePrefix); p != std::string::npos) {
+      s.resize(p);
+    }
+    if (const size_t p = s.rfind("</"); p != std::string::npos) {
+      const std::string_view tail(s.data() + p, s.size() - p);
+      if (tail.find('>') == std::string_view::npos && tail.size() <= 32) {
+        s.resize(p);
+      }
+    }
+    while (!s.empty() &&
+           (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+            s.back() == '\n')) {
+      s.pop_back();
+    }
+    return s;
+  }
+
   static size_t partial_suffix_len(std::string_view s, std::string_view tag) {
     const size_t max_k = std::min(s.size(), tag.size() - 1);
     for (size_t k = max_k; k > 0; --k) {
@@ -2724,22 +2861,28 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "Chrome or Excalidraw). Keep calling the next tool(s) step by step until the ENTIRE end "
          "goal is visibly verified on screen.\n\n"
       << "Task Skills Playbook:\n"
-      << "- [Drawing / Excalidraw & Fourier Skill]: Open `https://excalidraw.com` ONCE (never re-open if "
+      << "- [Drawing / Excalidraw & Fourier Skill]: Call `open_url(\"https://excalidraw.com\")` ONCE "
+         "in 1 single step (never open Chrome + Cmd+T + type across 3 turns, and never re-open if "
          "title already contains 'Excalidraw'). For smooth organic shapes, curves, hearts, peaches, "
          "flowers, stars, or cartoon characters (e.g. Donald Duck), prefer `draw_fourier(focus_point=["
       << cx << "," << cy
-      << "], reselect_key='7', curves=[...])` — NEVER emit all-zero arrays like `[0,0,0,...]`! "
-         "Use short non-zero harmonics (oval head/eye: `{\"cx\":" << cx << ",\"cy\":" << (cy - 140)
-      << ",\"rx\":120,\"ry\":105,\"samples\":24}`; smooth heart: `{\"cx\":" << cx << ",\"cy\":" << cy
-      << ",\"x_sin\":[180,0,-60],\"y_cos\":[-195,75,30,15],\"samples\":32}`; flower: `epicycles:[[1,110,0],[5,40,0]]`), "
-         "OR pass rough contour `{\"points\":[[x1,y1],[x2,y2],...],\"harmonics\":6,\"closed\":true,\"samples\":24}` "
+      << "], reselect_key='7', curves=[...])` with `samples=16..20` (fast & smooth!) — NEVER emit "
+         "all-zero arrays like `[0,0,0,...]`! Use short non-zero harmonics (oval: `{\"cx\":" << cx
+      << ",\"cy\":" << (cy - 140) << ",\"rx\":120,\"ry\":105,\"samples\":18}`; smooth heart: `{\"cx\":"
+      << cx << ",\"cy\":" << cy
+      << ",\"x_sin\":[180,0,-60],\"y_cos\":[-195,75,30,15],\"samples\":24}`; flower: `epicycles:[[1,110,0],[5,40,0]]`), "
+         "OR pass rough contour `{\"points\":[[x1,y1],[x2,y2],...],\"harmonics\":6,\"closed\":true,\"samples\":18}` "
          "and C++ computes the exact complex DFT automatically! Combine with "
-         "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines/boxes/arrows. "
-         "Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets after each stroke! "
-         "NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task — refine drawings by "
-         "adding new strokes on top instead of erasing and restarting. "
-         "Split detailed multi-part illustrations into 2-4 clean passes (silhouette/head -> facial features -> "
-         "body/details), and visually verify the real screenshot AND `screen_changed` before calling `finish_task`.\n"
+         "`draw_strokes(reselect_key='7', strokes=[...])` for straight lines, beaks, hats, collars, "
+         "boxes, and arrows. Setting `reselect_key='7'` is CRITICAL on Excalidraw because Pencil resets "
+         "after each stroke. NEVER clear the canvas (`cmd+a` + `delete`) more than ONCE per task and "
+         "NEVER draw generic 3 stacked snowman ovals! Design recognizable anatomy in 2-3 DISTINCT non-overlapping "
+         "passes: Pass 1 = head contour + iconic silhouette/hat/ears; Pass 2 = expressive eyes, pupils, "
+         "and wide beak/mouth/nose; Pass 3 = bow tie/collar, body, wings/arms, and finishing accents — "
+         "NEVER repeat coordinates already drawn in earlier passes! Visually verify the real screenshot "
+         "AND `screen_changed` before calling `finish_task`.\n"
+      << "- [Scrolling Skill]: Pass target pane coordinates `(x, y)` directly to `scroll(dy=-500, x=..., y=...)` "
+         "so the wheel event lands inside the right scrollable region in ONE turn without a wasted focus click.\n"
       << "- [Search & Comparison Skill]: For facts, docs, or multi-product price comparisons, "
          "call `web_search` (and `fetch_url` if needed) in parallel rather than clicking slowly "
          "through browser tabs, unless the user explicitly asks to browse a site on screen. Extract "

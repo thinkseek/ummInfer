@@ -1050,10 +1050,47 @@ bool test_dspark_markov(cudaStream_t stream) {
     CK(cudaMemcpy(d_cw_f32, hcw_f32.data(), hcw_f32.size() * sizeof(float), cudaMemcpyHostToDevice));
     launch_dsv41_dspark_confidence_f32(d_x, sc.markov_embeds, d_cw_f32, d_conf, B, stream);
 
-    // TP sample logits (greedy temp=0)
+    // TP sample logits (greedy temp=0) + min-p truncated Gumbel-max test
     int* d_samp = nullptr;
     CK(cudaMalloc(&d_samp, B * sizeof(int)));
-    launch_dsv41_tp_sample_logits(d_base, d_samp, B, 0, V, 0.0f, 99ull, 0, mbox, sc, stream);
+    launch_dsv41_tp_sample_logits(d_base, d_samp, B, 0, V, 0.0f, 0.0f, 99ull, 0,
+                                  mbox, sc, stream);
+    {
+      // Verify min_p=0.05 blocks all 4094 low-prob tail tokens at T=0.45 while
+      // still stochastically sampling between two competing plausible tokens.
+      const int Vmp = 4096;
+      std::vector<float> h_mp(Vmp, 0.0f);
+      h_mp[17] = 12.0f;
+      h_mp[42] = 11.7f;  // p(42)/p(17) = exp(-0.3/0.45) = 0.513 >> min_p=0.05
+      for (int i = 0; i < Vmp; ++i) {
+        if (i != 17 && i != 42) h_mp[i] = 2.0f;  // gap=10 -> tail junk
+      }
+      float* d_mp = nullptr;
+      int* d_mp_out = nullptr;
+      CK(cudaMalloc(&d_mp, Vmp * sizeof(float)));
+      CK(cudaMalloc(&d_mp_out, sizeof(int)));
+      CK(cudaMemcpy(d_mp, h_mp.data(), Vmp * sizeof(float), cudaMemcpyHostToDevice));
+      int c17 = 0, c42 = 0, cjunk = 0;
+      for (int s = 0; s < 64; ++s) {
+        launch_dsv41_tp_sample_logits(d_mp, d_mp_out, 1, 0, Vmp, 0.45f, 0.05f,
+                                      static_cast<uint64_t>(s * 1337 + 7), s,
+                                      mbox, sc, stream);
+        int tok = -1;
+        CK(cudaMemcpyAsync(&tok, d_mp_out, sizeof(int), cudaMemcpyDeviceToHost,
+                           stream));
+        CK(cudaStreamSynchronize(stream));
+        if (tok == 17) ++c17;
+        else if (tok == 42) ++c42;
+        else ++cjunk;
+      }
+      CK(cudaFree(d_mp));
+      CK(cudaFree(d_mp_out));
+      if (cjunk != 0 || c17 == 0 || c42 == 0) {
+        printf("[TEST DSpark Markov] min_p sampling FAILED: c17=%d c42=%d cjunk=%d\n",
+               c17, c42, cjunk);
+        return false;
+      }
+    }
 
     // Stochastic verify: identical target & draft logits -> MUST accept all k tokens!
     const int Vsmall = 256;

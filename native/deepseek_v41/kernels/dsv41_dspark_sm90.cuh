@@ -69,13 +69,17 @@ void launch_dsv41_dspark_confidence_f32(const bf16* x_prenorm,
                                         float* confidence_out, int block_size,
                                         cudaStream_t stream);
 
-// TP-vocab-sharded argmax / Gumbel-max sampling for target lm_head [M, shard_vocab]
-// FP32 -> sampled_tokens [M] int32 (zero host sync, bit-identical TP1 == TP4).
+// TP-vocab-sharded argmax / min-p truncated Gumbel-max sampling for target
+// lm_head [M, shard_vocab] FP32 -> sampled_tokens [M] int32 (zero host sync,
+// bit-identical TP1 == TP4). When `temperature > 0` and `min_p > 0`, masks out
+// tail tokens with `logit < global_max_logit + log(min_p)` so 129K vocab tail
+// noise never corrupts structured JSON/DSML outputs.
 void launch_dsv41_tp_sample_logits(const float* logits_shard,
                                    int* sampled_tokens_out, int m,
                                    int vocab_start, int shard_vocab,
-                                   float temperature, uint64_t seed,
-                                   int step_pos, const LamportRankMailbox& mbox,
+                                   float temperature, float min_p,
+                                   uint64_t seed, int step_pos,
+                                   const LamportRankMailbox& mbox,
                                    DsparkScratch scratch, cudaStream_t stream);
 
 // Greedy speculative verification on device (zero host sync during graph):

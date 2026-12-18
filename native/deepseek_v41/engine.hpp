@@ -142,6 +142,7 @@ struct ImageInput {
 struct SamplingOptions {
   float temperature = 0.0f;  // 0.0 => deterministic greedy argmax
   float top_p = 1.0f;
+  float min_p = 0.05f;       // tail truncation floor when temperature > 0 (0 => off)
   uint64_t seed = 0;
   bool has_seed = false;
 };

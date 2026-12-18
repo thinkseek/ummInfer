@@ -869,6 +869,15 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
     dsv::SamplingOptions sampling;
     sampling.temperature = sp.temperature;
     sampling.top_p = sp.top_p;
+    if (auto it = params.find("min_p"); it != params.end()) {
+      if (it->second.is_float()) {
+        sampling.min_p = std::clamp(static_cast<float>(it->second.as_double()),
+                                    0.0f, 0.99f);
+      } else if (it->second.is_int()) {
+        sampling.min_p = std::clamp(static_cast<float>(it->second.as_int()),
+                                    0.0f, 0.99f);
+      }
+    }
     sampling.seed = sp.seed;
     sampling.has_seed = sp.has_seed;
     const dsv::ReasoningControl rc = resolve_request_reasoning(params, default_rc);

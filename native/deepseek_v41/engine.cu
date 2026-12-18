@@ -2294,8 +2294,8 @@ struct Engine::Impl {
     if (capture_greedy_tail) {
       K::launch_dsv41_tp_sample_logits(
           d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
-          /*temperature=*/0.0f, /*seed=*/0, /*step_pos=*/0, mbox_,
-          dspark_scratch_, stream_);
+          /*temperature=*/0.0f, /*min_p=*/0.0f, /*seed=*/0, /*step_pos=*/0,
+          mbox_, dspark_scratch_, stream_);
       if (m == kDsparkVerifyWidth) {
         K::launch_dsv41_spec_verify_greedy(
             d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
@@ -2341,8 +2341,8 @@ struct Engine::Impl {
 
     K::launch_dsv41_tp_sample_logits(
         d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
-        sampling.temperature, sampling.seed, step_pos, mbox_, dspark_scratch_,
-        stream_);
+        sampling.temperature, sampling.min_p, sampling.seed, step_pos, mbox_,
+        dspark_scratch_, stream_);
     if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth) {
       K::launch_dsv41_spec_verify_greedy(
           d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
@@ -2393,8 +2393,8 @@ struct Engine::Impl {
     // Vocab-sharded TP4 argmax / Gumbel-max sampling (+ optional greedy verify).
     K::launch_dsv41_tp_sample_logits(
         d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
-        sampling.temperature, sampling.seed, step_pos, mbox_, dspark_scratch_,
-        stream_);
+        sampling.temperature, sampling.min_p, sampling.seed, step_pos, mbox_,
+        dspark_scratch_, stream_);
     if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth) {
       K::launch_dsv41_spec_verify_greedy(
           d_draft_tokens_, d_sampled_tokens_, kDsparkBlockSize,
@@ -2559,8 +2559,8 @@ struct Engine::Impl {
             d_logits_shard_, vocab_loc_, 1, vocab_loc_, kHidden, stream_);
         K::launch_dsv41_tp_sample_logits(
             d_logits_shard_, d_sampled_tokens_, 1, vocab_start_, vocab_loc_,
-            sampling.temperature, sampling.seed, pos_cursor + chunk - 1, mbox_,
-            dspark_scratch_, stream_);
+            sampling.temperature, sampling.min_p, sampling.seed,
+            pos_cursor + chunk - 1, mbox_, dspark_scratch_, stream_);
       }
 
       pos_cursor += chunk;
