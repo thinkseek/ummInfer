@@ -159,7 +159,8 @@ enum SkyRealtimeWire {
         maxSteps: Int = 1000,
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil,
-        history: [[String: String]] = []
+        history: [[String: String]] = [],
+        reasoningEffort: String = "none"
     ) throws -> String {
         let audioOutput: Any
         if let voice = audioOutputVoice, !voice.isEmpty {
@@ -176,6 +177,7 @@ enum SkyRealtimeWire {
             "max_steps": maxSteps,
             "screen_width": screenWidth,
             "screen_height": screenHeight,
+            "reasoning_effort": reasoningEffort,
         ]
         if !history.isEmpty {
             cu["history"] = history
@@ -286,6 +288,12 @@ final class SkyLiveController: ObservableObject {
         }
         return UserDefaults.standard.bool(forKey: "sky.autoResumeLongTasks")
     }()
+    /// Default `"none"` gives ultra-fast (~0.2-0.5s) desktop control with zero
+    /// mid-thought thinking-cap truncation; switchable in toolbar to `"low"` / `"medium"`.
+    @Published var reasoningEffort: String = {
+        let saved = UserDefaults.standard.string(forKey: "sky.reasoningEffort") ?? ""
+        return ["none", "low", "medium"].contains(saved) ? saved : "none"
+    }()
 
     struct PersistedTurn: Codable, Equatable {
         let role: String
@@ -341,6 +349,69 @@ final class SkyLiveController: ObservableObject {
         appendLog(.system, enabled ? "已开启满步/断连自动续跑" : "已关闭自动续跑（达步数上限将暂停）")
     }
 
+    func setReasoningEffort(_ effort: String) {
+        let clean = ["none", "low", "medium"].contains(effort) ? effort : "none"
+        reasoningEffort = clean
+        UserDefaults.standard.set(clean, forKey: "sky.reasoningEffort")
+        let label = clean == "none" ? "极速直出 (none)" : (clean == "low" ? "轻量思考 (low)" : "深度思考 (medium)")
+        appendLog(.system, "推理模式已切换为：\(label)")
+        guard isActive else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
+                screenWidth: self.activeScreenW,
+                screenHeight: self.activeScreenH,
+                maxSteps: self.maxStepsLimit,
+                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
+                reasoningEffort: self.reasoningEffort
+            ) {
+                try? await self.sendText(msg)
+            }
+        }
+    }
+
+    /// Formats command batches concisely for chat & floating screen overlay so
+    /// 130-segment Fourier/freehand drawings render cleanly instead of a 4 KB drag wall.
+    nonisolated static func compactCommandSummary(_ commands: [SkyParsedCommand]) -> String {
+        var parts: [String] = []
+        var i = 0
+        var totalDrags = 0
+        var strokeGroups = 0
+        while i < commands.count {
+            if commands[i].kind == "drag" {
+                var j = i
+                while j < commands.count && commands[j].kind == "drag" {
+                    j += 1
+                }
+                let segs = j - i
+                totalDrags += segs
+                strokeGroups += 1
+                if segs == 1 {
+                    parts.append(commands[i].raw)
+                } else {
+                    parts.append("✏️ 连续绘制(\(segs)段)")
+                }
+                i = j
+            } else if commands[i].kind == "press" && commands[i].key == "7" &&
+                        i + 1 < commands.count && commands[i + 1].kind == "drag" {
+                i += 1
+            } else {
+                parts.append(commands[i].raw)
+                i += 1
+            }
+        }
+        if strokeGroups >= 3 && totalDrags >= 12 {
+            let nonDraw = parts.filter { !$0.hasPrefix("✏️") }
+            var compact = Array(nonDraw.prefix(4))
+            compact.append("✏️ 绘制 \(strokeGroups) 条曲线（共 \(totalDrags) 段）")
+            return compact.joined(separator: " → ")
+        }
+        if parts.count > 8 {
+            return parts.prefix(7).joined(separator: " → ") + " → …(共\(commands.count)步)"
+        }
+        return parts.joined(separator: " → ")
+    }
+
     private func loadPersistedHistory() {
         guard let data = try? Data(contentsOf: Self.historyStorageURL),
               let decoded = try? JSONDecoder().decode([PersistedTurn].self, from: data),
@@ -388,7 +459,8 @@ final class SkyLiveController: ObservableObject {
                 screenWidth: self.activeScreenW,
                 screenHeight: self.activeScreenH,
                 maxSteps: self.maxStepsLimit,
-                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil
+                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
+                reasoningEffort: self.reasoningEffort
             ) {
                 try? await self.sendText(msg)
             }
@@ -541,6 +613,7 @@ final class SkyLiveController: ObservableObject {
         endpoint: String,
         model: String,
         enableMic: Bool = true,
+        isReconnect: Bool = false,
         onResolvedModel: ((String) -> Void)? = nil
     ) {
         stop()
@@ -555,7 +628,9 @@ final class SkyLiveController: ObservableObject {
         self.lastEndpoint = endpoint
         self.lastModelRequested = model
         self.lastMicEnabledRequested = enableMic
-        self.reconnectAttempts = 0
+        if !isReconnect {
+            self.reconnectAttempts = 0
+        }
         self.isActive = true
         self.status = "Discovering server model…"
 
@@ -613,7 +688,8 @@ final class SkyLiveController: ObservableObject {
                     screenHeight: screenH,
                     maxSteps: self.maxStepsLimit,
                     audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
-                    history: histWire
+                    history: histWire,
+                    reasoningEffort: self.reasoningEffort
                 )
                 try await self.sendText(msg)
                 if !histWire.isEmpty {
@@ -676,7 +752,8 @@ final class SkyLiveController: ObservableObject {
                 screenWidth: self.activeScreenW,
                 screenHeight: self.activeScreenH,
                 maxSteps: self.maxStepsLimit,
-                audioOutputVoice: enabled ? self.voiceName : nil
+                audioOutputVoice: enabled ? self.voiceName : nil,
+                reasoningEffort: self.reasoningEffort
             ) {
                 try? await self.sendText(msg)
             }
@@ -826,7 +903,7 @@ final class SkyLiveController: ObservableObject {
                         let mic = isMicEnabled || lastMicEnabledRequested
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                         if isActive {
-                            start(endpoint: ep, model: mdl, enableMic: mic)
+                            start(endpoint: ep, model: mdl, enableMic: mic, isReconnect: true)
                         }
                     } else {
                         status = "Disconnected"
@@ -848,6 +925,7 @@ final class SkyLiveController: ObservableObject {
 
         switch type {
         case "transcription_session.updated":
+            reconnectAttempts = 0
             status = "Live · Watching screen"
             autoEnrollSavedVoiceprintIfPresent()
             if pendingAutoResumeAfterReconnect, let ck = activeCheckpoint, ck.active, !ck.goal.isEmpty {
@@ -1016,7 +1094,7 @@ final class SkyLiveController: ObservableObject {
                 ck.totalSteps += 1
                 saveCheckpoint(ck)
             }
-            let summary = parsed.map(\.raw).joined(separator: " → ")
+            let summary = Self.compactCommandSummary(parsed)
             appendLog(.action, summary)
             runCommandBatch(batchID: batchID, commands: parsed)
 
@@ -1812,6 +1890,16 @@ struct SkyLivePanelView: View {
                     Divider()
                     Button(sky.autoResumeLongTasks ? "✓ 满步/断连自动续跑（已开启）" : "开启满步/断连自动续跑") {
                         sky.setAutoResumeLongTasks(!sky.autoResumeLongTasks)
+                    }
+                    Divider()
+                    Button(sky.reasoningEffort == "none" ? "✓ 极速直出 (推荐·免截断)" : "极速直出 (none)") {
+                        sky.setReasoningEffort("none")
+                    }
+                    Button(sky.reasoningEffort == "low" ? "✓ 轻量思考 (low)" : "轻量思考 (low)") {
+                        sky.setReasoningEffort("low")
+                    }
+                    Button(sky.reasoningEffort == "medium" ? "✓ 深度思考 (medium)" : "深度思考 (medium)") {
+                        sky.setReasoningEffort("medium")
                     }
                     Divider()
                     Button("清空历史 / 新对话", role: .destructive) { sky.clearHistory() }

@@ -419,4 +419,46 @@ struct SkyLiveTests {
         }
         #expect(nonWhite > 4000)
     }
+
+    @Test("Human guard ignores WindowServer follow-ups near AI synthetic drag tip, compactCommandSummary & reasoning_effort")
+    func humanGuardSyncMotionAndCompactSummary() throws {
+        // 1. SyncMotionState: AI warps/drags from (1120,495) -> (1430,470); untagged
+        //    WindowServer follow-up at (1431,471) MUST be ignored, while a real human
+        //    grab to (300,300) MUST NOT be ignored!
+        let sync = SkyHumanPriorityGuard.SyncMotionState()
+        sync.recordSynthetic(at: CGPoint(x: 1120, y: 495), uptime: 100.0)
+        sync.recordSynthetic(at: CGPoint(x: 1430, y: 470), uptime: 100.05)
+        #expect(sync.shouldIgnoreUntaggedMouseMove(at: CGPoint(x: 1431.2, y: 470.8), uptime: 100.06) == true)
+        #expect(sync.shouldIgnoreUntaggedMouseMove(at: CGPoint(x: 1455, y: 490), uptime: 100.50) == true)
+        #expect(sync.shouldIgnoreUntaggedMouseMove(at: CGPoint(x: 300, y: 300), uptime: 100.08) == false)
+
+        // 2. Compact 130-segment drawing batch summary (no 4 KB raw drag wall).
+        var cmds: [SkyParsedCommand] = [
+            SkyParsedCommand.parse(from: ["kind": "click", "raw": "click 1280,720", "x": 1280, "y": 720])!,
+            SkyParsedCommand.parse(from: ["kind": "hotkey", "raw": "hotkey cmd+a", "keys": "cmd+a"])!,
+            SkyParsedCommand.parse(from: ["kind": "press", "raw": "press delete", "key": "delete"])!,
+        ]
+        for _ in 0..<5 {
+            cmds.append(SkyParsedCommand.parse(from: ["kind": "press", "raw": "press 7", "key": "7"])!)
+            for s in 0..<24 {
+                cmds.append(SkyParsedCommand.parse(from: [
+                    "kind": "drag", "raw": "drag \(100+s),200->\(105+s),205",
+                    "x": 100 + s, "y": 200, "x2": 105 + s, "y2": 205,
+                ])!)
+            }
+        }
+        let summary = SkyLiveController.compactCommandSummary(cmds)
+        #expect(summary.contains("click 1280,720"))
+        #expect(summary.contains("5 条曲线"))
+        #expect(summary.contains("120 段"))
+        #expect(summary.count < 120)
+
+        // 3. Default session.update sets reasoning_effort="none" (zero thinking guillotine).
+        let upd = try SkyRealtimeWire.encodeSessionUpdate(screenWidth: 2560, screenHeight: 1440)
+        let obj = try #require(JSONSerialization.jsonObject(with: Data(upd.utf8)) as? [String: Any])
+        let sess = try #require(obj["session"] as? [String: Any])
+        let cu = try #require(sess["computer_use"] as? [String: Any])
+        #expect(cu["reasoning_effort"] as? String == "none")
+        #expect(cu["max_steps"] as? Int == 1000)
+    }
 }

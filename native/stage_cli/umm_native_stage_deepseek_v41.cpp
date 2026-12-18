@@ -739,6 +739,30 @@ size_t detect_repeat_tail(const std::vector<int>& ids) {
   return 0;
 }
 
+// Conservative runaway-loop detector for inside open structured tool tags
+// (`<｜DSML｜ calls>` / `<tool_call>`): only fires when an identical >=12-token
+// span repeats 6 consecutive times, so legitimate multi-curve drawing payloads
+// are never truncated while degenerate infinite JSON loops stop immediately.
+size_t detect_repeat_tail_in_tag(const std::vector<int>& ids) {
+  const size_t n = ids.size();
+  const size_t max_k = std::min<size_t>(48, n / 6);
+  for (size_t k = 12; k <= max_k; ++k) {
+    bool match = true;
+    for (size_t j = 0; j < k; ++j) {
+      const int a = ids[n - k + j];
+      for (size_t rep = 2; rep <= 6; ++rep) {
+        if (ids[n - rep * k + j] != a) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) break;
+    }
+    if (match) return k;
+  }
+  return 0;
+}
+
 // Resolve per-request ReasoningControl (allows realtime/API callers to override
 // `reasoning_effort` or `max_thinking_tokens` per request).
 dsv::ReasoningControl resolve_request_reasoning(
@@ -1096,15 +1120,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               emit_stream_text(vis);
             }
           }
-          // Only run repetition-loop cutoff outside open structured tool-call
-          // blocks so parallel DSML drawing batches are never chopped mid-tag!
-          if (!sky_filter.in_structured_tag()) {
-            const size_t rep_k = detect_repeat_tail(visible_ids);
-            if (rep_k > 0) {
-              visible_ids.resize(visible_ids.size() - rep_k);
-              visible_cap_reached = true;
-              return false;
-            }
+          // Normal prose runs tight repeat cutoff; inside open structured tool
+          // tags, run a conservative 6x runaway brake so valid drawing payloads
+          // are untouched while broken infinite JSON loops stop early.
+          const size_t rep_k = sky_filter.in_structured_tag()
+                                   ? detect_repeat_tail_in_tag(visible_ids)
+                                   : detect_repeat_tail(visible_ids);
+          if (rep_k > 0) {
+            visible_ids.resize(visible_ids.size() - rep_k);
+            visible_cap_reached = true;
+            return false;
           }
           // Bounded completion headroom while inside an open structured tool
           // tag (`<｜DSML｜ calls>`, `<tool_call>`, `<sky_cmd>`) so complex
@@ -1232,6 +1257,12 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           emit_stream_text(eb);
         }
 
+        // Suppress pure-whitespace prose (e.g. "\n\n" between DSML blocks or
+        // after thinking_capped) so gateway recovery triggers cleanly instead
+        // of displaying blank assistant bubbles.
+        if (serve_detail::trim_ascii(visible_accum).empty()) {
+          visible_accum.clear();
+        }
         const std::string final_text = visible_accum + cmd_blocks;
         const bool stopped_eos =
             !gen.ids.empty() && gen.ids.back() == tokenizer->eos_id();
