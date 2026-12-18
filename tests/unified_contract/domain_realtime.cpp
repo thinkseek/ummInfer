@@ -2409,6 +2409,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                   dsml_f.commands()[0].text == "桃子 价格" &&
                   dsml_f.commands()[1].kind == serve_detail::SkyCommandKind::kClick &&
                   dsml_f.commands()[1].element_id == 2 &&
+                  dsml_f.commands()[1].raw == "click #2" &&
                   dsml_f.commands()[2].kind == serve_detail::SkyCommandKind::kType &&
                   dsml_f.commands()[2].text == "hello 世界" &&
                   dsml_f.commands()[3].kind == serve_detail::SkyCommandKind::kPress &&
@@ -2418,6 +2419,34 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                   dsml_f.commands()[5].kind == serve_detail::SkyCommandKind::kDrag &&
                   dsml_f.commands()[6].x2 == 600.0 && dsml_f.commands()[6].y2 == 500.0,
               "DSV41 parallel DSML command parsing mismatch");
+
+        // W148 regression: Stage -> ZMQ `<sky_cmd>` -> realtime_api round-trip
+        // MUST preserve `element_id` (`click #N`, `double_click #N`, `right_click #N`)
+        // so Set-of-Mark resolution maps to exact logical (x, y).
+        {
+          std::string wire = "<sky_cmd>\n";
+          for (const auto& c : dsml_f.commands()) wire += c.raw + "\n";
+          wire += "double_click #3\nright_click #1 fast\nclick(element_id=2)\n</sky_cmd>\n";
+          serve_detail::SkyTagStreamFilter rt_f;
+          (void)rt_f.feed(wire);
+          (void)rt_f.finish();
+          auto rt_cmds = rt_f.commands();
+          std::vector<std::string> rt_errs;
+          serve_detail::resolve_sky_command_element_ids(rt_cmds, som_map, &rt_errs);
+          const auto click_j = serve_detail::sky_command_to_json(rt_cmds[1]);
+          check(rt_errs.empty() && rt_cmds.size() == 10 &&
+                    rt_cmds[1].has_coords && rt_cmds[1].element_id == 2 &&
+                    rt_cmds[1].x == 1358 && rt_cmds[1].y == 150 &&
+                    click_j.value("element_id", 0) == 2 &&
+                    click_j.value("x", 0.0) == 1358.0 &&
+                    rt_cmds[7].kind == serve_detail::SkyCommandKind::kDoubleClick &&
+                    rt_cmds[7].has_coords && rt_cmds[7].x == 426 && rt_cmds[7].y == 239 &&
+                    rt_cmds[8].kind == serve_detail::SkyCommandKind::kRightClick &&
+                    rt_cmds[8].has_coords && rt_cmds[8].x == 1232 && rt_cmds[8].speed == "fast" &&
+                    rt_cmds[9].kind == serve_detail::SkyCommandKind::kClick &&
+                    rt_cmds[9].has_coords && rt_cmds[9].x == 1358 && rt_cmds[9].y == 150,
+                "W148 <sky_cmd> ZMQ round-trip lost element_id on click/double_click/right_click");
+        }
 
         // Initial-in-thinking mode (prompt ended with <think>) + unclosed think safety.
         serve_detail::SkyTagStreamFilter init_think;

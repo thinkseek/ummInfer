@@ -616,8 +616,13 @@ class Dsv41ControlServer {
           else (void)lk.try_lock();
           if (lk.owns_lock()) {
             if (engine_->stream_visual_stats(sid).session_id.empty()) {
+              dsv::ReasoningControl append_rc = default_rc_;
+              const std::string req_effort = req.value("reasoning_effort", "");
+              if (!req_effort.empty()) {
+                append_rc = dsv::resolve_reasoning_control(req_effort);
+              }
               const auto sys_ids = build_visual_system_prefix_ids(
-                  *tokenizer_, sys_prompt, tools_json, default_rc_);
+                  *tokenizer_, sys_prompt, tools_json, append_rc);
               dsv::Engine::StreamVisualMemoryConfig cfg;
               int req_budget = req.value("budget_tokens", 16384);
               cfg.budget_tokens = std::max(2048, req_budget);
@@ -739,20 +744,28 @@ size_t detect_repeat_tail(const std::vector<int>& ids) {
 dsv::ReasoningControl resolve_request_reasoning(
     const Value::Map& params, const dsv::ReasoningControl& stage_default) {
   std::string spec = stage_default.effort_name;
-  int max_think = stage_default.max_thinking_tokens;
+  bool request_named_effort = false;
   if (auto it = params.find("reasoning_effort"); it != params.end()) {
     if (it->second.is_str()) spec = it->second.as_str();
     else if (it->second.is_int()) spec = std::to_string(it->second.as_int());
     else if (it->second.is_float()) spec = std::to_string(it->second.as_double());
+    request_named_effort = true;
   } else if (auto it2 = params.find("thinking_mode");
              it2 != params.end() && it2->second.is_str()) {
     if (it2->second.as_str() == "chat" || it2->second.as_str() == "none") {
       spec = "none";
+      request_named_effort = true;
     }
   }
+  // A request-named level owns its canonical cap (minimal=128, ...); only an
+  // explicit per-request max_thinking_tokens overrides it. With no request
+  // effort, preserve the stage CLI-derived default cap.
+  int max_think = -1;
   if (auto it = params.find("max_thinking_tokens");
       it != params.end() && it->second.is_int()) {
     max_think = std::clamp(static_cast<int>(it->second.as_int()), 0, 8192);
+  } else if (!request_named_effort) {
+    max_think = stage_default.max_thinking_tokens;
   }
   return dsv::resolve_reasoning_control(spec, max_think);
 }

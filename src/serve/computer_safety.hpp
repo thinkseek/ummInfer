@@ -25,6 +25,12 @@ struct ScreenContext {
   std::unordered_map<int, std::pair<double, double>> ax_id_coords;  // SoM [id] -> (x,y)
   bool secure_input = false;
   int64_t frame_seq = 0;
+  // Explicit video PTS (client-supplied timestamp_sec) or server-computed live
+  // elapsed seconds from the first frame. -1 = no timestamp available.
+  double timestamp_sec = -1.0;
+  // true when timestamp_sec is server live-clock elapsed (rendered t=+MM:SS.d);
+  // false for an explicit client/video PTS (rendered t=MM:SS).
+  bool timestamp_live = false;
 };
 
 enum class GuardianDecision {

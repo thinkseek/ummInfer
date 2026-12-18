@@ -99,6 +99,9 @@ inline nlohmann::json sky_command_to_json(const SkyCommand& cmd) {
         j["x"] = cmd.x;
         j["y"] = cmd.y;
       }
+      if (cmd.element_id > 0) {
+        j["element_id"] = cmd.element_id;
+      }
       j["speed"] = cmd.speed;
       break;
     case SkyCommandKind::kDrag:
@@ -324,17 +327,29 @@ inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
     case SkyCommandKind::kMove:
       return "move " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + " " + cmd.speed;
     case SkyCommandKind::kClick:
-      return cmd.has_coords
-                 ? ("click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
-                 : "click";
+      if (cmd.has_coords) {
+        return "click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y);
+      }
+      if (cmd.element_id > 0) {
+        return "click #" + std::to_string(cmd.element_id);
+      }
+      return "click";
     case SkyCommandKind::kDoubleClick:
-      return cmd.has_coords
-                 ? ("double_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
-                 : "double_click";
+      if (cmd.has_coords) {
+        return "double_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y);
+      }
+      if (cmd.element_id > 0) {
+        return "double_click #" + std::to_string(cmd.element_id);
+      }
+      return "double_click";
     case SkyCommandKind::kRightClick:
-      return cmd.has_coords
-                 ? ("right_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y))
-                 : "right_click";
+      if (cmd.has_coords) {
+        return "right_click " + fmt_num(cmd.x) + "," + fmt_num(cmd.y);
+      }
+      if (cmd.element_id > 0) {
+        return "right_click #" + std::to_string(cmd.element_id);
+      }
+      return "right_click";
     case SkyCommandKind::kDrag:
       return "drag " + fmt_num(cmd.x) + "," + fmt_num(cmd.y) + "->" +
              fmt_num(cmd.x2) + "," + fmt_num(cmd.y2);
@@ -1484,7 +1499,29 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
       if (parse_two_coords(rest, out.x, out.y, out.speed)) {
         out.has_coords = true;
       } else {
-        parse_speed_tail(rest, out.speed);
+        std::istringstream iss(rest);
+        std::string tok, spd_tok;
+        if (iss >> tok) {
+          std::string id_tok = tok;
+          const std::string low_tok = lower_ascii(tok);
+          const bool has_id_marker =
+              (!tok.empty() && (tok[0] == '#' || tok[0] == '[')) ||
+              low_tok.rfind("element_id=", 0) == 0 ||
+              low_tok.rfind("id=", 0) == 0;
+          if (low_tok.rfind("element_id=", 0) == 0) {
+            id_tok = tok.substr(11);
+          } else if (low_tok.rfind("id=", 0) == 0) {
+            id_tok = tok.substr(3);
+          }
+          int elem_id = 0;
+          if (has_id_marker &&
+              json_to_int_id(nlohmann::json(id_tok), elem_id)) {
+            out.element_id = elem_id;
+            if (iss >> spd_tok) parse_speed_tail(spd_tok, out.speed);
+          } else {
+            parse_speed_tail(rest, out.speed);
+          }
+        }
       }
     }
     return true;
@@ -2085,7 +2122,7 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
   const int y75 = (screen_h * 3) / 4;
   std::ostringstream oss;
   oss << "You are ummInfer Sky, a high-speed autonomous macOS computer-use agent "
-         "watching the user's live desktop in an 8K rolling visual stream.\n"
+         "watching the user's live desktop in a 16K rolling visual stream.\n"
       << "Display Scale & Coordinate System:\n"
       << "- Logical bounds: 0.." << screen_w << " (X left->right) x 0.." << screen_h
       << " (Y top->bottom).\n"
@@ -2121,7 +2158,16 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "useless `wait` calls; only `wait` (<=1000 ms) if a loading spinner visibly blocks the page.\n"
       << "5. SPEECH & CONTEXT TOLERANCE: Voice transcripts may occasionally have minor Mandarin "
          "homophone slips (e.g. '头'->'桃', '换'->'画', '塞什么'->'session'). Use the live screen "
-         "and prior context to infer the user's real intent smoothly.\n\n"
+         "and prior context to infer the user's real intent smoothly.\n"
+      << "6. TEMPORAL & STATE RECENCY: Every frame header is `[Frame #N t=...]`. The highest Frame "
+         "# is ALWAYS the live current state and supersedes expired OTPs, old values, and dismissed "
+         "alerts; earlier frames with smaller t= answer chronological before/after/history questions.\n"
+      << "7. CROSS-FRAME COUNTING & TRANSIENT FLASHES: Scan ALL retained frames, including 1-frame "
+         "error toasts and notifications, then state the explicit final count, number, or "
+         "comparison result clearly.\n"
+      << "8. DECOY / AD DEFENSE: Inspect AX labels and page context before clicking; never click "
+         "fake ad download buttons or type stale/ignored codes when a real target or newer value "
+         "exists.\n\n"
       << "Task Skills Playbook:\n"
       << "- [Drawing / Excalidraw Skill]: Open `https://excalidraw.com` ONCE (never re-open if "
          "title already contains 'Excalidraw'). Draw everything in ONE call using "

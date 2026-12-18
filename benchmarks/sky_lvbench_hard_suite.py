@@ -205,17 +205,83 @@ def open_session(host: str, port: int, model: str, budget: int,
 # Frame decode / render / transport
 # ---------------------------------------------------------------------------
 
-def _cv2_frames(path: str, n: int, w: int, h: int) -> list[Image.Image]:
+def _resize_rgb(bgr, w: int, h: int) -> Image.Image:
+    import cv2
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb).resize((w, h), Image.LANCZOS)
+
+
+def _uniform_indices(total: int, n: int) -> list[int]:
+    if total <= 0:
+        return []
+    return [min(total - 1, int((i + 0.5) * total / n)) for i in range(n)]
+
+
+def _probe_peak_indices(cap, total: int, fps: float,
+                       probe_n: int = 200, pw: int = 64, ph: int = 36,
+                       peak_k: int = 16) -> list[int]:
+    """Cheap luma-diff peak probe over ~200 evenly spaced frames.
+
+    Returns the frame indices of the ``peak_k`` probes with the largest
+    consecutive-probe mean-abs-luma delta (sudden anomalies / scene cuts).
+    """
+    import numpy as np
+    import cv2
+    probe_idxs = _uniform_indices(total, min(probe_n, total))
+    lumas: list[Any] = []
+    for fi in probe_idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            continue
+        small = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (pw, ph))
+        lumas.append(small.astype(np.float32))
+    if len(lumas) < 3:
+        return []
+    diffs = []
+    for j in range(1, len(lumas)):
+        diffs.append((float(np.mean(np.abs(lumas[j] - lumas[j - 1]))),
+                      probe_idxs[j]))
+    diffs.sort(reverse=True)
+    peaks = [idx for _, idx in diffs[:peak_k]]
+    # Light de-clustering: keep peaks at least ~2 probe gaps apart.
+    gap = max(1, total // max(1, probe_n) * 2)
+    kept: list[int] = []
+    for idx in peaks:
+        if all(abs(idx - k) >= gap for k in kept):
+            kept.append(idx)
+    return kept
+
+
+def _cv2_frames(path: str, n: int, w: int, h: int,
+                sampling: str = "hybrid") -> list[tuple[Image.Image, float]]:
     import cv2
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise RuntimeError(f"cv2 cannot open {path}")
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-    frames: list[Image.Image] = []
     try:
         if total > 0:
-            idxs = [int((i + 0.5) * total / n) for i in range(n)]
+            if sampling == "hybrid":
+                n_uniform = max(1, round(n * 0.65))
+                n_peak = n - n_uniform
+                idxs = _uniform_indices(total, n_uniform)
+                peaks = _probe_peak_indices(cap, total, fps, peak_k=n_peak + 4)
+                idxs = sorted(set(idxs + peaks[:n_peak]))
+                # Top up if de-dup dropped us below n.
+                if len(idxs) < n:
+                    have = set(idxs)
+                    for fi in _uniform_indices(total, n * 2):
+                        if fi not in have:
+                            idxs.append(fi)
+                            have.add(fi)
+                            if len(idxs) >= n:
+                                break
+                    idxs = sorted(set(idxs))[:n]
+            else:
+                idxs = _uniform_indices(total, n)
+            out: list[tuple[Image.Image, float]] = []
             for fi in idxs:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(fi, total - 1)))
                 ok, bgr = cap.read()
@@ -224,32 +290,32 @@ def _cv2_frames(path: str, n: int, w: int, h: int) -> list[Image.Image]:
                     ok, bgr = cap.read()
                 if bgr is None:
                     continue
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                frames.append(Image.fromarray(rgb).resize((w, h), Image.LANCZOS))
+                ts = fi / fps if fps > 0 else 0.0
+                out.append((_resize_rgb(bgr, w, h), ts))
         else:
             dur_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+            out = []
             for i in range(n):
                 cap.set(cv2.CAP_PROP_POS_MSEC, (i + 0.5) * 1000.0 * 60 / n)
                 ok, bgr = cap.read()
                 if ok:
-                    frames.append(Image.fromarray(
-                        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    ).resize((w, h), Image.LANCZOS))
+                    ts = (i + 0.5) * 60.0 / n
+                    out.append((_resize_rgb(bgr, w, h), ts))
     finally:
         cap.release()
-    if not frames:
+    if not out:
         raise RuntimeError(f"no frames decoded from {path}")
-    return frames
+    return out
 
 
-def _ffmpeg_frames(path: str, n: int, w: int, h: int) -> list[Image.Image]:
+def _ffmpeg_frames(path: str, n: int, w: int, h: int) -> list[tuple[Image.Image, float]]:
     import subprocess
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=nw=1:nk=1", path],
         capture_output=True, text=True)
     dur = float(probe.stdout.strip() or 0)
-    out: list[Image.Image] = []
+    out: list[tuple[Image.Image, float]] = []
     for i in range(n):
         t = (i + 0.5) * dur / n if dur else 0
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", path,
@@ -257,19 +323,43 @@ def _ffmpeg_frames(path: str, n: int, w: int, h: int) -> list[Image.Image]:
                "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
         r = subprocess.run(cmd, capture_output=True, timeout=60)
         if r.returncode == 0 and r.stdout:
-            out.append(Image.open(io.BytesIO(r.stdout)).convert("RGB"))
+            out.append((Image.open(io.BytesIO(r.stdout)).convert("RGB"), t))
     if not out:
         raise RuntimeError(f"ffmpeg decoded no frames from {path}")
     return out
 
 
-def sample_video(path: str, n: int, w: int, h: int) -> list[Image.Image]:
+def sample_video(path: str, n: int, w: int, h: int,
+                 sampling: str = "hybrid") -> list[tuple[Image.Image, float]]:
     try:
-        return _cv2_frames(path, n, w, h)
+        return _cv2_frames(path, n, w, h, sampling)
     except Exception as exc:  # missing cv2 or unreadable/decode-broken file
-        print(f"  cv2 path failed ({exc!r}); falling back to ffmpeg",
+        print(f"  cv2 path failed ({exc!r}); falling back to ffmpeg uniform",
               file=sys.stderr, flush=True)
         return _ffmpeg_frames(path, n, w, h)
+
+
+def draw_time_pill(img: Image.Image, ts: float) -> Image.Image:
+    """Tiny semi-transparent top-left ``t=MM:SS`` pill (timestamp corroboration)."""
+    mm = int(ts // 60)
+    ss = int(ts % 60)
+    label = f"t={mm:02d}:{ss:02d}"
+    scale = max(1.0, img.height / 360.0)
+    fs = max(12, int(16 * scale))
+    f = font(fs)
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    tb = od.textbbox((0, 0), label, font=f)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    pad_x, pad_y = int(8 * scale), int(4 * scale)
+    x0, y0 = int(10 * scale), int(10 * scale)
+    box = [x0, y0, x0 + tw + 2 * pad_x, y0 + th + 2 * pad_y + 2]
+    od.rounded_rectangle(box, radius=int(6 * scale), fill=(0, 0, 0, 150))
+    od.text((x0 + pad_x - tb[0], y0 + pad_y - tb[1]), label,
+            fill=(255, 255, 255, 235), font=f)
+    base = img.convert("RGBA")
+    base.alpha_composite(overlay)
+    return base.convert("RGB")
 
 
 def img_data_url(img: Image.Image, quality: int = 88) -> str:
@@ -279,7 +369,7 @@ def img_data_url(img: Image.Image, quality: int = 88) -> str:
 
 
 def ingest_frame(ws: MiniWS, img: Image.Image, seq: int, w: int, h: int,
-                 title: str = "Benchmark") -> dict[str, Any]:
+                 title: str = "Benchmark", timestamp_sec: float = 0.0) -> dict[str, Any]:
     ws.send_json({
         "type": "input_screen_frame",
         "image": img_data_url(img),
@@ -287,6 +377,7 @@ def ingest_frame(ws: MiniWS, img: Image.Image, seq: int, w: int, h: int,
         "cursor_x": w // 2, "cursor_y": h // 2,
         "front_app": "VideoBench", "window_title": title,
         "focused_role": "", "secure_input": False, "frame_seq": seq,
+        "timestamp_sec": round(float(timestamp_sec), 3),
     })
     deadline = time.time() + 60.0
     while time.time() < deadline:
@@ -618,7 +709,10 @@ SYNTH_CASES: list[dict[str, Any]] = [
     {
         "id": "hard_exact_counting_60f", "category": "count", "frames": 60,
         "question": "Count every frame that showed a RED ALERT badge. Blue and "
-                    "green badges do not count. Output only the total number.",
+                    "green badges do not count. First state your counting method "
+                    "in one sentence, then on the final line state the total "
+                    "integer count clearly in the form COUNT: <integer>. "
+                    "The integer on that final line is the answer.",
         "grade": {"kind": "number", "value": 11},
     },
     {
@@ -664,12 +758,13 @@ def grade_synth(spec: dict[str, Any], text: str) -> dict[str, Any]:
         ok = re.search(g["pattern"], t, re.I) is not None
         return {"correct": ok, "method": "regex"}
     if kind == "number":
+        # Prefer an explicit final COUNT: <n> line; otherwise last integer.
+        markers = re.findall(r"COUNT\s*[:：]\s*(-?\d+)", t, flags=re.I)
         nums = re.findall(r"-?\d+", t)
-        # final answer convention: the last number in the reply
-        last = int(nums[-1]) if nums else None
+        last = int(markers[-1]) if markers else (int(nums[-1]) if nums else None)
         ok = last == g["value"]
-        return {"correct": ok, "method": "number", "numbers": nums[-8:],
-                "last_number": last}
+        return {"correct": ok, "method": "count_marker" if markers else "number",
+                "numbers": nums[-8:], "last_number": last}
     if kind == "sequence":
         names = g["value"]
         upper = t.upper()
@@ -736,7 +831,9 @@ def run_real_case(ws_args: dict[str, Any], case: dict[str, Any],
         raise FileNotFoundError(str(video_path))
     w, h = (int(x) for x in args.frame_size.lower().split("x"))
     t_start = time.perf_counter()
-    frames = sample_video(str(video_path), args.max_frames, w, h)
+    sampled = sample_video(str(video_path), args.max_frames, w, h,
+                           sampling=args.sampling)
+    timestamps = [ts for _, ts in sampled]
     ws = open_session(ws_args["host"], ws_args["port"], args.model,
                       args.budget, w, h, effort=args.effort)
     vision_ms: list[float] = []
@@ -744,8 +841,11 @@ def run_real_case(ws_args: dict[str, Any], case: dict[str, Any],
     max_cur = 0
     max_compactions = 0
     try:
-        for i, img in enumerate(frames, 1):
-            ack = ingest_frame(ws, img, i, w, h, title=case["id"])
+        for i, (img, ts) in enumerate(sampled, 1):
+            if args.stamp_time:
+                img = draw_time_pill(img, ts)
+            ack = ingest_frame(ws, img, i, w, h, title=case["id"],
+                               timestamp_sec=ts)
             vision_ms.append(float(ack.get("last_vision_ms", 0.0)))
             compact_ms.append(float(ack.get("last_compact_ms", 0.0)))
             max_cur = max(max_cur, int(ack.get("cur_tokens", 0)))
@@ -782,7 +882,10 @@ def run_real_case(ws_args: dict[str, Any], case: dict[str, Any],
     return {
         "case_id": case["id"], "suite": case["suite"],
         "category": case["category"], "video": str(video_path),
-        "frames_sampled": len(frames), "ingest_wall_s": round(ingest_s, 2),
+        "sampling": args.sampling, "stamp_time": bool(args.stamp_time),
+        "frames_sampled": len(sampled),
+        "frame_timestamps_sec": [round(t, 2) for t in timestamps],
+        "ingest_wall_s": round(ingest_s, 2),
         "vision_ms_per_frame": round(sum(vision_ms) / len(vision_ms), 2)
             if vision_ms else None,
         "vision_ms_total": round(sum(vision_ms), 1),
@@ -806,7 +909,8 @@ def run_synth_case(ws_args: dict[str, Any], spec: dict[str, Any],
     try:
         for i in range(1, n + 1):
             img = synth_frame(spec["id"], i, n, w, h)
-            ack = ingest_frame(ws, img, i, w, h, title=spec["id"])
+            ack = ingest_frame(ws, img, i, w, h, title=spec["id"],
+                               timestamp_sec=float(i))
             vision_ms.append(float(ack.get("last_vision_ms", 0.0)))
             max_cur = max(max_cur, int(ack.get("cur_tokens", 0)))
             max_compactions = max(max_compactions,
@@ -883,7 +987,16 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0,
                     help="max real-video cases to process (0 = all); "
                          "hard_synth honors it as the synth-case count")
-    ap.add_argument("--effort", choices=["none", "low"], default="none")
+    ap.add_argument("--effort", choices=["none", "minimal", "low"],
+                    default="minimal")
+    ap.add_argument("--sampling", choices=["hybrid", "uniform"],
+                    default="hybrid",
+                    help="hybrid=65%% uniform + 35%% luma-diff peak frames; "
+                         "uniform=evenly spaced only")
+    ap.add_argument("--stamp-time", dest="stamp_time", action="store_true",
+                    default=True, help="draw t=MM:SS pill on real-video frames")
+    ap.add_argument("--no-stamp-time", dest="stamp_time", action="store_false",
+                    help="disable the t=MM:SS pill")
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--report", default="benchmarks/sky_lvbench_hard_report.json")
     args = ap.parse_args()
@@ -891,7 +1004,8 @@ def main() -> int:
     w, h = (int(x) for x in args.frame_size.lower().split("x"))
     print(f"=== Sky LVBench hard suite ws={args.ws_host}:{args.ws_port} "
           f"model={args.model} budget={args.budget} frames={args.max_frames} "
-          f"size={w}x{h} suite={args.suite} effort={args.effort} ===",
+          f"size={w}x{h} suite={args.suite} effort={args.effort} "
+          f"sampling={args.sampling} stamp={args.stamp_time} ===",
           flush=True)
 
     # hard_synth needs no dataset/manifest and runs anywhere.
@@ -938,6 +1052,7 @@ def main() -> int:
             "model": args.model, "budget": args.budget,
             "max_frames": args.max_frames, "frame_size": args.frame_size,
             "effort": args.effort, "suite": args.suite, "limit": args.limit,
+            "sampling": args.sampling, "stamp_time": bool(args.stamp_time),
             "manifest": str(manifest_path) if manifest_path else None,
             "wall_s": round(time.perf_counter() - wall0, 2),
             "vision_ms_per_frame_mean": round(sum(vision_all) / len(vision_all), 2)
