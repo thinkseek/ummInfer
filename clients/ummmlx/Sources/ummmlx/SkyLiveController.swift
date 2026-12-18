@@ -687,6 +687,7 @@ final class SkyLiveController: ObservableObject {
     private var lastEndpoint: String = "http://127.0.0.1:30000"
     private var voiceName: String = "vivian"
     private var activeAudioResponseID: String = ""
+    private var lastTurnDispatchedAt: Date?
     private var permissionPollTask: Task<Void, Never>?
     private var enrollPCMBuffer = Data()
     private static let enrollTargetBytes = 160_000  // 5.0s @ 16 kHz mono PCM16
@@ -1672,6 +1673,11 @@ final class SkyLiveController: ObservableObject {
     }
 
     private func runCommandBatch(batchID: String, commands: [SkyParsedCommand]) {
+        if let dispatched = lastTurnDispatchedAt {
+            let ms = max(1, Int(Date().timeIntervalSince(dispatched) * 1000.0))
+            overlay.updateStepLatency(ms: ms)
+            lastTurnDispatchedAt = nil
+        }
         activeBatchTask?.cancel()
         activeBatchTask = nil
         isExecutingActions = true
@@ -1849,6 +1855,7 @@ final class SkyLiveController: ObservableObject {
                     try await self.sendText(json)
                 }
                 guard !Task.isCancelled, self.turnGeneration == gen else { return }
+                self.lastTurnDispatchedAt = outcome.hasDone ? nil : Date()
                 self.status = outcome.hasDone ? "Live · Done" : "Live · Observing result…"
                 self.syncOverlay()
             } catch {

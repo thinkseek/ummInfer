@@ -451,6 +451,7 @@ struct RealtimeSession {
     bool last_batch_is_zoom_hotkey = false;
     bool last_batch_is_scroll = false;
     bool last_batch_hit_excalidraw_panel = false;
+    bool last_batch_screen_changed = true;
     int canvas_clear_count = 0;
     int consecutive_repeat_batches = 0;
     int consecutive_no_change_batches = 0;
@@ -566,6 +567,7 @@ struct RealtimeSession {
       last_batch_is_zoom_hotkey = false;
       last_batch_is_scroll = false;
       last_batch_hit_excalidraw_panel = false;
+      last_batch_screen_changed = true;
       canvas_clear_count = 0;
       consecutive_repeat_batches = 0;
       consecutive_no_change_batches = 0;
@@ -3143,9 +3145,14 @@ class RealtimeApi::Impl {
     if (serve_detail::lower_ascii(session->reasoning_effort) != "none") {
       return false;
     }
+    const bool stuck_or_draw_repeat =
+        session->sky.consecutive_repeat_batches >= 1 &&
+        (!session->sky.last_batch_screen_changed ||
+         session->sky.last_batch_draw_or_clear ||
+         session->sky.last_batch_is_zoom_hotkey);
     if (tool_name == "tool_error" ||
         session->sky.consecutive_no_change_batches >= 1 ||
-        session->sky.consecutive_repeat_batches >= 1 ||
+        stuck_or_draw_repeat ||
         session->sky.last_batch_hit_excalidraw_panel) {
       return true;
     }
@@ -3432,6 +3439,7 @@ class RealtimeApi::Impl {
         event.contains("screen_changed") && event["screen_changed"].is_boolean();
     const bool screen_changed =
         has_visual_diff ? event["screen_changed"].get<bool>() : true;
+    session->sky.last_batch_screen_changed = screen_changed;
     if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
       session->sky.consecutive_no_change_batches += 1;
     } else if (screen_changed) {
@@ -3492,13 +3500,16 @@ class RealtimeApi::Impl {
             {"step", session->computer_step_count},
             {"detail", "操作未引起屏幕像素变化，正在自动校准焦点/工具重试…"}});
     }
-    // Keep DSpark greedy 550-615 tok/s on normal turns and 1st repeat; gently
-    // raise exploration temperature (with kernel min_p=0.05) only after >=2
-    // consecutive non-scroll repeats or >=2 zero-pixel-change batches — NEVER
-    // forcefully blocking or killing the model's actions!
+    // Keep DSpark greedy 550-615 tok/s on normal & progressing reflex turns;
+    // gently raise exploration temperature (with kernel min_p=0.05) only when
+    // actually stalled (zero pixel change) or repeating identical draw/zoom
+    // loops — NEVER throttling progressing 1x reflex actions like games/grids!
+    const bool progressing_reflex =
+        screen_changed && !session->sky.last_batch_draw_or_clear &&
+        !session->sky.last_batch_is_zoom_hotkey;
     const bool need_temp_explore =
         (session->sky.consecutive_repeat_batches >= 2 &&
-         !session->sky.last_batch_is_scroll) ||
+         !session->sky.last_batch_is_scroll && !progressing_reflex) ||
         (session->sky.consecutive_no_change_batches >= 2);
     std::string advisory_hint;
     if (session->sky.last_batch_hit_excalidraw_panel) {

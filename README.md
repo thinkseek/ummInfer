@@ -6,17 +6,27 @@
 
 ---
 
-## Live Demo (`Sky-LongBench-1000` — One Unbroken Real-Chrome Session)
+## 1× Real-Time Live Showcase (Real Public Apps · Pure Pixels · Live Voice Barge-In)
 
-> Rather than fragmented 10-step toy demos, every result below comes from **ONE continuous, unbroken 30.3-minute real Google Chrome session** (`926` autonomous steps · `2,201` executed actions · `1,786,722` cumulative logical tokens · `2,041` live rolling visual KV compactions with `over_base_max = 0` · **`10/10 PASS`**) — with zero mocked canvases and zero DOM/AX coordinate cheating on pixel-grounding tests.
+> **Zero toy pages. Zero speed-up hacks. Strictly 1.0× real time** on real public web applications with live voice commands, mid-action voice interruptions, luminous Skydive-style cursor overlay, and **live Chrome WebAudio** — running on both **`DeepSeek-V4.1`** and the compact single-device **`Inkling-2-Mini`** model.
 
-[![ummInfer Sky-LongBench-1000 Realtime Demo](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
+[![ummInfer 1x Real-Time Live Showcase](docs/media/umminfer_realtime_poster.png)](docs/media/umminfer_realtime_demo.mp4)
 
-*Click the preview above (or open [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4)) for the 1280×720 highlight reel · Hero poster: [docs/media/umminfer_realtime_poster.png](docs/media/umminfer_realtime_poster.png) · Full continuous 926-step real-Chrome timelapse screencast: [docs/media/sky_longbench_1000_timelapse.mp4](docs/media/sky_longbench_1000_timelapse.mp4).*
+| 1× Real-Time Public App Showcase | Model | What Happens Live (Zero Speed-Up) | Watch 1× MP4 |
+| :--- | :--- | :--- | :---: |
+| **Google Chrome Music Lab · Song Maker** | `DeepSeek-V4.1` | Switches to **Synth**, lays down an electronic drum groove + 20-note riff, hits **Play** (real live Chrome WebAudio), then handles a **mid-loop voice interrupt** — boosting Tempo live (`120 → 183 BPM`) and painting 16 high-octave harmony notes **while the music keeps playing** | [Song Maker 1×](docs/media/sky_live_song_maker_1x.mp4) |
+| **Live `2048.org` · Rapid-Fire Reflex** | `DeepSeek-V4.1` | **`266–330 ms/move`** pure-pixel 1× real-time play (`44` moves, Score `0 → 204`) stacking bottom-left, then **live mid-game voice interrupt** flipping the entire board to top-right seamlessly | [2048.org 1×](docs/media/sky_live_2048_1x.mp4) |
+| **Live `excalidraw.com` · Compact Co-Design** | `Inkling-2-Mini` | Compact single-device model draws a clean 3-stage diagram (`Screen & Mic → Rolling Memory → Virtual Cursor`, zero text overflow), then handles a **mid-drawing voice interrupt** switching to red stroke & adding `Safety Guardrail` live | [Excalidraw 1×](docs/media/sky_live_excalidraw_inkling2_1x.mp4) |
+
+[![ummInfer 1x Real-Time Preview GIF](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
+
+*Watch the combined 82s 1× real-time launch reel (with live Chrome audio & voice): [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Reproducible runner & WebAudio tap: [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
 
 ---
 
-## Visual Showcase (`Sky-LongBench-1000`)
+## Ultra-Long-Horizon Endurance Proof (`Sky-LongBench-1000`)
+
+> Beyond 1× short-burst speed, every result below comes from **ONE continuous, unbroken 30.3-minute real Google Chrome session** (`926` autonomous steps · `2,201` executed actions · `1,786,722` cumulative logical tokens · `2,041` live rolling visual KV compactions with `over_base_max = 0` · **`10/10 PASS`**) — proving that latency stays flat O(1) and sub-1px accuracy does not degrade past 1.79M tokens.
 
 ### 1. 926 Continuous Steps · 1.79M Logical Tokens · Flat O(1) Latency & Zero Precision Drift
 
