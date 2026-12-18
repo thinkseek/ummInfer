@@ -1,27 +1,29 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>中国象棋实机对弈 (Xiangqi)</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>中国象棋长局系列赛 (Xiangqi Series)</title>
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "STKaiti", serif; }
 body { background: #1c1917; color: #fafaf9; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
 header { height: 60px; background: #292524; border-bottom: 1px solid #44403c; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; }
 main { flex: 1; display: flex; align-items: center; justify-content: center; gap: 36px; padding: 12px; }
 canvas { display: block; border-radius: 10px; box-shadow: 0 24px 60px rgba(0,0,0,0.65); cursor: pointer; }
-.side { width: 380px; background: #292524; border: 1px solid #44403c; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px; font-family: -apple-system, sans-serif; }
-.stat { background: #1c1917; padding: 14px; border-radius: 10px; font-size: 15px; line-height: 1.7; }
-.moves { height: 270px; background: #1c1917; border-radius: 10px; padding: 12px; font-family: monospace; font-size: 13px; color: #e7e5e4; overflow-y: auto; line-height: 1.6; }
+.side { width: 410px; background: #292524; border: 1px solid #44403c; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px; font-family: -apple-system, sans-serif; }
+.stat { background: #1c1917; padding: 14px; border-radius: 10px; font-size: 15px; line-height: 1.75; }
+.moves { height: 220px; background: #1c1917; border-radius: 10px; padding: 12px; font-family: monospace; font-size: 13px; color: #e7e5e4; overflow-y: auto; line-height: 1.6; }
+.btn { height: 46px; padding: 0 18px; border-radius: 10px; border: none; background: #16a34a; color: #fff; font-weight: 800; font-size: 16px; cursor: pointer; }
 </style></head>
 <body>
 <header>
-  <h2 style="color:#fbbf24;">中国象棋人机对弈（执红先行 · 点选红棋后会出现绿色合法落点圆点，再点绿点走棋）</h2>
-  <div id="turn-lbl" style="font-size:16px;font-weight:700;color:#f87171;">红方走棋 (你)</div>
+  <h2 style="color:#fbbf24;">中国象棋长程系列赛（执红先行 · 点红棋显绿点，点绿点走棋）</h2>
+  <div id="turn-lbl" style="font-size:16px;font-weight:700;color:#f87171;">第 1 局 · 红方走棋</div>
 </header>
 <main>
   <canvas id="cv" width="760" height="840"></canvas>
   <div class="side">
-    <h3 style="color:#fbbf24;font-size:18px;">象棋对局面板</h3>
-    <div class="stat" id="stat-box">红方已走：0 步<br>黑方(AI)已走：0 步<br>吃子数：红 0 / 黑 0<br>当前选中：无</div>
-    <div id="msg-box" style="min-height:44px;color:#4ade80;font-weight:700;font-size:15px;">先点击一颗下方红方棋子（如 炮 / 傌 / 兵 / 俥），再点击高亮绿色圆点！</div>
-    <h4 style="color:#a8a29e;">棋谱记录</h4>
+    <h3 style="color:#fbbf24;font-size:18px;">象棋系列赛面板</h3>
+    <div class="stat" id="stat-box"></div>
+    <div id="msg-box" style="min-height:46px;color:#4ade80;font-weight:700;font-size:15px;">先点击一颗红方棋子（如 炮 / 傌 / 兵 / 俥），再点击高亮绿色圆点！</div>
+    <button class="btn" id="btn-next" style="display:none;" onclick="startNextGame()">开始下一局 (Next Game)</button>
+    <h4 style="color:#a8a29e;">本局棋谱记录</h4>
     <div class="moves" id="moves-box"></div>
   </div>
 </main>
@@ -45,7 +47,27 @@ function initBoard() {
 let board = initBoard();
 let selected = null;
 let legalMoves = [];
-window.__XQ = { redMoves: 0, blackMoves: 0, redCap: 0, blackCap: 0, history: [], lastMove: null };
+let gameOver = false;
+
+window.__XQ = {
+  gameNo: 1,
+  gamesFinished: 0,
+  redWins: 0,
+  blackWins: 0,
+  draws: 0,
+  redMoves: 0,
+  blackMoves: 0,
+  totalRedMoves: 0,
+  totalBlackMoves: 0,
+  redCap: 0,
+  blackCap: 0,
+  totalRedCap: 0,
+  totalBlackCap: 0,
+  history: [],
+  gameSummaries: [],
+  lastMove: null,
+  gameOver: false
+};
 
 function isRed(p) { return p && p === p.toUpperCase(); }
 function isBlack(p) { return p && p === p.toLowerCase(); }
@@ -105,40 +127,54 @@ function pieceVal(p) {
   if (!p) return 0;
   return { k:1000, r:90, c:50, n:45, b:20, a:20, p:15 }[p.toLowerCase()] || 10;
 }
-
+function finishGame(winner, reason) {
+  gameOver = true;
+  window.__XQ.gameOver = true;
+  window.__XQ.gamesFinished += 1;
+  if (winner === 'Red') window.__XQ.redWins += 1;
+  else if (winner === 'Black') window.__XQ.blackWins += 1;
+  else window.__XQ.draws += 1;
+  window.__XQ.gameSummaries.push(`G${window.__XQ.gameNo}: ${winner} (${reason}, ${window.__XQ.redMoves} moves)`);
+  document.getElementById('msg-box').textContent =
+    `第 ${window.__XQ.gameNo} 局结束（${reason} · ${winner === 'Red' ? '红胜' : winner === 'Black' ? '黑胜' : '和棋'}）！请点击绿色「开始下一局」继续！`;
+  document.getElementById('btn-next').style.display = 'block';
+  document.getElementById('turn-lbl').textContent = `第 ${window.__XQ.gameNo} 局结束 · 点开始下一局`;
+}
 function aiMoveBlack() {
   const all = [];
+  const seed = window.__XQ.gameNo * 19 + window.__XQ.blackMoves * 11;
   for (let r = 0; r < ROWS; r++) {
     for (let c = 0; c < COLS; c++) {
       if (!isBlack(board[r][c])) continue;
       for (const [nr, nc] of getLegal(board, r, c)) {
         const target = board[nr][nc];
-        // Classical opening AI: develop knights/pawns/cannons/rooks tactically,
-        // avoid suicidal cannon dives onto bottom rank before middle-game.
-        if (target && target.toLowerCase() === 'k') continue;
-        let sc = pieceVal(target) * 2 + (nr - r) * 3 + (4 - Math.abs(nc - 4)) * 2;
-        if (board[r][c] === 'c' && nr >= 8 && window.__XQ.blackMoves < 4) sc -= 80;
-        if (board[r][c] === 'n' && r === 0 && nr === 2) sc += 28;
-        if (board[r][c] === 'p' && r === 3 && nr === 4) sc += 22;
-        if (board[r][c] === 'c' && r === 2 && nr === 2 && nc === 4) sc += 24;
+        let sc = pieceVal(target) * 2 + (nr - r) * 2 + (4 - Math.abs(nc - 4)) * 1.5 + ((r * 13 + c * 7 + nr * 5 + seed) % 7) * 0.5;
+        // Classical opening discipline in first 8 moves; full tactical play afterwards
+        if (target === 'K' && window.__XQ.blackMoves < 10) sc -= 500;
+        if (board[r][c] === 'c' && nr >= 8 && window.__XQ.blackMoves < 6) sc -= 80;
+        if (board[r][c] === 'n' && r === 0 && nr === 2) sc += 26;
+        if (board[r][c] === 'p' && r === 3 && nr === 4) sc += 20;
+        if (board[r][c] === 'c' && r === 2 && nr === 2 && nc === 4) sc += 22;
         if (board[r][c] === 'r' && r === 0 && nr > 0 && nr <= 4) sc += 18;
-        if (board[r][c] === 'b' && r === 0 && nr === 2 && nc === 4) sc += 16;
         all.push({ r, c, nr, nc, sc });
       }
     }
   }
   all.sort((a, b) => b.sc - a.sc);
-  if (!all.length) return '无子可走';
+  if (!all.length) { finishGame('Red', '黑方无子可走'); return '无子可走'; }
   const m = all[0];
   const moved = board[m.r][m.c];
   const cap = board[m.nr][m.nc];
   board[m.nr][m.nc] = moved;
   board[m.r][m.c] = null;
   window.__XQ.blackMoves += 1;
-  if (cap) window.__XQ.blackCap += 1;
+  window.__XQ.totalBlackMoves += 1;
+  if (cap) { window.__XQ.blackCap += 1; window.__XQ.totalBlackCap += 1; }
   const note = `黑${NAMES[moved]}(${m.c},${m.r})→(${m.nc},${m.nr})` + (cap ? `吃${NAMES[cap]}` : '');
   window.__XQ.history.push(note);
   window.__XQ.lastMove = [m.r, m.c, m.nr, m.nc];
+  if (cap === 'K') finishGame('Black', '将死红帥');
+  else if (window.__XQ.redMoves >= 40) finishGame(window.__XQ.redCap >= window.__XQ.blackCap ? 'Red' : 'Black', '40回合点数判胜');
   return note;
 }
 
@@ -147,12 +183,10 @@ function draw() {
   ctx.fillRect(0, 0, cv.width, cv.height);
   ctx.strokeStyle = '#5c3d1e';
   ctx.lineWidth = 2;
-  // Horizontal lines
   for (let r = 0; r < ROWS; r++) {
     const y = PADY + r * CELL;
     ctx.beginPath(); ctx.moveTo(PADX, y); ctx.lineTo(PADX + (COLS - 1) * CELL, y); ctx.stroke();
   }
-  // Vertical lines (split by river)
   for (let c = 0; c < COLS; c++) {
     const x = PADX + c * CELL;
     ctx.beginPath(); ctx.moveTo(x, PADY); ctx.lineTo(x, PADY + 4 * CELL); ctx.stroke();
@@ -161,26 +195,22 @@ function draw() {
       ctx.beginPath(); ctx.moveTo(x, PADY + 4 * CELL); ctx.lineTo(x, PADY + 5 * CELL); ctx.stroke();
     }
   }
-  // Palace diagonals
   const diag = [[0,3,2,5],[0,5,2,3],[7,3,9,5],[7,5,9,3]];
   for (const [r1,c1,r2,c2] of diag) {
     ctx.beginPath(); ctx.moveTo(PADX + c1*CELL, PADY + r1*CELL); ctx.lineTo(PADX + c2*CELL, PADY + r2*CELL); ctx.stroke();
   }
-  // River text
   ctx.fillStyle = '#5c3d1e';
   ctx.font = 'bold 34px "STKaiti", "PingFang SC", serif';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText('楚 河', PADX + 2 * CELL, PADY + 4.5 * CELL);
   ctx.fillText('漢 界', PADX + 6 * CELL, PADY + 4.5 * CELL);
 
-  // Last move highlight
   if (window.__XQ.lastMove) {
     const [r1, c1, r2, c2] = window.__XQ.lastMove;
     ctx.strokeStyle = '#2563eb'; ctx.lineWidth = 3;
     ctx.strokeRect(PADX + c1*CELL - 30, PADY + r1*CELL - 30, 60, 60);
     ctx.strokeRect(PADX + c2*CELL - 30, PADY + r2*CELL - 30, 60, 60);
   }
-  // Pieces
   for (let r = 0; r < ROWS; r++) {
     for (let c = 0; c < COLS; c++) {
       const p = board[r][c]; if (!p) continue;
@@ -196,7 +226,6 @@ function draw() {
       ctx.fillText(NAMES[p], x, y + 1);
     }
   }
-  // Legal target green dots
   for (const [nr, nc] of legalMoves) {
     const x = PADX + nc * CELL, y = PADY + nr * CELL;
     ctx.beginPath(); ctx.arc(x, y, board[nr][nc] ? 33 : 14, 0, Math.PI * 2);
@@ -210,11 +239,17 @@ function draw() {
   const st = window.__XQ;
   const selTxt = selected ? `${NAMES[board[selected[0]][selected[1]]]} (${selected[1]},${selected[0]})` : '无';
   document.getElementById('stat-box').innerHTML =
-    `红方已走：<strong>${st.redMoves}</strong> 步<br>黑方(AI)已走：<strong>${st.blackMoves}</strong> 步<br>吃子数：红 ${st.redCap} / 黑 ${st.blackCap}<br>当前选中：<strong>${selTxt}</strong>`;
-  document.getElementById('moves-box').textContent = st.history.map((m, i) => `${i+1}. ${m}`).join('\n');
+    `当前局数：<strong>第 ${st.gameNo} 局</strong>（完赛 ${st.gamesFinished} 局 · 红 ${st.redWins} 胜 / 黑 ${st.blackWins} 胜）<br>` +
+    `本局回合：红 <strong>${st.redMoves}</strong> 步 / 黑 <strong>${st.blackMoves}</strong> 步<br>` +
+    `系列累计：红 <strong>${st.totalRedMoves}</strong> 步 · 吃子 红 ${st.totalRedCap} / 黑 ${st.totalBlackCap}<br>` +
+    `当前选中：<strong>${selTxt}</strong>`;
+  const mb = document.getElementById('moves-box');
+  mb.textContent = st.history.map((m, i) => `${i+1}. ${m}`).join('\n');
+  mb.scrollTop = mb.scrollHeight;
 }
 
 cv.addEventListener('click', (ev) => {
+  if (gameOver) return;
   const rect = cv.getBoundingClientRect();
   const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
   const c = Math.round((x - PADX) / CELL), r = Math.round((y - PADY) / CELL);
@@ -226,12 +261,19 @@ cv.addEventListener('click', (ev) => {
     board[r][c] = moved;
     board[sr][sc] = null;
     window.__XQ.redMoves += 1;
-    if (cap) window.__XQ.redCap += 1;
+    window.__XQ.totalRedMoves += 1;
+    if (cap) { window.__XQ.redCap += 1; window.__XQ.totalRedCap += 1; }
     const rNote = `红${NAMES[moved]}(${sc},${sr})→(${c},${r})` + (cap ? `吃${NAMES[cap]}` : '');
     window.__XQ.history.push(rNote);
     selected = null; legalMoves = [];
-    const bNote = aiMoveBlack();
-    document.getElementById('msg-box').textContent = `${rNote} ｜ AI 应手：${bNote}。请选下一颗红棋继续！`;
+    if (cap === 'k') {
+      finishGame('Red', '擒获黑將');
+    } else {
+      const bNote = aiMoveBlack();
+      if (!gameOver) {
+        document.getElementById('msg-box').textContent = `${rNote} ｜ AI 应手：${bNote}。请选下一颗红棋继续！`;
+      }
+    }
     draw();
     return;
   }
@@ -241,9 +283,28 @@ cv.addEventListener('click', (ev) => {
     document.getElementById('msg-box').textContent = `已选中红「${NAMES[board[r][c]]}」，有 ${legalMoves.length} 个绿色合法落点，请点击任意绿点走棋！`;
     draw();
   } else {
-    document.getElementById('msg-box').textContent = '请先点击下方红方棋子（红字），再点击绿色圆点！';
+    document.getElementById('msg-box').textContent = '请先点击红方棋子（红字），再点击绿色圆点！';
   }
 });
+
+function startNextGame() {
+  board = initBoard();
+  selected = null;
+  legalMoves = [];
+  gameOver = false;
+  window.__XQ.gameOver = false;
+  window.__XQ.gameNo += 1;
+  window.__XQ.redMoves = 0;
+  window.__XQ.blackMoves = 0;
+  window.__XQ.redCap = 0;
+  window.__XQ.blackCap = 0;
+  window.__XQ.history = [];
+  window.__XQ.lastMove = null;
+  document.getElementById('btn-next').style.display = 'none';
+  document.getElementById('turn-lbl').textContent = `第 ${window.__XQ.gameNo} 局 · 红方走棋`;
+  document.getElementById('msg-box').textContent = `第 ${window.__XQ.gameNo} 局开战！请点选红方棋子走棋。`;
+  draw();
+}
 draw();
 </script>
 </body></html>
