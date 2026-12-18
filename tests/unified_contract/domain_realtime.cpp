@@ -3438,39 +3438,87 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                   obs_str.find("pressed key 7") == std::string::npos &&
                   obs_str.find("draw(12):ok") != std::string::npos,
               "W150 handle_computer_results leaked desktop drag/press outputs or missed compact draw summary");
-        // Emit the EXACT SAME draw batch a 2nd time -> must be INTERCEPTED
-        // BEFORE dispatching a 2nd computer.commands, and trigger warm T=0.45 breakout!
+        // Emit the EXACT SAME draw batch a 2nd time -> must DISPATCH (zero
+        // forceful blocking!) and emit non-blocking `repeat_hint` status +
+        // inject advisory `hint` into next observation for intelligent self-correction!
         h4.complete(q_draw2->request_id, "vlm", true,
                     text_result("<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>"));
       }
-      auto breakout_st = client.wait_for("computer.status", [](const json& e) {
-        return e.value("phase", "") == "repeat_breakout";
+      auto d2_cmd = client.wait_for("computer.commands");
+      check(d2_cmd.has_value(),
+            "W150 repeated draw batch must still dispatch (non-blocking advisory)");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 repeated draw turn did not emit response.completed");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", d2_cmd ? d2_cmd->value("batch_id", "b2") : "b2"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      auto hint_st = client.wait_for("computer.status", [](const json& e) {
+        return e.value("phase", "") == "repeat_hint";
       });
-      check(breakout_st.has_value(),
-            "W150 duplicate draw batch did not trigger pre-dispatch repeat_breakout");
-      auto q_breakout = h4.next_submit(h4.vlm_recv);
-      check(q_breakout.has_value(),
-            "W150 repeat_breakout did not launch warm retry VLM turn");
-      if (q_breakout) {
-        const StagePayload spb = StagePayload::from_value(q_breakout->data);
-        const auto temp_it = spb.request.params.find("temperature");
-        check(temp_it != spb.request.params.end() && temp_it->second.is_float() &&
-                  temp_it->second.as_double() > 0.3,
-              "W150 repeat_breakout retry did not raise temperature");
-        // Emit duplicate draw a 3rd time -> must hard-stop with duplicate_action_loop_guard!
-        h4.complete(q_breakout->request_id, "vlm", true,
+      check(hint_st.has_value(),
+            "W150 repeated draw batch did not emit non-blocking repeat_hint status");
+      auto q_hint = h4.next_submit(h4.vlm_recv);
+      check(q_hint.has_value(),
+            "W150 repeat_hint did not launch next VLM turn");
+      if (q_hint) {
+        const StagePayload sph = StagePayload::from_value(q_hint->data);
+        const auto& hmsgs = sph.request.inputs.as_map().at("messages").as_array();
+        const Value& hc = hmsgs.back().as_map().at("content");
+        std::string htxt;
+        if (hc.is_str()) htxt = hc.as_str();
+        else if (hc.is_array()) {
+          for (const auto& p : hc.as_array()) {
+            if (p.is_map() && p.find("text") != nullptr && p.find("text")->is_str()) {
+              htxt += p.find("text")->as_str();
+            }
+          }
+        }
+        check(htxt.find("ADVISORY (non-blocking)") != std::string::npos,
+              "W150 repeat observation missing non-blocking ADVISORY hint");
+        // Emit duplicate draw a 3rd time -> STILL dispatches (never hard-kills!)
+        // and raises exploration temperature on the subsequent observation.
+        h4.complete(q_hint->request_id, "vlm", true,
                     text_result("<sky_cmd>\ndrag 400,300->500,300\n</sky_cmd>"));
       }
-      auto stopped_guard = client.wait_for("computer.step_limit_reached");
-      check(stopped_guard.has_value() &&
-                stopped_guard->value("reason", "") == "duplicate_action_loop_guard",
-            "W150 repeated draw after breakout did not trip duplicate_action_loop_guard");
+      auto d3_cmd = client.wait_for("computer.commands");
+      check(d3_cmd.has_value(),
+            "W150 3rd repeated draw must dispatch cleanly without hard-kill");
       check(client.wait_for("response.completed").has_value(),
-            "W150 loop-guard turn did not emit response.completed");
+            "W150 3rd repeated draw did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", d3_cmd ? d3_cmd->value("batch_id", "b3") : "b3"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      if (auto q_warm = h4.next_submit(h4.vlm_recv)) {
+        const StagePayload spw = StagePayload::from_value(q_warm->data);
+        const auto temp_it = spw.request.params.find("temperature");
+        const auto mp_it = spw.request.params.find("min_p");
+        check(temp_it != spw.request.params.end() && temp_it->second.is_float() &&
+                  temp_it->second.as_double() > 0.3 &&
+                  mp_it != spw.request.params.end() && mp_it->second.is_float() &&
+                  mp_it->second.as_double() > 0.01,
+              "W150 consecutive repeat observation did not raise temperature + min_p");
+        h4.complete(q_warm->request_id, "vlm", true,
+                    text_result("<sky_cmd>\ndone 已调整完成\n</sky_cmd>"));
+      }
+      check(client.wait_for("computer.commands").has_value(),
+            "W150 finish_task after advisory hint did not dispatch");
+      check(client.wait_for("response.completed").has_value(),
+            "W150 finish_task did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", "done-w150"},
+                       {"aborted", false},
+                       {"has_done", true},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
 
-      // 3) Zoom hotkey repeat cap (`hotkey cmd+=` with screen_changed=true must
-      //    NOT reset repeat count; 3rd identical zoom batch trips loop_limit=2)
-      //    AND empty-response stall raises retry temperature to 0.35!
+      // 3) Zoom hotkey repeated 3x MUST dispatch cleanly (no hard-kill!) while
+      //    injecting advisory hint, AND empty-response stall raises temp to 0.35!
       client.send(json{{"type", "input_text"}, {"text", "帮我放大网页看看"}});
       if (auto q_z1 = h4.next_submit(h4.vlm_recv)) {
         // First emit whitespace-only response -> agent_loop stall nudge MUST use temp=0.35!
@@ -3516,12 +3564,17 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         h4.complete(q_z3->request_id, "vlm", true,
                     text_result("<sky_cmd>hotkey cmd+=</sky_cmd>"));
       }
-      auto zguard = client.wait_for("computer.step_limit_reached");
-      check(zguard.has_value() &&
-                zguard->value("reason", "") == "duplicate_action_loop_guard",
-            "W150 3rd zoom hotkey cmd+= did not trip loop_limit=2 guard");
+      auto zcmd3 = client.wait_for("computer.commands");
+      check(zcmd3.has_value(),
+            "W150 3rd zoom hotkey cmd+= must dispatch cleanly (zero hard-kill)");
       check(client.wait_for("response.completed").has_value(),
-            "W150 zoom loop-guard turn did not complete");
+            "W150 3rd zoom hotkey did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", zcmd3 ? zcmd3->value("batch_id", "z3") : "z3"},
+                       {"aborted", false},
+                       {"has_done", true},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
 
       // 4) Wave 150.2: draw_fourier aliases (contours, 2-pt segment, {x,y} objs),
       //    trailing truncated DSML parameter tolerance, AND fresh image tail-attach
@@ -3654,24 +3707,31 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                        {"screen_changed", true},
                        {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
       if (auto q_d2 = h4.next_submit(h4.vlm_recv)) {
-        // Same strokes WITHOUT `hotkey cmd+a; press delete` -> MUST trigger repeat_breakout!
+        // Same strokes WITHOUT `hotkey cmd+a; press delete` -> MUST dispatch
+        // (zero forceful blocking!) and attach a non-blocking repeat advisory hint!
         h4.complete(q_d2->request_id, "vlm", true,
                     text_result("<sky_cmd>\nclick 1280,720\npress 7\n"
                                 "drag 1200,300->1100,400\ndrag 1100,400->1200,500\n"
                                 "</sky_cmd>"));
       }
-      auto br_evasion = client.wait_for("computer.status", [](const json& e) {
-        return e.value("phase", "") == "repeat_breakout";
+      auto dcmd_rep = client.wait_for("computer.commands");
+      check(dcmd_rep.has_value(),
+            "W150.3 repeated strokes must dispatch cleanly (hint-driven, zero block)");
+      check(client.wait_for("response.completed").has_value(),
+            "W150.3 repeated strokes turn did not complete");
+      client.send(json{{"type", "computer.command.results"},
+                       {"batch_id", dcmd_rep ? dcmd_rep->value("batch_id", "d2") : "d2"},
+                       {"aborted", false},
+                       {"has_done", false},
+                       {"screen_changed", true},
+                       {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+      auto br_hint = client.wait_for("computer.status", [](const json& e) {
+        return e.value("phase", "") == "repeat_hint";
       });
-      check(br_evasion.has_value(),
-            "W150.3 signature-evasion redraw (omitting cmd+a/delete) was not intercepted");
+      check(br_hint.has_value(),
+            "W150.3 signature-evasion redraw did not emit non-blocking repeat_hint");
       if (auto q_br = h4.next_submit(h4.vlm_recv)) {
         const StagePayload spbr = StagePayload::from_value(q_br->data);
-        const auto mp_it = spbr.request.params.find("min_p");
-        check(mp_it != spbr.request.params.end() && mp_it->second.is_float() &&
-                  mp_it->second.as_double() > 0.01,
-              "W150.3 warm breakout retry missing min_p tail protection");
-        // Verify compact retry screen meta stripped redundant AX=[...] bloat!
         const auto& bmsgs = spbr.request.inputs.as_map().at("messages").as_array();
         const auto& bcontent = bmsgs.back().as_map().at("content");
         std::string br_txt;
@@ -3683,19 +3743,19 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             }
           }
         }
-        check(br_txt.find("AX=[") == std::string::npos &&
-                  br_txt.find("already_drawn") != std::string::npos,
-              "W150.3 repeat_breakout retry leaked AX bloat or missed already_drawn hint");
-        // Emit genuinely NEW strokes -> must dispatch AND reset repeat_breakout_count!
+        check(br_txt.find("repeated_same_strokes") != std::string::npos &&
+                  br_txt.find("ADVISORY (non-blocking)") != std::string::npos,
+              "W150.3 repeat observation missing repeated_same_strokes advisory hint");
+        // Emit genuinely NEW strokes -> dispatches cleanly!
         h4.complete(q_br->request_id, "vlm", true,
                     text_result("<sky_cmd>\npress 7\ndrag 1220,380->1260,380\n</sky_cmd>"));
       }
       auto dcmd2 = client.wait_for("computer.commands");
-      check(dcmd2.has_value(), "W150.3 new detail stroke after breakout did not dispatch");
+      check(dcmd2.has_value(), "W150.3 new detail stroke after hint did not dispatch");
       check(client.wait_for("response.completed").has_value(),
             "W150.3 new detail stroke did not complete");
       client.send(json{{"type", "computer.command.results"},
-                       {"batch_id", dcmd2 ? dcmd2->value("batch_id", "d2") : "d2"},
+                       {"batch_id", dcmd2 ? dcmd2->value("batch_id", "d3") : "d3"},
                        {"aborted", false},
                        {"has_done", true},
                        {"screen_changed", true},
@@ -3750,17 +3810,19 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                   upd_cu["vision_grid"].value("cell_px", 0) >= 28,
               "W150.4 transcription_session.updated missing computer_use.vision_grid");
 
-        // Verify 1:1 prompt wording reflects image-pixel space.
+        // Verify 1:1 prompt wording reflects image-pixel space + Excalidraw safe canvas bounds.
         const std::string p1to1 = serve_detail::default_sky_system_prompt(1722, 966, false);
         check(p1to1.find("1722x966") != std::string::npos &&
                   p1to1.find("1:1") != std::string::npos &&
-                  p1to1.find("reselect_key='2'") != std::string::npos,
-              "W150.4/5 default_sky_system_prompt missing 1:1 or Excalidraw Rectangle guidance");
+                  p1to1.find("reselect_key='2'") != std::string::npos &&
+                  p1to1.find("x=287..1662, y=165..906") != std::string::npos,
+              "W150.4/5 default_sky_system_prompt missing 1:1, Rectangle, or Excalidraw safe bounds");
 
-        // W150.5: Anti-loop / intra-call stroke dedup / connected coalescing /
-        // gateway intra-batch loop & shifted-box breakout / live voice carry-over.
+        // W150.5: Non-blocking silent intra-call dedup / connected coalescing /
+        // gateway advisory repeat & Excalidraw panel-occlusion hints (ZERO hard-kill!).
         {
-          // 1) Degenerate 22x repeated 4-edge rectangle inside ONE draw_strokes call MUST reject!
+          // 1) 8x repeated 4-edge rectangle inside ONE draw_strokes call MUST silently
+          //    deduplicate to the 4 unique edges without rejecting or blocking!
           std::string loop_json =
               R"({"name":"draw_strokes","args":{"reselect_key":"7","strokes":[)";
           for (int rep = 0; rep < 8; ++rep) {
@@ -3771,9 +3833,14 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
           loop_json += "]}}";
           std::vector<serve_detail::SkyCommand> lcmds;
           std::string lerr;
-          check(!serve_detail::parse_sky_tool_call_json("draw_strokes", loop_json, lcmds, lerr) &&
-                    lerr.find("degenerate intra-call repetition") != std::string::npos,
-                "W150.5 draw_strokes did not reject 8x repeated 4-edge rectangle loop");
+          int drag_cnt = 0;
+          check(serve_detail::parse_sky_tool_call_json("draw_strokes", loop_json, lcmds, lerr),
+                "W150.5 draw_strokes should silently deduplicate rather than hard-reject");
+          for (const auto& c : lcmds) {
+            if (c.kind == serve_detail::SkyCommandKind::kDrag) ++drag_cnt;
+          }
+          check(drag_cnt == 4,
+                "W150.5 draw_strokes did not deduplicate 32 duplicate segments down to 4 unique edges");
 
           // 2) Connected 4-edge box with reselect_key='7' MUST coalesce into 1x press('7') + 4 drags (5 cmds)!
           const std::string conn_box =
@@ -3798,44 +3865,62 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                     lcmds[2].kind == serve_detail::SkyCommandKind::kPress && lcmds[2].text == "2",
                 "W150.5 shape tool reselect_key='2' must keep per-rectangle tool select");
 
-          // 4) Gateway intra-batch raw drag loop MUST intercept before reaching client!
+          // 3b) Atomic Excalidraw text label batching: fill_fields with tool_key='8' +
+          //     finish_key='escape' expands 3 labels into 3 x 4 = 12 commands in one turn!
+          const std::string ex_labels =
+              R"({"name":"fill_fields","args":{"tool_key":"8","finish_key":"escape","fields":[{"x":350,"y":210,"text":"淘宝网"},{"x":680,"y":210,"text":"搜索商品"},{"x":1050,"y":210,"text":"购物车"}]}})";
+          lcmds.clear();
+          lerr.clear();
+          check(serve_detail::parse_sky_tool_call_json("fill_fields", ex_labels, lcmds, lerr) &&
+                    lcmds.size() == 12 &&
+                    lcmds[0].kind == serve_detail::SkyCommandKind::kPress && lcmds[0].text == "8" &&
+                    lcmds[1].kind == serve_detail::SkyCommandKind::kClick && lcmds[1].x == 350.0 && lcmds[1].y == 210.0 &&
+                    lcmds[2].kind == serve_detail::SkyCommandKind::kType && lcmds[2].text == "淘宝网" &&
+                    lcmds[3].kind == serve_detail::SkyCommandKind::kPress && lcmds[3].text == "escape" &&
+                    lcmds[8].kind == serve_detail::SkyCommandKind::kPress && lcmds[8].text == "8" &&
+                    lcmds[10].kind == serve_detail::SkyCommandKind::kType && lcmds[10].text == "购物车" &&
+                    lcmds[11].kind == serve_detail::SkyCommandKind::kPress && lcmds[11].text == "escape",
+                "W150.5 fill_fields(tool_key='8', finish_key='escape') atomic Excalidraw label expansion failed");
+
+          // 4) Gateway detects Excalidraw left-panel occlusion + live voice steering:
+          //    dispatches without blocking, injects DIAGNOSTIC panel hint + live reply mandate!
+          client.send(json{{"type", "input_screen_frame"},
+                           {"frame_seq", 40},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                           {"width", 1722},
+                           {"height", 966},
+                           {"front_app", "Google Chrome"},
+                           {"window_title", "Excalidraw — Google Chrome"}});
+          if (auto ing40 = h4.next_submit(h4.vlm_recv)) {
+            h4.complete(ing40->request_id, "vlm", true,
+                        text_result("{\"frames_ingested\":2,\"cur_tokens\":450,"
+                                    "\"budget_tokens\":2048,\"compactions\":0,"
+                                    "\"over_base_max\":0}"));
+          }
+          check(client.wait_for("screen.memory.updated").has_value(),
+                "W150.5 Excalidraw screen.frame ingest failed");
           client.send(json{{"type", "input_text"}, {"text", "画一个淘宝网"}});
           if (auto q_lp1 = h4.next_submit(h4.vlm_recv)) {
             h4.complete(q_lp1->request_id, "vlm", true,
-                        text_result("<sky_cmd>\npress 7\ndrag 160,250->1560,250\n"
-                                    "press 7\ndrag 160,250->160,900\n</sky_cmd>"));
+                        text_result("<sky_cmd>\npress 2\ndrag 160,250->1560,880\n</sky_cmd>"));
           }
           auto lpc1 = client.wait_for("computer.commands");
-          check(lpc1.has_value(), "W150.5 initial clean draw did not dispatch");
+          check(lpc1.has_value(), "W150.5 initial draw did not dispatch");
           check(client.wait_for("response.completed").has_value(),
-                "W150.5 initial clean draw did not complete");
-          // Queue live user steering while batch is running; it must survive repeat_breakout!
-          client.send(json{{"type", "input_text"}, {"text", "别画四方形了加上搜索框"}});
+                "W150.5 initial draw did not complete");
+          // Queue live user question mid-task: next observation must mandate a direct reply!
+          client.send(json{{"type", "input_text"}, {"text", "那你现在在画什么"}});
           check(client.wait_for("computer.live_input_queued").has_value(),
-                "W150.5 live steering did not queue");
+                "W150.5 live question did not queue");
           client.send(json{{"type", "computer.command.results"},
                            {"batch_id", lpc1 ? lpc1->value("batch_id", "lp1") : "lp1"},
                            {"aborted", false},
                            {"has_done", false},
                            {"screen_changed", true},
+                           {"window_title", "Excalidraw — Google Chrome"},
                            {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
           if (auto q_lp2 = h4.next_submit(h4.vlm_recv)) {
-            // 40px-shifted giant box + intra-batch 6x repeat -> MUST intercept via repeat_breakout!
-            h4.complete(q_lp2->request_id, "vlm", true,
-                        text_result("<sky_cmd>\n"
-                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
-                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
-                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
-                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
-                                    "</sky_cmd>"));
-          }
-          auto br_intra = client.wait_for("computer.status", [](const json& e) {
-            return e.value("phase", "") == "repeat_breakout";
-          });
-          check(br_intra.has_value(),
-                "W150.5 intra-batch / shifted-box loop was not intercepted by repeat_breakout");
-          if (auto q_lp_br = h4.next_submit(h4.vlm_recv)) {
-            const StagePayload sp_lp = StagePayload::from_value(q_lp_br->data);
+            const StagePayload sp_lp = StagePayload::from_value(q_lp2->data);
             const auto& bmsgs = sp_lp.request.inputs.as_map().at("messages").as_array();
             const auto& bcontent = bmsgs.back().as_map().at("content");
             std::string br_txt;
@@ -3847,16 +3932,19 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 }
               }
             }
-            check(br_txt.find("别画四方形了加上搜索框") != std::string::npos,
-                  "W150.5 repeat_breakout dropped live_user_message");
-            h4.complete(q_lp_br->request_id, "vlm", true,
+            check(br_txt.find("Excalidraw's floating LEFT") != std::string::npos,
+                  "W150.5 Excalidraw left-panel occlusion did not inject DIAGNOSTIC hint");
+            check(br_txt.find("那你现在在画什么") != std::string::npos &&
+                      br_txt.find("FIRST output ONE concise visible reply") != std::string::npos,
+                  "W150.5 live question did not mandate direct visible reply");
+            h4.complete(q_lp2->request_id, "vlm", true,
                         text_result("<sky_cmd>\ndone 已改用矩形工具绘制淘宝首页\n</sky_cmd>"));
           }
           auto lpc_done = client.wait_for("computer.commands");
           check(lpc_done.has_value() && lpc_done->value("has_done", false),
-                "W150.5 breakout recovery did not finish cleanly");
+                "W150.5 advisory-hint recovery did not finish cleanly");
           check(client.wait_for("response.completed").has_value(),
-                "W150.5 breakout recovery did not complete");
+                "W150.5 advisory-hint recovery did not complete");
         }
       }
     }

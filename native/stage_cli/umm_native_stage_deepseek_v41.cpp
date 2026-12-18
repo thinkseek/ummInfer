@@ -1090,6 +1090,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         bool degenerate_tool_loop = false;
         bool degenerate_loop_failed = false;
         bool suppress_think_stream = false;
+        int open_tag_invoke_count = 0;
+        std::string invoke_scan_tail;
         std::string pending_utf8;
         std::string pending_think_utf8;
         std::string visible_accum;
@@ -1164,6 +1166,21 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                   std::min(chunk_str.size(), 240 - raw_visible_dbg.size()));
             }
             const std::string vis = sky_filter.feed(chunk_str);
+            if (sky_filter.in_structured_tag()) {
+              invoke_scan_tail.append(chunk_str);
+              size_t ipos = 0;
+              while ((ipos = invoke_scan_tail.find("invoke name=", ipos)) !=
+                     std::string::npos) {
+                ++open_tag_invoke_count;
+                ipos += 12;
+              }
+              if (invoke_scan_tail.size() > 24) {
+                invoke_scan_tail.erase(0, invoke_scan_tail.size() - 24);
+              }
+            } else {
+              open_tag_invoke_count = 0;
+              invoke_scan_tail.clear();
+            }
             if (!vis.empty()) {
               if (!seen_non_ws_visible &&
                   !serve_detail::trim_ascii(vis).empty()) {
@@ -1185,6 +1202,13 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
           // tags, run the multi-range runaway brake AND roll back GPU KV so
           // degenerate repetitive JSON loops NEVER poison visual_shared KV.
           const bool in_tag = sky_filter.in_structured_tag();
+          // Catch escalating non-identical parallel multi-call loops (e.g. 25x
+          // x+=80 text labels inside one tag) well before hitting 1536 tokens.
+          if (in_tag && open_tag_invoke_count > 32) {
+            visible_cap_reached = true;
+            degenerate_tool_loop = true;
+            return false;
+          }
           const size_t rep_k = in_tag
                                    ? detect_repeat_tail_in_tag(visible_ids)
                                    : detect_repeat_tail(visible_ids);
@@ -1359,6 +1383,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             raw_visible_dbg.clear();
             visible_cap_reached = false;
             degenerate_tool_loop = false;
+            open_tag_invoke_count = 0;
+            invoke_scan_tail.clear();
           };
           bool live_frame_injected_in_attempt = false;
           auto on_live_frame = [stream, req_id, &in_thinking, &pending_utf8,

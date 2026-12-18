@@ -1050,7 +1050,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       has_focus_pt = true;
     }
     constexpr int kMaxStrokeSegments = 96;
-    constexpr int kMaxDistinctStrokes = 24;
     const bool allow_coalesce =
         (reselect_key.empty() || reselect_key == "7");
     auto pack_seg_pt = [](double x, double y) -> uint32_t {
@@ -1072,7 +1071,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     int pt_cnt = 0;
     int emitted = 0;
     int total_input_segs = 0;
-    int dup_segs = 0;
     auto push_stroke_group = [&](std::vector<SkyCommand>&& grp) {
       if (grp.empty()) return;
       if (allow_coalesce && !parsed_strokes.empty() &&
@@ -1084,9 +1082,7 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           return;
         }
       }
-      if (static_cast<int>(parsed_strokes.size()) < kMaxDistinctStrokes) {
-        parsed_strokes.push_back(std::move(grp));
-      }
+      parsed_strokes.push_back(std::move(grp));
     };
     for (const auto& stroke_item : strokes_arr) {
       if (total_input_segs >= 256) break;
@@ -1102,7 +1098,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           if (std::hypot(x2 - x1, y2 - y1) < 2.0) continue;
           ++total_input_segs;
           if (!seen_segs.insert(seg_key(x1, y1, x2, y2)).second) {
-            ++dup_segs;
             continue;
           }
           if (emitted < kMaxStrokeSegments) {
@@ -1141,7 +1136,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
           if (std::hypot(x2 - x1, y2 - y1) < 2.0) continue;
           ++total_input_segs;
           if (!seen_segs.insert(seg_key(x1, y1, x2, y2)).second) {
-            ++dup_segs;
             if (!stroke_cmds.empty()) {
               push_stroke_group(std::move(stroke_cmds));
               stroke_cmds.clear();
@@ -1167,16 +1161,6 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (!stroke_cmds.empty()) {
         push_stroke_group(std::move(stroke_cmds));
       }
-    }
-    if (dup_segs >= 6 && dup_segs * 2 >= total_input_segs) {
-      out_err = "draw_strokes rejected: degenerate intra-call repetition (" +
-                std::to_string(dup_segs) + "/" +
-                std::to_string(total_input_segs) +
-                " duplicate segments). NEVER repeat the same rectangle/lines! "
-                "On Excalidraw use reselect_key='2' (Rectangle: ONE diagonal "
-                "[[x1,y1],[x2,y2]] per box) + press_key('8') for text labels, "
-                "or distinct non-repeating strokes.";
-      return false;
     }
     if (parsed_strokes.empty() || emitted == 0) {
       out_err = "draw_strokes contained no valid [x,y] point segments";
@@ -1568,6 +1552,10 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       out_err = "fill_fields requires array `fields` of {x, y, text}";
       return false;
     }
+    const std::string tool_key =
+        lower_ascii(get_str({"tool_key", "reselect_key", "prefix_key"}));
+    const std::string finish_key =
+        lower_ascii(get_str({"finish_key", "suffix_key"}));
     int emitted = 0;
     for (const auto& item : fields_arr) {
       if (!item.is_object() || emitted >= 12) continue;
@@ -1585,6 +1573,12 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
       if (!item.contains("text") || !item["text"].is_string()) continue;
       const std::string val = trim_ascii(item["text"].get_ref<const std::string&>());
       if (val.empty()) continue;
+      if (!tool_key.empty()) {
+        SkyCommand pk;
+        pk.kind = SkyCommandKind::kPress;
+        pk.text = tool_key;
+        push_cmd(std::move(pk));
+      }
       SkyCommand ck;
       ck.kind = SkyCommandKind::kClick;
       if (has_xy) {
@@ -1605,6 +1599,11 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
         ent.kind = SkyCommandKind::kPress;
         ent.text = "return";
         push_cmd(std::move(ent));
+      } else if (!finish_key.empty()) {
+        SkyCommand fk;
+        fk.kind = SkyCommandKind::kPress;
+        fk.text = finish_key;
+        push_cmd(std::move(fk));
       }
       ++emitted;
     }
@@ -2077,8 +2076,10 @@ inline std::string sky_native_tool_specs_json() {
             {"focus_point", {{"items", {{"type", "number"}}}, {"type", "array"}}},
             {"reselect_key", {{"description", "Single key e.g. '7' (Excalidraw pencil) pressed before EACH Fourier curve"}, {"type", "string"}}}},
            {"curves"}),
-        fn("fill_fields", "Click and type into one or more visible input/search/form fields in ONE single call using exact `element_id` (preferred) or logical (x,y) coordinates.",
-           {{"fields", {{"items", {{"properties", {{"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}}},
+        fn("fill_fields", "Click and type into one or more visible input/search/form fields OR place multiple Excalidraw text labels in ONE atomic call! For Excalidraw labels pass tool_key='8' and finish_key='escape' with fields=[{x,y,text}, ...].",
+           {{"fields", {{"items", {{"properties", {{"element_id", {{"type", "integer"}}}, {"press_enter", {{"type", "boolean"}}}, {"text", {{"type", "string"}}}, {"x", {{"type", "number"}}}, {"y", {{"type", "number"}}}}}, {"required", {"text"}}, {"type", "object"}}}, {"type", "array"}}},
+            {"finish_key", {{"description", "Optional key pressed after each item (e.g. 'escape' for Excalidraw text labels)"}, {"type", "string"}}},
+            {"tool_key", {{"description", "Optional key pressed before each item (e.g. '8' for Excalidraw Text tool)"}, {"type", "string"}}}},
            {"fields"}),
         fn("type_text", "Type Unicode/Chinese/English text into the currently focused input field.",
            {{"press_enter", {{"description", "Press Return immediately after typing"}, {"type", "boolean"}}},
@@ -2997,6 +2998,10 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
   const int y75 = (screen_h * 3) / 4;
   const int tl_x = std::max(44, screen_w / 26);
   const int tl_y = std::max(36, screen_h / 24);
+  const int ex_safe_x0 = std::max(260, screen_w / 6);
+  const int ex_safe_x1 = std::max(ex_safe_x0 + 400, screen_w - 60);
+  const int ex_safe_y0 = std::max(165, screen_h / 6);
+  const int ex_safe_y1 = std::max(ex_safe_y0 + 300, screen_h - 60);
   std::ostringstream oss;
   oss << "You are ummInfer Sky, a high-speed autonomous macOS computer-use agent "
          "watching the user's live desktop in a 16K rolling visual stream.\n"
@@ -3021,11 +3026,13 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "(open app/URL, search, compare prices, fill form, click, scroll, draw), call the "
          "exact declared tool(s) immediately — NEVER reply with empty promises like 'I will open it' "
          "without invoking a tool.\n"
-      << "2. VISUAL GROUNDING & ANTI-HALLUCINATION: After every desktop batch you receive "
-         "the updated screenshot AND ground-truth `screen_changed` pixel-diff telemetry. "
-         "If `screen_changed=false` (or the screenshot does NOT visibly show your drawing/edit), "
-         "NEVER claim the action succeeded! Diagnose why (unfocused window, wrong canvas tool, "
-         "missed coordinates) and fix it immediately using a different approach.\n"
+      << "2. VISUAL GROUNDING, FAST TRIAL-AND-ERROR & SELF-CORRECTION: After every desktop batch "
+         "you receive the updated screenshot AND ground-truth `screen_changed` pixel-diff telemetry. "
+         "Actively judge the real screenshot against the user's goal right away: did your action "
+         "visibly land where intended? If `screen_changed=false`, or an element went missing/off-place/"
+         "overlapping/wrong tool, NEVER stubbornly keep marching down the wrong path and NEVER claim "
+         "it succeeded — immediately self-correct (adjust coordinates away from floating panels, switch "
+         "tool, use `cmd+z` to undo a wrong move, or try a different strategy)!\n"
       << "3. RAW UTF-8 URLS & TEXT HYGIENE: NEVER manually write `%XX` percent-encoded hex bytes "
          "in URLs — ALWAYS pass clean raw UTF-8 text (e.g. `https://zh.wikipedia.org/wiki/桃` or "
          "`https://www.google.com/search?q=桃子`). The executor encodes UTF-8 automatically. "
@@ -3055,18 +3062,25 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
       << "Task Skills Playbook:\n"
       << "- [Drawing / Excalidraw & Fourier Skill]: Call `open_url(\"https://excalidraw.com\")` ONCE "
          "in 1 single step (never open Chrome + Cmd+T + type across 3 turns, and never re-open if "
-         "title already contains 'Excalidraw'). Choose the RIGHT Excalidraw mode for the subject:\n"
-         "  * UI Mockups / Webpages / Wireframes / Flowcharts / Boxes (e.g. Taobao homepage, app UI, "
+         "title already contains 'Excalidraw'). CRITICAL EXCALIDRAW SAFE CANVAS BOUNDS: When ANY "
+         "drawing/shape/text tool is selected, Excalidraw opens a floating LEFT Properties panel "
+         "covering `x < " << ex_safe_x0 << "` and a TOP floating toolbar covering `y < " << ex_safe_y0
+      << "` — ANY drag or click starting inside `x < " << ex_safe_x0 << "` or `y < " << ex_safe_y0
+      << "` is SILENTLY SWALLOWED by those panels! ALWAYS place ALL boxes, arrows, labels, and "
+         "artwork strictly inside the safe open canvas `x=" << ex_safe_x0 << ".." << ex_safe_x1
+      << ", y=" << ex_safe_y0 << ".." << ex_safe_y1 << "`! Choose the RIGHT Excalidraw mode:\n"
+         "  * UI Mockups / Webpages / Wireframes / Flowcharts / Diagrams (e.g. Taobao, WeChat, "
          "architecture diagram): NEVER trace boxes with 4 separate pencil drags! Use Excalidraw's "
          "native Rectangle tool via `draw_strokes(focus_point=["
       << cx << "," << cy
       << "], reselect_key='2', strokes=[[[x1,y1],[x2,y2]], ...])` where EACH 2-point diagonal "
-         "draws one crisp rectangle (4-10 distinct non-overlapping boxes per pass: Pass 1 = outer "
-         "frame, header, search bar, button; Pass 2 = sidebar/categories, hero banner, product cards; "
-         "Pass 3 = batch ALL readable titles/labels/prices in ONE parallel tool turn by emitting "
-         "multiple `press_key('8')` + `click(x,y)` + `type_text(...)` + `press_key('escape')` "
-         "sequences together — NEVER split `press_key('8')`, `click`, `type_text`, and `escape` "
-         "into separate 1-key turns!).\n"
+         "draws one crisp rectangle inside `x=" << ex_safe_x0 << ".." << ex_safe_x1
+      << ", y=" << ex_safe_y0 << ".." << ex_safe_y1
+      << "` (4-8 distinct non-overlapping boxes per pass; NEVER draw 15 tiny unlabeled boxes in a row! "
+         "Pass 1 = main containers/header/search or diagram boxes; Pass 2 = sub-panels/cards OR "
+         "`reselect_key='5'` arrows connecting boxes; Pass 3 = place 3-8 crisp text labels in ONE "
+         "atomic call via `fill_fields(tool_key='8', finish_key='escape', fields=[{x,y,text}, ...])` "
+         "— NEVER waste 4 separate 1-key turns per label!).\n"
          "  * Organic Art / Characters / Curves (e.g. Donald Duck, heart, peach, flowers, stars): "
          "prefer `draw_fourier(focus_point=["
       << cx << "," << cy

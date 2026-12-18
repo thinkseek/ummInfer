@@ -936,7 +936,15 @@ final class SkyDesktopExecutor {
 
     nonisolated static func stripHTML(_ s: String) -> String {
         var cleaned = s
-        for pattern in ["<script[^>]*>.*?</script>", "<style[^>]*>.*?</style>", "<[^>]+>", "<[^>]*$"] {
+        for pattern in [
+            "<script[^>]*>.*?</script>",
+            "<style[^>]*>.*?</style>",
+            "<nav[^>]*>.*?</nav>",
+            "<header[^>]*>.*?</header>",
+            "<footer[^>]*>.*?</footer>",
+            "<[^>]+>",
+            "<[^>]*$",
+        ] {
             if let rx = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) {
                 cleaned = rx.stringByReplacingMatches(
                     in: cleaned,
