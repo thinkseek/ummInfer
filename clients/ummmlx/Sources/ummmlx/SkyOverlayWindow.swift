@@ -391,13 +391,37 @@ final class SkyOverlayController {
     private var idleFadeTask: Task<Void, Never>?
     private var pulseNoticeTask: Task<Void, Never>?
     private var lastContentSignature: String = ""
+    var displayGeometry: SkyDisplayGeometry = SkyDisplayGeometry.mainDisplay(spec: .default)
+
+    private func resolveOverlayScreen() -> NSScreen? {
+        let targetID = displayGeometry.displayID
+        return NSScreen.screens.first { screen in
+            let num = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return num == targetID
+        } ?? NSScreen.screens.first ?? NSScreen.main
+    }
+
+    func updateDisplayGeometry(_ geometry: SkyDisplayGeometry) {
+        let changed = (displayGeometry.displayID != geometry.displayID ||
+                       displayGeometry.bounds != geometry.bounds)
+        displayGeometry = geometry
+        if changed, let win = window, let screen = resolveOverlayScreen() {
+            win.setFrame(screen.frame, display: true)
+            win.contentView = NSHostingView(
+                rootView: SkyOverlayCanvasView(
+                    state: state,
+                    screenHeight: screen.frame.height
+                )
+            )
+        }
+    }
 
     func show() {
         if window != nil {
             window?.orderFrontRegardless()
             return
         }
-        guard let screen = NSScreen.main else { return }
+        guard let screen = resolveOverlayScreen() else { return }
         let win = NSWindow(
             contentRect: screen.frame,
             styleMask: [.borderless],
@@ -553,7 +577,7 @@ final class SkyOverlayController {
 
     func moveCursor(to point: CGPoint) {
         if window == nil { show() }
-        state.cursorPosition = point
+        state.cursorPosition = displayGeometry.globalToOverlayLocal(point)
         clearCursorTask?.cancel()
         clearCursorTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -573,7 +597,17 @@ final class SkyOverlayController {
 
     func addAnnotation(_ annotation: SkyAnnotation) {
         if window == nil { show() }
-        state.annotations.append(annotation)
+        let local: SkyAnnotation
+        switch annotation {
+        case .circle(let id, let center, let radius, let label):
+            local = .circle(id: id, center: displayGeometry.globalToOverlayLocal(center), radius: radius, label: label)
+        case .rect(let id, let rect, let label):
+            let locOrigin = displayGeometry.globalToOverlayLocal(rect.origin)
+            local = .rect(id: id, rect: CGRect(origin: locOrigin, size: rect.size), label: label)
+        case .label(let id, let pt, let text):
+            local = .label(id: id, point: displayGeometry.globalToOverlayLocal(pt), text: text)
+        }
+        state.annotations.append(local)
     }
 
     func clearAnnotations() {

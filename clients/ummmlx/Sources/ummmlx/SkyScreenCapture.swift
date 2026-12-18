@@ -9,6 +9,243 @@ import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 
+/// Vision encoder grid capability negotiated from the ummInfer server
+/// (`/v1/models` and `transcription_session.updated -> session.computer_use.vision_grid`).
+/// Keeps clients 100% model-agnostic across DeepSeek-V4.1 (`cell=42, nl=true`),
+/// Inkling-2-Mini (`cell=40, nl=false`), MiniCPM-o (`cell=28, nl=false`), and future VLMs.
+struct SkyVisionGridSpec: Equatable, Sendable {
+    let patchSize: Int
+    let mergeSize: Int
+    let cellPx: Int
+    let maxImageTokens: Int
+    let rowNewline: Bool
+    let coordMode: String
+
+    static let `default` = SkyVisionGridSpec(
+        patchSize: 14,
+        mergeSize: 3,
+        cellPx: 42,
+        maxImageTokens: 1024,
+        rowNewline: true,
+        coordMode: "image_pixels"
+    )
+
+    static func infer(modelName: String) -> SkyVisionGridSpec {
+        let low = modelName.lowercased()
+        if low.contains("inkling") || low.contains("tinker") {
+            return SkyVisionGridSpec(
+                patchSize: 20, mergeSize: 2, cellPx: 40,
+                maxImageTokens: 1024, rowNewline: false, coordMode: "image_pixels"
+            )
+        }
+        if low.contains("deepseek") || low.contains("dsv4") {
+            return .default
+        }
+        return SkyVisionGridSpec(
+            patchSize: 14, mergeSize: 2, cellPx: 28,
+            maxImageTokens: 1024, rowNewline: false, coordMode: "image_pixels"
+        )
+    }
+
+    static func parse(from dict: [String: Any]) -> SkyVisionGridSpec? {
+        guard let cell = (dict["cell_px"] as? NSNumber)?.intValue, cell >= 8,
+              let maxTok = (dict["max_image_tokens"] as? NSNumber)?.intValue, maxTok >= 64 else {
+            return nil
+        }
+        let patch = (dict["patch_size"] as? NSNumber)?.intValue ?? max(1, cell / 2)
+        let merge = (dict["merge_size"] as? NSNumber)?.intValue ?? max(1, cell / max(1, patch))
+        let rowNewline = (dict["row_newline"] as? Bool) ?? false
+        let coordMode = (dict["coord_mode"] as? String) ?? "image_pixels"
+        return SkyVisionGridSpec(
+            patchSize: patch,
+            mergeSize: merge,
+            cellPx: cell,
+            maxImageTokens: maxTok,
+            rowNewline: rowNewline,
+            coordMode: coordMode
+        )
+    }
+
+    func tokenCount(width: Int, height: Int) -> Int {
+        let cell = max(1, cellPx)
+        let nw = (max(1, width) + cell - 1) / cell
+        let nh = (max(1, height) + cell - 1) / cell
+        return rowNewline ? (nh * (nw + 1) + 2) : (nh * nw)
+    }
+
+    /// Universal adaptive capture-size solver matching C++ `plan_adaptive_vision_size`:
+    /// - If `(logicalWidth, logicalHeight)` already fits inside `maxImageTokens`
+    ///   (e.g. MacBook 1440x900, 1512x982), preserves exact 1:1 logical dimensions!
+    /// - Otherwise solves the largest `cellPx`-aligned grid strictly within
+    ///   `maxImageTokens` minimizing aspect-ratio distortion (zero gray border pad,
+    ///   zero ViT/aligner edge zero-padding, exact 1:1 ViT 2D-RoPE correspondence).
+    func planAdaptiveCaptureSize(logicalWidth: Int, logicalHeight: Int) -> (width: Int, height: Int) {
+        guard logicalWidth > 0, logicalHeight > 0 else { return (1280, 720) }
+        let cell = max(2, cellPx)
+        let maxTok = max(64, maxImageTokens)
+        if tokenCount(width: logicalWidth, height: logicalHeight) <= maxTok {
+            return (max(2, logicalWidth & ~1), max(2, logicalHeight & ~1))
+        }
+        let aspect = Double(logicalWidth) / Double(logicalHeight)
+        let nl = rowNewline ? 1 : 0
+        let extra = rowNewline ? 2 : 0
+        let minUtilTok = Int(floor(Double(maxTok) * 0.88))
+        var bestNW = 1
+        var bestNH = 1
+        var bestDist = 1e9
+        var bestToks = 0
+
+        func consider(_ nw: Int, _ nh: Int, _ requireUtil: Bool) {
+            guard nw >= 1, nh >= 1 else { return }
+            let toks = nh * (nw + nl) + extra
+            guard toks <= maxTok else { return }
+            if requireUtil && toks < minUtilTok { return }
+            let gridAspect = Double(nw) / Double(nh)
+            let dist = abs(gridAspect - aspect) / aspect
+            if dist + 1e-6 < bestDist || (abs(dist - bestDist) <= 1e-6 && toks > bestToks) {
+                bestDist = dist
+                bestToks = toks
+                bestNW = nw
+                bestNH = nh
+            }
+        }
+
+        for pass in 0..<2 where bestToks == 0 {
+            let reqUtil = (pass == 0)
+            for nh in 1...maxTok {
+                let maxNW = ((maxTok - extra) / nh) - nl
+                if maxNW < 1 { break }
+                let ideal = Int((aspect * Double(nh)).rounded())
+                for d in -2...2 {
+                    let nw = min(max(1, ideal + d), maxNW)
+                    consider(nw, nh, reqUtil)
+                }
+                consider(maxNW, nh, reqUtil)
+            }
+        }
+        return (bestNW * cell, bestNH * cell)
+    }
+}
+
+/// Single strongly-typed coordinate frame unifying macOS Display Bounds
+/// (global CoreGraphics top-left logical points, single or multi-monitor),
+/// 1:1 VLM Image-Pixel Space (`captureWidth x captureHeight`), and Overlay UI.
+struct SkyDisplayGeometry: Equatable, Sendable {
+    let displayID: CGDirectDisplayID
+    /// Global CoreGraphics top-left logical bounds of the captured display.
+    let bounds: CGRect
+    /// Exact 1:1 image-pixel dimensions delivered to the VLM.
+    let captureWidth: Int
+    let captureHeight: Int
+
+    var logicalWidth: Int { max(1, Int(bounds.width.rounded())) }
+    var logicalHeight: Int { max(1, Int(bounds.height.rounded())) }
+
+    static func forDisplay(
+        id: CGDirectDisplayID,
+        spec: SkyVisionGridSpec = .default
+    ) -> SkyDisplayGeometry {
+        var b = CGDisplayBounds(id)
+        if b.width < 1 || b.height < 1 {
+            b = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        let planned = spec.planAdaptiveCaptureSize(
+            logicalWidth: Int(b.width.rounded()),
+            logicalHeight: Int(b.height.rounded())
+        )
+        return SkyDisplayGeometry(
+            displayID: id,
+            bounds: b,
+            captureWidth: planned.width,
+            captureHeight: planned.height
+        )
+    }
+
+    static func mainDisplay(spec: SkyVisionGridSpec = .default) -> SkyDisplayGeometry {
+        forDisplay(id: CGMainDisplayID(), spec: spec)
+    }
+
+    /// Maps a global macOS CoreGraphics top-left point -> 1:1 VLM image pixel.
+    func globalToModel(_ pt: CGPoint) -> CGPoint {
+        let bw = max(1.0, Double(bounds.width))
+        let bh = max(1.0, Double(bounds.height))
+        let mx = (Double(pt.x) - Double(bounds.origin.x)) * Double(captureWidth) / bw
+        let my = (Double(pt.y) - Double(bounds.origin.y)) * Double(captureHeight) / bh
+        return CGPoint(x: mx, y: my)
+    }
+
+    /// Maps a global macOS CoreGraphics top-left rect -> 1:1 VLM image pixel rect.
+    func globalToModel(_ rect: CGRect) -> CGRect {
+        let bw = max(1.0, Double(bounds.width))
+        let bh = max(1.0, Double(bounds.height))
+        let sx = Double(captureWidth) / bw
+        let sy = Double(captureHeight) / bh
+        return CGRect(
+            x: (Double(rect.origin.x) - Double(bounds.origin.x)) * sx,
+            y: (Double(rect.origin.y) - Double(bounds.origin.y)) * sy,
+            width: Double(rect.size.width) * sx,
+            height: Double(rect.size.height) * sy
+        )
+    }
+
+    /// Maps a 1:1 VLM image-pixel point (or normalized `(0..1]` fallback) ->
+    /// exact global macOS CoreGraphics top-left logical point clamped to this display.
+    func modelToGlobal(x: Double, y: Double) -> CGPoint {
+        let cw = max(1.0, Double(captureWidth))
+        let ch = max(1.0, Double(captureHeight))
+        let bw = max(1.0, Double(bounds.width))
+        let bh = max(1.0, Double(bounds.height))
+        let localX: Double
+        let localY: Double
+        if x > 0.0 && x <= 1.0 && y > 0.0 && y <= 1.0 {
+            localX = x * bw
+            localY = y * bh
+        } else {
+            localX = x * bw / cw
+            localY = y * bh / ch
+        }
+        let clampedX = min(max(0.0, localX), max(0.0, bw - 1.0))
+        let clampedY = min(max(0.0, localY), max(0.0, bh - 1.0))
+        return CGPoint(
+            x: Double(bounds.origin.x) + clampedX,
+            y: Double(bounds.origin.y) + clampedY
+        )
+    }
+
+    /// Clamps a point strictly inside 1:1 VLM image space `[0..captureW-1, 0..captureH-1]`.
+    func clampModelPoint(x: Double, y: Double) -> CGPoint {
+        let cw = max(1.0, Double(captureWidth))
+        let ch = max(1.0, Double(captureHeight))
+        var rx = x
+        var ry = y
+        if rx > 0.0 && rx <= 1.0 && ry > 0.0 && ry <= 1.0 {
+            rx *= cw
+            ry *= ch
+        }
+        return CGPoint(
+            x: min(max(0.0, rx), max(0.0, cw - 1.0)),
+            y: min(max(0.0, ry), max(0.0, ch - 1.0))
+        )
+    }
+
+    /// Maps a 1:1 VLM image-pixel size (e.g. annotate rect/radius) -> display logical size.
+    func modelSizeToGlobal(width: Double, height: Double) -> CGSize {
+        let sx = Double(bounds.width) / max(1.0, Double(captureWidth))
+        let sy = Double(bounds.height) / max(1.0, Double(captureHeight))
+        return CGSize(width: width * sx, height: height * sy)
+    }
+
+    /// Converts a global macOS CoreGraphics top-left point -> overlay window-local top-left point.
+    func globalToOverlayLocal(_ pt: CGPoint) -> CGPoint {
+        CGPoint(x: pt.x - bounds.origin.x, y: pt.y - bounds.origin.y)
+    }
+
+    /// Exact macOS multi-monitor CG (top-left of primary) -> AppKit (bottom-left of primary).
+    static func globalCGToAppKit(_ pt: CGPoint, primaryScreenHeight: CGFloat) -> NSPoint {
+        NSPoint(x: pt.x, y: primaryScreenHeight - pt.y)
+    }
+}
+
 struct SkyAxElement: Equatable, Sendable {
     let id: Int
     let role: String
@@ -23,6 +260,7 @@ struct SkyScreenFrame: Sendable {
     let jpegData: Data
     let logicalWidth: Int
     let logicalHeight: Int
+    let geometry: SkyDisplayGeometry
     let cursorX: Double
     let cursorY: Double
     let frontApp: String
@@ -33,10 +271,15 @@ struct SkyScreenFrame: Sendable {
     let secureInput: Bool
     let frameSeq: Int
 
+    /// 1:1 VLM image-pixel coordinate space dimensions sent on the wire.
+    var modelWidth: Int { geometry.captureWidth }
+    var modelHeight: Int { geometry.captureHeight }
+
     init(
         jpegData: Data,
         logicalWidth: Int,
         logicalHeight: Int,
+        geometry: SkyDisplayGeometry? = nil,
         cursorX: Double,
         cursorY: Double,
         frontApp: String,
@@ -50,6 +293,12 @@ struct SkyScreenFrame: Sendable {
         self.jpegData = jpegData
         self.logicalWidth = logicalWidth
         self.logicalHeight = logicalHeight
+        self.geometry = geometry ?? SkyDisplayGeometry(
+            displayID: CGMainDisplayID(),
+            bounds: CGRect(x: 0, y: 0, width: logicalWidth, height: logicalHeight),
+            captureWidth: logicalWidth,
+            captureHeight: logicalHeight
+        )
         self.cursorX = cursorX
         self.cursorY = cursorY
         self.frontApp = frontApp
@@ -109,6 +358,7 @@ final class SkyScreenCapture {
     private var lastWindowTitle: String = ""
     private var lastSentAt: Date = .distantPast
     private static var enhancedAxPIDs: Set<pid_t> = []
+    var visionGridSpec: SkyVisionGridSpec = .default
 
     var isRunning: Bool { timerTask != nil }
 
@@ -122,7 +372,7 @@ final class SkyScreenCapture {
 
     func start(
         intervalSeconds: Double = 1.0,
-        maxWidth: Int = 1280,
+        maxWidth: Int? = nil,
         jpegQuality: CGFloat = 0.78,
         onFrame: @escaping @MainActor (SkyScreenFrame) -> Void,
         onError: @escaping @MainActor (String) -> Void
@@ -174,7 +424,7 @@ final class SkyScreenCapture {
     /// Captures one fresh screen frame immediately (used both by the continuous
     /// watcher loop and after executing a `computer.commands` batch).
     func captureSingleFrame(
-        maxWidth: Int = 1280,
+        maxWidth: Int? = nil,
         jpegQuality: CGFloat = 0.78,
         skipIfUnchanged: Bool = false,
         lastClickPoint: CGPoint? = nil
@@ -189,7 +439,11 @@ final class SkyScreenCapture {
             throw SkyScreenCaptureError.permissionDenied
         }
 
-        guard let display = content.displays.first else {
+        // Deterministically bind to the primary display (matching CGMainDisplayID)
+        // so capture, AX, overlay, and CGEvent never disagree on multi-monitor Macs.
+        let mainID = CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == mainID })
+                ?? content.displays.first else {
             throw SkyScreenCaptureError.noDisplay
         }
 
@@ -204,11 +458,25 @@ final class SkyScreenCapture {
             excludingWindows: excludedWindows
         )
 
-        let logicalW = Int(display.width)
-        let logicalH = Int(display.height)
-        let scale = logicalW > maxWidth ? Double(maxWidth) / Double(logicalW) : 1.0
-        let outW = max(320, Int((Double(logicalW) * scale).rounded()) & ~1)
-        let outH = max(180, Int((Double(logicalH) * scale).rounded()) & ~1)
+        var geometry = SkyDisplayGeometry.forDisplay(
+            id: display.displayID,
+            spec: visionGridSpec
+        )
+        if let explicitMaxW = maxWidth, explicitMaxW > 0, geometry.logicalWidth > explicitMaxW {
+            let scale = Double(explicitMaxW) / Double(geometry.logicalWidth)
+            let ow = max(320, Int((Double(geometry.logicalWidth) * scale).rounded()) & ~1)
+            let oh = max(180, Int((Double(geometry.logicalHeight) * scale).rounded()) & ~1)
+            geometry = SkyDisplayGeometry(
+                displayID: geometry.displayID,
+                bounds: geometry.bounds,
+                captureWidth: ow,
+                captureHeight: oh
+            )
+        }
+        let logicalW = geometry.logicalWidth
+        let logicalH = geometry.logicalHeight
+        let outW = geometry.captureWidth
+        let outH = geometry.captureHeight
 
         let config = SCStreamConfiguration()
         config.width = outW
@@ -223,7 +491,7 @@ final class SkyScreenCapture {
 
         let luma = Self.computePerceptualLumaGrid(cgImage, width: 64, height: 36)
         let fineLuma = Self.computePerceptualLumaGrid(cgImage, width: 128, height: 72)
-        let meta = Self.readSystemContext(screenWidth: logicalW, screenHeight: logicalH)
+        let meta = Self.readSystemContext(geometry: geometry)
         let now = Date()
         if skipIfUnchanged && !lastLumaGrid.isEmpty && lastLumaGrid.count == luma.count {
             let diff = Self.lumaChangeStats(lastLumaGrid, luma)
@@ -243,14 +511,14 @@ final class SkyScreenCapture {
             }
         }
 
-        // Stamp grounding HUD onto the VLM JPEG copy ONLY (never shown on the
-        // user's real display): 200px interior cyan coordinate grid + Set-of-Mark
-        // `[1]..[N]` badges for visible web/native AX controls + optional magenta
-        // `LAST(x,y)` visual-servoing crosshair for post-action click feedback.
+        // Stamp 1:1 image-pixel grounding HUD onto the VLM JPEG copy ONLY (never
+        // shown on the user's real display): 200px interior cyan coordinate grid +
+        // Set-of-Mark `[1]..[N]` badges + optional magenta `LAST(x,y)` crosshair,
+        // all strictly in the exact 1:1 `captureWidth x captureHeight` frame!
         let vlmImage = Self.overlayGroundingHUD(
             cgImage,
-            logicalWidth: logicalW,
-            logicalHeight: logicalH,
+            logicalWidth: outW,
+            logicalHeight: outH,
             axBoxes: meta.axBoxes,
             lastClickPoint: lastClickPoint
         ) ?? cgImage
@@ -273,6 +541,7 @@ final class SkyScreenCapture {
             jpegData: jpeg,
             logicalWidth: logicalW,
             logicalHeight: logicalH,
+            geometry: geometry,
             cursorX: meta.cursorX,
             cursorY: meta.cursorY,
             frontApp: meta.frontApp,
@@ -359,7 +628,7 @@ final class SkyScreenCapture {
         launchedAppOrURL: Bool,
         baseline: SkyActionBaseline? = nil,
         lastClickPoint: CGPoint? = nil,
-        maxWidth: Int = 1280,
+        maxWidth: Int? = nil,
         jpegQuality: CGFloat = 0.78
     ) async -> (frame: SkyScreenFrame?, diff: SkyActionVisualDiff?) {
         guard Self.hasScreenRecordingPermission() else { return (nil, nil) }
@@ -521,8 +790,8 @@ final class SkyScreenCapture {
 
         // Interior `(x,y)` intersection pills every 400x200 px (subtle, compact).
         let gridAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 8.0, weight: .semibold),
-            .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.96, blue: 1.0, alpha: 0.82),
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold),
+            .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.96, blue: 1.0, alpha: 0.84),
         ]
         var ix = 400
         while ix < logicalWidth - 80 {
@@ -541,9 +810,9 @@ final class SkyScreenCapture {
             ix += 400
         }
 
-        // Top X-axis & Left Y-axis crisp ruler ticks every 200 logical px.
+        // Top X-axis & Left Y-axis crisp ruler ticks every 200 image px.
         let rulerAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .bold),
+            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
             .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.95),
         ]
         var xVal = gridStepX
@@ -551,15 +820,16 @@ final class SkyScreenCapture {
             let px = CGFloat(xVal) * scaleX
             let label = NSString(string: "\(xVal)")
             let lsz = label.size(withAttributes: rulerAttrs)
-            let boxW = lsz.width + 4
-            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.74))
-            ctx.fill(CGRect(x: px - boxW * 0.5, y: CGFloat(h) - 13, width: boxW, height: 12))
-            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.82))
+            let boxW = lsz.width + 5
+            let boxH = lsz.height + 2
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.76))
+            ctx.fill(CGRect(x: px - boxW * 0.5, y: CGFloat(h) - boxH - 1, width: boxW, height: boxH))
+            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.84))
             ctx.setLineWidth(1.0)
             ctx.move(to: CGPoint(x: px, y: CGFloat(h)))
-            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h) - 15))
+            ctx.addLine(to: CGPoint(x: px, y: CGFloat(h) - boxH - 3))
             ctx.strokePath()
-            label.draw(at: NSPoint(x: px - lsz.width * 0.5, y: CGFloat(h) - 12.5), withAttributes: rulerAttrs)
+            label.draw(at: NSPoint(x: px - lsz.width * 0.5, y: CGFloat(h) - boxH), withAttributes: rulerAttrs)
             xVal += gridStepX
         }
         var yVal = gridStepY
@@ -567,21 +837,22 @@ final class SkyScreenCapture {
             let py = CGFloat(h) - CGFloat(yVal) * scaleY
             let label = NSString(string: "\(yVal)")
             let lsz = label.size(withAttributes: rulerAttrs)
-            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.74))
-            ctx.fill(CGRect(x: 1, y: py - 6, width: lsz.width + 5, height: 12))
-            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.82))
+            let boxH = lsz.height + 2
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.76))
+            ctx.fill(CGRect(x: 1, y: py - boxH * 0.5, width: lsz.width + 6, height: boxH))
+            ctx.setStrokeColor(CGColor(red: 0.30, green: 0.88, blue: 1.0, alpha: 0.84))
             ctx.setLineWidth(1.0)
             ctx.move(to: CGPoint(x: 0, y: py))
             ctx.addLine(to: CGPoint(x: 8, y: py))
             ctx.strokePath()
-            label.draw(at: NSPoint(x: 3, y: py - 5.5), withAttributes: rulerAttrs)
+            label.draw(at: NSPoint(x: 3.5, y: py - lsz.height * 0.5), withAttributes: rulerAttrs)
             yVal += gridStepY
         }
 
         // 2. Set-of-Mark (`1..N`) numbered hitboxes for extracted web/native controls.
         if !axBoxes.isEmpty {
             let badgeAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .heavy),
+                .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .heavy),
                 .foregroundColor: NSColor.white,
             ]
             var placedBadges: [CGRect] = []
@@ -794,10 +1065,10 @@ final class SkyScreenCapture {
     ///    assigned 1-based Set-of-Mark IDs `[1]..[N]`.
     private static func collectVisibleAxElements(
         window: AXUIElement,
-        screenWidth: Int,
-        screenHeight: Int,
+        geometry: SkyDisplayGeometry,
         maxItems: Int = 28
     ) -> [SkyAxElement] {
+        let bounds = geometry.bounds
         // Phase A: Find the largest visible AXWebArea (and optional browser URL bar).
         var searchQueue: [(AXUIElement, Int)] = [(window, 0)]
         var sqIdx = 0
@@ -828,12 +1099,13 @@ final class SkyScreenCapture {
             if addressBarCandidate == nil && (role == "AXTextField" || role == "AXComboBox"),
                let rect = readAxFrame(elem),
                rect.width >= 200, rect.height >= 16, rect.height <= 48,
-               rect.midY >= 24, rect.midY <= 130 {
+               rect.midX >= bounds.minX, rect.midX <= bounds.maxX,
+               rect.midY >= bounds.minY + 24, rect.midY <= bounds.minY + 130 {
                 let lbl = readAxLabel(elem, role: role)
                 if lbl.localizedCaseInsensitiveContains("address") ||
                     lbl.localizedCaseInsensitiveContains("search") ||
                     lbl.contains("地址") || lbl.contains("搜索") || rect.width >= 360 {
-                    addressBarCandidate = ("Txt", lbl.isEmpty ? "AddressBar" : lbl, rect)
+                    addressBarCandidate = ("Txt", lbl.isEmpty ? "AddressBar" : lbl, geometry.globalToModel(rect))
                 }
             }
 
@@ -882,12 +1154,13 @@ final class SkyScreenCapture {
             if interactiveAxRoles.contains(role),
                let rect = readAxFrame(elem),
                rect.width >= 8, rect.height >= 8,
-               rect.width <= CGFloat(screenWidth) * 0.92,
-               rect.height <= CGFloat(screenHeight) * 0.85 {
-                let cx = Int(rect.midX.rounded())
-                let cy = Int(rect.midY.rounded())
-                let inBounds = cx >= 4 && cx < screenWidth - 4 && cy >= 4 && cy < screenHeight - 4
-                let isTrafficLight = (cx < 95 && cy < 95 && rect.width <= 26 && rect.height <= 26)
+               rect.width <= bounds.width * 0.92,
+               rect.height <= bounds.height * 0.85 {
+                let localMidX = rect.midX - bounds.minX
+                let localMidY = rect.midY - bounds.minY
+                let inBounds = localMidX >= 4 && localMidX < bounds.width - 4 &&
+                    localMidY >= 4 && localMidY < bounds.height - 4
+                let isTrafficLight = (localMidX < 95 && localMidY < 95 && rect.width <= 26 && rect.height <= 26)
                 if inBounds && !isTrafficLight {
                     let label = readAxLabel(elem, role: role)
                     let shortRole = shortAxRole(role)
@@ -895,9 +1168,12 @@ final class SkyScreenCapture {
                         role == "AXTextField" || role == "AXSearchField" ||
                         role == "AXTextArea" || role == "AXComboBox"
                     if keep {
-                        let dedupKey = "\(shortRole)|\(label)|\(cx / 14)|\(cy / 14)"
+                        let modelRect = geometry.globalToModel(rect)
+                        let mcx = Int(modelRect.midX.rounded())
+                        let mcy = Int(modelRect.midY.rounded())
+                        let dedupKey = "\(shortRole)|\(label)|\(mcx / 12)|\(mcy / 12)"
                         if seenKeys.insert(dedupKey).inserted {
-                            rawItems.append((shortRole, label, rect))
+                            rawItems.append((shortRole, label, modelRect))
                         }
                     }
                 }
@@ -977,10 +1253,10 @@ final class SkyScreenCapture {
     }
 
     private static func readSystemContext(
-        screenWidth: Int,
-        screenHeight: Int
+        geometry: SkyDisplayGeometry
     ) -> SystemContext {
-        let loc = CGEvent(source: nil)?.location ?? .zero
+        let globalLoc = CGEvent(source: nil)?.location ?? .zero
+        let modelLoc = geometry.globalToModel(globalLoc)
         let myPID = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication
         let resolvedTarget = Self.resolveTopmostExternalApp()
@@ -1051,8 +1327,7 @@ final class SkyScreenCapture {
                     }
                     axBoxes = collectVisibleAxElements(
                         window: winElem,
-                        screenWidth: screenWidth,
-                        screenHeight: screenHeight
+                        geometry: geometry
                     )
                 }
             }
@@ -1071,8 +1346,8 @@ final class SkyScreenCapture {
         let visibleBoxes = emittedCount > 0 ? Array(safeBoxes.prefix(emittedCount)) : []
 
         return SystemContext(
-            cursorX: Double(loc.x),
-            cursorY: Double(loc.y),
+            cursorX: Double(modelLoc.x),
+            cursorY: Double(modelLoc.y),
             frontApp: appName,
             windowTitle: windowTitle,
             focusedRole: focusedRole,

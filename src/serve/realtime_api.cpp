@@ -908,7 +908,8 @@ bool valid_handshake(lws* wsi, const std::string& served_model,
 // enforces, not echo fields that were ignored.
 json effective_session(const RealtimeSession& session,
                        bool atd_enabled = false, bool atd_denoise = false,
-                       bool atd_neural_speaker = false) {
+                       bool atd_neural_speaker = false,
+                       const std::string& model_hint = {}) {
   json turn = nullptr;
   if (session.vad) {
     turn = {{"type", "server_vad"}, {"silence_ms", session.vad->silence_ms()}};
@@ -934,13 +935,15 @@ json effective_session(const RealtimeSession& session,
                                 {"neural_speaker", atd_neural_speaker}};
   }
   if (session.computer_use) {
+    const auto vgrid = serve_detail::infer_sky_vision_grid_spec(model_hint);
     effective["computer_use"] = {
         {"enabled", true},
         {"visual_memory", "visual_shared"},
         {"visual_budget_tokens", session.visual_budget_tokens},
         {"max_steps", session.max_computer_steps},
         {"screen_width", session.screen_ctx.width},
-        {"screen_height", session.screen_ctx.height}};
+        {"screen_height", session.screen_ctx.height},
+        {"vision_grid", serve_detail::sky_vision_grid_to_json(vgrid)}};
   }
   return effective;
 }
@@ -1933,7 +1936,8 @@ class RealtimeApi::Impl {
            {{"type", "transcription_session.updated"},
             {"session", effective_session(*session, atd_enabled_,
                                           atd_denoise_enabled_,
-                                          atd_neural_speaker_enabled_)}});
+                                          atd_neural_speaker_enabled_,
+                                          config_.served_model_name)}});
       return;
     }
     static const std::set<std::string> kAllowed = {
@@ -2206,7 +2210,8 @@ class RealtimeApi::Impl {
          {{"type", "transcription_session.updated"},
           {"session", effective_session(*session, atd_enabled_,
                                         atd_denoise_enabled_,
-                                        atd_neural_speaker_enabled_)}});
+                                        atd_neural_speaker_enabled_,
+                                        config_.served_model_name)}});
   }
 
   void acknowledge_playback(lws* wsi, RealtimeSession* session,
@@ -2837,7 +2842,7 @@ class RealtimeApi::Impl {
     }
     if (event.contains("ax_elements") && event["ax_elements"].is_string()) {
       std::string ax = event["ax_elements"].get<std::string>();
-      utf8_truncate_safe(ax, 650);
+      utf8_truncate_safe(ax, 1024);
       ctx.ax_id_coords = serve_detail::parse_ax_element_coords(ax);
       ctx.ax_elements = std::move(ax);
     }

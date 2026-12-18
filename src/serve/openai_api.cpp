@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "computer_dsl.hpp"
 #include "openai_internal.hpp"
 
 #include <algorithm>
@@ -293,11 +294,15 @@ void OpenAIApi::Impl::install_routes() {
   });
 
   server_.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
+    const auto vgrid =
+        serve_detail::infer_sky_vision_grid_spec(config_.served_model_name);
     json body = {{"object", "list"},
                  {"data", {{{"id", config_.served_model_name},
                             {"object", "model"},
                             {"created", 0},
-                            {"owned_by", "ummInfer"}}}}};
+                            {"owned_by", "ummInfer"},
+                            {"vision_grid",
+                             serve_detail::sky_vision_grid_to_json(vgrid)}}}}};
     res.set_content(body.dump(), "application/json");
   });
 

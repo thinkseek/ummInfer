@@ -96,7 +96,7 @@ enum SkyRealtimeWire {
         return comps.url
     }
 
-    static func discoverServedModel(baseEndpoint: String) async -> String? {
+    static func discoverServedModelInfo(baseEndpoint: String) async -> (id: String, visionGrid: SkyVisionGridSpec?)? {
         guard let url = buildModelsURL(baseEndpoint: baseEndpoint) else { return nil }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 2.5
@@ -110,11 +110,17 @@ enum SkyRealtimeWire {
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["data"] as? [[String: Any]],
-              let firstID = list.first?["id"] as? String,
+              let first = list.first,
+              let firstID = first["id"] as? String,
               !firstID.isEmpty else {
             return nil
         }
-        return firstID
+        let grid = (first["vision_grid"] as? [String: Any]).flatMap { SkyVisionGridSpec.parse(from: $0) }
+        return (firstID, grid)
+    }
+
+    static func discoverServedModel(baseEndpoint: String) async -> String? {
+        await discoverServedModelInfo(baseEndpoint: baseEndpoint)?.id
     }
 
     static func buildWebSocketURL(baseEndpoint: String, model: String) -> URL? {
@@ -235,8 +241,10 @@ enum SkyRealtimeWire {
         var obj: [String: Any] = [
             "type": "input_screen_frame",
             "image": dataURL,
-            "width": frame.logicalWidth,
-            "height": frame.logicalHeight,
+            "width": frame.modelWidth,
+            "height": frame.modelHeight,
+            "logical_width": frame.logicalWidth,
+            "logical_height": frame.logicalHeight,
             "cursor_x": frame.cursorX,
             "cursor_y": frame.cursorY,
             "front_app": frame.frontApp,
@@ -659,6 +667,23 @@ final class SkyLiveController: ObservableObject {
     private let audioPlayer = LiveAudioStreamPlayer()
     private var activeScreenW: Int = 1440
     private var activeScreenH: Int = 900
+    private var visionGridSpec: SkyVisionGridSpec = .default
+    private var activeDisplayGeometry: SkyDisplayGeometry = SkyDisplayGeometry.mainDisplay(spec: .default)
+
+    private func applyDisplayGeometry(_ geometry: SkyDisplayGeometry) {
+        activeDisplayGeometry = geometry
+        activeScreenW = geometry.captureWidth
+        activeScreenH = geometry.captureHeight
+        executor.displayGeometry = geometry
+        overlay.updateDisplayGeometry(geometry)
+    }
+
+    private func applyVisionGridSpec(_ spec: SkyVisionGridSpec) {
+        visionGridSpec = spec
+        screenCapture.visionGridSpec = spec
+        let refreshed = SkyDisplayGeometry.forDisplay(id: activeDisplayGeometry.displayID, spec: spec)
+        applyDisplayGeometry(refreshed)
+    }
     private var lastEndpoint: String = "http://127.0.0.1:30000"
     private var voiceName: String = "vivian"
     private var activeAudioResponseID: String = ""
@@ -714,7 +739,7 @@ final class SkyLiveController: ObservableObject {
     private func startScreenWatcher() {
         screenCapture.start(
             intervalSeconds: 1.0,
-            maxWidth: 1024,
+            maxWidth: nil,
             jpegQuality: 0.78,
             onFrame: { [weak self] frame in
                 guard let self else { return }
@@ -756,11 +781,9 @@ final class SkyLiveController: ObservableObject {
         lastError = nil
         refreshPermissions()
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let screenW = Int(screenFrame.width)
-        let screenH = Int(screenFrame.height)
-        self.activeScreenW = screenW
-        self.activeScreenH = screenH
+        let initialSpec = SkyVisionGridSpec.infer(modelName: model)
+        self.applyVisionGridSpec(initialSpec)
+        self.applyDisplayGeometry(SkyDisplayGeometry.mainDisplay(spec: initialSpec))
         self.lastEndpoint = endpoint
         self.lastModelRequested = model
         self.lastMicEnabledRequested = enableMic
@@ -782,8 +805,12 @@ final class SkyLiveController: ObservableObject {
 
         connectTask = Task { [weak self] in
             guard let self else { return }
-            let effectiveModel = await SkyRealtimeWire.discoverServedModel(baseEndpoint: endpoint) ?? model
+            let discovered = await SkyRealtimeWire.discoverServedModelInfo(baseEndpoint: endpoint)
+            let effectiveModel = discovered?.id ?? model
             guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
+            let negotiatedGrid = discovered?.visionGrid ?? SkyVisionGridSpec.infer(modelName: effectiveModel)
+            self.applyVisionGridSpec(negotiatedGrid)
+            self.applyDisplayGeometry(SkyDisplayGeometry.mainDisplay(spec: negotiatedGrid))
             self.resolvedModelName = effectiveModel
             onResolvedModel?(effectiveModel)
 
@@ -821,8 +848,8 @@ final class SkyLiveController: ObservableObject {
             do {
                 let histWire = self.persistedHistoryWirePayload()
                 let msg = try SkyRealtimeWire.encodeSessionUpdate(
-                    screenWidth: screenW,
-                    screenHeight: screenH,
+                    screenWidth: self.activeScreenW,
+                    screenHeight: self.activeScreenH,
                     maxSteps: self.maxStepsLimit,
                     audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
                     history: histWire,
@@ -1084,6 +1111,7 @@ final class SkyLiveController: ObservableObject {
 
     private func sendScreenFrameNow(_ frame: SkyScreenFrame, passive: Bool = false) async {
         guard isActive else { return }
+        applyDisplayGeometry(frame.geometry)
         if let img = NSImage(data: frame.jpegData) {
             self.latestPreviewImage = img
         }
@@ -1153,6 +1181,13 @@ final class SkyLiveController: ObservableObject {
         switch type {
         case "transcription_session.updated":
             reconnectAttempts = 0
+            if let sess = root["session"] as? [String: Any],
+               let cu = sess["computer_use"] as? [String: Any],
+               let vgDict = cu["vision_grid"] as? [String: Any],
+               let parsedGrid = SkyVisionGridSpec.parse(from: vgDict),
+               parsedGrid != visionGridSpec {
+                applyVisionGridSpec(parsedGrid)
+            }
             status = "Live · Watching screen"
             autoEnrollSavedVoiceprintIfPresent()
             if pendingAutoResumeAfterReconnect, autoResumeLongTasks,
@@ -1718,15 +1753,10 @@ final class SkyLiveController: ObservableObject {
             //   click/drag/type; ~220-380 ms early return for open_app/open_url)
             //   + ground-truth before-vs-after pixel diff verification!
             let lastClickPoint: CGPoint? = {
-                guard let screen = NSScreen.screens.first else { return nil }
-                let sw = Double(screen.frame.width)
-                let sh = Double(screen.frame.height)
                 for cmd in commands.reversed() {
                     if (cmd.kind == "click" || cmd.kind == "double_click" || cmd.kind == "right_click"),
                        let x = cmd.x, let y = cmd.y {
-                        return SkyDesktopExecutor.resolveLogicalPoint(
-                            x: x, y: y, screenWidth: sw, screenHeight: sh
-                        )
+                        return self.activeDisplayGeometry.clampModelPoint(x: x, y: y)
                     }
                 }
                 return nil
@@ -1773,13 +1803,16 @@ final class SkyLiveController: ObservableObject {
                 payload["window_title_changed"] = vd.windowTitleChanged
             }
             if let f = postFrame {
+                self.applyDisplayGeometry(f.geometry)
                 if let img = NSImage(data: f.jpegData) {
                     self.latestPreviewImage = img
                 }
                 let safeJPEG = SkyRealtimeWire.shrinkJPEGIfNeeded(f.jpegData)
                 payload["image"] = "data:image/jpeg;base64," + safeJPEG.base64EncodedString()
-                payload["width"] = f.logicalWidth
-                payload["height"] = f.logicalHeight
+                payload["width"] = f.modelWidth
+                payload["height"] = f.modelHeight
+                payload["logical_width"] = f.logicalWidth
+                payload["logical_height"] = f.logicalHeight
                 payload["cursor_x"] = f.cursorX
                 payload["cursor_y"] = f.cursorY
                 payload["front_app"] = f.frontApp

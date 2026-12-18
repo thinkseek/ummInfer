@@ -3624,7 +3624,8 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
               {"screen_width", 2560},
               {"screen_height", 1440},
               {"reasoning_effort", "none"}}}}}});
-      check(client.wait_for("transcription_session.updated").has_value(),
+      const auto upd4 = client.wait_for("transcription_session.updated");
+      check(upd4.has_value(),
             "W150.3 session.update reasoning_effort=none failed");
       client.send(json{{"type", "input_text"}, {"text", "帮我画一个唐老鸭"}});
       if (auto q_d1 = h4.next_submit(h4.vlm_recv)) {
@@ -3699,13 +3700,69 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                        {"has_done", true},
                        {"screen_changed", true},
                        {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
+
+      // W150.4: Universal multi-model adaptive vision_grid capability contract
+      // + 1:1 image-pixel sizing across DeepSeek-V4.1 (cell=42), Inkling-2-Mini
+      // (cell=40), and MiniCPM-o (cell=28), plus full 900B AX preservation.
+      {
+        const auto dsv = serve_detail::infer_sky_vision_grid_spec("deepseek-v41-native");
+        check(dsv.cell_px == 42 && dsv.max_image_tokens == 1024 && dsv.row_newline,
+              "W150.4 DeepSeek-V4.1 vision_grid spec mismatch");
+        const auto ink = serve_detail::infer_sky_vision_grid_spec("inkling2-native");
+        check(ink.cell_px == 40 && ink.max_image_tokens == 1024 && !ink.row_newline,
+              "W150.4 Inkling-2-Mini vision_grid spec mismatch");
+        const auto cpm = serve_detail::infer_sky_vision_grid_spec("minicpm-o-4.5");
+        check(cpm.cell_px == 28 && cpm.max_image_tokens == 1024 && !cpm.row_newline,
+              "W150.4 MiniCPM-o vision_grid spec mismatch");
+
+        // 2560x1440 (16:9) -> 1722x966 for DSV4.1 (968 tok), 1640x920 for Inkling-2 (943 tok)
+        const auto dsv_2k = serve_detail::plan_adaptive_vision_size(2560, 1440, dsv);
+        check(dsv_2k.first == 1722 && dsv_2k.second == 966 &&
+                  serve_detail::sky_vision_token_count(dsv_2k.first, dsv_2k.second, dsv) <= 1024,
+              "W150.4 DSV4.1 2560x1440 adaptive capture grid mismatch");
+        const auto ink_2k = serve_detail::plan_adaptive_vision_size(2560, 1440, ink);
+        check(ink_2k.first == 1640 && ink_2k.second == 920 &&
+                  serve_detail::sky_vision_token_count(ink_2k.first, ink_2k.second, ink) <= 1024,
+              "W150.4 Inkling-2 2560x1440 adaptive capture grid mismatch");
+
+        // MacBook 1512x982 & 1440x900 fit in <= 1024 tokens -> exact 1:1 logical!
+        const auto dsv_mbp = serve_detail::plan_adaptive_vision_size(1512, 982, dsv);
+        check(dsv_mbp.first == 1512 && dsv_mbp.second == 982,
+              "W150.4 MacBook 1512x982 must stay exact 1:1 logical");
+        const auto ink_mbp = serve_detail::plan_adaptive_vision_size(1512, 982, ink);
+        check(ink_mbp.first == 1512 && ink_mbp.second == 982,
+              "W150.4 Inkling-2 MacBook 1512x982 must stay exact 1:1 logical");
+
+        // 21:9 Ultrawide 3440x1440 & 9:16 Portrait 1440x2560
+        const auto dsv_uw = serve_detail::plan_adaptive_vision_size(3440, 1440, dsv);
+        check(dsv_uw.first == 2016 && dsv_uw.second == 840 &&
+                  serve_detail::sky_vision_token_count(dsv_uw.first, dsv_uw.second, dsv) <= 1024,
+              "W150.4 DSV4.1 3440x1440 ultrawide grid mismatch");
+        const auto dsv_port = serve_detail::plan_adaptive_vision_size(1440, 2560, dsv);
+        check(dsv_port.first == 966 && dsv_port.second == 1722 &&
+                  serve_detail::sky_vision_token_count(dsv_port.first, dsv_port.second, dsv) <= 1024,
+              "W150.4 DSV4.1 portrait 1440x2560 grid mismatch");
+
+        // Verify session.updated wire payload carries vision_grid metadata.
+        const json upd_cu = upd4 ? (*upd4)["session"]["computer_use"] : json();
+        check(upd_cu.contains("vision_grid") && upd_cu["vision_grid"].is_object() &&
+                  upd_cu["vision_grid"].value("coord_mode", "") == "image_pixels" &&
+                  upd_cu["vision_grid"].value("cell_px", 0) >= 28,
+              "W150.4 transcription_session.updated missing computer_use.vision_grid");
+
+        // Verify 1:1 prompt wording reflects image-pixel space.
+        const std::string p1to1 = serve_detail::default_sky_system_prompt(1722, 966, false);
+        check(p1to1.find("1722x966") != std::string::npos &&
+                  p1to1.find("1:1") != std::string::npos,
+              "W150.4 default_sky_system_prompt missing 1:1 image-pixel contract");
+      }
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
                  "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS "
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
                  "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
-                 "w150_3_stroke_fp_minp_think=PASS\n";
+                 "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS\n";
   }
 }
 

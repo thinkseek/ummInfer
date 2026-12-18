@@ -82,6 +82,7 @@ final class SkyDesktopExecutor {
     private var isAborted: Bool = false
     private var lastTargetPID: pid_t?
     private var activeCanvasToolKey: String?
+    var displayGeometry: SkyDisplayGeometry = SkyDisplayGeometry.mainDisplay(spec: .default)
 
     static func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
         if prompt {
@@ -221,9 +222,12 @@ final class SkyDesktopExecutor {
     /// targets coordinates behind our window (since ScreenCaptureKit excludes
     /// `ummmlx`'s window from screenshots).
     private func stepAsideIfOwnWindowCovers(_ cgPoint: CGPoint) async {
-        guard let mainScreen = NSScreen.screens.first else { return }
-        let screenHeight = mainScreen.frame.height
-        let appKitPoint = NSPoint(x: cgPoint.x, y: screenHeight - cgPoint.y)
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        guard primaryHeight > 0 else { return }
+        let appKitPoint = SkyDisplayGeometry.globalCGToAppKit(
+            cgPoint,
+            primaryScreenHeight: primaryHeight
+        )
         var movedAside = false
         for win in NSApp.windows where win.isVisible && !win.ignoresMouseEvents {
             if win.frame.contains(appKitPoint) {
@@ -316,9 +320,8 @@ final class SkyDesktopExecutor {
         return CGPoint(x: rx, y: ry)
     }
 
-    private func mainScreenLogicalSize() -> (Double, Double) {
-        let f = NSScreen.screens.first?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        return (Double(f.width), Double(f.height))
+    private func resolveGlobalPoint(x: Double, y: Double) -> CGPoint {
+        displayGeometry.modelToGlobal(x: x, y: y)
     }
 
     private func currentFrontAppName() -> String {
@@ -357,19 +360,18 @@ final class SkyDesktopExecutor {
             // canvas freehand drawings stay buttery-smooth and 3x faster!
             if cmd.kind == "drag",
                let sx = cmd.x, let sy = cmd.y, let ex = cmd.x2, let ey = cmd.y2 {
-                let (sw, sh) = mainScreenLogicalSize()
                 var chainPts: [CGPoint] = [
-                    Self.resolveLogicalPoint(x: sx, y: sy, screenWidth: sw, screenHeight: sh),
-                    Self.resolveLogicalPoint(x: ex, y: ey, screenWidth: sw, screenHeight: sh),
+                    resolveGlobalPoint(x: sx, y: sy),
+                    resolveGlobalPoint(x: ex, y: ey),
                 ]
                 var endIdx = idx
                 while endIdx + 1 < commands.count && commands[endIdx + 1].kind == "drag" {
                     let nxt = commands[endIdx + 1]
                     guard let nx1 = nxt.x, let ny1 = nxt.y, let nx2 = nxt.x2, let ny2 = nxt.y2 else { break }
-                    let pStart = Self.resolveLogicalPoint(x: nx1, y: ny1, screenWidth: sw, screenHeight: sh)
-                    let pEnd = Self.resolveLogicalPoint(x: nx2, y: ny2, screenWidth: sw, screenHeight: sh)
+                    let pStart = resolveGlobalPoint(x: nx1, y: ny1)
+                    let pEnd = resolveGlobalPoint(x: nx2, y: ny2)
                     let prevEnd = chainPts.last!
-                    if hypot(prevEnd.x - pStart.x, prevEnd.y - pStart.y) > 4.0 {
+                    if hypot(prevEnd.x - pStart.x, prevEnd.y - pStart.y) > 6.0 {
                         break
                     }
                     chainPts.append(pEnd)
@@ -546,16 +548,14 @@ final class SkyDesktopExecutor {
             guard let x = cmd.x, let y = cmd.y else {
                 throw NSError(domain: "SkyTool", code: 2, userInfo: [NSLocalizedDescriptionKey: "move requires numeric x and y"])
             }
-            let (sw, sh) = mainScreenLogicalSize()
-            let pt = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
+            let pt = resolveGlobalPoint(x: x, y: y)
             await smoothMove(to: pt, speed: cmd.speed, overlay: overlay)
-            return "Moved cursor to (\(Int(pt.x)),\(Int(pt.y)))"
+            return "Moved cursor to (\(Int(x.rounded())),\(Int(y.rounded())))"
 
         case "click", "double_click", "right_click":
             let target: CGPoint
             if let x = cmd.x, let y = cmd.y {
-                let (sw, sh) = mainScreenLogicalSize()
-                target = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
+                target = resolveGlobalPoint(x: x, y: y)
                 await stepAsideIfOwnWindowCovers(target)
                 _ = await ensureExternalAppFocused()
                 await smoothMove(to: target, speed: cmd.speed, overlay: overlay)
@@ -586,15 +586,15 @@ final class SkyDesktopExecutor {
             // before a chained `type` or `hotkey` runs in the same batch!
             try? await Task.sleep(nanoseconds: 75_000_000)
             let frontName = currentFrontAppName()
-            return "\(cmd.kind) at (\(Int(target.x)),\(Int(target.y))) on \(frontName)"
+            let reportPt = displayGeometry.globalToModel(target)
+            return "\(cmd.kind) at (\(Int(reportPt.x.rounded())),\(Int(reportPt.y.rounded()))) on \(frontName)"
 
         case "drag":
             guard let x1 = cmd.x, let y1 = cmd.y, let x2 = cmd.x2, let y2 = cmd.y2 else {
                 throw NSError(domain: "SkyTool", code: 2, userInfo: [NSLocalizedDescriptionKey: "drag requires numeric x1,y1,x2,y2"])
             }
-            let (sw, sh) = mainScreenLogicalSize()
-            let start = Self.resolveLogicalPoint(x: x1, y: y1, screenWidth: sw, screenHeight: sh)
-            let end = Self.resolveLogicalPoint(x: x2, y: y2, screenWidth: sw, screenHeight: sh)
+            let start = resolveGlobalPoint(x: x1, y: y1)
+            let end = resolveGlobalPoint(x: x2, y: y2)
             await stepAsideIfOwnWindowCovers(start)
             _ = await ensureExternalAppFocused()
             await smoothMove(to: start, speed: cmd.speed, overlay: overlay)
@@ -617,15 +617,14 @@ final class SkyDesktopExecutor {
             }
             postMouse(.leftMouseUp, at: end, button: .left, clickState: 1, dx: end.x - prev.x, dy: end.y - prev.y)
             try? await Task.sleep(nanoseconds: 30_000_000)
-            return "Dragged (\(Int(start.x)),\(Int(start.y)))->(\(Int(end.x)),\(Int(end.y)))"
+            return "Dragged (\(Int(x1.rounded())),\(Int(y1.rounded())))->(\(Int(x2.rounded())),\(Int(y2.rounded())))"
 
         case "scroll":
             let totalDy = Int32((cmd.dy ?? 0).rounded())
             let totalDx = Int32((cmd.dx ?? 0).rounded())
             let target: CGPoint
             if let x = cmd.x, let y = cmd.y {
-                let (sw, sh) = mainScreenLogicalSize()
-                target = Self.resolveLogicalPoint(x: x, y: y, screenWidth: sw, screenHeight: sh)
+                target = resolveGlobalPoint(x: x, y: y)
                 await stepAsideIfOwnWindowCovers(target)
                 _ = await ensureExternalAppFocused()
                 await smoothMove(to: target, speed: "fast", overlay: overlay)
@@ -718,19 +717,24 @@ final class SkyDesktopExecutor {
             if shape == "clear" {
                 overlay.clearAnnotations()
             } else if shape == "circle", let x = cmd.x, let y = cmd.y {
+                let center = resolveGlobalPoint(x: x, y: y)
+                let r = cmd.radius ?? 28
+                let scaled = displayGeometry.modelSizeToGlobal(width: r, height: r)
                 overlay.addAnnotation(.circle(
-                    center: CGPoint(x: x, y: y),
-                    radius: CGFloat(cmd.radius ?? 28),
+                    center: center,
+                    radius: max(8, (scaled.width + scaled.height) * 0.5),
                     label: cmd.label
                 ))
             } else if shape == "rect", let x = cmd.x, let y = cmd.y,
                       let w = cmd.width, let h = cmd.height {
+                let origin = resolveGlobalPoint(x: x, y: y)
+                let sz = displayGeometry.modelSizeToGlobal(width: w, height: h)
                 overlay.addAnnotation(.rect(
-                    rect: CGRect(x: x, y: y, width: w, height: h),
+                    rect: CGRect(origin: origin, size: sz),
                     label: cmd.label
                 ))
             } else if shape == "label", let x = cmd.x, let y = cmd.y, let lbl = cmd.label {
-                overlay.addAnnotation(.label(point: CGPoint(x: x, y: y), text: lbl))
+                overlay.addAnnotation(.label(point: resolveGlobalPoint(x: x, y: y), text: lbl))
             }
 
         default:
