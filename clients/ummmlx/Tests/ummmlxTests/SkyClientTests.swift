@@ -912,4 +912,129 @@ struct SkyLiveTests {
         #expect(plain?.x == nil)
         #expect(plain?.y == nil)
     }
+
+    @Test func adaptiveVisionGridMatchesEveryDisplayAndVLMBackend() {
+        let dsv = SkyVisionGridSpec.infer(modelName: "deepseek-v41-native")
+        #expect(dsv.cellPx == 42)
+        #expect(dsv.maxImageTokens == 1024)
+        #expect(dsv.rowNewline == true)
+
+        let ink = SkyVisionGridSpec.infer(modelName: "inkling2-native")
+        #expect(ink.cellPx == 40)
+        #expect(ink.maxImageTokens == 1024)
+        #expect(ink.rowNewline == false)
+
+        let cpm = SkyVisionGridSpec.infer(modelName: "minicpm-o-4.5")
+        #expect(cpm.cellPx == 28)
+        #expect(cpm.rowNewline == false)
+
+        // Server wire JSON round-trip
+        let parsed = SkyVisionGridSpec.parse(from: [
+            "patch_size": 20,
+            "merge_size": 2,
+            "cell_px": 40,
+            "max_image_tokens": 1024,
+            "row_newline": false,
+            "coord_mode": "image_pixels",
+        ])
+        #expect(parsed == ink)
+
+        // 16:9 2K (2560x1440) -> exact zero-pad cell-aligned sizes per backend
+        let dsv2k = dsv.planAdaptiveCaptureSize(logicalWidth: 2560, logicalHeight: 1440)
+        #expect(dsv2k.width == 1722 && dsv2k.height == 966)
+        #expect(dsv.tokenCount(width: dsv2k.width, height: dsv2k.height) <= 1024)
+
+        let ink2k = ink.planAdaptiveCaptureSize(logicalWidth: 2560, logicalHeight: 1440)
+        #expect(ink2k.width == 1640 && ink2k.height == 920)
+        #expect(ink.tokenCount(width: ink2k.width, height: ink2k.height) <= 1024)
+
+        // MacBook 14" (1512x982) & 13" (1440x900) fit inside 1024 tokens -> exact 1:1!
+        for spec in [dsv, ink] {
+            let mbp14 = spec.planAdaptiveCaptureSize(logicalWidth: 1512, logicalHeight: 982)
+            #expect(mbp14.width == 1512 && mbp14.height == 982)
+            let air13 = spec.planAdaptiveCaptureSize(logicalWidth: 1440, logicalHeight: 900)
+            #expect(air13.width == 1440 && air13.height == 900)
+        }
+
+        // 21:9 Ultrawide (3440x1440) & 9:16 Portrait (1440x2560)
+        let dsvUW = dsv.planAdaptiveCaptureSize(logicalWidth: 3440, logicalHeight: 1440)
+        #expect(dsvUW.width == 2016 && dsvUW.height == 840)
+        #expect(dsv.tokenCount(width: dsvUW.width, height: dsvUW.height) <= 1024)
+
+        let inkUW = ink.planAdaptiveCaptureSize(logicalWidth: 3440, logicalHeight: 1440)
+        #expect(inkUW.width == 1920 && inkUW.height == 800)
+        #expect(ink.tokenCount(width: inkUW.width, height: inkUW.height) <= 1024)
+
+        let dsvPort = dsv.planAdaptiveCaptureSize(logicalWidth: 1440, logicalHeight: 2560)
+        #expect(dsvPort.width == 966 && dsvPort.height == 1722)
+        #expect(dsv.tokenCount(width: dsvPort.width, height: dsvPort.height) <= 1024)
+    }
+
+    @Test func displayGeometryRoundTripSingleAndMultiMonitorOffsetOrigin() {
+        // Primary 2560x1440 mapped to 1722x966 model space
+        let g2k = SkyDisplayGeometry(
+            displayID: 1,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            captureWidth: 1722,
+            captureHeight: 966
+        )
+        for sample in [CGPoint(x: 932, y: 173), CGPoint(x: 2317, y: 1319), CGPoint(x: 1260, y: 576)] {
+            let m = g2k.globalToModel(sample)
+            let back = g2k.modelToGlobal(x: m.x, y: m.y)
+            #expect(abs(back.x - sample.x) < 0.01)
+            #expect(abs(back.y - sample.y) < 0.01)
+        }
+
+        // Secondary display positioned to the LEFT with negative origin (-1920, 120)
+        let gLeft = SkyDisplayGeometry(
+            displayID: 2,
+            bounds: CGRect(x: -1920, y: 120, width: 1920, height: 1080),
+            captureWidth: 1722,
+            captureHeight: 966
+        )
+        let globalPt = CGPoint(x: -960, y: 660)  // exact center of left display
+        let modelPt = gLeft.globalToModel(globalPt)
+        #expect(abs(modelPt.x - 861.0) < 0.01)
+        #expect(abs(modelPt.y - 483.0) < 0.01)
+        let mappedBack = gLeft.modelToGlobal(x: modelPt.x, y: modelPt.y)
+        #expect(abs(mappedBack.x - globalPt.x) < 0.01)
+        #expect(abs(mappedBack.y - globalPt.y) < 0.01)
+        let ovLocal = gLeft.globalToOverlayLocal(globalPt)
+        #expect(abs(ovLocal.x - 960.0) < 0.01)
+        #expect(abs(ovLocal.y - 540.0) < 0.01)
+
+        // Multi-monitor CG -> AppKit Y flip uses primary screen height (1440)
+        let ak = SkyDisplayGeometry.globalCGToAppKit(CGPoint(x: -960, y: 660), primaryScreenHeight: 1440)
+        #expect(ak.x == -960 && ak.y == 780)
+    }
+
+    @Test func encodeScreenFrameEmitsModelSpaceDimensionsAndLogicalMeta() throws {
+        let g = SkyDisplayGeometry(
+            displayID: 3,
+            bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            captureWidth: 1722,
+            captureHeight: 966
+        )
+        let frame = SkyScreenFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            logicalWidth: 2560,
+            logicalHeight: 1440,
+            geometry: g,
+            cursorX: 861,
+            cursorY: 483,
+            frontApp: "Chrome",
+            windowTitle: "Gomoku",
+            focusedRole: "AXWebArea",
+            axElements: "[1] Btn \"开始\" (627,120)",
+            secureInput: false,
+            frameSeq: 1
+        )
+        let wire = try SkyRealtimeWire.encodeScreenFrame(frame)
+        let data = try #require(wire.data(using: .utf8))
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect((root["width"] as? Int) == 1722)
+        #expect((root["height"] as? Int) == 966)
+        #expect((root["logical_width"] as? Int) == 2560)
+        #expect((root["logical_height"] as? Int) == 1440)
+    }
 }
