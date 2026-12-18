@@ -3753,8 +3753,111 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         // Verify 1:1 prompt wording reflects image-pixel space.
         const std::string p1to1 = serve_detail::default_sky_system_prompt(1722, 966, false);
         check(p1to1.find("1722x966") != std::string::npos &&
-                  p1to1.find("1:1") != std::string::npos,
-              "W150.4 default_sky_system_prompt missing 1:1 image-pixel contract");
+                  p1to1.find("1:1") != std::string::npos &&
+                  p1to1.find("reselect_key='2'") != std::string::npos,
+              "W150.4/5 default_sky_system_prompt missing 1:1 or Excalidraw Rectangle guidance");
+
+        // W150.5: Anti-loop / intra-call stroke dedup / connected coalescing /
+        // gateway intra-batch loop & shifted-box breakout / live voice carry-over.
+        {
+          // 1) Degenerate 22x repeated 4-edge rectangle inside ONE draw_strokes call MUST reject!
+          std::string loop_json =
+              R"({"name":"draw_strokes","args":{"reselect_key":"7","strokes":[)";
+          for (int rep = 0; rep < 8; ++rep) {
+            if (rep > 0) loop_json += ",";
+            loop_json += "[[160,250],[1560,250]],[[160,250],[160,900]],"
+                         "[[160,900],[1560,900]],[[1560,250],[1560,900]]";
+          }
+          loop_json += "]}}";
+          std::vector<serve_detail::SkyCommand> lcmds;
+          std::string lerr;
+          check(!serve_detail::parse_sky_tool_call_json("draw_strokes", loop_json, lcmds, lerr) &&
+                    lerr.find("degenerate intra-call repetition") != std::string::npos,
+                "W150.5 draw_strokes did not reject 8x repeated 4-edge rectangle loop");
+
+          // 2) Connected 4-edge box with reselect_key='7' MUST coalesce into 1x press('7') + 4 drags (5 cmds)!
+          const std::string conn_box =
+              R"({"name":"draw_strokes","args":{"reselect_key":"7","strokes":[[[160,130],[1560,130]],[[1560,130],[1560,172]],[[1560,172],[160,172]],[[160,172],[160,130]]]}})";
+          lcmds.clear();
+          lerr.clear();
+          check(serve_detail::parse_sky_tool_call_json("draw_strokes", conn_box, lcmds, lerr) &&
+                    lcmds.size() == 5 &&
+                    lcmds[0].kind == serve_detail::SkyCommandKind::kPress &&
+                    lcmds[0].text == "7" &&
+                    lcmds[4].kind == serve_detail::SkyCommandKind::kDrag,
+                "W150.5 connected pencil segments did not coalesce into one continuous stroke");
+
+          // 3) Shape tool reselect_key='2' MUST keep separate press('2') per diagonal rectangle!
+          const std::string rect_boxes =
+              R"({"name":"draw_strokes","args":{"reselect_key":"2","strokes":[[[160,130],[1560,172]],[[1560,172],[160,900]]]}})";
+          lcmds.clear();
+          lerr.clear();
+          check(serve_detail::parse_sky_tool_call_json("draw_strokes", rect_boxes, lcmds, lerr) &&
+                    lcmds.size() == 4 &&
+                    lcmds[0].kind == serve_detail::SkyCommandKind::kPress && lcmds[0].text == "2" &&
+                    lcmds[2].kind == serve_detail::SkyCommandKind::kPress && lcmds[2].text == "2",
+                "W150.5 shape tool reselect_key='2' must keep per-rectangle tool select");
+
+          // 4) Gateway intra-batch raw drag loop MUST intercept before reaching client!
+          client.send(json{{"type", "input_text"}, {"text", "画一个淘宝网"}});
+          if (auto q_lp1 = h4.next_submit(h4.vlm_recv)) {
+            h4.complete(q_lp1->request_id, "vlm", true,
+                        text_result("<sky_cmd>\npress 7\ndrag 160,250->1560,250\n"
+                                    "press 7\ndrag 160,250->160,900\n</sky_cmd>"));
+          }
+          auto lpc1 = client.wait_for("computer.commands");
+          check(lpc1.has_value(), "W150.5 initial clean draw did not dispatch");
+          check(client.wait_for("response.completed").has_value(),
+                "W150.5 initial clean draw did not complete");
+          // Queue live user steering while batch is running; it must survive repeat_breakout!
+          client.send(json{{"type", "input_text"}, {"text", "别画四方形了加上搜索框"}});
+          check(client.wait_for("computer.live_input_queued").has_value(),
+                "W150.5 live steering did not queue");
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", lpc1 ? lpc1->value("batch_id", "lp1") : "lp1"},
+                           {"aborted", false},
+                           {"has_done", false},
+                           {"screen_changed", true},
+                           {"results", json::array({{{"kind", "drag"}, {"ok", true}}})}});
+          if (auto q_lp2 = h4.next_submit(h4.vlm_recv)) {
+            // 40px-shifted giant box + intra-batch 6x repeat -> MUST intercept via repeat_breakout!
+            h4.complete(q_lp2->request_id, "vlm", true,
+                        text_result("<sky_cmd>\n"
+                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
+                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
+                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
+                                    "press 7\ndrag 200,250->1520,250\npress 7\ndrag 200,250->200,900\n"
+                                    "</sky_cmd>"));
+          }
+          auto br_intra = client.wait_for("computer.status", [](const json& e) {
+            return e.value("phase", "") == "repeat_breakout";
+          });
+          check(br_intra.has_value(),
+                "W150.5 intra-batch / shifted-box loop was not intercepted by repeat_breakout");
+          if (auto q_lp_br = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp_lp = StagePayload::from_value(q_lp_br->data);
+            const auto& bmsgs = sp_lp.request.inputs.as_map().at("messages").as_array();
+            const auto& bcontent = bmsgs.back().as_map().at("content");
+            std::string br_txt;
+            if (bcontent.is_str()) br_txt = bcontent.as_str();
+            else if (bcontent.is_array()) {
+              for (const auto& p : bcontent.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) {
+                  br_txt += p.as_map().at("text").as_str();
+                }
+              }
+            }
+            check(br_txt.find("别画四方形了加上搜索框") != std::string::npos,
+                  "W150.5 repeat_breakout dropped live_user_message");
+            h4.complete(q_lp_br->request_id, "vlm", true,
+                        text_result("<sky_cmd>\ndone 已改用矩形工具绘制淘宝首页\n</sky_cmd>"));
+          }
+          auto lpc_done = client.wait_for("computer.commands");
+          check(lpc_done.has_value() && lpc_done->value("has_done", false),
+                "W150.5 breakout recovery did not finish cleanly");
+          check(client.wait_for("response.completed").has_value(),
+                "W150.5 breakout recovery did not complete");
+        }
       }
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
@@ -3762,7 +3865,8 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                  "ax_tree=PASS tool_calling=PASS multi_turn_history=PASS "
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
                  "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
-                 "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS\n";
+                 "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS "
+                 "w150_5_anti_loop_dedup=PASS\n";
   }
 }
 
