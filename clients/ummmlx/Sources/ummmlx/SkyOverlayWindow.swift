@@ -27,14 +27,12 @@ final class SkyOverlayState: ObservableObject {
     @Published var statusBadge: String = ""
     @Published var isExecuting: Bool = false
     @Published var isThinking: Bool = false
-    @Published var thinkingPreview: String = ""
     @Published var isHearingSound: Bool = false
     @Published var isUserSpeaking: Bool = false
     @Published var micLevel: Double = 0.0
     @Published var livePartialCaption: String = ""
-    @Published var latestSummary: String = ""
-    @Published var latestIsAction: Bool = false
-    @Published var isPillVisible: Bool = false
+    @Published var bubbles: [SkyLogEntry] = []
+    @Published var isOverlayActive: Bool = false
     @Published var pillPulse: Bool = false
     @Published var liveNotice: String = ""
 }
@@ -84,8 +82,8 @@ private struct SkyOverlayCanvasView: View {
         state.isHearingSound || state.isUserSpeaking || !state.livePartialCaption.isEmpty
     }
 
-    private var hasPillContent: Bool {
-        showVoice || !state.liveNotice.isEmpty || state.isThinking || !state.latestSummary.isEmpty || !state.statusBadge.isEmpty
+    private var hasDanmakuContent: Bool {
+        showVoice || !state.liveNotice.isEmpty || !state.bubbles.isEmpty || !state.statusBadge.isEmpty
     }
 
     var body: some View {
@@ -160,104 +158,228 @@ private struct SkyOverlayCanvasView: View {
                 .position(x: pt.x, y: pt.y)
             }
 
-            // Single sleek frosted Dynamic-Island pill (click-through,
+            // Bottom-right interactive floating danmaku stream (click-through,
             // invisible to ScreenCaptureKit via sharingType = .none).
-            if hasPillContent {
-                VStack {
+            // Never renders long thinking cards — keeps bubbles compact & crisp.
+            if hasDanmakuContent {
+                VStack(alignment: .trailing, spacing: 6) {
                     Spacer()
                     HStack {
                         Spacer()
-                        overlayPill
-                            .opacity(state.isPillVisible ? 1.0 : 0.0)
-                            .scaleEffect(state.isPillVisible ? 1.0 : 0.96, anchor: .bottomTrailing)
-                            .animation(.easeOut(duration: 0.25), value: state.isPillVisible)
+                        VStack(alignment: .trailing, spacing: 6) {
+                            statusHeaderPill
+
+                            ForEach(state.bubbles.suffix(4)) { item in
+                                SkyDanmakuBubbleRow(entry: item)
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+
+                            if showVoice {
+                                liveVoiceDanmakuRow
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+                        }
+                        .frame(maxWidth: 360, alignment: .trailing)
+                        .opacity(state.isOverlayActive ? 1.0 : 0.78)
+                        .animation(.easeOut(duration: 0.18), value: state.bubbles.count)
+                        .animation(.easeOut(duration: 0.18), value: showVoice)
+                        .animation(.easeOut(duration: 0.25), value: state.isOverlayActive)
                     }
                 }
                 .padding(.trailing, 20)
-                .padding(.bottom, 44)
+                .padding(.bottom, 48)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
     }
 
-    private var overlayPill: some View {
-        HStack(alignment: .center, spacing: 8) {
+    private var statusHeaderPill: some View {
+        HStack(alignment: .center, spacing: 7) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 6.5, height: 6.5)
 
-            if showVoice {
-                MiniVoiceBarsView(
-                    level: state.micLevel,
-                    isActive: state.isUserSpeaking || state.isHearingSound,
-                    activeColor: Color(red: 0.25, green: 0.85, blue: 0.65),
-                    idleColor: Color.white.opacity(0.32)
-                )
-                Text(
-                    !state.livePartialCaption.isEmpty
-                        ? state.livePartialCaption
-                        : (state.isUserSpeaking ? "正在听…" : "听到声音…")
-                )
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.94))
-                .lineLimit(1)
-                .truncationMode(.head)
-            } else if !state.liveNotice.isEmpty {
+            if !state.liveNotice.isEmpty {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Color(red: 0.25, green: 0.85, blue: 0.65))
                 Text(state.liveNotice)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
                     .truncationMode(.tail)
-            } else if state.isThinking {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 0.74))
-                Text(state.thinkingPreview.isEmpty ? "思考中…" : state.thinkingPreview)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-            } else if !state.latestSummary.isEmpty {
-                if state.latestIsAction {
-                    Image(systemName: "cursorarrow.click")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-                Text(state.latestSummary)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
             } else {
-                Text("Sky · \(state.statusBadge)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .lineLimit(1)
+                Text(
+                    state.isThinking
+                        ? "Sky · 思考中…"
+                        : (state.statusBadge.isEmpty ? "Sky" : "Sky · \(state.statusBadge)")
+                )
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.90))
+                .lineLimit(1)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .frame(maxWidth: 300, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.84))
+            Capsule()
+                .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.80))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    Capsule()
                         .stroke(
                             state.pillPulse
-                                ? Color(red: 0.25, green: 0.85, blue: 0.65).opacity(0.65)
-                                : Color.white.opacity(0.14),
+                                ? Color(red: 0.25, green: 0.85, blue: 0.65).opacity(0.70)
+                                : Color.white.opacity(0.16),
                             lineWidth: state.pillPulse ? 1.5 : 1
                         )
                 )
         )
         .scaleEffect(state.pillPulse ? 1.03 : 1.0)
-        .animation(.spring(response: 0.24, dampingFraction: 0.65), value: state.pillPulse)
-        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 4)
+        .animation(.spring(response: 0.22, dampingFraction: 0.68), value: state.pillPulse)
+        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 3)
+    }
+
+    private var liveVoiceDanmakuRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            MiniVoiceBarsView(
+                level: state.micLevel,
+                isActive: state.isUserSpeaking || state.isHearingSound,
+                activeColor: Color(red: 0.25, green: 0.85, blue: 0.65),
+                idleColor: Color.white.opacity(0.32)
+            )
+            Text(
+                !state.livePartialCaption.isEmpty
+                    ? state.livePartialCaption
+                    : (state.isUserSpeaking ? "正在听…" : "听到声音…")
+            )
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.white.opacity(0.95))
+            .lineLimit(2)
+            .truncationMode(.head)
+            .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.07, green: 0.22, blue: 0.26).opacity(0.86))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color(red: 0.25, green: 0.85, blue: 0.65).opacity(0.55), lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.30), radius: 10, x: 0, y: 4)
+        .frame(maxWidth: 320, alignment: .trailing)
+    }
+}
+
+private struct SkyDanmakuBubbleRow: View {
+    let entry: SkyLogEntry
+
+    var body: some View {
+        let isUser = entry.role == .user
+        let isAction = entry.role == .action
+        let isGuardian = entry.role == .guardian
+        let cleanText = entry.text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Group {
+            if isAction {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "cursorarrow.click")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(red: 0.72, green: 0.82, blue: 0.96).opacity(0.85))
+                    Text(cleanText)
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.78))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                )
+                .shadow(color: .black.opacity(0.24), radius: 6, x: 0, y: 2)
+                .frame(maxWidth: 320, alignment: .trailing)
+            } else {
+                HStack(alignment: .top, spacing: 6) {
+                    if isGuardian {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                            .padding(.top, 2)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(labelText)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(labelColor)
+                        Text(cleanText)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .lineLimit(3)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(backgroundColor)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(borderColor, lineWidth: 1)
+                        )
+                )
+                .shadow(color: .black.opacity(0.32), radius: 9, x: 0, y: 3)
+                .frame(maxWidth: isUser ? 290 : 350, alignment: isUser ? .trailing : .leading)
+            }
+        }
+    }
+
+    private var labelText: String {
+        switch entry.role {
+        case .user: return "YOU"
+        case .assistant: return "SKY"
+        case .action: return "ACTION"
+        case .guardian: return "GUARDIAN"
+        case .system: return "SYSTEM"
+        }
+    }
+
+    private var labelColor: Color {
+        switch entry.role {
+        case .user: return Color(red: 0.68, green: 0.88, blue: 1.0)
+        case .assistant: return Color(red: 0.25, green: 0.85, blue: 0.75)
+        case .action: return Color.white.opacity(0.65)
+        case .guardian: return .orange
+        case .system: return .white.opacity(0.60)
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch entry.role {
+        case .user: return Color(red: 0.10, green: 0.26, blue: 0.50).opacity(0.84)
+        case .assistant: return Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.84)
+        case .action: return Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.80)
+        case .guardian: return Color(red: 0.30, green: 0.15, blue: 0.04).opacity(0.86)
+        case .system: return Color.black.opacity(0.68)
+        }
+    }
+
+    private var borderColor: Color {
+        switch entry.role {
+        case .user: return Color(red: 0.35, green: 0.62, blue: 1.0).opacity(0.42)
+        case .assistant: return Color.white.opacity(0.16)
+        case .action: return Color.white.opacity(0.14)
+        case .guardian: return Color.orange.opacity(0.62)
+        case .system: return Color.white.opacity(0.16)
+        }
     }
 }
 
@@ -313,14 +435,12 @@ final class SkyOverlayController {
         state.statusBadge = ""
         state.isExecuting = false
         state.isThinking = false
-        state.thinkingPreview = ""
         state.isHearingSound = false
         state.isUserSpeaking = false
         state.micLevel = 0.0
         state.livePartialCaption = ""
-        state.latestSummary = ""
-        state.latestIsAction = false
-        state.isPillVisible = false
+        state.bubbles.removeAll()
+        state.isOverlayActive = false
         state.pillPulse = false
         state.liveNotice = ""
         window?.orderOut(nil)
@@ -338,42 +458,37 @@ final class SkyOverlayController {
         isUserSpeaking: Bool = false,
         livePartialCaption: String = ""
     ) {
+        _ = thinkingPreview
         if window == nil { show() }
-        let latest = logs.last {
+        // Exclude system rows and thinking-only empty assistant placeholders so
+        // the bottom-right danmaku stream stays crisp with zero thinking cards.
+        let filtered = logs.filter {
             $0.role != .system && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        let summary: String
-        if let latest {
-            summary = latest.text
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            summary = ""
-        }
+        let recent = Array(filtered.suffix(4))
 
         state.statusBadge = status
         state.isExecuting = isExecuting
         state.isThinking = isThinking
-        state.thinkingPreview = thinkingPreview
         state.micLevel = micLevel
         state.isHearingSound = isHearingSound
         state.isUserSpeaking = isUserSpeaking
         state.livePartialCaption = livePartialCaption
-        state.latestSummary = summary
-        state.latestIsAction = latest?.role == .action
+        state.bubbles = recent
 
         let isBusy = isExecuting || isThinking || isHearingSound || isUserSpeaking || !livePartialCaption.isEmpty
-        let signature = "\(status)|\(summary)|\(thinkingPreview)|\(livePartialCaption)"
+        let tailText = recent.last?.text ?? ""
+        let signature = "\(status)|\(recent.count)|\(tailText)|\(livePartialCaption)"
         if isBusy {
             idleFadeTask?.cancel()
             idleFadeTask = nil
-            state.isPillVisible = true
+            state.isOverlayActive = true
             lastContentSignature = signature
         } else if signature != lastContentSignature {
             lastContentSignature = signature
-            state.isPillVisible = true
+            state.isOverlayActive = true
             scheduleIdleFade()
-        } else if state.isPillVisible && idleFadeTask == nil {
+        } else if state.isOverlayActive && idleFadeTask == nil {
             scheduleIdleFade()
         }
     }
@@ -392,8 +507,8 @@ final class SkyOverlayController {
             if window == nil { show() }
             idleFadeTask?.cancel()
             idleFadeTask = nil
-            state.isPillVisible = true
-        } else if !state.isExecuting && !state.isThinking && state.isPillVisible && idleFadeTask == nil {
+            state.isOverlayActive = true
+        } else if !state.isExecuting && !state.isThinking && state.isOverlayActive && idleFadeTask == nil {
             scheduleIdleFade()
         }
     }
@@ -404,7 +519,7 @@ final class SkyOverlayController {
         idleFadeTask = nil
         state.liveNotice = notice
         state.pillPulse = true
-        state.isPillVisible = true
+        state.isOverlayActive = true
         pulseNoticeTask?.cancel()
         pulseNoticeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 220_000_000)
@@ -431,7 +546,7 @@ final class SkyOverlayController {
                 !self.state.isHearingSound && !self.state.isUserSpeaking &&
                 self.state.livePartialCaption.isEmpty &&
                 self.state.liveNotice.isEmpty {
-                self.state.isPillVisible = false
+                self.state.isOverlayActive = false
             }
         }
     }

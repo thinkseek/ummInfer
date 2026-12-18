@@ -844,4 +844,45 @@ struct SkyLiveTests {
         #expect(SkyLiveController.isExplicitStopCommand("画大一点") == false)
         #expect(SkyLiveController.isExplicitStopCommand("不要停止继续画") == false)
     }
+
+    @Test("Bottom-right danmaku overlay keeps latest 4 dialogue/action bubbles and suppresses thinking cards")
+    @MainActor
+    func overlayDanmakuFiltersThinkingCardsAndCapsBubbles() {
+        let overlay = SkyOverlayController()
+        let logs: [SkyLogEntry] = [
+            SkyLogEntry(role: .system, text: "connected"),
+            SkyLogEntry(role: .user, text: "打开 Chrome"),
+            SkyLogEntry(role: .action, text: "open_app Google Chrome"),
+            SkyLogEntry(role: .assistant, text: "", thinking: "很长的一段内部思考过程不应该弹在右下角弹幕里", isThinkingActive: true),
+            SkyLogEntry(role: .assistant, text: "已打开 Chrome"),
+            SkyLogEntry(role: .user, text: "画个笑脸"),
+            SkyLogEntry(role: .action, text: "draw_fourier (48 段)"),
+            SkyLogEntry(role: .assistant, text: "笑脸画好了"),
+        ]
+        overlay.updateBubbles(
+            logs,
+            status: "已连接",
+            isExecuting: false,
+            isThinking: true,
+            thinkingPreview: "长思考文本不应出现",
+            micLevel: 0.2,
+            isHearingSound: true,
+            isUserSpeaking: true,
+            livePartialCaption: "帮我再画个太阳"
+        )
+        // Must keep at most 4 newest non-system non-empty bubbles (no thinking-only entry!).
+        #expect(overlay.state.bubbles.count == 4)
+        #expect(overlay.state.bubbles.map(\.text) == [
+            "已打开 Chrome",
+            "画个笑脸",
+            "draw_fourier (48 段)",
+            "笑脸画好了",
+        ])
+        #expect(overlay.state.isThinking == true)
+        #expect(overlay.state.livePartialCaption == "帮我再画个太阳")
+        #expect(overlay.state.isOverlayActive == true)
+        overlay.hide()
+        #expect(overlay.state.bubbles.isEmpty)
+        #expect(overlay.state.isOverlayActive == false)
+    }
 }
