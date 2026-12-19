@@ -6,16 +6,16 @@
 
 ---
 
-## Live Unlimited Open-Source Computer-Use Showcases (A · B · C)
+## Live Unlimited Open-Source Computer-Use Showcases
 
 > OpenAI Skydive requires \$100–\$500/mo Pro tiers, caps Fastest mode at ~2.7 hrs/week, and streams your desktop to closed clouds. `ummInfer` is **100% open source, pure C++20/CUDA, self-hosted on H20 with `$0` quota limits** — running open-weight **`DeepSeek-V4.1`** and single-H20 **`Inkling-2-Mini`** with training-free streaming visual memory (*Later-Use Memory*, [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
 >
-> All three showcases below are **100% live-recorded** with raw JSON logs and verifiable artifacts in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
+> All showcases below are **100% live-recorded** with raw JSON logs and verifiable artifacts in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
 
-| Showcase A · Video Editor (`FableCut`) & Photo Studio (`miniPaint`) | Showcase B · Classic `2048` Pure-Vision Speedrun | Showcase C · 100% Model-Authored Code → Debug → Play |
-| :---: | :---: | :---: |
-| [![Showcase A2: FableCut Live Video Editor](docs/media/showcase_a2_fablecut_poster.png)](docs/media/showcase_a2_fablecut.mp4) | [![Showcase B: 2048 Dual-Model Speedrun](docs/media/showcase_b_2048_poster.png)](docs/media/showcase_b_2048.mp4) | [![Showcase C: Live Code, Visual Debug & Play](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |
-| **`FableCut` NLE (`1×` real time)**: **38 pixel turns** (`p50 835 ms`) — splits `V1` clip (`3 → 5` clips), adds `+ Title` layer, grades `golden_hour` color wheel, starts live playback (`-24 dB` VU meters) & annotates Export ([MP4](docs/media/showcase_a2_fablecut.mp4)). Also **`miniPaint`** (`78` turns, Color Corrections + Vignette + `AFTER THE RAIN` title, [MP4](docs/media/showcase_a_minipaint.mp4)). | **`DeepSeek-V4.1`**: **283 unbroken moves** (`84.5%` valid), **score 2,736**, **tile 256**, **`p50 454 ms`** (`471 ms` early → **`449 ms`** late — zero drift!). **`Inkling-2-Mini` (1× H20)**: **200 moves**, **score 2,036**, **tile 256** (`2,038 ms` → **`1,530 ms`**). [DS-V4.1 MP4](docs/media/showcase_b_2048.mp4) · [Inkling MP4](docs/media/showcase_b_2048_inkling2.mp4) | **Zero hand-written game code**: `DeepSeek-V4.1` writes V1 (`259L`, `23.4s`, `0` errors), critiques its own live Chrome screenshot, patches V2 (**`+223L` real diff**), then plays its own build live (`75` turns, `33 left / 34 right / 8 wait`, max streak `5`, **score 322**, **17 bricks**). [MP4](docs/media/showcase_c_code_debug_play.mp4) · [V1](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
+| Classic `2048` Pure-Vision Dual-Model Speedrun | 100% Model-Authored Code → Visual Debug → Live Play |
+| :---: | :---: |
+| [![Showcase B: 2048 Dual-Model Speedrun](docs/media/showcase_b_2048_poster.png)](docs/media/showcase_b_2048.mp4) | [![Showcase C: Live Code, Visual Debug & Play](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |
+| **`DeepSeek-V4.1`**: **283 unbroken moves** (`84.5%` valid), **score 2,736**, **tile 256**, **`p50 454 ms`** (`471 ms` early → **`449 ms`** late — zero drift!). **`Inkling-2-Mini` (1× H20)**: **200 moves**, **score 2,036**, **tile 256** (`2,038 ms` → **`1,530 ms`**). [DS-V4.1 MP4](docs/media/showcase_b_2048.mp4) · [Inkling MP4](docs/media/showcase_b_2048_inkling2.mp4) | **Zero hand-written game code**: `DeepSeek-V4.1` writes V1 (`259L`, `23.4s`, `0` errors), critiques its own live Chrome screenshot, patches V2 (**`+223L` real diff**), then plays its own build live (`75` turns, `33 left / 34 right / 8 wait`, max streak `5`, **score 322**, **17 bricks**). [MP4](docs/media/showcase_c_code_debug_play.mp4) · [V1](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
 
 ---
 
@@ -52,7 +52,7 @@ The game and harness were written by hand. The model only plays. Details: [bench
 
 [![ummInfer x ThreeRT 1x Real-Time Preview GIF](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
 
-*Video: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Game sources, runner and JSON report: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md) · Public-app demos (Song Maker, `2048.org`, Excalidraw): [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
+*Video: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Game sources, runner and JSON report: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md).*
 
 ---
 
