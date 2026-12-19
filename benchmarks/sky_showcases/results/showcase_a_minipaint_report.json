@@ -1,0 +1,1625 @@
+{
+  "showcase": "A_miniPaint",
+  "model": "deepseek-v41-native",
+  "ws_url": "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native",
+  "vlm_size": [
+    1260,
+    714
+  ],
+  "viewport": [
+    1920,
+    1080
+  ],
+  "turns": 78,
+  "total_gui_actions": 80,
+  "wall_seconds": 168.65,
+  "latency_ms_p50": 1171.5,
+  "latency_ms_p90": 2367.5,
+  "stages": [
+    {
+      "stage": "color_grade",
+      "turns": 22,
+      "completed": false
+    },
+    {
+      "stage": "vignette",
+      "turns": 10,
+      "completed": true
+    },
+    {
+      "stage": "typography",
+      "turns": 24,
+      "completed": false
+    },
+    {
+      "stage": "revision_and_teach",
+      "turns": 22,
+      "completed": true
+    }
+  ],
+  "cdp_frames_meta": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_a_minipaint_v2/cdp_frames.json",
+  "dialogue": [
+    {
+      "t": 0.538,
+      "who": "you",
+      "text": "Turn this rainy cafe still into a vintage cinema poster — open Image > Color Corrections, lift contrast and warmth slightly, and click Ok."
+    },
+    {
+      "t": 46.459,
+      "who": "you",
+      "text": "Looks richer! Now open Effects > Common Filters > Vignette (or Effects > Vignette) to pull focus toward the warm doorway."
+    },
+    {
+      "t": 63.506,
+      "who": "model",
+      "text": "Vignette applied"
+    },
+    {
+      "t": 64.399,
+      "who": "you",
+      "text": "Grab the Text tool, set the top-bar Fill color to warm cream/white, size 60, and type 'AFTER THE RAIN' in the upper-left."
+    },
+    {
+      "t": 117.418,
+      "who": "you",
+      "text": "Add 'PARIS 1998' underneath — then open File and circle 'Export' on screen so I know where it is (don't click Export!)."
+    },
+    {
+      "t": 166.124,
+      "who": "model",
+      "text": "Poster title added: \"AFTER THE RAIN\" in crisp light cream text (size 60) placed in the dark rainy sky at the upper-left of the photo, committed as its own text layer."
+    }
+  ],
+  "turn_log": [
+    {
+      "turn": 1,
+      "stage": "color_grade",
+      "t_video": 3.846,
+      "latency_ms": 3308.1,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 60,8",
+          "speed": "balanced",
+          "x": 60.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (60,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 2,
+      "stage": "color_grade",
+      "t_video": 5.432,
+      "latency_ms": 727.1,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 95,8",
+          "speed": "balanced",
+          "x": 95.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (95,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 3,
+      "stage": "color_grade",
+      "t_video": 6.821,
+      "latency_ms": 672.4,
+      "commands": [
+        {
+          "kind": "zoom_region",
+          "radius": 120.0,
+          "raw": "zoom_region 120,10,120",
+          "x": 120.0,
+          "y": 10.0
+        }
+      ],
+      "labels": [],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 4,
+      "stage": "color_grade",
+      "t_video": 8.307,
+      "latency_ms": 1177.7,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 100,8",
+          "speed": "balanced",
+          "x": 100.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (100,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 5,
+      "stage": "color_grade",
+      "t_video": 9.798,
+      "latency_ms": 790.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 100,8",
+          "speed": "balanced",
+          "x": 100.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (100,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 6,
+      "stage": "color_grade",
+      "t_video": 11.649,
+      "latency_ms": 1053.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 135,8",
+          "speed": "balanced",
+          "x": 135.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (135,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 7,
+      "stage": "color_grade",
+      "t_video": 13.015,
+      "latency_ms": 615.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 125,205",
+          "speed": "balanced",
+          "x": 125.0,
+          "y": 205.0
+        }
+      ],
+      "labels": [
+        "click (125,205)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 8,
+      "stage": "color_grade",
+      "t_video": 14.934,
+      "latency_ms": 1180.7,
+      "commands": [
+        {
+          "keys": "cmd+z",
+          "kind": "hotkey",
+          "raw": "hotkey cmd+z"
+        }
+      ],
+      "labels": [
+        "hotkey Meta+z"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 9,
+      "stage": "color_grade",
+      "t_video": 16.553,
+      "latency_ms": 1176.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 135,8",
+          "speed": "balanced",
+          "x": 135.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (135,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 10,
+      "stage": "color_grade",
+      "t_video": 18.316,
+      "latency_ms": 874.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 120,206",
+          "speed": "balanced",
+          "x": 120.0,
+          "y": 206.0
+        }
+      ],
+      "labels": [
+        "click (120,206)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 11,
+      "stage": "color_grade",
+      "t_video": 20.255,
+      "latency_ms": 1154.8,
+      "commands": [
+        {
+          "keys": "cmd+z",
+          "kind": "hotkey",
+          "raw": "hotkey cmd+z"
+        }
+      ],
+      "labels": [
+        "hotkey Meta+z"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 12,
+      "stage": "color_grade",
+      "t_video": 21.575,
+      "latency_ms": 882.7,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 135,8",
+          "speed": "balanced",
+          "x": 135.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (135,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 13,
+      "stage": "color_grade",
+      "t_video": 23.067,
+      "latency_ms": 734.2,
+      "commands": [
+        {
+          "key": "down",
+          "kind": "press",
+          "raw": "press down"
+        }
+      ],
+      "labels": [
+        "press ArrowDown"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 14,
+      "stage": "color_grade",
+      "t_video": 24.645,
+      "latency_ms": 1130.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 135,8",
+          "speed": "balanced",
+          "x": 135.0,
+          "y": 8.0
+        }
+      ],
+      "labels": [
+        "click (135,8)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 15,
+      "stage": "color_grade",
+      "t_video": 26.16,
+      "latency_ms": 780.2,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 176,303",
+          "speed": "balanced",
+          "x": 176.0,
+          "y": 303.0
+        }
+      ],
+      "labels": [
+        "click (176,303)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 16,
+      "stage": "color_grade",
+      "t_video": 28.131,
+      "latency_ms": 1229.3,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 655,318->690,318",
+          "speed": "balanced",
+          "x": 655.0,
+          "x2": 690.0,
+          "y": 318.0,
+          "y2": 318.0
+        }
+      ],
+      "labels": [
+        "drag (655,318)->(690,318)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 17,
+      "stage": "color_grade",
+      "t_video": 30.146,
+      "latency_ms": 936.8,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 963,468->1015,468",
+          "speed": "balanced",
+          "x": 963.0,
+          "x2": 1015.0,
+          "y": 468.0,
+          "y2": 468.0
+        }
+      ],
+      "labels": [
+        "drag (963,468)->(1015,468)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 18,
+      "stage": "color_grade",
+      "t_video": 33.045,
+      "latency_ms": 1967.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 1015,468",
+          "speed": "balanced",
+          "x": 1015.0,
+          "y": 468.0
+        }
+      ],
+      "labels": [
+        "click (1015,468)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 19,
+      "stage": "color_grade",
+      "t_video": 35.924,
+      "latency_ms": 2098.9,
+      "commands": [
+        {
+          "key": "right",
+          "kind": "press",
+          "raw": "press right"
+        }
+      ],
+      "labels": [
+        "press ArrowRight"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 20,
+      "stage": "color_grade",
+      "t_video": 38.549,
+      "latency_ms": 2140.8,
+      "commands": [
+        {
+          "kind": "zoom_region",
+          "radius": 100.0,
+          "raw": "zoom_region 655,318,100",
+          "x": 655.0,
+          "y": 318.0
+        }
+      ],
+      "labels": [],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 21,
+      "stage": "color_grade",
+      "t_video": 41.224,
+      "latency_ms": 2397.4,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 963,468->1030,468",
+          "speed": "balanced",
+          "x": 963.0,
+          "x2": 1030.0,
+          "y": 468.0,
+          "y2": 468.0
+        }
+      ],
+      "labels": [
+        "drag (963,468)->(1030,468)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 22,
+      "stage": "color_grade",
+      "t_video": 44.604,
+      "latency_ms": 2399.4,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 960,466->1060,466",
+          "speed": "balanced",
+          "x": 960.0,
+          "x2": 1060.0,
+          "y": 466.0,
+          "y2": 466.0
+        }
+      ],
+      "labels": [
+        "drag (960,466)->(1060,466)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 23,
+      "stage": "vignette",
+      "t_video": 47.765,
+      "latency_ms": 1305.2,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 963,468",
+          "speed": "balanced",
+          "x": 963.0,
+          "y": 468.0
+        }
+      ],
+      "labels": [
+        "click (963,468)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 24,
+      "stage": "vignette",
+      "t_video": 50.761,
+      "latency_ms": 2318.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,731",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 731.0
+        }
+      ],
+      "labels": [
+        "click (966,731)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 25,
+      "stage": "vignette",
+      "t_video": 52.98,
+      "latency_ms": 1514.5,
+      "commands": [
+        {
+          "key": "escape",
+          "kind": "press",
+          "raw": "press escape"
+        }
+      ],
+      "labels": [
+        "press Escape"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 26,
+      "stage": "vignette",
+      "t_video": 54.255,
+      "latency_ms": 838.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 272,12",
+          "speed": "balanced",
+          "x": 272.0,
+          "y": 12.0
+        }
+      ],
+      "labels": [
+        "click (272,12)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 27,
+      "stage": "vignette",
+      "t_video": 55.737,
+      "latency_ms": 776.6,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 265,682",
+          "speed": "balanced",
+          "x": 265.0,
+          "y": 682.0
+        }
+      ],
+      "labels": [
+        "click (265,682)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 28,
+      "stage": "vignette",
+      "t_video": 57.527,
+      "latency_ms": 866.7,
+      "commands": [
+        {
+          "key": "escape",
+          "kind": "press",
+          "raw": "press escape"
+        }
+      ],
+      "labels": [
+        "press Escape"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 29,
+      "stage": "vignette",
+      "t_video": 58.691,
+      "latency_ms": 716.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 272,12",
+          "speed": "balanced",
+          "x": 272.0,
+          "y": 12.0
+        }
+      ],
+      "labels": [
+        "click (272,12)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 30,
+      "stage": "vignette",
+      "t_video": 60.123,
+      "latency_ms": 695.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 276,713",
+          "speed": "balanced",
+          "x": 276.0,
+          "y": 713.0
+        }
+      ],
+      "labels": [
+        "click (276,713)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 31,
+      "stage": "vignette",
+      "t_video": 61.689,
+      "latency_ms": 842.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 932,541",
+          "speed": "balanced",
+          "x": 932.0,
+          "y": 541.0
+        }
+      ],
+      "labels": [
+        "click (932,541)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 32,
+      "stage": "vignette",
+      "t_video": 63.202,
+      "latency_ms": 815.8,
+      "commands": [
+        {
+          "kind": "done",
+          "raw": "done Vignette applied",
+          "summary": "Vignette applied"
+        }
+      ],
+      "labels": [
+        "done: Vignette applied"
+      ],
+      "has_done": true,
+      "text": "Vignette applied"
+    },
+    {
+      "turn": 33,
+      "stage": "typography",
+      "t_video": 64.96,
+      "latency_ms": 560.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 16,352",
+          "speed": "balanced",
+          "x": 16.0,
+          "y": 352.0
+        }
+      ],
+      "labels": [
+        "click (16,352)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 34,
+      "stage": "typography",
+      "t_video": 66.286,
+      "latency_ms": 594.7,
+      "commands": [
+        {
+          "key": "escape",
+          "kind": "press",
+          "raw": "press escape"
+        }
+      ],
+      "labels": [
+        "press Escape"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 35,
+      "stage": "typography",
+      "t_video": 67.348,
+      "latency_ms": 624.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 16,396",
+          "speed": "balanced",
+          "x": 16.0,
+          "y": 396.0
+        }
+      ],
+      "labels": [
+        "click (16,396)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 36,
+      "stage": "typography",
+      "t_video": 68.71,
+      "latency_ms": 647.5,
+      "commands": [
+        {
+          "kind": "double_click",
+          "raw": "double_click 265,50",
+          "speed": "balanced",
+          "x": 265.0,
+          "y": 50.0
+        }
+      ],
+      "labels": [
+        "dblclick (265,50)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 37,
+      "stage": "typography",
+      "t_video": 70.477,
+      "latency_ms": 1029.7,
+      "commands": [
+        {
+          "kind": "double_click",
+          "raw": "double_click 408,51",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "dblclick (408,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 38,
+      "stage": "typography",
+      "t_video": 72.414,
+      "latency_ms": 1166.8,
+      "commands": [
+        {
+          "kind": "type",
+          "raw": "type 60",
+          "text": "60"
+        },
+        {
+          "key": "return",
+          "kind": "press",
+          "raw": "press return"
+        }
+      ],
+      "labels": [
+        "type '60'",
+        "press Enter"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 39,
+      "stage": "typography",
+      "t_video": 74.461,
+      "latency_ms": 1417.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,51",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (408,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 40,
+      "stage": "typography",
+      "t_video": 77.384,
+      "latency_ms": 2106.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 430,51",
+          "speed": "balanced",
+          "x": 430.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (430,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 41,
+      "stage": "typography",
+      "t_video": 80.265,
+      "latency_ms": 2168.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 422,51",
+          "speed": "balanced",
+          "x": 422.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (422,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 42,
+      "stage": "typography",
+      "t_video": 83.181,
+      "latency_ms": 2197.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 436,51",
+          "speed": "balanced",
+          "x": 436.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (436,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 43,
+      "stage": "typography",
+      "t_video": 85.646,
+      "latency_ms": 1754.6,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 430,46",
+          "speed": "balanced",
+          "x": 430.0,
+          "y": 46.0
+        }
+      ],
+      "labels": [
+        "click (430,46)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 44,
+      "stage": "typography",
+      "t_video": 88.584,
+      "latency_ms": 2196.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,51",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (408,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 45,
+      "stage": "typography",
+      "t_video": 91.633,
+      "latency_ms": 2283.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 430,44",
+          "speed": "balanced",
+          "x": 430.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (430,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 46,
+      "stage": "typography",
+      "t_video": 94.551,
+      "latency_ms": 2204.7,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 434,44",
+          "speed": "balanced",
+          "x": 434.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (434,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 47,
+      "stage": "typography",
+      "t_video": 96.713,
+      "latency_ms": 1447.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 48,
+      "stage": "typography",
+      "t_video": 99.688,
+      "latency_ms": 2195.7,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 49,
+      "stage": "typography",
+      "t_video": 103.214,
+      "latency_ms": 2723.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 50,
+      "stage": "typography",
+      "t_video": 105.217,
+      "latency_ms": 1217.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 51,
+      "stage": "typography",
+      "t_video": 107.118,
+      "latency_ms": 1102.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 52,
+      "stage": "typography",
+      "t_video": 108.876,
+      "latency_ms": 1080.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 53,
+      "stage": "typography",
+      "t_video": 110.712,
+      "latency_ms": 1052.6,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 408,44",
+          "speed": "balanced",
+          "x": 408.0,
+          "y": 44.0
+        }
+      ],
+      "labels": [
+        "click (408,44)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 54,
+      "stage": "typography",
+      "t_video": 112.876,
+      "latency_ms": 1345.8,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 623,51",
+          "speed": "balanced",
+          "x": 623.0,
+          "y": 51.0
+        }
+      ],
+      "labels": [
+        "click (623,51)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 55,
+      "stage": "typography",
+      "t_video": 114.262,
+      "latency_ms": 635.5,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 1090,228",
+          "speed": "balanced",
+          "x": 1090.0,
+          "y": 228.0
+        }
+      ],
+      "labels": [
+        "click (1090,228)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 56,
+      "stage": "typography",
+      "t_video": 115.721,
+      "latency_ms": 717.3,
+      "commands": [
+        {
+          "kind": "type",
+          "raw": "type #faf3e6",
+          "text": "#faf3e6"
+        },
+        {
+          "key": "return",
+          "kind": "press",
+          "raw": "press return"
+        }
+      ],
+      "labels": [
+        "type '#faf3e6'",
+        "press Enter"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 57,
+      "stage": "revision_and_teach",
+      "t_video": 117.941,
+      "latency_ms": 523.3,
+      "commands": [
+        {
+          "kind": "type",
+          "raw": "type faf3e6",
+          "text": "faf3e6"
+        }
+      ],
+      "labels": [
+        "type 'faf3e6'"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 58,
+      "stage": "revision_and_teach",
+      "t_video": 120.781,
+      "latency_ms": 2213.7,
+      "commands": [
+        {
+          "keys": "cmd+a",
+          "kind": "hotkey",
+          "raw": "hotkey cmd+a"
+        }
+      ],
+      "labels": [
+        "hotkey Meta+a"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 59,
+      "stage": "revision_and_teach",
+      "t_video": 123.136,
+      "latency_ms": 1926.0,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 962,225",
+          "speed": "balanced",
+          "x": 962.0,
+          "y": 225.0
+        }
+      ],
+      "labels": [
+        "click (962,225)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 60,
+      "stage": "revision_and_teach",
+      "t_video": 124.49,
+      "latency_ms": 670.1,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 962,222",
+          "speed": "balanced",
+          "x": 962.0,
+          "y": 222.0
+        }
+      ],
+      "labels": [
+        "click (962,222)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 61,
+      "stage": "revision_and_teach",
+      "t_video": 126.611,
+      "latency_ms": 1218.7,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,218",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 218.0
+        }
+      ],
+      "labels": [
+        "click (966,218)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 62,
+      "stage": "revision_and_teach",
+      "t_video": 129.441,
+      "latency_ms": 2136.1,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,222",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 222.0
+        }
+      ],
+      "labels": [
+        "click (966,222)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 63,
+      "stage": "revision_and_teach",
+      "t_video": 132.526,
+      "latency_ms": 2380.6,
+      "commands": [
+        {
+          "kind": "zoom_region",
+          "radius": 120.0,
+          "raw": "zoom_region 630,215,120",
+          "x": 630.0,
+          "y": 215.0
+        }
+      ],
+      "labels": [],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 64,
+      "stage": "revision_and_teach",
+      "t_video": 134.951,
+      "latency_ms": 2116.3,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,160",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 160.0
+        }
+      ],
+      "labels": [
+        "click (966,160)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 65,
+      "stage": "revision_and_teach",
+      "t_video": 137.796,
+      "latency_ms": 2137.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,218",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 218.0
+        }
+      ],
+      "labels": [
+        "click (966,218)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 66,
+      "stage": "revision_and_teach",
+      "t_video": 140.788,
+      "latency_ms": 2244.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 966,200",
+          "speed": "balanced",
+          "x": 966.0,
+          "y": 200.0
+        }
+      ],
+      "labels": [
+        "click (966,200)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 67,
+      "stage": "revision_and_teach",
+      "t_video": 143.65,
+      "latency_ms": 2136.5,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 955,225",
+          "speed": "balanced",
+          "x": 955.0,
+          "y": 225.0
+        }
+      ],
+      "labels": [
+        "click (955,225)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 68,
+      "stage": "revision_and_teach",
+      "t_video": 146.683,
+      "latency_ms": 2367.5,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 954,322->962,222",
+          "speed": "balanced",
+          "x": 954.0,
+          "x2": 962.0,
+          "y": 322.0,
+          "y2": 222.0
+        }
+      ],
+      "labels": [
+        "drag (954,322)->(962,222)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 69,
+      "stage": "revision_and_teach",
+      "t_video": 150.099,
+      "latency_ms": 2381.6,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 962,222->770,224",
+          "speed": "balanced",
+          "x": 962.0,
+          "x2": 770.0,
+          "y": 222.0,
+          "y2": 224.0
+        }
+      ],
+      "labels": [
+        "drag (962,222)->(770,224)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 70,
+      "stage": "revision_and_teach",
+      "t_video": 153.564,
+      "latency_ms": 2376.6,
+      "commands": [
+        {
+          "kind": "drag",
+          "raw": "drag 954,222->700,224",
+          "speed": "balanced",
+          "x": 954.0,
+          "x2": 700.0,
+          "y": 222.0,
+          "y2": 224.0
+        }
+      ],
+      "labels": [
+        "drag (954,222)->(700,224)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 71,
+      "stage": "revision_and_teach",
+      "t_video": 155.311,
+      "latency_ms": 597.9,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 934,532",
+          "speed": "balanced",
+          "x": 934.0,
+          "y": 532.0
+        }
+      ],
+      "labels": [
+        "click (934,532)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 72,
+      "stage": "revision_and_teach",
+      "t_video": 156.579,
+      "latency_ms": 581.6,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 380,280",
+          "speed": "balanced",
+          "x": 380.0,
+          "y": 280.0
+        }
+      ],
+      "labels": [
+        "click (380,280)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 73,
+      "stage": "revision_and_teach",
+      "t_video": 157.981,
+      "latency_ms": 686.9,
+      "commands": [
+        {
+          "kind": "type",
+          "raw": "type AFTER THE RAIN",
+          "text": "AFTER THE RAIN"
+        }
+      ],
+      "labels": [
+        "type 'AFTER THE RAIN'"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 74,
+      "stage": "revision_and_teach",
+      "t_video": 159.557,
+      "latency_ms": 560.9,
+      "commands": [
+        {
+          "key": "escape",
+          "kind": "press",
+          "raw": "press escape"
+        }
+      ],
+      "labels": [
+        "press Escape"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 75,
+      "stage": "revision_and_teach",
+      "t_video": 161.133,
+      "latency_ms": 1133.6,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 12,100",
+          "speed": "balanced",
+          "x": 12.0,
+          "y": 100.0
+        }
+      ],
+      "labels": [
+        "click (12,100)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 76,
+      "stage": "revision_and_teach",
+      "t_video": 162.482,
+      "latency_ms": 576.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 600,400",
+          "speed": "balanced",
+          "x": 600.0,
+          "y": 400.0
+        }
+      ],
+      "labels": [
+        "click (600,400)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 77,
+      "stage": "revision_and_teach",
+      "t_video": 163.803,
+      "latency_ms": 591.4,
+      "commands": [
+        {
+          "kind": "click",
+          "raw": "click 12,100",
+          "speed": "balanced",
+          "x": 12.0,
+          "y": 100.0
+        }
+      ],
+      "labels": [
+        "click (12,100)"
+      ],
+      "has_done": false,
+      "text": ""
+    },
+    {
+      "turn": 78,
+      "stage": "revision_and_teach",
+      "t_video": 165.81,
+      "latency_ms": 1301.3,
+      "commands": [
+        {
+          "kind": "done",
+          "raw": "done Poster title added: \"AFTER THE RAIN\" in crisp light cream text (size 60) placed in the dark rainy sky at the upper-left of the photo, committed as its own text layer.",
+          "summary": "Poster title added: \"AFTER THE RAIN\" in crisp light cream text (size 60) placed in the dark rainy sky at the upper-left of the photo, committed as its own text layer."
+        }
+      ],
+      "labels": [
+        "done: Poster title added: \"AFTER THE R"
+      ],
+      "has_done": true,
+      "text": "Poster title added: \"AFTER THE RAIN\" in crisp light cream text (size 60) placed in the dark rainy sky at the upper-left of the photo, committed as its own text "
+    }
+  ]
+}

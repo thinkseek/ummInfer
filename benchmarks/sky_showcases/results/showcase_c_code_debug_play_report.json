@@ -1,0 +1,1407 @@
+{
+  "showcase": "C_Code_Debug_Play",
+  "model": "deepseek-v41-native",
+  "v1_lines": 266,
+  "v1_codegen_seconds": 20.39,
+  "v1_usage": {},
+  "v2_lines": 454,
+  "v2_changed_lines": 236,
+  "v2_upgrade_seconds": 38.06,
+  "v2_usage": {},
+  "visual_critique": "**Visual critique:** The warm terracotta palette and brick grid look clean, but the ball is far too small and dark against the cream background, making it hard to track during play. The paddle is thin and sits low with a large empty gap, and the HUD text is cramped near the top edge with no reserved header space.",
+  "console_errors": [],
+  "play_turns": 75,
+  "play_latency_ms_p50": 377.6,
+  "play_latency_ms_p90": 410.9,
+  "final_game_stats": {
+    "score": 298,
+    "bricksCleared": 12,
+    "bricksTotal": 40,
+    "misses": 3,
+    "combo": 2,
+    "ballX": 1018,
+    "ballY": 636,
+    "paddleX": 587
+  },
+  "wall_seconds": 109.62,
+  "cdp_frames_meta": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_c_code_debug_play/cdp_frames.json",
+  "dialogue": [
+    {
+      "t": 0.032,
+      "who": "you",
+      "text": "Build a warm-palette HTML5 brick-breaker game from scratch, run it, visually inspect it, and play it live."
+    },
+    {
+      "t": 24.266,
+      "who": "you",
+      "text": "Inspect the live game visually — fix any rough edges, add gold bonus bricks, warm hit sparks, and a combo counter."
+    },
+    {
+      "t": 62.495,
+      "who": "model",
+      "text": "**Visual critique:** The warm terracotta palette and brick grid look clean, but the ball is far too small and dark against the cream background, making it hard to track during play"
+    },
+    {
+      "t": 64.679,
+      "who": "you",
+      "text": "Now play your own game live — keep the ball alive and clear those gold bricks!"
+    },
+    {
+      "t": 87.681,
+      "who": "you",
+      "text": "Keep chasing the ball — push that score higher!"
+    }
+  ],
+  "play_log": [
+    {
+      "turn": 1,
+      "t_video": 67.612,
+      "latency_ms": 2746.0,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 12,
+        "bricksCleared": 1,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 0,
+        "ballX": 983,
+        "ballY": 703,
+        "paddleX": 483
+      }
+    },
+    {
+      "turn": 2,
+      "t_video": 68.161,
+      "latency_ms": 357.4,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 12,
+        "bricksCleared": 1,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 0,
+        "ballX": 1005,
+        "ballY": 599,
+        "paddleX": 537
+      }
+    },
+    {
+      "turn": 3,
+      "t_video": 68.712,
+      "latency_ms": 362.8,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 12,
+        "bricksCleared": 1,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 0,
+        "ballX": 863,
+        "ballY": 493,
+        "paddleX": 590
+      }
+    },
+    {
+      "turn": 4,
+      "t_video": 69.27,
+      "latency_ms": 371.2,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 12,
+        "bricksCleared": 1,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 0,
+        "ballX": 716,
+        "ballY": 383,
+        "paddleX": 643
+      }
+    },
+    {
+      "turn": 5,
+      "t_video": 69.828,
+      "latency_ms": 376.0,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 570,
+        "ballY": 486,
+        "paddleX": 696
+      }
+    },
+    {
+      "turn": 6,
+      "t_video": 70.395,
+      "latency_ms": 378.2,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 423,
+        "ballY": 596,
+        "paddleX": 643
+      }
+    },
+    {
+      "turn": 7,
+      "t_video": 71.046,
+      "latency_ms": 460.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 255,
+        "ballY": 722,
+        "paddleX": 579
+      }
+    },
+    {
+      "turn": 8,
+      "t_video": 71.613,
+      "latency_ms": 377.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 108,
+        "ballY": 832,
+        "paddleX": 515
+      }
+    },
+    {
+      "turn": 9,
+      "t_video": 72.176,
+      "latency_ms": 372.5,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 61,
+        "ballY": 939,
+        "paddleX": 462
+      }
+    },
+    {
+      "turn": 10,
+      "t_video": 72.748,
+      "latency_ms": 378.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "ballX": 212,
+        "ballY": 1052,
+        "paddleX": 408
+      }
+    },
+    {
+      "turn": 11,
+      "t_video": 73.315,
+      "latency_ms": 379.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 463,
+        "ballY": 956,
+        "paddleX": 344
+      }
+    },
+    {
+      "turn": 12,
+      "t_video": 73.881,
+      "latency_ms": 381.1,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 493,
+        "ballY": 837,
+        "paddleX": 280
+      }
+    },
+    {
+      "turn": 13,
+      "t_video": 74.447,
+      "latency_ms": 377.6,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 539,
+        "ballY": 662,
+        "paddleX": 334
+      }
+    },
+    {
+      "turn": 14,
+      "t_video": 75.019,
+      "latency_ms": 382.9,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 24,
+        "bricksCleared": 2,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 585,
+        "ballY": 486,
+        "paddleX": 398
+      }
+    },
+    {
+      "turn": 15,
+      "t_video": 75.577,
+      "latency_ms": 377.4,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 629,
+        "ballY": 347,
+        "paddleX": 451
+      }
+    },
+    {
+      "turn": 16,
+      "t_video": 76.153,
+      "latency_ms": 381.8,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 676,
+        "ballY": 528,
+        "paddleX": 504
+      }
+    },
+    {
+      "turn": 17,
+      "t_video": 76.731,
+      "latency_ms": 398.5,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 723,
+        "ballY": 708,
+        "paddleX": 568
+      }
+    },
+    {
+      "turn": 18,
+      "t_video": 77.297,
+      "latency_ms": 382.8,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 768,
+        "ballY": 884,
+        "paddleX": 632
+      }
+    },
+    {
+      "turn": 19,
+      "t_video": 77.879,
+      "latency_ms": 394.7,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 824,
+        "ballY": 856,
+        "paddleX": 696
+      }
+    },
+    {
+      "turn": 20,
+      "t_video": 78.458,
+      "latency_ms": 392.6,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 884,
+        "ballY": 683,
+        "paddleX": 750
+      }
+    },
+    {
+      "turn": 21,
+      "t_video": 79.102,
+      "latency_ms": 471.5,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 36,
+        "bricksCleared": 3,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 954,
+        "ballY": 485,
+        "paddleX": 803
+      }
+    },
+    {
+      "turn": 22,
+      "t_video": 79.679,
+      "latency_ms": 395.6,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 1016,
+        "ballY": 449,
+        "paddleX": 839
+      }
+    },
+    {
+      "turn": 23,
+      "t_video": 80.365,
+      "latency_ms": 499.0,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 1034,
+        "ballY": 658,
+        "paddleX": 775
+      }
+    },
+    {
+      "turn": 24,
+      "t_video": 80.979,
+      "latency_ms": 428.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 1,
+        "ballX": 969,
+        "ballY": 846,
+        "paddleX": 721
+      }
+    },
+    {
+      "turn": 25,
+      "t_video": 81.559,
+      "latency_ms": 392.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 970,
+        "ballY": 916,
+        "paddleX": 668
+      }
+    },
+    {
+      "turn": 26,
+      "t_video": 82.14,
+      "latency_ms": 390.6,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 1019,
+        "ballY": 781,
+        "paddleX": 615
+      }
+    },
+    {
+      "turn": 27,
+      "t_video": 82.709,
+      "latency_ms": 394.3,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 888,
+        "ballY": 650,
+        "paddleX": 561
+      }
+    },
+    {
+      "turn": 28,
+      "t_video": 83.294,
+      "latency_ms": 394.1,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 750,
+        "ballY": 511,
+        "paddleX": 508
+      }
+    },
+    {
+      "turn": 29,
+      "t_video": 83.875,
+      "latency_ms": 393.2,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 86,
+        "bricksCleared": 4,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 0,
+        "ballX": 620,
+        "ballY": 380,
+        "paddleX": 455
+      }
+    },
+    {
+      "turn": 30,
+      "t_video": 84.463,
+      "latency_ms": 395.4,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 604,
+        "ballY": 333,
+        "paddleX": 391
+      }
+    },
+    {
+      "turn": 31,
+      "t_video": 85.091,
+      "latency_ms": 441.6,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 746,
+        "ballY": 476,
+        "paddleX": 337
+      }
+    },
+    {
+      "turn": 32,
+      "t_video": 85.658,
+      "latency_ms": 393.3,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 877,
+        "ballY": 607,
+        "paddleX": 284
+      }
+    },
+    {
+      "turn": 33,
+      "t_video": 86.241,
+      "latency_ms": 394.2,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 1042,
+        "ballY": 773,
+        "paddleX": 156
+      }
+    },
+    {
+      "turn": 34,
+      "t_video": 86.942,
+      "latency_ms": 394.9,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 950,
+        "ballY": 904,
+        "paddleX": 103
+      }
+    },
+    {
+      "turn": 35,
+      "t_video": 87.507,
+      "latency_ms": 391.5,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 1,
+        "combo": 2,
+        "ballX": 819,
+        "ballY": 1035,
+        "paddleX": 49
+      }
+    },
+    {
+      "turn": 36,
+      "t_video": 88.075,
+      "latency_ms": 393.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 118,
+        "ballY": 956,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 37,
+      "t_video": 88.659,
+      "latency_ms": 395.1,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 112,
+        "ballY": 839,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 38,
+      "t_video": 89.206,
+      "latency_ms": 355.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 102,
+        "ballY": 663,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 39,
+      "t_video": 89.742,
+      "latency_ms": 359.4,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 148,
+        "bricksCleared": 6,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 92,
+        "ballY": 487,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 40,
+      "t_video": 90.334,
+      "latency_ms": 402.6,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 82,
+        "ballY": 461,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 41,
+      "t_video": 90.913,
+      "latency_ms": 401.3,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 72,
+        "ballY": 647,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 42,
+      "t_video": 91.465,
+      "latency_ms": 365.5,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 62,
+        "ballY": 823,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 43,
+      "t_video": 92.002,
+      "latency_ms": 355.1,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 37,
+        "ballY": 931,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 44,
+      "t_video": 92.54,
+      "latency_ms": 358.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 80,
+        "ballY": 785,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 45,
+      "t_video": 93.087,
+      "latency_ms": 357.0,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 176,
+        "ballY": 635,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 46,
+      "t_video": 93.632,
+      "latency_ms": 367.3,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 198,
+        "bricksCleared": 7,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 0,
+        "ballX": 271,
+        "ballY": 485,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 47,
+      "t_video": 94.172,
+      "latency_ms": 358.5,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 363,
+        "ballY": 421,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 48,
+      "t_video": 94.709,
+      "latency_ms": 360.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 455,
+        "ballY": 567,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 49,
+      "t_video": 95.315,
+      "latency_ms": 416.5,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 562,
+        "ballY": 735,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 50,
+      "t_video": 95.858,
+      "latency_ms": 360.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 655,
+        "ballY": 881,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 51,
+      "t_video": 96.405,
+      "latency_ms": 357.7,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 2,
+        "combo": 1,
+        "ballX": 750,
+        "ballY": 1031,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 52,
+      "t_video": 96.936,
+      "latency_ms": 356.9,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 118,
+        "ballY": 956,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 53,
+      "t_video": 97.47,
+      "latency_ms": 357.3,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 94,
+        "ballY": 852,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 54,
+      "t_video": 98.006,
+      "latency_ms": 359.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 56,
+        "ballY": 686,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 55,
+      "t_video": 98.591,
+      "latency_ms": 410.9,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 14,
+        "ballY": 504,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 56,
+      "t_video": 99.125,
+      "latency_ms": 356.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 210,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 52,
+        "ballY": 338,
+        "paddleX": 0
+      }
+    },
+    {
+      "turn": 57,
+      "t_video": 99.713,
+      "latency_ms": 398.4,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 96,
+        "ballY": 514,
+        "paddleX": 53
+      }
+    },
+    {
+      "turn": 58,
+      "t_video": 100.253,
+      "latency_ms": 357.7,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 134,
+        "ballY": 681,
+        "paddleX": 107
+      }
+    },
+    {
+      "turn": 59,
+      "t_video": 100.787,
+      "latency_ms": 357.2,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 172,
+        "ballY": 847,
+        "paddleX": 160
+      }
+    },
+    {
+      "turn": 60,
+      "t_video": 101.356,
+      "latency_ms": 392.2,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 157,
+        "ballY": 909,
+        "paddleX": 213
+      }
+    },
+    {
+      "turn": 61,
+      "t_video": 101.949,
+      "latency_ms": 401.5,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 32,
+        "ballY": 761,
+        "paddleX": 277
+      }
+    },
+    {
+      "turn": 62,
+      "t_video": 102.483,
+      "latency_ms": 354.7,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 105,
+        "ballY": 629,
+        "paddleX": 331
+      }
+    },
+    {
+      "turn": 63,
+      "t_video": 103.023,
+      "latency_ms": 358.5,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 216,
+        "ballY": 498,
+        "paddleX": 384
+      }
+    },
+    {
+      "turn": 64,
+      "t_video": 103.553,
+      "latency_ms": 359.6,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 222,
+        "bricksCleared": 9,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 327,
+        "ballY": 366,
+        "paddleX": 437
+      }
+    },
+    {
+      "turn": 65,
+      "t_video": 104.084,
+      "latency_ms": 352.7,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 439,
+        "ballY": 432,
+        "paddleX": 490
+      }
+    },
+    {
+      "turn": 66,
+      "t_video": 104.628,
+      "latency_ms": 364.2,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 554,
+        "ballY": 568,
+        "paddleX": 544
+      }
+    },
+    {
+      "turn": 67,
+      "t_video": 105.167,
+      "latency_ms": 354.7,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 665,
+        "ballY": 699,
+        "paddleX": 608
+      }
+    },
+    {
+      "turn": 68,
+      "t_video": 105.704,
+      "latency_ms": 357.4,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 780,
+        "ballY": 835,
+        "paddleX": 661
+      }
+    },
+    {
+      "turn": 69,
+      "t_video": 106.247,
+      "latency_ms": 351.6,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 891,
+        "ballY": 953,
+        "paddleX": 715
+      }
+    },
+    {
+      "turn": 70,
+      "t_video": 106.786,
+      "latency_ms": 355.2,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 973,
+        "ballY": 800,
+        "paddleX": 768
+      }
+    },
+    {
+      "turn": 71,
+      "t_video": 107.317,
+      "latency_ms": 354.8,
+      "actions": [
+        "right"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 1054,
+        "ballY": 646,
+        "paddleX": 821
+      }
+    },
+    {
+      "turn": 72,
+      "t_video": 107.85,
+      "latency_ms": 353.6,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 272,
+        "bricksCleared": 10,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 0,
+        "ballX": 987,
+        "ballY": 492,
+        "paddleX": 757
+      }
+    },
+    {
+      "turn": 73,
+      "t_video": 108.386,
+      "latency_ms": 355.0,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 284,
+        "bricksCleared": 11,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 1,
+        "ballX": 941,
+        "ballY": 339,
+        "paddleX": 704
+      }
+    },
+    {
+      "turn": 74,
+      "t_video": 108.92,
+      "latency_ms": 357.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 298,
+        "bricksCleared": 12,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 2,
+        "ballX": 1023,
+        "ballY": 483,
+        "paddleX": 651
+      }
+    },
+    {
+      "turn": 75,
+      "t_video": 109.448,
+      "latency_ms": 353.8,
+      "actions": [
+        "left"
+      ],
+      "stats": {
+        "score": 298,
+        "bricksCleared": 12,
+        "bricksTotal": 40,
+        "misses": 3,
+        "combo": 2,
+        "ballX": 1018,
+        "ballY": 636,
+        "paddleX": 587
+      }
+    }
+  ]
+}
