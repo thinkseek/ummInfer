@@ -6,25 +6,24 @@
 
 ---
 
-## Flagship 1× Real-Time Showcase: Building, Playing & Voice-Iterating a Ray-Traced 3D Game (`ThreeRT`)
+## ThreeRT 3D Showcase: `Prism Strike` played from pixels
 
-> **Unlimited open-source Skydive on H20** — powered by open-weight **`DeepSeek-V4.1`** and single-H20 **`Inkling-2-Mini`** with training-free streaming visual memory (*Later-Use Memory*, inspired by [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
+> `DeepSeek-V4.1` on H20 and single-H20 `Inkling-2-Mini`, with training-free streaming visual memory (*Later-Use Memory*, inspired by [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)), play a hardware path-traced 3D game in [**ThreeRT**](https://github.com/meshy-dev/ThreeRT) from the rendered frames alone (no DOM, no accessibility tree, no coordinates in the prompt).
 >
-> **Zero DOM. Zero accessibility tree. Zero hardcoded coordinates. Strictly 1.0× real time.** Our agent builds a native Apple Metal hardware path-traced 3D physics game in [**ThreeRT**](https://github.com/meshy-dev/ThreeRT) (`25 ms` bundle), plays it live purely from continuous rendered pixels, catches a **mid-game voice interruption**, live-upgrades the 3D world to a **golden-hour sunset cathedral with a liquid mirror-chrome floor and patrolling refractive crystal glass shields** (`41 ms` hot re-bundle), dodges a real mid-air shield block, and clears all `5/5` cores to trigger a **28-orb path-traced Victory Cascade**.
+> **What is live:** every 3D frame is ThreeRT's own render; every shot was chosen by the model from those frames; hits, misses and shield blocks come from the game's log.
+> **What is not:** both game versions (`prism_strike_v1/v2.game.ts`) were written by hand, not by the model; the mid-game request switched to the pre-written V2; the code panels in the video are illustrative; and the game clock advanced at most 0.6 s per decision while decisions took 0.8–1.9 s, so the game ran slower than wall clock while the model was thinking.
 
 [![ummInfer x ThreeRT 1x Real-Time Path-Traced 3D Showcase](docs/media/umminfer_realtime_demo_poster.png)](docs/media/umminfer_realtime_demo.mp4)
 
-| Act / Verification | Model | Live Result (Zero DOM · Pure Pixels) |
+| Run | Model | Result (from the game log) |
 | :--- | :--- | :--- |
-| **Act 1 · Build & Launch V1** | `DeepSeek-V4.1` | Architects `prism_strike_v1.game.ts` (facing chrome mirrors, refractive glass `ior=1.52`, glowing cores + gold `Torus` halos, Rapier 3D shard bursts) & bundles in **`25 ms`** |
-| **Act 2 · Play V1 Live (1×)** | `DeepSeek-V4.1` | **`3/3` hits (`100%` accuracy)** distinguishing floating orbs from floor reflections + smooth `D` camera orbit around crystal monolith (`35.2 ms` Metal HW-RT p50) |
-| **Act 3 · Mid-Game Voice Interrupt** | `DeepSeek-V4.1` | Live voice barge-in upgrades to **Solaris Chrome Cathedral** (`SkyAtmosphere` sunset, `metalness=1.0` chrome floor, 2 patrolling refractive glass shields, `41 ms` re-bundle) |
-| **Act 4 · Play & Verify V2 Live (1×)** | `DeepSeek-V4.1` | **`5/5` full clear** (`Score 1,500`, **`905 ms` median**) — patrolling glass shield blocks Shot 5 → instant tactical pivot (`885 ms`) → times final snipe & triggers **28-orb Victory Cascade** |
-| **Bonus · Single-H20 Verification** | `Inkling-2-Mini` | Compact single-H20 model plays V2 purely from streaming 3D pixels (`3/5` verified in `6` shots, `0` misses, adapts live after glass-shield blocks) |
+| V1 · Obsidian Mirror Chamber | `DeepSeek-V4.1` | `3/3` hits, told floating orbs from their floor reflections, orbited the camera once (`1,298 ms` median decision) |
+| V2 · Solaris Chrome Cathedral | `DeepSeek-V4.1` | `5/5` cores in `6` shots; one shot blocked by a moving glass shield, next shot went to an open core (`905 ms` median) |
+| V2 · Solaris Chrome Cathedral | `Inkling-2-Mini` (single H20) | `3` hits and `3` shield blocks in `6` shots (`3,305 ms` median) |
 
 [![ummInfer x ThreeRT 1x Real-Time Preview GIF](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
 
-*Watch the full 43.7s 1080p 30 FPS showcase (with voice commands & synced SFX): [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Runnable ThreeRT `.game.ts` sources, live runner & JSON report: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md) · Additional 1× public-app demos (Chrome Music Lab Song Maker, `2048.org`, Excalidraw): [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
+*Video: [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Game sources, runner and JSON report: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md) · Public-app demos (Song Maker, `2048.org`, Excalidraw): [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
 
 ---
 
