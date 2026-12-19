@@ -39,10 +39,10 @@ DEFAULT_OUT_DIR = Path(os.environ.get(
 
 PROMPT = (
     "Play Chrome Dino Run LIVE at 1x speed (ultra-fast async mode). Emit ONLY ONE tool call — zero prose:\n"
-    "- press(space): JUMP as soon as a cactus/low obstacle crosses the center into the LEFT HALF approaching the T-Rex "
-    "(do NOT jump while it is still in the right half, and do NOT wait until it touches the T-Rex!).\n"
+    "- press(space): JUMP when the nearest cactus/low obstacle is roughly 2 to 3 dinosaur widths ahead "
+    "(about 1/5 of the screen width in front of the T-Rex — clear it before it gets close, not from the center!).\n"
     "- press(down): DUCK only for a high flying bird at T-Rex head height.\n"
-    "- wait(seconds=0.1): Keep running while no obstacle is in the left half (or while already airborne)."
+    "- wait(seconds=0.1): Keep running while the nearest obstacle is farther than 3 dinosaur widths ahead (or while already airborne)."
 )
 
 MID_DIRECTIVE = "Speed is picking up — jump a hair earlier as cacti enter the left-center zone!"
