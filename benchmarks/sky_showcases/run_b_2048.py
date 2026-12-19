@@ -111,7 +111,7 @@ async def read_board_metrics(page) -> dict:
     }""")
 
 
-async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int):
+async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, async_tools: bool = True):
     ws = await websockets.connect(ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None)
     await ws.send(json.dumps({
         "type": "session.update",
@@ -123,9 +123,10 @@ async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int):
             "max_new_tokens": 32,
             "computer_use": {
                 "enabled": True,
+                "async_tools": async_tools,
                 "screen_width": vlm_w,
                 "screen_height": vlm_h,
-                "budget_tokens": 16384,
+                "visual_budget_tokens": 16384,
                 "max_steps": max_steps,
             },
         },
@@ -253,10 +254,43 @@ async def run_session(args):
             return encode_jpeg_url(raw, args.vlm_w, args.vlm_h, quality=74)
 
         t_session_start = time.monotonic()
-        ws = await open_realtime(args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40)
+        ws = await open_realtime(args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40, async_tools=args.async_tools)
+        ws_send_lock = asyncio.Lock()
+        async def ws_send(payload: dict):
+            async with ws_send_lock:
+                await ws.send(json.dumps(payload))
+
+        action_queue: asyncio.Queue = asyncio.Queue()
+        async_moves_completed = 0
+
+        async def key_worker():
+            nonlocal async_moves_completed
+            while True:
+                item = await action_queue.get()
+                if item is None:
+                    action_queue.task_done()
+                    break
+                batch_id, k = item
+                try:
+                    await page.keyboard.press(k)
+                    async_moves_completed += 1
+                    await ws_send({
+                        "type": "computer.async.result",
+                        "batch_id": batch_id,
+                        "kind": "press",
+                        "ok": True,
+                        "summary": f"pressed {LABEL_MAP.get(k, k)}",
+                    })
+                except Exception:
+                    pass
+                finally:
+                    action_queue.task_done()
+
+        worker_task = asyncio.create_task(key_worker()) if args.async_tools else None
+
         img0 = await fast_board_jpeg()
         m0 = await read_board_metrics(page)
-        await ws.send(json.dumps({
+        await ws_send({
             "type": "input_screen_frame",
             "image": img0,
             "width": args.vlm_w,
@@ -266,13 +300,13 @@ async def run_session(args):
             "ax_elements": "",
             "frame_seq": 1,
             "passive": True,
-        }))
+        })
         dialogue.append({
             "t": round(time.monotonic() - t_video_start, 3),
             "who": "you",
             "text": "Play 2048 live — lock the largest tile in the bottom-left and push as high as you can.",
         })
-        await ws.send(json.dumps({"type": "input_text", "text": PROMPT}))
+        await ws_send({"type": "input_text", "text": PROMPT})
 
         seq = 1
         sent_mid = False
@@ -281,11 +315,16 @@ async def run_session(args):
             for turn in range(1, args.max_turns + 1):
                 cmd_ev, text, ms, usage = await next_commands(ws)
                 t_act = time.monotonic() - t_video_start
+                batch_id = (cmd_ev or {}).get("batch_id", f"g2048-{turn}")
                 key = extract_key(cmd_ev, text)
                 prev_m = await read_board_metrics(page)
                 if key:
-                    await page.keyboard.press(key)
-                    await page.wait_for_timeout(75)
+                    if args.async_tools:
+                        await action_queue.put((batch_id, key))
+                        await asyncio.sleep(0.085)
+                    else:
+                        await page.keyboard.press(key)
+                        await page.wait_for_timeout(75)
                 else:
                     await page.wait_for_timeout(50)
 
@@ -347,23 +386,51 @@ async def run_session(args):
 
                 img_next = await fast_board_jpeg()
                 seq += 1
-                await ws.send(json.dumps({
-                    "type": "computer.command.results",
-                    "batch_id": (cmd_ev or {}).get("batch_id", f"g2048-{turn}"),
-                    "aborted": False,
-                    "has_done": False,
-                    "screen_changed": moved,
-                    "changed_cells": 64 if moved else 0,
-                    "pixel_diff_mad": 10.0 if moved else 0.0,
-                    "image": img_next,
-                    "width": args.vlm_w,
-                    "height": args.vlm_h,
-                    "front_app": "Chrome",
-                    "window_title": "2048" if moved else "2048 (blocked — try another arrow)",
-                    "ax_elements": "",
-                    "frame_seq": seq,
-                    "results": [{"index": 0, "kind": "press", "ok": True}],
-                }))
+                if args.async_tools:
+                    await ws_send({
+                        "type": "input_screen_frame",
+                        "image": img_next,
+                        "width": args.vlm_w,
+                        "height": args.vlm_h,
+                        "front_app": "Chrome",
+                        "window_title": "2048" if moved else "2048 (blocked — try another arrow)",
+                        "ax_elements": "",
+                        "frame_seq": seq,
+                        "passive": True,
+                    })
+                    await asyncio.sleep(0.115)
+                    res_msg = {
+                        "type": "computer.command.results",
+                        "batch_id": batch_id,
+                        "aborted": False,
+                        "has_done": False,
+                        "screen_changed": moved,
+                        "frame_seq": seq,
+                        "results": [{"index": 0, "kind": "press", "ok": True}],
+                    }
+                    if key:
+                        res_msg["status"] = "running"
+                        res_msg["summary"] = f"moved {LABEL_MAP.get(key, '')}"
+                        res_msg["results"][0]["status"] = "running"
+                    await ws_send(res_msg)
+                else:
+                    await ws_send({
+                        "type": "computer.command.results",
+                        "batch_id": batch_id,
+                        "aborted": False,
+                        "has_done": False,
+                        "screen_changed": moved,
+                        "changed_cells": 64 if moved else 0,
+                        "pixel_diff_mad": 10.0 if moved else 0.0,
+                        "image": img_next,
+                        "width": args.vlm_w,
+                        "height": args.vlm_h,
+                        "front_app": "Chrome",
+                        "window_title": "2048" if moved else "2048 (blocked — try another arrow)",
+                        "ax_elements": "",
+                        "frame_seq": seq,
+                        "results": [{"index": 0, "kind": "press", "ok": True}],
+                    })
 
                 if not sent_mid and turn >= args.mid_turn:
                     sent_mid = True
@@ -372,11 +439,14 @@ async def run_session(args):
                         "who": "you",
                         "text": MID_DIRECTIVE,
                     })
-                    await ws.send(json.dumps({"type": "input_text", "text": MID_DIRECTIVE}))
+                    await ws_send({"type": "input_text", "text": MID_DIRECTIVE})
                     print(f"  >>> mid-run user directive at step {turn}", flush=True)
         except Exception as exc:
             print(f"  [WARN {args.model}] stopped early at turn {len(turns)}: {exc}", flush=True)
         finally:
+            if worker_task is not None:
+                await action_queue.put(None)
+                await worker_task
             await ws.close()
             total_wall_s = time.monotonic() - t_session_start
             await rec_cdp.snapshot(page)
@@ -392,6 +462,8 @@ async def run_session(args):
     report = {
         "showcase": "B_2048",
         "model": args.model,
+        "async_tools": args.async_tools,
+        "async_moves_completed": async_moves_completed,
         "ws_url": args.ws_url,
         "vlm_size": [args.vlm_w, args.vlm_h],
         "turns": len(turns),
@@ -432,6 +504,7 @@ def main():
     ap.add_argument("--min-turns", type=int, default=180)
     ap.add_argument("--mid-turn", type=int, default=80)
     ap.add_argument("--auto-restart", action="store_true")
+    ap.add_argument("--sync", dest="async_tools", action="store_false", default=True)
     ap.add_argument("--game-dir", default=str(DEFAULT_2048_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_ROOT / "deepseek_v41"))
     args = ap.parse_args()

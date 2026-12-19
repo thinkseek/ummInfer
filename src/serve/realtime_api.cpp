@@ -481,14 +481,24 @@ struct RealtimeSession {
     };
     std::deque<AsyncToolRecord> async_in_flight;
     std::deque<AsyncToolRecord> async_completed;
+    std::deque<std::string> recent_completed_ids;
 
     void clear_async_queue() {
       async_in_flight.clear();
       async_completed.clear();
+      recent_completed_ids.clear();
     }
 
     void track_async_in_flight(AsyncToolRecord rec) {
       if (rec.batch_id.empty()) return;
+      // Fast tools often finish (computer.async.result) BEFORE the client's
+      // status=running ack lands; never resurrect an already-completed batch.
+      for (const auto& done : async_completed) {
+        if (done.batch_id == rec.batch_id) return;
+      }
+      for (const auto& done_id : recent_completed_ids) {
+        if (done_id == rec.batch_id) return;
+      }
       for (auto& existing : async_in_flight) {
         if (existing.batch_id == rec.batch_id) {
           existing = std::move(rec);
@@ -521,6 +531,10 @@ struct RealtimeSession {
           async_in_flight.erase(it);
           break;
         }
+      }
+      if (!batch_id.empty()) {
+        recent_completed_ids.push_back(batch_id);
+        while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
       }
       async_completed.push_back(std::move(rec));
       while (async_completed.size() > 16) {
@@ -733,7 +747,7 @@ struct RealtimeSession {
               recent_sigs.end();
       const bool same_as_prev = !sig.empty() && (sig == last_batch_sig);
       const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
-      if (!has_done && !batch_is_scroll && (same_as_prev || is_alternating)) {
+      if (!has_done && !batch_is_scroll && same_as_prev) {
         consecutive_same_action_streak += 1;
       } else {
         consecutive_same_action_streak = 0;

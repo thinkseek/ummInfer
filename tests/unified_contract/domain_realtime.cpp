@@ -4231,15 +4231,24 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                     st_done->value("completed_queued", -1) == 1,
                 "W151 computer.async.result did not emit async_tool_completed status");
 
-          // Next turn automatically drains completed_async_tools!
+          // Race: fast tool 2 completes BEFORE its status=running ack arrives.
+          client.send(json{{"type", "computer.async.result"},
+                           {"batch_id", async_bid2},
+                           {"kind", "press"},
+                           {"ok", true},
+                           {"summary", "press done"}});
+          check(client.wait_for("computer.status").has_value(),
+                "W151 early async completion did not emit status");
+          // Next turn automatically drains completed_async_tools; the late
+          // running ack must NOT resurrect batch 2 as in-flight.
           client.send(json{
               {"type", "computer.command.results"},
               {"batch_id", async_bid2},
+              {"status", "running"},
               {"aborted", false},
               {"has_done", false},
-              {"screen_changed", true},
               {"frame_seq", 951},
-              {"results", json::array({{{"kind", "wait"}, {"ok", true}}})},
+              {"results", json::array({{{"kind", "press"}, {"ok", true}, {"status", "running"}}})},
           });
           if (auto qa3 = h4.next_submit(h4.vlm_recv)) {
             const StagePayload sp3 = StagePayload::from_value(qa3->data);
@@ -4253,7 +4262,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             }
             const json o3 = json::parse(txt3);
             check(o3.contains("completed_async_tools") &&
-                      o3["completed_async_tools"].size() == 1 &&
+                      o3["completed_async_tools"].size() == 2 &&
                       o3["completed_async_tools"][0].value("batch_id", "") == async_bid1 &&
                       o3["completed_async_tools"][0].value("output", "") == "Compiled in 1.2s" &&
                       !o3.contains("in_flight_tools"),
@@ -4270,6 +4279,41 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                            {"aborted", false},
                            {"has_done", true},
                            {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
+
+          // W151.1: Alternating valid game moves (e.g. 2048 left/down corner strategy)
+          // must NOT increment consecutive_same_action_streak or trigger compact thinking spikes.
+          client.send(json{{"type", "input_text"}, {"text", "Play 2048 corner strategy"}});
+          bool alt_triggered_think = false;
+          for (int k = 1; k <= 8; ++k) {
+            if (auto qk = h4.next_submit(h4.vlm_recv)) {
+              const StagePayload spk = StagePayload::from_value(qk->data);
+              auto re_it = spk.request.params.find("reasoning_effort");
+              if (k >= 2 && re_it != spk.request.params.end() &&
+                  re_it->second.is_str() && re_it->second.as_str() == "minimal") {
+                alt_triggered_think = true;
+              }
+              const std::string reply = (k < 8)
+                  ? ((k % 2 == 1) ? "<sky_cmd>\npress left\n</sky_cmd>"
+                                  : "<sky_cmd>\npress down\n</sky_cmd>")
+                  : "<sky_cmd>\ndone alt clean\n</sky_cmd>";
+              h4.complete(qk->request_id, "vlm", true, text_result(reply));
+            }
+            auto ck = client.wait_for("computer.commands");
+            check(ck.has_value(), "W151.1 alternating step missing commands");
+            check(client.wait_for("response.completed").has_value(),
+                  "W151.1 alternating step missing completed");
+            client.send(json{
+                {"type", "computer.command.results"},
+                {"batch_id", ck ? ck->value("batch_id", "alt") : "alt"},
+                {"aborted", false},
+                {"has_done", k == 8},
+                {"screen_changed", true},
+                {"frame_seq", 960 + k},
+                {"results", json::array({{{"kind", k < 8 ? "press" : "done"}, {"ok", true}}})},
+            });
+          }
+          check(!alt_triggered_think,
+                "W151.1 alternating valid moves (left/down) falsely triggered compact thinking");
         }
       }
     }
