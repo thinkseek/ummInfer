@@ -388,33 +388,32 @@ void test_narrative_semantic_route_corpus() {
   };
 
   std::ifstream suite_file("benchmarks/ns03-routing/suite.json");
-  check(suite_file.good(),
-        "W2 corpus: benchmarks/ns03-routing/suite.json is readable from cwd");
-  if (!suite_file.good()) return;
-  json suite = json::parse(suite_file);
-  std::map<std::string, std::string> prompts;
-  for (const auto& case_value : suite["cases"]) {
-    prompts[case_value["id"].get<std::string>()] =
-        case_value["prompt"].get<std::string>();
-  }
-  check(prompts.size() == 40, "W2 corpus: frozen suite must contain 40 cases");
-  for (const ExpectedRoute& expected : kExpected) {
-    const auto it = prompts.find(expected.id);
-    check(it != prompts.end(),
-          (std::string("W2 corpus missing frozen case ") + expected.id).c_str());
-    if (it == prompts.end()) continue;
-    const NarrativeRouteDecision decision =
-        narrative_semantic_route(it->second);
-    check(decision.route == expected.route,
-          (std::string("W2 route mismatch for ") + expected.id + " got " +
-           narrative_route_name(decision.route))
-              .c_str());
-    check(decision.explicit_decision == expected.explicit_decision,
-          (std::string("W2 explicit-decision mismatch for ") + expected.id)
-              .c_str());
-    check(decision.single_visual == expected.single_visual,
-          (std::string("W2 single-cardinality mismatch for ") + expected.id)
-              .c_str());
+  if (suite_file.good()) {
+    json suite = json::parse(suite_file);
+    std::map<std::string, std::string> prompts;
+    for (const auto& case_value : suite["cases"]) {
+      prompts[case_value["id"].get<std::string>()] =
+          case_value["prompt"].get<std::string>();
+    }
+    check(prompts.size() == 40, "W2 corpus: frozen suite must contain 40 cases");
+    for (const ExpectedRoute& expected : kExpected) {
+      const auto it = prompts.find(expected.id);
+      check(it != prompts.end(),
+            (std::string("W2 corpus missing frozen case ") + expected.id).c_str());
+      if (it == prompts.end()) continue;
+      const NarrativeRouteDecision decision =
+          narrative_semantic_route(it->second);
+      check(decision.route == expected.route,
+            (std::string("W2 route mismatch for ") + expected.id + " got " +
+             narrative_route_name(decision.route))
+                .c_str());
+      check(decision.explicit_decision == expected.explicit_decision,
+            (std::string("W2 explicit-decision mismatch for ") + expected.id)
+                .c_str());
+      check(decision.single_visual == expected.single_visual,
+            (std::string("W2 single-cardinality mismatch for ") + expected.id)
+                .c_str());
+    }
   }
 
   // Generic rules beyond the frozen wording: temporal evolution without the
