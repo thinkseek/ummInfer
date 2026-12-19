@@ -4060,11 +4060,73 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 {"screen_changed", true},
                 {"changed_cells", 48},
                 {"pixel_diff_mad", 6.0},
+                {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                {"width", 420},
+                {"height", 168},
+                {"front_app", "Chrome"},
+                {"window_title", k == 7 ? "Chrome Dino Run" : "Live Arcade"},
+                {"frame_seq", 900 + k},
                 {"results", json::array({{{"kind", k < 7 ? "press" : "done"}, {"ok", true}}})},
             });
           }
           check(saw_early_reflex, "W150.11 animation-masked repeat guard fired too early on turns 1..5");
           check(saw_anim_repeat_hint, "W150.11 animation-masked repeat guard did not inject advisory hint after 6 identical actions");
+          // W150.12: Passive `wait` observation turns during live animated games
+          // (e.g. watching for obstacles in Chrome Dino) must NEVER trigger
+          // animation_masked_repeat or compact thinking latency spikes.
+          client.send(json{{"type", "input_text"}, {"text", "Watch for cacti and jump when close"}});
+          bool wait_triggered_repeat = false;
+          std::string wait_diag;
+          for (int k = 1; k <= 8; ++k) {
+            if (auto qk = h4.next_submit(h4.vlm_recv)) {
+              const StagePayload spk = StagePayload::from_value(qk->data);
+              const auto& pmap = spk.request.params;
+              auto re_it = pmap.find("reasoning_effort");
+              if (k >= 2 && k <= 7 && re_it != pmap.end() &&
+                  re_it->second.is_str() &&
+                  re_it->second.as_str() == "minimal") {
+                wait_triggered_repeat = true;
+                wait_diag += " k=" + std::to_string(k) + ":minimal";
+              }
+              const auto& kmsgs = spk.request.inputs.as_map().at("messages").as_array();
+              const auto& kcontent = kmsgs.back().as_map().at("content");
+              std::string k_txt;
+              if (kcontent.is_str()) k_txt = kcontent.as_str();
+              else if (kcontent.is_array()) {
+                for (const auto& p : kcontent.as_array()) {
+                  if (p.is_map() && p.as_map().count("text")) {
+                    k_txt += p.as_map().at("text").as_str();
+                  }
+                }
+              }
+              if (k >= 2 && k <= 7 &&
+                  k_txt.find("background animation kept screen pixels changing") != std::string::npos) {
+                wait_triggered_repeat = true;
+                wait_diag += " k=" + std::to_string(k) + ":hint";
+              }
+              const std::string reply = k < 8
+                  ? "<sky_cmd>\nwait 100\n</sky_cmd>"
+                  : "<sky_cmd>\ndone jumped cleanly\n</sky_cmd>";
+              h4.complete(qk->request_id, "vlm", true, text_result(reply));
+            }
+            auto ck = client.wait_for("computer.commands");
+            check(ck.has_value(), "W150.12 passive-wait step missing commands");
+            check(client.wait_for("response.completed").has_value(),
+                  "W150.12 passive-wait step missing completed");
+            client.send(json{
+                {"type", "computer.command.results"},
+                {"batch_id", ck ? ck->value("batch_id", "pw") : "pw"},
+                {"aborted", false},
+                {"has_done", k == 8},
+                {"screen_changed", true},
+                {"changed_cells", 24},
+                {"pixel_diff_mad", 2.0},
+                {"window_title", "Chrome Dino Run"},
+                {"frame_seq", 920 + k},
+                {"results", json::array({{{"kind", k < 8 ? "wait" : "done"}, {"ok", true}}})},
+            });
+          }
+          check(!wait_triggered_repeat, ("W150.12 passive wait turns falsely triggered:" + wait_diag).c_str());
         }
       }
     }

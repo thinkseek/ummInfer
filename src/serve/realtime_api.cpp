@@ -202,8 +202,8 @@ class LiveVisualCtrlClient {
       }
       sock = zmq_socket(ctx, ZMQ_REQ);
       const int linger = 0;
-      const int rcv_to = 12000;
-      const int snd_to = 5000;
+      const int rcv_to = 3000;
+      const int snd_to = 3000;
       zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));
       zmq_setsockopt(sock, ZMQ_RCVTIMEO, &rcv_to, sizeof(rcv_to));
       zmq_setsockopt(sock, ZMQ_SNDTIMEO, &snd_to, sizeof(snd_to));
@@ -666,7 +666,7 @@ struct RealtimeSession {
               recent_sigs.end();
       const bool same_as_prev = !sig.empty() && (sig == last_batch_sig);
       const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
-      if (!has_done && (same_as_prev || is_alternating)) {
+      if (!has_done && !batch_is_scroll && (same_as_prev || is_alternating)) {
         consecutive_same_action_streak += 1;
       } else {
         consecutive_same_action_streak = 0;
@@ -1036,17 +1036,22 @@ class RealtimeApi::Impl {
     if (const char* env_ep = std::getenv("UMM_VLM_CONTROL_ENDPOINT");
         env_ep != nullptr && *env_ep != '\0') {
       vis_ctrl_ep = env_ep;
-    } else if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
-        env_ep != nullptr && *env_ep != '\0') {
-      vis_ctrl_ep = env_ep;
-    } else if (config_.atd_endpoint.rfind("ipc://", 0) == 0) {
-      const size_t slash = config_.atd_endpoint.rfind('/');
-      if (slash != std::string::npos && slash > 6) {
-        const std::string cand_path =
-            config_.atd_endpoint.substr(6, slash - 5) + "inkling2-ctrl";
-        std::error_code ec;
-        if (std::filesystem::exists(cand_path, ec)) {
-          vis_ctrl_ep = "ipc://" + cand_path;
+    } else if (!config_.vlm_ctrl_endpoint.empty()) {
+      vis_ctrl_ep = config_.vlm_ctrl_endpoint;
+    } else if (serve_detail::lower_ascii(config_.model).find("inkling") !=
+               std::string::npos) {
+      if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
+          env_ep != nullptr && *env_ep != '\0') {
+        vis_ctrl_ep = env_ep;
+      } else if (config_.atd_endpoint.rfind("ipc://", 0) == 0) {
+        const size_t slash = config_.atd_endpoint.rfind('/');
+        if (slash != std::string::npos && slash > 6) {
+          const std::string cand_path =
+              config_.atd_endpoint.substr(6, slash - 5) + "inkling2-ctrl";
+          std::error_code ec;
+          if (std::filesystem::exists(cand_path, ec)) {
+            vis_ctrl_ep = "ipc://" + cand_path;
+          }
         }
       }
     }
@@ -3210,7 +3215,8 @@ class RealtimeApi::Impl {
           hit_excalidraw_panel = true;
         }
       }
-      if (c.kind == serve_detail::SkyCommandKind::kScroll) {
+      if (c.kind == serve_detail::SkyCommandKind::kScroll ||
+          c.kind == serve_detail::SkyCommandKind::kWait) {
         has_scroll = true;
       } else {
         has_non_scroll = true;
@@ -3540,7 +3546,7 @@ class RealtimeApi::Impl {
     }
     if (session->sky.repeat_batch_warning_pending) {
       session->sky.repeat_batch_warning_pending = false;
-      if (session->sky.consecutive_repeat_batches >= 1) {
+      if (session->sky.consecutive_repeat_batches >= 1 && !progressing_reflex) {
         advisory_hint +=
             "ADVISORY (non-blocking): You have executed a similar/repeated batch "
             "(" + (session->sky.last_repeat_kind.empty()
@@ -3558,7 +3564,8 @@ class RealtimeApi::Impl {
               {"count", session->sky.consecutive_repeat_batches},
               {"detail", "检测到相似操作，已附带画面诊断提示由模型自主判断是否换方案…"}});
       }
-    } else if (animation_masked_repeat) {
+    }
+    if (advisory_hint.empty() && animation_masked_repeat) {
       advisory_hint +=
           "ADVISORY (non-blocking): You repeated the exact same action " +
           std::to_string(session->sky.consecutive_same_action_streak) +
@@ -3755,12 +3762,19 @@ class RealtimeApi::Impl {
         session->pending_safety_check_id.clear();
         session->pending_safety_response_id.clear();
         session->pending_safety_commands.clear();
+        std::string clean_goal = text;
+        if (clean_goal.rfind("[Earlier session notes", 0) == 0) {
+          const size_t close_pos = clean_goal.find("]\n");
+          if (close_pos != std::string::npos) {
+            clean_goal = clean_goal.substr(close_pos + 2);
+          }
+        }
         const bool is_cont = !session->sky.goal.empty() &&
-                             sky_is_continuation_utterance(text);
+                             sky_is_continuation_utterance(clean_goal);
         if (!is_cont) {
           session->computer_step_count = 0;
         }
-        session->sky.begin_user_turn(is_cont ? session->sky.goal : text,
+        session->sky.begin_user_turn(is_cont ? session->sky.goal : clean_goal,
                                      is_cont);
         if (is_cont) {
           effective_text =

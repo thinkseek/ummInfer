@@ -379,6 +379,14 @@ int run_serve(const Flags& flags) {
   const std::string entry_ep = flag(flags, "entry-endpoint");
   const std::string vlm_name = flag(flags, "vlm-entry", "vlm");
   const std::string vlm_ep = flag(flags, "vlm-entry-endpoint");
+  api_config.vlm_ctrl_endpoint = flag(flags, "vlm-ctrl-endpoint");
+  if (api_config.vlm_ctrl_endpoint.empty() && vlm_ep.rfind("ipc://", 0) == 0) {
+    const std::string cand_ctrl = vlm_ep.substr(6) + "-ctrl";
+    std::error_code ctrl_ec;
+    if (std::filesystem::exists(cand_ctrl, ctrl_ec)) {
+      api_config.vlm_ctrl_endpoint = "ipc://" + cand_ctrl;
+    }
+  }
   const std::string image_name = flag(flags, "image-entry", "image");
   const std::string image_ep = flag(flags, "image-entry-endpoint");
   const std::string tts_name = flag(flags, "tts-entry", "tts");

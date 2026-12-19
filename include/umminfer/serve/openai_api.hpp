@@ -53,6 +53,10 @@ struct ApiConfig {
   // Opt-in Fish Audio Realtime1-Mini ATD ZMQ REP endpoint (ipc://...) for
   // semantic 320 ms turn detection in /v1/realtime. Empty keeps EchoRobustVad.
   std::string atd_endpoint;
+  // Opt-in live visual-memory control socket (ipc://...) matching the configured
+  // VLM entry stage (`<vlm-entry-endpoint>-ctrl`). Prevents cross-model stale
+  // socket pickup when serving DeepSeek-V4.1 alongside an older inkling2 IPC dir.
+  std::string vlm_ctrl_endpoint;
   // Opt-in system prompt prepended to realtime spoken turns (e.g. spoken
   // homophone correction & concise conversational style). Empty keeps legacy
   // single-user-message payloads unchanged.

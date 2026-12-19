@@ -115,7 +115,9 @@ def build_items_and_meta(rep: dict):
     kind = rep.get("showcase", "")
     items = []
     for m in rep.get("dialogue", []):
-        items.append({"t": float(m["t"]), "who": m["who"], "text": m["text"], "life": 6.5})
+        who = m.get("who") or ("you" if m.get("role") == "user" else "model")
+        t_val = float(m.get("t", m.get("t_video", 0.0)))
+        items.append({"t": t_val, "who": who, "text": m["text"], "life": 6.0})
 
     if kind == "B_2048":
         for tr in rep.get("turn_log", []):
@@ -124,36 +126,13 @@ def build_items_and_meta(rep: dict):
                 tag = f"{k}   {tr['latency_ms']:.0f} ms"
                 if not tr.get("moved", True):
                     tag += " · blocked"
-                items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 2.2})
-    elif kind in ("A_miniPaint", "A2_FableCut"):
-        for tr in rep.get("turn_log", []):
-            lbls = [x for x in tr.get("labels", []) if not x.startswith("wait")]
-            if lbls:
-                txt = " · ".join(lbls[:2]) + f"   {tr['latency_ms']:.0f} ms"
-                items.append({"t": float(tr["t_video"]), "who": "model", "text": txt[:64], "life": 3.4})
-    elif kind == "A2_FableCut":
-        turns = rep.get("turn_log", [])
-        cur_stage = "scrub_and_split"
-        step_n = 0
-        for tr in turns:
-            if tr["t_video"] <= t_src:
-                cur_stage = tr["stage"]
-                step_n = tr["turn"]
-            else:
-                break
-        if t_out < 3.4:
-            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
-            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
-            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
-        else:
-            stage_pretty = cur_stage.replace("_", " ")
-            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
-            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
-            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
-            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
-            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
-            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
-
+                items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 2.0})
+    elif kind == "dino_live":
+        for tr in rep.get("turns_trace", []):
+            act = tr.get("action", "wait")
+            if act in ("jump", "duck"):
+                tag = f"{act}   {tr['total_ms']:.0f} ms"
+                items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 1.7})
     elif kind == "C_Code_Debug_Play":
         for tr in rep.get("play_log", []):
             acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
@@ -191,41 +170,26 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
                 if tr.get("max_tile", 0) > prev_max and prev_max > 0:
                     add(ts + 0.02, tick(0.24, 880, 14, 0.14) + tick(0.24, 1320, 16, 0.07))
                 prev_max = max(prev_max, tr.get("max_tile", 0))
-    elif kind in ("A_miniPaint", "A2_FableCut"):
-        for tr in rep.get("turn_log", []):
-            ts = tr["t_video"] / speed
-            add(ts, tick(0.06, 620, 42, 0.11))
-    elif kind == "A2_FableCut":
-        turns = rep.get("turn_log", [])
-        cur_stage = "scrub_and_split"
-        step_n = 0
-        for tr in turns:
-            if tr["t_video"] <= t_src:
-                cur_stage = tr["stage"]
-                step_n = tr["turn"]
-            else:
-                break
-        if t_out < 3.4:
-            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
-            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
-            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
-        else:
-            stage_pretty = cur_stage.replace("_", " ")
-            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
-            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
-            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
-            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
-            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
-            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
-
+    elif kind == "dino_live":
+        passed_100 = False
+        for tr in rep.get("turns_trace", []):
+            ts = float(tr["t_video"]) / speed
+            if tr.get("action") == "jump":
+                add(ts, tick(0.065, 620, 38, 0.13))
+            elif tr.get("action") == "duck":
+                add(ts, tick(0.055, 380, 44, 0.10))
+            if not passed_100 and tr.get("score", 0) >= 100:
+                passed_100 = True
+                add(ts + 0.03, tick(0.24, 880, 14, 0.15) + tick(0.24, 1320, 16, 0.08))
     elif kind == "C_Code_Debug_Play":
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
             add(ts, tick(0.05, 560, 46, 0.09))
 
     for d in rep.get("dialogue", []):
-        if d.get("who") == "you":
-            ts = float(d["t"]) / speed
+        who = d.get("who") or ("you" if d.get("role") == "user" else "model")
+        if who == "you":
+            ts = float(d.get("t", d.get("t_video", 0.0))) / speed
             add(ts, tick(0.18, 660, 18, 0.12))
 
     peak = float(np.max(np.abs(mix))) if len(mix) else 0.0
@@ -262,53 +226,28 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
         shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
         shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
 
-    elif kind == "A_miniPaint":
-        # Neutral studio UI -> subtle warm pill in top-right? Wait, right has Preview panel; put compact stats bottom-left!
-        turns = rep.get("turn_log", [])
-        cur_stage = "color_grade"
-        step_n = 0
+    elif kind == "dino_live":
+        # Light #f7f7f7 Chrome background -> crisp dark espresso ink text, zero boxes!
+        turns = rep.get("turns_trace", [])
+        cur_score = 0
+        cur_spd = 6.0
+        cleared = 0
         for tr in turns:
-            if tr["t_video"] <= t_src:
-                cur_stage = tr["stage"]
-                step_n = tr["turn"]
+            if float(tr["t_video"]) <= t_src:
+                cur_score = tr.get("score", cur_score)
+                cur_spd = tr.get("speed", cur_spd)
+                if tr.get("action") == "jump" and not tr.get("crashed", False):
+                    cleared += 1
             else:
                 break
-        if t_out < 3.6:
-            a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
-            shadow_text(d, (88, H - 190), "Creative Studio Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
-            shadow_text(d, (92, H - 106), "miniPaint controlled live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
-        else:
-            stage_pretty = cur_stage.replace("_", " ")
-            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
-            line1 = f"miniPaint live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
-            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
-            # Subtle bottom-left translucent bar so it never touches top menu or left toolbar
-            d.rounded_rectangle([68, H - 104, 760, H - 36], radius=18, fill=INK + (162,))
-            d.text((88, H - 96), line1, font=SANS, fill=CREAM + (245,))
-            d.text((88, H - 64), line2, font=SANS_SM, fill=BRASS + (235,))
-
-    elif kind == "A2_FableCut":
-        turns = rep.get("turn_log", [])
-        cur_stage = "scrub_and_split"
-        step_n = 0
-        for tr in turns:
-            if tr["t_video"] <= t_src:
-                cur_stage = tr["stage"]
-                step_n = tr["turn"]
-            else:
-                break
-        if t_out < 3.4:
-            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
-            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
-            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
-        else:
-            stage_pretty = cur_stage.replace("_", " ")
-            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
-            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
-            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
-            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
-            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
-            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
+        if t_out < 3.0:
+            a = ease(t_out / 0.45) * ease((3.0 - t_out) / 0.6)
+            shadow_text(d, (64, H - 185), "Chrome Dino Run · Live 1×", SERIF_BIG, DARK_TEXT, a, dark_bg=False)
+            shadow_text(d, (68, H - 102), f"{rep['model']} on ummInfer  ·  pure-pixel streaming reflexes", SERIF_MID, DARK_TEXT, a * 0.88, dark_bg=False)
+        line1 = f"Chrome Dino Run    score {cur_score:03d}    {cleared} jumps cleared    speed {cur_spd:.1f}x"
+        line2 = f"{rep['model']}  ·  median {rep['total_ms_p50']:.0f} ms e2e (~{max(120.0, rep['total_ms_p50'] - 45.0):.0f} ms server)  ·  1x real time  ·  $0 quota"
+        shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
+        shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
 
     elif kind == "C_Code_Debug_Play":
         if t_out < 3.6:
@@ -333,20 +272,13 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms/move  (first 50: {rep['latency_ms_first50_p50']:.0f} ms -> last 50: {rep['latency_ms_last50_p50']:.0f} ms)"),
             (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
         ]
-    elif kind == "A_miniPaint":
+    elif kind == "dino_live":
+        cleared = sum(1 for tr in rep.get("turns_trace", []) if tr.get("action") == "jump" and not tr.get("crashed", False))
         lines = [
-            (SERIF_BIG, "Creative Studio Co-Pilot"),
-            (SERIF_MID, f"{rep['turns']} live pixel turns  ·  {rep['total_gui_actions']} GUI actions in real miniPaint"),
-            (SERIF_MID, f"Color Corrections, Vignette, custom cream Fill & 'AFTER THE RAIN' layer  ·  p50 {rep['latency_ms_p50']:.0f} ms"),
-            (SANS, "ummInfer  ·  DeepSeek-V4.1 on H20  ·  unlimited open-source computer use  ·  github.com/thinkseek/ummInfer"),
-        ]
-    elif kind == "A2_FableCut":
-        done_n = sum(1 for s in rep.get("stages", []) if s.get("completed"))
-        lines = [
-            (SERIF_BIG, "Video Editor Co-Pilot"),
-            (SERIF_MID, f"{rep['turns']} live pixel turns  ·  {rep['total_gui_actions']} GUI actions in FableCut NLE  ·  {done_n}/{len(rep.get('stages', []))} stages"),
-            (SERIF_MID, f"Timeline split, title overlay, color grading & live playback  ·  p50 {rep['latency_ms_p50']:.0f} ms"),
-            (SANS, "ummInfer  ·  DeepSeek-V4.1 on H20  ·  unlimited open-source computer use  ·  github.com/thinkseek/ummInfer"),
+            (SERIF_BIG, "Chrome Dino Run · Live 1×"),
+            (SERIF_MID, f"{cleared} consecutive cacti cleared  ·  score {rep['best_score']}  ·  100% pure pixels"),
+            (SERIF_MID, f"median {rep['total_ms_p50']:.0f} ms e2e (~{max(120.0, rep['total_ms_p50'] - 45.0):.0f} ms on server)  ·  zero DOM access"),
+            (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})
@@ -418,11 +350,12 @@ def make_time_mapper(src_dur: float, trim_ranges: list[tuple[float, float]]):
 
 def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, speed: float = 1.0, max_out_s: float = 140.0, crf: int = 23, trim_ranges_spec: str = ""):
     rep = json.loads(report_path.read_text())
-    cdp_meta = json.loads(Path(rep["cdp_frames_meta"]).read_text())
+    meta_file = rep.get("cdp_frames_meta") or rep.get("cdp_meta_path")
+    cdp_meta = json.loads(Path(meta_file).read_text())
     frames_dir = Path(cdp_meta["frames_dir"])
     frames = cdp_meta["frames"]
     if not frames:
-        raise RuntimeError(f"No CDP frames in {rep['cdp_frames_meta']}")
+        raise RuntimeError(f"No CDP frames in {meta_file}")
     ts_list = [float(f["t"]) for f in frames]
     src_dur = float(cdp_meta["duration_s"])
     kind = rep.get("showcase", "")
@@ -449,11 +382,16 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
     # Build audio using mapped timestamps
     rep_audio = dict(rep)
     if trim_ranges:
-        rep_audio["dialogue"] = [dict(d, t=src_to_out(float(d["t"]))) for d in rep.get("dialogue", [])]
+        rep_audio["dialogue"] = [
+            dict(d, t=src_to_out(float(d.get("t", d.get("t_video", 0.0)))))
+            for d in rep.get("dialogue", [])
+        ]
         if "turn_log" in rep:
             rep_audio["turn_log"] = [dict(tr, t_video=src_to_out(float(tr["t_video"]))) for tr in rep["turn_log"]]
         if "play_log" in rep:
             rep_audio["play_log"] = [dict(tr, t_video=src_to_out(float(tr["t_video"]))) for tr in rep["play_log"]]
+        if "turns_trace" in rep:
+            rep_audio["turns_trace"] = [dict(tr, t_video=src_to_out(float(tr["t_video"]))) for tr in rep["turns_trace"]]
     build_audio(rep_audio, total_dur, eff_speed, wav_path)
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)

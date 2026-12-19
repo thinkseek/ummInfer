@@ -194,7 +194,7 @@ async def run_session(args):
             args=["--disable-gpu-vsync", "--force-device-scale-factor=1"],
         )
         context = await browser.new_context(
-            viewport={"width": 1920, "height": 1080},
+            viewport={"width": 1920, "height": 993},
         )
         page = await context.new_page()
         await page.goto(url, wait_until="domcontentloaded")
@@ -203,7 +203,7 @@ async def run_session(args):
                 margin: 0 !important;
                 padding: 0 !important;
                 width: 1920px !important;
-                height: 1080px !important;
+                height: 993px !important;
                 background: #faf8ef !important;
                 overflow: hidden !important;
                 display: flex !important;
@@ -214,7 +214,7 @@ async def run_session(args):
                 width: 500px !important;
                 min-width: 500px !important;
                 overflow: visible !important;
-                transform: scale(1.32);
+                transform: scale(1.24);
                 transform-origin: center center;
                 margin: 0 !important;
             }
@@ -231,16 +231,34 @@ async def run_session(args):
 
         rec_cdp = CdpRecorder(out_dir, quality=90)
         await rec_cdp.start(page)
-        await rec_cdp.snapshot(page)
+        await page.wait_for_timeout(120)
         t_video_start = rec_cdp.t0
+
+        board_box = await page.locator(".container").bounding_box()
+        clip_rect = {
+            "x": max(0.0, board_box["x"] - 12.0),
+            "y": max(0.0, board_box["y"] - 12.0),
+            "width": board_box["width"] + 24.0,
+            "height": board_box["height"] + 24.0,
+            "scale": 1.0,
+        }
+
+        async def fast_board_jpeg() -> str:
+            res = await rec_cdp.cdp.send("Page.captureScreenshot", {
+                "format": "jpeg",
+                "quality": 76,
+                "clip": clip_rect,
+            })
+            raw = base64.b64decode(res["data"])
+            return encode_jpeg_url(raw, args.vlm_w, args.vlm_h, quality=74)
 
         t_session_start = time.monotonic()
         ws = await open_realtime(args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40)
-        png0 = await page.screenshot(type="png")
+        img0 = await fast_board_jpeg()
         m0 = await read_board_metrics(page)
         await ws.send(json.dumps({
             "type": "input_screen_frame",
-            "image": encode_jpeg_url(png0, args.vlm_w, args.vlm_h),
+            "image": img0,
             "width": args.vlm_w,
             "height": args.vlm_h,
             "front_app": "Chrome",
@@ -267,9 +285,9 @@ async def run_session(args):
                 prev_m = await read_board_metrics(page)
                 if key:
                     await page.keyboard.press(key)
-                    await page.wait_for_timeout(125)
+                    await page.wait_for_timeout(75)
                 else:
-                    await page.wait_for_timeout(80)
+                    await page.wait_for_timeout(50)
 
                 cur_m = await read_board_metrics(page)
                 moved = (cur_m["grid"] != prev_m["grid"])
@@ -327,7 +345,7 @@ async def run_session(args):
                     cur_m = await read_board_metrics(page)
                     stalled_streak = 0
 
-                png = await page.screenshot(type="png")
+                img_next = await fast_board_jpeg()
                 seq += 1
                 await ws.send(json.dumps({
                     "type": "computer.command.results",
@@ -337,7 +355,7 @@ async def run_session(args):
                     "screen_changed": moved,
                     "changed_cells": 64 if moved else 0,
                     "pixel_diff_mad": 10.0 if moved else 0.0,
-                    "image": encode_jpeg_url(png, args.vlm_w, args.vlm_h),
+                    "image": img_next,
                     "width": args.vlm_w,
                     "height": args.vlm_h,
                     "front_app": "Chrome",
