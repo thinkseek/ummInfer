@@ -1,0 +1,2880 @@
+{
+  "showcase": "dino_live",
+  "model": "deepseek-v41-native",
+  "async_tools": true,
+  "async_results_completed": 6,
+  "vlm_shape": "420x168",
+  "true_1x_realtime": true,
+  "turns": 77,
+  "runs": 5,
+  "play_wall_s": 28.92,
+  "best_score": 47,
+  "jumps": 6,
+  "ducks": 0,
+  "waits": 71,
+  "crashes": [
+    {
+      "run": 1,
+      "turn": 17,
+      "t_video": 9.315,
+      "score": 47,
+      "speed": 6.67,
+      "action": "wait",
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 56,
+        "y": 105,
+        "w": 34,
+        "dx": -12
+      },
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      }
+    },
+    {
+      "run": 2,
+      "turn": 33,
+      "t_video": 15.151,
+      "score": 43,
+      "speed": 6.28,
+      "action": "wait",
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 60,
+        "y": 90,
+        "w": 25,
+        "dx": -8
+      },
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      }
+    },
+    {
+      "run": 3,
+      "turn": 47,
+      "t_video": 20.786,
+      "score": 43,
+      "speed": 6.28,
+      "action": "wait",
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 49,
+        "y": 105,
+        "w": 17,
+        "dx": -19
+      },
+      "trex_before": {
+        "x": 24,
+        "y": 89,
+        "jumping": true,
+        "ducking": false,
+        "status": "CRASHED"
+      }
+    },
+    {
+      "run": 4,
+      "turn": 62,
+      "t_video": 26.541,
+      "score": 42,
+      "speed": 6.28,
+      "action": "wait",
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 57,
+        "y": 105,
+        "w": 17,
+        "dx": -11
+      },
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      }
+    },
+    {
+      "run": 5,
+      "turn": 77,
+      "t_video": 32.189,
+      "score": 43,
+      "speed": 6.28,
+      "action": "wait",
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 51,
+        "y": 90,
+        "w": 25,
+        "dx": -17
+      },
+      "trex_before": {
+        "x": 24,
+        "y": 90,
+        "jumping": true,
+        "ducking": false,
+        "status": "CRASHED"
+      }
+    }
+  ],
+  "capture_ms_p50": 2.7,
+  "total_ms_p50": 155.3,
+  "total_ms_p90": 173.7,
+  "loop_ms_p50": 159.9,
+  "dialogue": [
+    {
+      "t_video": 4.36,
+      "role": "user",
+      "text": "Play Chrome Dino Run live at 1× speed with async non-blocking tools & continuous video append!"
+    },
+    {
+      "t_video": 18.579,
+      "role": "user",
+      "text": "Speed is picking up — jump a hair earlier as cacti enter the left-center zone!"
+    }
+  ],
+  "cdp_meta_path": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_dino_async/cdp_frames.json",
+  "forensics_path": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_dino_async/session_forensics.jsonl",
+  "turns_trace": [
+    {
+      "turn": 1,
+      "run": 1,
+      "t_video": 4.64,
+      "capture_ms": 5.1,
+      "ttft_ms": 140.1,
+      "total_ms": 143.9,
+      "exec_ms": 0.0,
+      "loop_ms": 150.2,
+      "pixel_mad": 1.302,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 3,
+      "speed": 6.12,
+      "trex_before": {
+        "x": 22,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 2,
+      "run": 1,
+      "t_video": 4.922,
+      "capture_ms": 3.2,
+      "ttft_ms": 139.0,
+      "total_ms": 142.5,
+      "exec_ms": 0.0,
+      "loop_ms": 147.7,
+      "pixel_mad": 0.481,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 6,
+      "speed": 6.15,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 3,
+      "run": 1,
+      "t_video": 5.201,
+      "capture_ms": 2.4,
+      "ttft_ms": 138.4,
+      "total_ms": 142.0,
+      "exec_ms": 0.0,
+      "loop_ms": 146.2,
+      "pixel_mad": 0.218,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 8,
+      "speed": 6.19,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 4,
+      "run": 1,
+      "t_video": 5.478,
+      "capture_ms": 3.1,
+      "ttft_ms": 139.2,
+      "total_ms": 142.4,
+      "exec_ms": 0.0,
+      "loop_ms": 148.3,
+      "pixel_mad": 0.391,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 11,
+      "speed": 6.22,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 5,
+      "run": 1,
+      "t_video": 5.758,
+      "capture_ms": 2.4,
+      "ttft_ms": 137.9,
+      "total_ms": 141.5,
+      "exec_ms": 0.0,
+      "loop_ms": 146.2,
+      "pixel_mad": 0.231,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 14,
+      "speed": 6.25,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 6,
+      "run": 1,
+      "t_video": 6.156,
+      "capture_ms": 3.5,
+      "ttft_ms": 262.0,
+      "total_ms": 262.1,
+      "exec_ms": 0.0,
+      "loop_ms": 267.8,
+      "pixel_mad": 0.394,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 18,
+      "speed": 6.3,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 7,
+      "run": 1,
+      "t_video": 6.455,
+      "capture_ms": 3.1,
+      "ttft_ms": 145.6,
+      "total_ms": 145.7,
+      "exec_ms": 0.0,
+      "loop_ms": 150.8,
+      "pixel_mad": 2.241,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 20,
+      "speed": 6.34,
+      "trex_before": {
+        "x": 24,
+        "y": 1,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 8,
+      "run": 1,
+      "t_video": 6.744,
+      "capture_ms": 2.7,
+      "ttft_ms": 152.8,
+      "total_ms": 152.8,
+      "exec_ms": 0.0,
+      "loop_ms": 157.6,
+      "pixel_mad": 2.126,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 23,
+      "speed": 6.37,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 9,
+      "run": 1,
+      "t_video": 7.021,
+      "capture_ms": 3.4,
+      "ttft_ms": 140.4,
+      "total_ms": 140.4,
+      "exec_ms": 0.0,
+      "loop_ms": 145.8,
+      "pixel_mad": 0.463,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 26,
+      "speed": 6.4,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 10,
+      "run": 1,
+      "t_video": 7.298,
+      "capture_ms": 2.8,
+      "ttft_ms": 139.2,
+      "total_ms": 139.3,
+      "exec_ms": 0.0,
+      "loop_ms": 144.3,
+      "pixel_mad": 0.501,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 28,
+      "speed": 6.44,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 11,
+      "run": 1,
+      "t_video": 7.6,
+      "capture_ms": 2.5,
+      "ttft_ms": 166.0,
+      "total_ms": 166.1,
+      "exec_ms": 0.0,
+      "loop_ms": 170.2,
+      "pixel_mad": 0.505,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 31,
+      "speed": 6.47,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 12,
+      "run": 1,
+      "t_video": 7.879,
+      "capture_ms": 2.5,
+      "ttft_ms": 143.8,
+      "total_ms": 143.9,
+      "exec_ms": 0.0,
+      "loop_ms": 149.6,
+      "pixel_mad": 1.188,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 34,
+      "speed": 6.51,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 547,
+        "y": 105,
+        "w": 34,
+        "dx": 479
+      },
+      "crashed": false
+    },
+    {
+      "turn": 13,
+      "run": 1,
+      "t_video": 8.16,
+      "capture_ms": 5.8,
+      "ttft_ms": 140.8,
+      "total_ms": 144.5,
+      "exec_ms": 0.0,
+      "loop_ms": 153.5,
+      "pixel_mad": 1.902,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 37,
+      "speed": 6.54,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 445,
+        "y": 105,
+        "w": 34,
+        "dx": 377
+      },
+      "crashed": false
+    },
+    {
+      "turn": 14,
+      "run": 1,
+      "t_video": 8.44,
+      "capture_ms": 2.4,
+      "ttft_ms": 138.9,
+      "total_ms": 138.9,
+      "exec_ms": 0.0,
+      "loop_ms": 143.2,
+      "pixel_mad": 1.332,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 40,
+      "speed": 6.58,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 344,
+        "y": 105,
+        "w": 34,
+        "dx": 276
+      },
+      "crashed": false
+    },
+    {
+      "turn": 15,
+      "run": 1,
+      "t_video": 8.742,
+      "capture_ms": 4.0,
+      "ttft_ms": 147.6,
+      "total_ms": 151.3,
+      "exec_ms": 0.0,
+      "loop_ms": 158.7,
+      "pixel_mad": 2.476,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 43,
+      "speed": 6.61,
+      "trex_before": {
+        "x": 24,
+        "y": 2,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 235,
+        "y": 105,
+        "w": 34,
+        "dx": 167
+      },
+      "crashed": false
+    },
+    {
+      "turn": 16,
+      "run": 1,
+      "t_video": 9.037,
+      "capture_ms": 2.8,
+      "ttft_ms": 156.6,
+      "total_ms": 156.6,
+      "exec_ms": 0.0,
+      "loop_ms": 161.1,
+      "pixel_mad": 3.187,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 45,
+      "speed": 6.65,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 130,
+        "y": 105,
+        "w": 34,
+        "dx": 62
+      },
+      "crashed": false
+    },
+    {
+      "turn": 17,
+      "run": 1,
+      "t_video": 9.315,
+      "capture_ms": 2.5,
+      "ttft_ms": 142.3,
+      "total_ms": 142.4,
+      "exec_ms": 0.0,
+      "loop_ms": 147.0,
+      "pixel_mad": 4.239,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 47,
+      "speed": 6.67,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 56,
+        "y": 105,
+        "w": 34,
+        "dx": -12
+      },
+      "crashed": true
+    },
+    {
+      "turn": 18,
+      "run": 2,
+      "t_video": 10.807,
+      "capture_ms": 2.5,
+      "ttft_ms": 142.2,
+      "total_ms": 142.3,
+      "exec_ms": 0.0,
+      "loop_ms": 147.0,
+      "pixel_mad": 0.425,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 5,
+      "speed": 6.04,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 19,
+      "run": 2,
+      "t_video": 11.088,
+      "capture_ms": 6.5,
+      "ttft_ms": 144.0,
+      "total_ms": 144.0,
+      "exec_ms": 0.0,
+      "loop_ms": 152.6,
+      "pixel_mad": 0.501,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 8,
+      "speed": 6.05,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 20,
+      "run": 2,
+      "t_video": 11.403,
+      "capture_ms": 2.4,
+      "ttft_ms": 173.6,
+      "total_ms": 173.7,
+      "exec_ms": 0.0,
+      "loop_ms": 178.1,
+      "pixel_mad": 0.421,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 11,
+      "speed": 6.07,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 21,
+      "run": 2,
+      "t_video": 11.687,
+      "capture_ms": 3.6,
+      "ttft_ms": 147.7,
+      "total_ms": 147.7,
+      "exec_ms": 0.0,
+      "loop_ms": 153.0,
+      "pixel_mad": 0.524,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 13,
+      "speed": 6.09,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 22,
+      "run": 2,
+      "t_video": 11.968,
+      "capture_ms": 2.6,
+      "ttft_ms": 143.7,
+      "total_ms": 143.8,
+      "exec_ms": 0.0,
+      "loop_ms": 148.4,
+      "pixel_mad": 0.588,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 16,
+      "speed": 6.11,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 23,
+      "run": 2,
+      "t_video": 12.249,
+      "capture_ms": 2.7,
+      "ttft_ms": 145.5,
+      "total_ms": 145.5,
+      "exec_ms": 0.0,
+      "loop_ms": 150.1,
+      "pixel_mad": 0.501,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 18,
+      "speed": 6.12,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 24,
+      "run": 2,
+      "t_video": 12.528,
+      "capture_ms": 2.5,
+      "ttft_ms": 143.8,
+      "total_ms": 143.9,
+      "exec_ms": 0.0,
+      "loop_ms": 148.6,
+      "pixel_mad": 0.506,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 21,
+      "speed": 6.14,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 25,
+      "run": 2,
+      "t_video": 12.809,
+      "capture_ms": 2.8,
+      "ttft_ms": 144.6,
+      "total_ms": 144.7,
+      "exec_ms": 0.0,
+      "loop_ms": 150.6,
+      "pixel_mad": 0.437,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 24,
+      "speed": 6.16,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 26,
+      "run": 2,
+      "t_video": 13.092,
+      "capture_ms": 2.5,
+      "ttft_ms": 145.0,
+      "total_ms": 145.1,
+      "exec_ms": 0.0,
+      "loop_ms": 149.7,
+      "pixel_mad": 0.443,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 26,
+      "speed": 6.17,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 27,
+      "run": 2,
+      "t_video": 13.377,
+      "capture_ms": 2.1,
+      "ttft_ms": 148.3,
+      "total_ms": 148.3,
+      "exec_ms": 0.0,
+      "loop_ms": 152.4,
+      "pixel_mad": 1.15,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 29,
+      "speed": 6.19,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 580,
+        "y": 90,
+        "w": 25,
+        "dx": 512
+      },
+      "crashed": false
+    },
+    {
+      "turn": 28,
+      "run": 2,
+      "t_video": 13.662,
+      "capture_ms": 2.7,
+      "ttft_ms": 144.7,
+      "total_ms": 148.5,
+      "exec_ms": 0.0,
+      "loop_ms": 153.3,
+      "pixel_mad": 1.99,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 31,
+      "speed": 6.21,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 483,
+        "y": 90,
+        "w": 25,
+        "dx": 415
+      },
+      "crashed": false
+    },
+    {
+      "turn": 29,
+      "run": 2,
+      "t_video": 13.947,
+      "capture_ms": 2.7,
+      "ttft_ms": 146.0,
+      "total_ms": 149.7,
+      "exec_ms": 0.0,
+      "loop_ms": 155.8,
+      "pixel_mad": 2.003,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 34,
+      "speed": 6.23,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 385,
+        "y": 90,
+        "w": 25,
+        "dx": 317
+      },
+      "crashed": false
+    },
+    {
+      "turn": 30,
+      "run": 2,
+      "t_video": 14.243,
+      "capture_ms": 3.8,
+      "ttft_ms": 155.2,
+      "total_ms": 158.7,
+      "exec_ms": 0.0,
+      "loop_ms": 164.8,
+      "pixel_mad": 1.733,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 37,
+      "speed": 6.24,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 284,
+        "y": 90,
+        "w": 25,
+        "dx": 216
+      },
+      "crashed": false
+    },
+    {
+      "turn": 31,
+      "run": 2,
+      "t_video": 14.553,
+      "capture_ms": 2.7,
+      "ttft_ms": 154.5,
+      "total_ms": 157.0,
+      "exec_ms": 0.0,
+      "loop_ms": 161.8,
+      "pixel_mad": 3.794,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 40,
+      "speed": 6.26,
+      "trex_before": {
+        "x": 24,
+        "y": 7,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 181,
+        "y": 90,
+        "w": 25,
+        "dx": 113
+      },
+      "crashed": false
+    },
+    {
+      "turn": 32,
+      "run": 2,
+      "t_video": 14.858,
+      "capture_ms": 2.4,
+      "ttft_ms": 168.3,
+      "total_ms": 168.3,
+      "exec_ms": 0.0,
+      "loop_ms": 172.5,
+      "pixel_mad": 4.453,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 43,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 71,
+        "y": 90,
+        "w": 25,
+        "dx": 3
+      },
+      "crashed": false
+    },
+    {
+      "turn": 33,
+      "run": 2,
+      "t_video": 15.151,
+      "capture_ms": 4.4,
+      "ttft_ms": 152.8,
+      "total_ms": 156.4,
+      "exec_ms": 0.0,
+      "loop_ms": 165.3,
+      "pixel_mad": 3.68,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 43,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 60,
+        "y": 90,
+        "w": 25,
+        "dx": -8
+      },
+      "crashed": true
+    },
+    {
+      "turn": 34,
+      "run": 3,
+      "t_video": 16.667,
+      "capture_ms": 3.3,
+      "ttft_ms": 156.7,
+      "total_ms": 161.1,
+      "exec_ms": 0.0,
+      "loop_ms": 166.5,
+      "pixel_mad": 0.35,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 5,
+      "speed": 6.04,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 35,
+      "run": 3,
+      "t_video": 16.962,
+      "capture_ms": 2.7,
+      "ttft_ms": 158.0,
+      "total_ms": 158.0,
+      "exec_ms": 0.0,
+      "loop_ms": 163.1,
+      "pixel_mad": 0.363,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 8,
+      "speed": 6.06,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 36,
+      "run": 3,
+      "t_video": 17.258,
+      "capture_ms": 2.8,
+      "ttft_ms": 157.4,
+      "total_ms": 161.2,
+      "exec_ms": 0.0,
+      "loop_ms": 166.4,
+      "pixel_mad": 0.364,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 11,
+      "speed": 6.07,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 37,
+      "run": 3,
+      "t_video": 17.552,
+      "capture_ms": 2.8,
+      "ttft_ms": 155.7,
+      "total_ms": 155.8,
+      "exec_ms": 0.0,
+      "loop_ms": 160.7,
+      "pixel_mad": 0.328,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 13,
+      "speed": 6.09,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 38,
+      "run": 3,
+      "t_video": 17.843,
+      "capture_ms": 2.4,
+      "ttft_ms": 154.5,
+      "total_ms": 154.6,
+      "exec_ms": 0.0,
+      "loop_ms": 159.1,
+      "pixel_mad": 0.347,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 16,
+      "speed": 6.11,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 39,
+      "run": 3,
+      "t_video": 18.256,
+      "capture_ms": 2.3,
+      "ttft_ms": 216.2,
+      "total_ms": 217.5,
+      "exec_ms": 0.0,
+      "loop_ms": 221.7,
+      "pixel_mad": 0.349,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 20,
+      "speed": 6.13,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 40,
+      "run": 3,
+      "t_video": 18.579,
+      "capture_ms": 2.5,
+      "ttft_ms": 186.9,
+      "total_ms": 187.0,
+      "exec_ms": 0.0,
+      "loop_ms": 191.5,
+      "pixel_mad": 0.341,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 23,
+      "speed": 6.15,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 41,
+      "run": 3,
+      "t_video": 18.87,
+      "capture_ms": 2.2,
+      "ttft_ms": 155.5,
+      "total_ms": 155.6,
+      "exec_ms": 0.0,
+      "loop_ms": 159.3,
+      "pixel_mad": 0.401,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 25,
+      "speed": 6.17,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 42,
+      "run": 3,
+      "t_video": 19.257,
+      "capture_ms": 2.4,
+      "ttft_ms": 251.7,
+      "total_ms": 251.8,
+      "exec_ms": 0.0,
+      "loop_ms": 256.3,
+      "pixel_mad": 0.736,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 29,
+      "speed": 6.19,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 554,
+        "y": 105,
+        "w": 17,
+        "dx": 486
+      },
+      "crashed": false
+    },
+    {
+      "turn": 43,
+      "run": 3,
+      "t_video": 19.551,
+      "capture_ms": 2.9,
+      "ttft_ms": 154.1,
+      "total_ms": 157.7,
+      "exec_ms": 0.0,
+      "loop_ms": 162.7,
+      "pixel_mad": 1.008,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 32,
+      "speed": 6.21,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 457,
+        "y": 105,
+        "w": 17,
+        "dx": 389
+      },
+      "crashed": false
+    },
+    {
+      "turn": 44,
+      "run": 3,
+      "t_video": 19.846,
+      "capture_ms": 3.0,
+      "ttft_ms": 154.9,
+      "total_ms": 158.5,
+      "exec_ms": 0.0,
+      "loop_ms": 165.4,
+      "pixel_mad": 0.796,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 35,
+      "speed": 6.23,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 355,
+        "y": 105,
+        "w": 17,
+        "dx": 287
+      },
+      "crashed": false
+    },
+    {
+      "turn": 45,
+      "run": 3,
+      "t_video": 20.161,
+      "capture_ms": 2.8,
+      "ttft_ms": 164.1,
+      "total_ms": 176.9,
+      "exec_ms": 0.0,
+      "loop_ms": 190.6,
+      "pixel_mad": 1.377,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 38,
+      "speed": 6.25,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 244,
+        "y": 105,
+        "w": 17,
+        "dx": 176
+      },
+      "crashed": false
+    },
+    {
+      "turn": 46,
+      "run": 3,
+      "t_video": 20.479,
+      "capture_ms": 2.9,
+      "ttft_ms": 154.9,
+      "total_ms": 158.3,
+      "exec_ms": 0.0,
+      "loop_ms": 164.3,
+      "pixel_mad": 3.867,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 41,
+      "speed": 6.27,
+      "trex_before": {
+        "x": 24,
+        "y": 2,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 136,
+        "y": 105,
+        "w": 17,
+        "dx": 68
+      },
+      "crashed": false
+    },
+    {
+      "turn": 47,
+      "run": 3,
+      "t_video": 20.786,
+      "capture_ms": 2.3,
+      "ttft_ms": 170.8,
+      "total_ms": 170.9,
+      "exec_ms": 0.0,
+      "loop_ms": 175.0,
+      "pixel_mad": 5.289,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 43,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 89,
+        "jumping": true,
+        "ducking": false,
+        "status": "CRASHED"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 49,
+        "y": 105,
+        "w": 17,
+        "dx": -19
+      },
+      "crashed": true
+    },
+    {
+      "turn": 48,
+      "run": 4,
+      "t_video": 22.298,
+      "capture_ms": 2.7,
+      "ttft_ms": 156.9,
+      "total_ms": 160.4,
+      "exec_ms": 0.0,
+      "loop_ms": 166.3,
+      "pixel_mad": 0.444,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 5,
+      "speed": 6.04,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 49,
+      "run": 4,
+      "t_video": 22.591,
+      "capture_ms": 3.0,
+      "ttft_ms": 156.9,
+      "total_ms": 157.0,
+      "exec_ms": 0.0,
+      "loop_ms": 162.0,
+      "pixel_mad": 0.413,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 8,
+      "speed": 6.06,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 50,
+      "run": 4,
+      "t_video": 22.884,
+      "capture_ms": 2.1,
+      "ttft_ms": 155.9,
+      "total_ms": 155.9,
+      "exec_ms": 0.0,
+      "loop_ms": 159.5,
+      "pixel_mad": 0.403,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 11,
+      "speed": 6.07,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 51,
+      "run": 4,
+      "t_video": 23.177,
+      "capture_ms": 8.4,
+      "ttft_ms": 157.8,
+      "total_ms": 157.9,
+      "exec_ms": 0.0,
+      "loop_ms": 168.2,
+      "pixel_mad": 0.364,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 13,
+      "speed": 6.09,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 52,
+      "run": 4,
+      "t_video": 23.476,
+      "capture_ms": 2.7,
+      "ttft_ms": 157.9,
+      "total_ms": 158.0,
+      "exec_ms": 0.0,
+      "loop_ms": 163.1,
+      "pixel_mad": 0.344,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 16,
+      "speed": 6.11,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 53,
+      "run": 4,
+      "t_video": 23.769,
+      "capture_ms": 2.6,
+      "ttft_ms": 156.3,
+      "total_ms": 156.4,
+      "exec_ms": 0.0,
+      "loop_ms": 160.9,
+      "pixel_mad": 0.209,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 19,
+      "speed": 6.13,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 54,
+      "run": 4,
+      "t_video": 24.167,
+      "capture_ms": 2.6,
+      "ttft_ms": 262.8,
+      "total_ms": 262.9,
+      "exec_ms": 0.0,
+      "loop_ms": 267.5,
+      "pixel_mad": 0.296,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 22,
+      "speed": 6.15,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 55,
+      "run": 4,
+      "t_video": 24.458,
+      "capture_ms": 2.5,
+      "ttft_ms": 155.3,
+      "total_ms": 155.3,
+      "exec_ms": 0.0,
+      "loop_ms": 160.2,
+      "pixel_mad": 0.399,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 25,
+      "speed": 6.17,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 56,
+      "run": 4,
+      "t_video": 24.75,
+      "capture_ms": 2.1,
+      "ttft_ms": 154.1,
+      "total_ms": 154.2,
+      "exec_ms": 0.0,
+      "loop_ms": 157.8,
+      "pixel_mad": 0.439,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 28,
+      "speed": 6.19,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 606,
+        "y": 105,
+        "w": 17,
+        "dx": 538
+      },
+      "crashed": false
+    },
+    {
+      "turn": 57,
+      "run": 4,
+      "t_video": 25.038,
+      "capture_ms": 2.2,
+      "ttft_ms": 148.4,
+      "total_ms": 148.5,
+      "exec_ms": 0.0,
+      "loop_ms": 152.7,
+      "pixel_mad": 0.801,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 31,
+      "speed": 6.2,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 503,
+        "y": 105,
+        "w": 17,
+        "dx": 435
+      },
+      "crashed": false
+    },
+    {
+      "turn": 58,
+      "run": 4,
+      "t_video": 25.326,
+      "capture_ms": 3.7,
+      "ttft_ms": 152.5,
+      "total_ms": 152.6,
+      "exec_ms": 0.0,
+      "loop_ms": 158.5,
+      "pixel_mad": 1.087,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 33,
+      "speed": 6.22,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 405,
+        "y": 105,
+        "w": 17,
+        "dx": 337
+      },
+      "crashed": false
+    },
+    {
+      "turn": 59,
+      "run": 4,
+      "t_video": 25.614,
+      "capture_ms": 2.7,
+      "ttft_ms": 150.9,
+      "total_ms": 151.0,
+      "exec_ms": 0.0,
+      "loop_ms": 156.2,
+      "pixel_mad": 1.771,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 36,
+      "speed": 6.24,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 305,
+        "y": 105,
+        "w": 17,
+        "dx": 237
+      },
+      "crashed": false
+    },
+    {
+      "turn": 60,
+      "run": 4,
+      "t_video": 25.943,
+      "capture_ms": 2.7,
+      "ttft_ms": 177.7,
+      "total_ms": 177.8,
+      "exec_ms": 0.0,
+      "loop_ms": 182.8,
+      "pixel_mad": 4.052,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 39,
+      "speed": 6.26,
+      "trex_before": {
+        "x": 24,
+        "y": 4,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 189,
+        "y": 105,
+        "w": 17,
+        "dx": 121
+      },
+      "crashed": false
+    },
+    {
+      "turn": 61,
+      "run": 4,
+      "t_video": 26.245,
+      "capture_ms": 2.7,
+      "ttft_ms": 164.8,
+      "total_ms": 164.9,
+      "exec_ms": 0.0,
+      "loop_ms": 171.0,
+      "pixel_mad": 3.808,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 42,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 85,
+        "y": 105,
+        "w": 17,
+        "dx": 17
+      },
+      "crashed": false
+    },
+    {
+      "turn": 62,
+      "run": 4,
+      "t_video": 26.541,
+      "capture_ms": 6.6,
+      "ttft_ms": 153.4,
+      "total_ms": 156.8,
+      "exec_ms": 0.0,
+      "loop_ms": 172.0,
+      "pixel_mad": 3.009,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 42,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "CRASHED"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_SMALL",
+        "x": 57,
+        "y": 105,
+        "w": 17,
+        "dx": -11
+      },
+      "crashed": true
+    },
+    {
+      "turn": 63,
+      "run": 5,
+      "t_video": 28.065,
+      "capture_ms": 2.7,
+      "ttft_ms": 158.3,
+      "total_ms": 163.2,
+      "exec_ms": 0.0,
+      "loop_ms": 167.9,
+      "pixel_mad": 0.484,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 5,
+      "speed": 6.04,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 64,
+      "run": 5,
+      "t_video": 28.357,
+      "capture_ms": 2.9,
+      "ttft_ms": 153.3,
+      "total_ms": 153.3,
+      "exec_ms": 0.0,
+      "loop_ms": 158.3,
+      "pixel_mad": 0.472,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 8,
+      "speed": 6.06,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 65,
+      "run": 5,
+      "t_video": 28.65,
+      "capture_ms": 2.1,
+      "ttft_ms": 155.2,
+      "total_ms": 155.2,
+      "exec_ms": 0.0,
+      "loop_ms": 158.8,
+      "pixel_mad": 0.413,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 11,
+      "speed": 6.07,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 66,
+      "run": 5,
+      "t_video": 28.956,
+      "capture_ms": 2.5,
+      "ttft_ms": 171.5,
+      "total_ms": 171.5,
+      "exec_ms": 0.0,
+      "loop_ms": 175.7,
+      "pixel_mad": 0.36,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 14,
+      "speed": 6.09,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 67,
+      "run": 5,
+      "t_video": 29.246,
+      "capture_ms": 2.1,
+      "ttft_ms": 154.1,
+      "total_ms": 154.1,
+      "exec_ms": 0.0,
+      "loop_ms": 157.8,
+      "pixel_mad": 0.34,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 16,
+      "speed": 6.11,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 68,
+      "run": 5,
+      "t_video": 29.535,
+      "capture_ms": 2.5,
+      "ttft_ms": 154.4,
+      "total_ms": 154.4,
+      "exec_ms": 0.0,
+      "loop_ms": 158.9,
+      "pixel_mad": 0.35,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 19,
+      "speed": 6.13,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 69,
+      "run": 5,
+      "t_video": 29.826,
+      "capture_ms": 3.9,
+      "ttft_ms": 154.5,
+      "total_ms": 154.6,
+      "exec_ms": 0.0,
+      "loop_ms": 160.5,
+      "pixel_mad": 0.294,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 22,
+      "speed": 6.14,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 70,
+      "run": 5,
+      "t_video": 30.119,
+      "capture_ms": 7.0,
+      "ttft_ms": 156.9,
+      "total_ms": 156.9,
+      "exec_ms": 0.0,
+      "loop_ms": 165.6,
+      "pixel_mad": 0.338,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 24,
+      "speed": 6.16,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 71,
+      "run": 5,
+      "t_video": 30.416,
+      "capture_ms": 2.5,
+      "ttft_ms": 155.2,
+      "total_ms": 155.3,
+      "exec_ms": 0.0,
+      "loop_ms": 159.9,
+      "pixel_mad": 0.401,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 27,
+      "speed": 6.18,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": null,
+      "crashed": false
+    },
+    {
+      "turn": 72,
+      "run": 5,
+      "t_video": 30.709,
+      "capture_ms": 3.1,
+      "ttft_ms": 157.9,
+      "total_ms": 158.0,
+      "exec_ms": 0.0,
+      "loop_ms": 163.6,
+      "pixel_mad": 1.257,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 30,
+      "speed": 6.2,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 545,
+        "y": 90,
+        "w": 25,
+        "dx": 477
+      },
+      "crashed": false
+    },
+    {
+      "turn": 73,
+      "run": 5,
+      "t_video": 31.003,
+      "capture_ms": 2.3,
+      "ttft_ms": 153.1,
+      "total_ms": 156.7,
+      "exec_ms": 0.0,
+      "loop_ms": 160.6,
+      "pixel_mad": 1.989,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 32,
+      "speed": 6.21,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 448,
+        "y": 90,
+        "w": 25,
+        "dx": 380
+      },
+      "crashed": false
+    },
+    {
+      "turn": 74,
+      "run": 5,
+      "t_video": 31.293,
+      "capture_ms": 2.5,
+      "ttft_ms": 154.8,
+      "total_ms": 154.8,
+      "exec_ms": 0.0,
+      "loop_ms": 160.1,
+      "pixel_mad": 1.597,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 35,
+      "speed": 6.23,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 343,
+        "y": 90,
+        "w": 25,
+        "dx": 275
+      },
+      "crashed": false
+    },
+    {
+      "turn": 75,
+      "run": 5,
+      "t_video": 31.582,
+      "capture_ms": 2.6,
+      "ttft_ms": 151.6,
+      "total_ms": 151.7,
+      "exec_ms": 0.0,
+      "loop_ms": 156.2,
+      "pixel_mad": 2.051,
+      "action": "jump",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "key": "space",
+          "kind": "press",
+          "raw": "press space"
+        }
+      ],
+      "score": 38,
+      "speed": 6.25,
+      "trex_before": {
+        "x": 24,
+        "y": 93,
+        "jumping": false,
+        "ducking": false,
+        "status": "RUNNING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 246,
+        "y": 90,
+        "w": 25,
+        "dx": 178
+      },
+      "crashed": false
+    },
+    {
+      "turn": 76,
+      "run": 5,
+      "t_video": 31.884,
+      "capture_ms": 2.6,
+      "ttft_ms": 151.5,
+      "total_ms": 151.5,
+      "exec_ms": 0.0,
+      "loop_ms": 156.1,
+      "pixel_mad": 4.616,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 41,
+      "speed": 6.27,
+      "trex_before": {
+        "x": 24,
+        "y": 2,
+        "jumping": true,
+        "ducking": false,
+        "status": "JUMPING"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 143,
+        "y": 90,
+        "w": 25,
+        "dx": 75
+      },
+      "crashed": false
+    },
+    {
+      "turn": 77,
+      "run": 5,
+      "t_video": 32.189,
+      "capture_ms": 2.6,
+      "ttft_ms": 169.0,
+      "total_ms": 169.1,
+      "exec_ms": 0.0,
+      "loop_ms": 174.2,
+      "pixel_mad": 5.786,
+      "action": "wait",
+      "async_tools": true,
+      "structured": true,
+      "raw_text": "",
+      "raw_commands": [
+        {
+          "kind": "wait",
+          "ms": 100,
+          "raw": "wait 100"
+        }
+      ],
+      "score": 43,
+      "speed": 6.28,
+      "trex_before": {
+        "x": 24,
+        "y": 90,
+        "jumping": true,
+        "ducking": false,
+        "status": "CRASHED"
+      },
+      "nearest_obs_before": {
+        "type": "CACTUS_LARGE",
+        "x": 51,
+        "y": 90,
+        "w": 25,
+        "dx": -17
+      },
+      "crashed": true
+    }
+  ]
+}

@@ -39,7 +39,7 @@ DEFAULT_OUT = Path(os.environ.get(
 HTTP_BASE = os.environ.get("SKY_DSV41_HTTP", "http://127.0.0.1:43500")
 WS_URL = os.environ.get("SKY_DSV41_WS", "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native")
 VIEW_W, VIEW_H = 1920, 993  # Exact 1:1 match with macOS Chrome Page.startScreencast (0.00 px jitter)
-VLM_W, VLM_H = 840, 756     # 20x18 exact 42px cells for crisp right-hand game viewport
+VLM_W, VLM_H = 420, 378     # 10x9 exact 42px cells: ~100 vision tokens so live-append ingest fits inside the async overlap window
 
 BUILD_PROMPT = """Write a complete, self-contained single-file HTML5 Canvas arcade game named "Terracotta Bounce" (a crisp brick-breaker game).
 Requirements:
@@ -251,7 +251,7 @@ def encode_jpeg_url(png_bytes: bytes, w: int = VLM_W, h: int = VLM_H, quality: i
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-async def open_realtime(ws_url: str, max_steps: int):
+async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True):
     ws = await websockets.connect(ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None)
     await ws.send(json.dumps({
         "type": "session.update",
@@ -263,9 +263,10 @@ async def open_realtime(ws_url: str, max_steps: int):
             "max_new_tokens": 48,
             "computer_use": {
                 "enabled": True,
+                "async_tools": async_tools,
                 "screen_width": VIEW_W,
                 "screen_height": VIEW_H,
-                "budget_tokens": 16384,
+                "visual_budget_tokens": 16384,
                 "max_steps": max_steps,
             },
         },
@@ -461,13 +462,72 @@ async def run_session(args):
             "text": "Now play your own game live — keep the ball alive and clear those gold bricks!",
         })
 
-        ws = await open_realtime(args.ws_url, args.play_turns + 20)
+        ws = await open_realtime(args.ws_url, args.play_turns + 20, async_tools=True)
+        ws_send_lock = asyncio.Lock()
+        async def ws_send(payload: dict):
+            async with ws_send_lock:
+                await ws.send(json.dumps(payload))
+
+        # Wave 151: Non-blocking async key execution queue + continuous passive video append!
+        action_queue: asyncio.Queue = asyncio.Queue()
+        async_key_done = 0
+
+        async def key_worker():
+            nonlocal async_key_done
+            while True:
+                item = await action_queue.get()
+                if item is None:
+                    action_queue.task_done()
+                    break
+                batch_id, keys = item
+                try:
+                    for k in keys:
+                        await page.keyboard.down(k)
+                        await asyncio.sleep(0.085)
+                        await page.keyboard.up(k)
+                    if keys:
+                        async_key_done += 1
+                        await ws_send({
+                            "type": "computer.async.result",
+                            "batch_id": batch_id,
+                            "kind": "press",
+                            "ok": True,
+                            "summary": f"pressed {','.join(keys)}",
+                        })
+                except Exception:
+                    pass
+                finally:
+                    action_queue.task_done()
+
+        worker_task = asyncio.create_task(key_worker())
+
+        # Fast canvas capture right from the game iframe (~3ms vs ~45ms full-page PNG screenshot!)
+        async def grab_game_jpeg() -> str:
+            for f in page.frames:
+                if "game.html" in f.url:
+                    try:
+                        b64 = await f.evaluate("""([w, h]) => {
+                            const c = document.querySelector('canvas');
+                            if (!c) return '';
+                            const off = document.createElement('canvas');
+                            off.width = w; off.height = h;
+                            const ctx = off.getContext('2d', { alpha: false });
+                            ctx.drawImage(c, 0, 0, w, h);
+                            return off.toDataURL('image/jpeg', 0.78);
+                        }""", [VLM_W, VLM_H])
+                        if b64:
+                            return b64
+                    except Exception:
+                        pass
+            png_fb = await page.screenshot(type="png")
+            return encode_jpeg_url(png_fb, VLM_W, VLM_H, 80, crop_box=game_crop)
+
         game_crop = (int(VIEW_W * 0.44), 0, VIEW_W, VIEW_H)  # Crisp right-hand game canvas only
-        png0 = await page.screenshot(type="png")
+        img0 = await grab_game_jpeg()
         seq = 1
-        await ws.send(json.dumps({
+        await ws_send({
             "type": "input_screen_frame",
-            "image": encode_jpeg_url(png0, VLM_W, VLM_H, 80, crop_box=game_crop),
+            "image": img0,
             "width": VLM_W,
             "height": VLM_H,
             "front_app": "Chrome",
@@ -475,8 +535,8 @@ async def run_session(args):
             "ax_elements": "",
             "frame_seq": seq,
             "passive": True,
-        }))
-        await ws.send(json.dumps({"type": "input_text", "text": PLAY_PROMPT}))
+        })
+        await ws_send({"type": "input_text", "text": PLAY_PROMPT})
 
         key_map = {
             "left": "ArrowLeft", "arrowleft": "ArrowLeft", "a": "ArrowLeft",
@@ -487,21 +547,22 @@ async def run_session(args):
             for turn in range(1, args.play_turns + 1):
                 cmd_ev, text, ms = await next_commands(ws)
                 t_act = rec_cdp.now()
+                batch_id = (cmd_ev or {}).get("batch_id", f"tb-{turn}")
+                keys_to_run = []
                 acts = []
                 for c in (cmd_ev or {}).get("commands", [])[:2]:
                     kind = str(c.get("kind", "")).lower()
                     if kind in ("press", "key"):
                         k = key_map.get(str(c.get("key", "")).lower().strip())
                         if k:
-                            await page.keyboard.down(k)
-                            await page.wait_for_timeout(85)
-                            await page.keyboard.up(k)
+                            keys_to_run.append(k)
                             acts.append(k.replace("Arrow", "").lower())
                     elif kind == "wait":
-                        await page.wait_for_timeout(120)
                         acts.append("wait")
-                if not acts:
-                    await page.wait_for_timeout(80)
+
+                # Enqueue key presses NON-BLOCKINGLY on background worker!
+                if keys_to_run:
+                    await action_queue.put((batch_id, keys_to_run))
 
                 st = await read_game_stats(page)
                 play_turns.append({
@@ -509,6 +570,7 @@ async def run_session(args):
                     "t_video": round(t_act, 3),
                     "latency_ms": round(ms, 1),
                     "actions": acts or ["none"],
+                    "async_tools": True,
                     "stats": st,
                 })
                 if turn <= 6 or turn % 10 == 0:
@@ -518,26 +580,37 @@ async def run_session(args):
                         flush=True,
                     )
 
-                png = await page.screenshot(type="png")
+                # Continuous passive video frame append overlapped with async key execution!
+                img_now = await grab_game_jpeg()
                 seq += 1
                 hud = f"Terracotta Bounce | score {st.get('score', 0)} | bricks {st.get('bricksCleared', 0)}"
-                await ws.send(json.dumps({
-                    "type": "computer.command.results",
-                    "batch_id": (cmd_ev or {}).get("batch_id", f"tb-{turn}"),
-                    "aborted": False,
-                    "has_done": False,
-                    "screen_changed": True,
-                    "changed_cells": 80,
-                    "pixel_diff_mad": 10.0,
-                    "image": encode_jpeg_url(png, VLM_W, VLM_H, 80, crop_box=game_crop),
+                await ws_send({
+                    "type": "input_screen_frame",
+                    "image": img_now,
                     "width": VLM_W,
                     "height": VLM_H,
                     "front_app": "Chrome",
                     "window_title": hud,
                     "ax_elements": "",
                     "frame_seq": seq,
-                    "results": [{"index": i, "kind": "press", "ok": True} for i in range(max(1, len(acts)))],
-                }))
+                    "passive": True,
+                })
+                await asyncio.sleep(0.135)
+                res_msg = {
+                    "type": "computer.command.results",
+                    "batch_id": batch_id,
+                    "aborted": False,
+                    "has_done": False,
+                    "screen_changed": True,
+                    "frame_seq": seq,
+                    "results": [{"index": i, "kind": "press" if keys_to_run else "wait", "ok": True} for i in range(max(1, len(acts)))],
+                }
+                if keys_to_run:
+                    res_msg["status"] = "running"
+                    res_msg["summary"] = f"moving {','.join(acts)}"
+                    for r in res_msg["results"]:
+                        r["status"] = "running"
+                await ws_send(res_msg)
 
                 if turn == 35:
                     dialogue.append({
@@ -545,8 +618,10 @@ async def run_session(args):
                         "who": "you",
                         "text": "Keep chasing the ball — push that score higher!",
                     })
-                    await ws.send(json.dumps({"type": "input_text", "text": "Keep chasing the ball — push that score higher!"}))
+                    await ws_send({"type": "input_text", "text": "Keep chasing the ball — push that score higher!"})
         finally:
+            await action_queue.put(None)
+            await worker_task
             await ws.close()
             total_wall_s = time.monotonic() - t_start
             await rec_cdp.snapshot(page)
@@ -561,6 +636,8 @@ async def run_session(args):
     report = {
         "showcase": "C_Code_Debug_Play",
         "model": "deepseek-v41-native",
+        "async_tools": True,
+        "async_results_completed": async_key_done,
         "v1_lines": len(v1_html.splitlines()),
         "v1_codegen_seconds": round(v1_sec, 2),
         "v1_usage": v1_usage,
