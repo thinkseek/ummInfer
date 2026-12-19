@@ -45,7 +45,7 @@ SERIF_MID = font(["Baskerville.ttc", "NewYork.ttf", "Georgia.ttf"], 34)
 SANS = font(["Avenir Next.ttc", "Avenir.ttc", "HelveticaNeue.ttc"], 26)
 SANS_SM = font(["Avenir Next.ttc", "Avenir.ttc", "HelveticaNeue.ttc"], 21)
 
-ARROW = {"left": "\u2190  left", "right": "right  \u2192", "jump": "\u2191  jump", "escalate": "h  faster", "wait": "\u00b7 wait", "none": "\u00b7"}
+ARROW = {"left": "left", "right": "right", "jump": "jump", "escalate": "h · faster"}
 
 
 def ease(u):
@@ -208,7 +208,7 @@ def main():
 
     items = [{"t": dlg["t"], "who": "you", "text": dlg["text"], "life": 7.0} for dlg in rep["dialogue"]]
     for tl in rep["turn_log"]:
-        acts = [a for a in tl["actions"] if a not in ("none",)]
+        acts = [a for a in tl["actions"] if a in ARROW]
         if not acts:
             continue
         label = "  ".join(ARROW.get(a, a) for a in acts)

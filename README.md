@@ -6,7 +6,23 @@
 
 ---
 
-## ThreeRT 3D Showcase: `Prism Strike` played from pixels
+## Live 3D Showcase: `Solaris Run`
+
+DeepSeek-V4.1 on H20 plays a 3-lane runner whose every frame is hardware path-traced in [ThreeRT](https://github.com/meshy-dev/ThreeRT). The model sees only the rendered frames and a one-line HUD title. It gets no DOM and no coordinates. Before each action lands, the game advances by the model's measured latency, so the world never waits for it.
+
+[![Solaris Run, played live by DeepSeek-V4.1](docs/media/umminfer_realtime_demo_poster.png)](docs/media/umminfer_realtime_demo.mp4)
+
+| Result (from the game log) | |
+| :--- | :--- |
+| Course | all 50 obstacle rows, finish reached, 219 decisions in 120 s of game time |
+| Clean rows | 40 / 50 (10 hits: 4 brass bars, 3 hedges, 3 sliding walls) |
+| Rings | 106 / 141 |
+| Decision latency | median 0.45 s, p90 0.54 s |
+| Mid-run request | at 62 s: "faster, golden-hour light, press h". The model pressed `h` 0.9 s later |
+
+The game and harness were written by hand. The model only plays. Details: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md) · report: [solaris_report.json](benchmarks/sky_threert_showcase/solaris_report.json)
+
+### ThreeRT 3D Showcase: `Prism Strike` played from pixels
 
 > `DeepSeek-V4.1` on H20 and single-H20 `Inkling-2-Mini`, with training-free streaming visual memory (*Later-Use Memory*, inspired by [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)), play a hardware path-traced 3D game in [**ThreeRT**](https://github.com/meshy-dev/ThreeRT) from the rendered frames alone (no DOM, no accessibility tree, no coordinates in the prompt).
 >
