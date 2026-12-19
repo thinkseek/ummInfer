@@ -38,8 +38,8 @@ DEFAULT_OUT = Path(os.environ.get(
 ))
 HTTP_BASE = os.environ.get("SKY_DSV41_HTTP", "http://127.0.0.1:43500")
 WS_URL = os.environ.get("SKY_DSV41_WS", "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native")
-VIEW_W, VIEW_H = 1920, 1080
-VLM_W, VLM_H = 840, 462  # 20x11 exact 42px cells
+VIEW_W, VIEW_H = 1920, 993  # Exact 1:1 match with macOS Chrome Page.startScreencast (0.00 px jitter)
+VLM_W, VLM_H = 840, 756     # 20x18 exact 42px cells for crisp right-hand game viewport
 
 BUILD_PROMPT = """Write a complete, self-contained single-file HTML5 Canvas arcade game named "Terracotta Bounce" (a crisp brick-breaker game).
 Requirements:
@@ -62,12 +62,12 @@ Output your 2-sentence visual critique FIRST, followed by the complete upgraded 
 
 PLAY_PROMPT = (
     "You are now playing Terracotta Bounce — the exact HTML5 game you just built and upgraded! "
-    "Look at the right half of the screen where the game is running live.\n"
-    "Track the falling ball relative to your bottom paddle and steer the paddle underneath it:\n"
-    "  - press(left) or press(left) twice to move the paddle left\n"
-    "  - press(right) or press(right) twice to move the paddle right\n"
-    "  - wait(200) if the paddle is already lined up under the ball.\n"
-    "Emit 1 or 2 arrow presses (or wait) each turn — no prose. Keep breaking bricks and building combos!"
+    "The screenshot shows the live game canvas directly.\n"
+    "Look at the horizontal position of the falling ball vs your horizontal paddle at the bottom:\n"
+    "  - If the ball is to the LEFT of the paddle center -> press(left) (or twice if far)\n"
+    "  - If the ball is to the RIGHT of the paddle center -> press(right) (or twice if far)\n"
+    "  - If the paddle is already centered under the ball (or pinned at the edge while ball is opposite) -> switch direction or wait(150).\n"
+    "NEVER blindly spam the same arrow key when the paddle hits the wall — actively track the ball left AND right! Emit 1-2 presses (or wait), no prose."
 )
 
 WORKSPACE_HTML = """<!doctype html>
@@ -241,8 +241,11 @@ def call_chat_completion(messages: list, max_tokens: int = 8192) -> tuple[str, f
     return msg, dt, usage
 
 
-def encode_jpeg_url(png_bytes: bytes, w: int = VLM_W, h: int = VLM_H, quality: int = 78) -> str:
-    im = Image.open(io.BytesIO(png_bytes)).convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
+def encode_jpeg_url(png_bytes: bytes, w: int = VLM_W, h: int = VLM_H, quality: int = 78, crop_box=None) -> str:
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    if crop_box is not None:
+        im = im.crop(crop_box)
+    im = im.resize((w, h), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=quality)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
@@ -459,11 +462,12 @@ async def run_session(args):
         })
 
         ws = await open_realtime(args.ws_url, args.play_turns + 20)
+        game_crop = (int(VIEW_W * 0.44), 0, VIEW_W, VIEW_H)  # Crisp right-hand game canvas only
         png0 = await page.screenshot(type="png")
         seq = 1
         await ws.send(json.dumps({
             "type": "input_screen_frame",
-            "image": encode_jpeg_url(png0),
+            "image": encode_jpeg_url(png0, VLM_W, VLM_H, 80, crop_box=game_crop),
             "width": VLM_W,
             "height": VLM_H,
             "front_app": "Chrome",
@@ -525,7 +529,7 @@ async def run_session(args):
                     "screen_changed": True,
                     "changed_cells": 80,
                     "pixel_diff_mad": 10.0,
-                    "image": encode_jpeg_url(png),
+                    "image": encode_jpeg_url(png, VLM_W, VLM_H, 80, crop_box=game_crop),
                     "width": VLM_W,
                     "height": VLM_H,
                     "front_app": "Chrome",

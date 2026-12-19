@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Terracotta Bounce</title>
 <style>
-  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#FAF3E6}
-  canvas{display:block;width:100vw;height:100vh;touch-action:none}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#FAF3E6;}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;}
 </style>
 </head>
 <body>
@@ -15,95 +15,93 @@
 (() => {
   const cv = document.getElementById('c');
   const ctx = cv.getContext('2d');
-  const CREAM = '#FAF3E6', TERRA = '#C85A36', OCHRE = '#D99B43', OLIVE = '#5B7553', INK = '#261E18';
-  const ROWS = 5, COLS = 8;
-  const ROW_COLORS = [TERRA, OCHRE, OLIVE, TERRA, OCHRE];
-
+  const C = { bg:'#FAF3E6', terra:'#C85A36', ochre:'#D99B43', olive:'#5B7553', ink:'#261E18', crimson:'#A62B1F' };
+  const ROWS = 5, COLS = 8, BALL_SPEED = 310, PADDLE_FRAC = 0.18;
   let W = 0, H = 0, dpr = 1;
-  let bricks = [], paddle = {}, ball = {}, keys = {}, stats = {};
-  let score = 0, bricksCleared = 0, misses = 0, combo = 0;
-  const bricksTotal = ROWS * COLS;
+
+  // ---- game state ----
+  let bricks = [], paddle = { x:0, y:0, w:0, h:14 }, ball = { x:0, y:0, vx:0, vy:0, r:9 };
+  let score = 0, bricksCleared = 0, misses = 0, combo = 0, bricksTotal = ROWS * COLS;
   let relaunchTimer = 0, lastT = 0;
+  const keys = { left:false, right:false };
 
-  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-
-  function layout() {
+  function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     W = window.innerWidth; H = window.innerHeight;
     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const margin = Math.max(14, W * 0.035);
-    const gap = Math.max(6, W * 0.012);
-    const bw = (W - margin * 2 - gap * (COLS - 1)) / COLS;
-    const bh = clamp(H * 0.042, 18, 34);
-    const top = Math.max(64, H * 0.11);
-
-    bricks = [];
-    for (let r = 0; r < ROWS; r++) {
-      for (let c = 0; c < COLS; c++) {
-        bricks.push({
-          x: margin + c * (bw + gap), y: top + r * (bh + gap),
-          w: bw, h: bh, alive: true, color: ROW_COLORS[r]
-        });
-      }
-    }
-
-    const pw = Math.max(70, W * 0.18), ph = clamp(H * 0.022, 12, 18);
-    paddle.w = pw; paddle.h = ph;
-    paddle.y = H - Math.max(46, H * 0.09);
-    if (paddle.x === undefined) paddle.x = (W - pw) / 2;
-    paddle.x = clamp(paddle.x, 0, W - pw);
-
-    ball.r = clamp(W * 0.011, 7, 11);
-    if (!ball.live) resetBall();
+    layout();
   }
 
-  function resetBall() {
-    ball.x = paddle.x + paddle.w / 2;
-    ball.y = paddle.y - ball.r - 2;
-    const ang = (-Math.PI / 2) + (Math.random() * 0.7 - 0.35);
-    const sp = 310;
-    ball.vx = Math.cos(ang) * sp;
-    ball.vy = Math.sin(ang) * sp;
-    ball.live = true;
+  function layout() {
+    paddle.w = Math.max(70, W * PADDLE_FRAC);
+    paddle.h = Math.max(12, Math.min(16, H * 0.018));
+    paddle.y = H - Math.max(46, H * 0.09);
+    if (paddle.x === 0) paddle.x = (W - paddle.w) / 2;
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
+
+    const margin = Math.max(18, W * 0.045), gap = Math.max(6, W * 0.011);
+    const top = Math.max(70, H * 0.11);
+    const bw = (W - margin * 2 - gap * (COLS - 1)) / COLS;
+    const bh = Math.max(20, Math.min(34, H * 0.045));
+    const palette = [C.terra, C.ochre, C.olive, C.terra, C.ochre];
+    if (bricks.length === 0) {
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+        bricks.push({ x: margin + c * (bw + gap), y: top + r * (bh + gap), w: bw, h: bh, alive: true, col: palette[r % palette.length] });
+      }
+    } else {
+      // reposition existing bricks on resize
+      let i = 0;
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++, i++) {
+        const b = bricks[i];
+        b.x = margin + c * (bw + gap); b.y = top + r * (bh + gap); b.w = bw; b.h = bh;
+      }
+    }
+    ball.r = Math.max(7, Math.min(11, W * 0.008));
   }
 
   function launch() {
     ball.x = paddle.x + paddle.w / 2;
     ball.y = paddle.y - ball.r - 2;
-    const ang = -Math.PI / 2 + (Math.random() * 0.6 - 0.3);
-    const sp = 310;
-    ball.vx = Math.cos(ang) * sp;
-    ball.vy = Math.sin(ang) * sp;
-    ball.live = true;
+    const ang = (-Math.PI / 2) + (Math.random() * 0.7 - 0.35);
+    ball.vx = Math.cos(ang) * BALL_SPEED;
+    ball.vy = Math.sin(ang) * BALL_SPEED;
+    relaunchTimer = 0;
   }
 
-  // ---- Input ----
+  function resetBall() {
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 2;
+    ball.vx = 0; ball.vy = 0;
+    relaunchTimer = 0.6;
+  }
+
+  // ---- input ----
   const NUDGE = 65;
   window.addEventListener('keydown', e => {
     const k = e.key;
-    if (['ArrowLeft','ArrowRight','a','A','d','D'].includes(k)) e.preventDefault();
-    if (keys[k]) return;
-    keys[k] = true;
-    if (k === 'ArrowLeft' || k === 'a' || k === 'A') paddle.x -= NUDGE;
-    if (k === 'ArrowRight' || k === 'd' || k === 'D') paddle.x += NUDGE;
-    paddle.x = clamp(paddle.x, 0, W - paddle.w);
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+      if (!keys.left) paddle.x -= NUDGE; keys.left = true; e.preventDefault();
+    } else if (k === 'ArrowRight' || k === 'd' || k === 'D') {
+      if (!keys.right) paddle.x += NUDGE; keys.right = true; e.preventDefault();
+    }
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
   });
-  window.addEventListener('keyup', e => { keys[e.key] = false; });
-  window.addEventListener('blur', () => { keys = {}; });
-  window.addEventListener('resize', layout);
+  window.addEventListener('keyup', e => {
+    const k = e.key;
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') keys.left = false;
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') keys.right = false;
+  });
 
-  // ---- Update ----
-  function update(dt) {
-    // paddle glide while held
-    const speed = 620;
-    let dir = 0;
-    if (keys['ArrowLeft'] || keys['a'] || keys['A']) dir -= 1;
-    if (keys['ArrowRight'] || keys['d'] || keys['D']) dir += 1;
-    if (dir) paddle.x = clamp(paddle.x + dir * speed * dt, 0, W - paddle.w);
+  // ---- physics ----
+  function step(dt) {
+    // paddle glide
+    const glide = 620 * dt;
+    if (keys.left) paddle.x -= glide;
+    if (keys.right) paddle.x += glide;
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
 
-    if (!ball.live) {
+    if (relaunchTimer > 0) {
       relaunchTimer -= dt;
       ball.x = paddle.x + paddle.w / 2;
       ball.y = paddle.y - ball.r - 2;
@@ -111,67 +109,60 @@
       return;
     }
 
-    // sub-step for stable collisions
-    const steps = Math.max(1, Math.ceil(Math.hypot(ball.vx, ball.vy) * dt / 8));
+    // substep for reliable collisions
+    const dist = Math.hypot(ball.vx, ball.vy) * dt;
+    const steps = Math.max(1, Math.ceil(dist / (ball.r * 0.8)));
     const sdt = dt / steps;
-    for (let s = 0; s < steps; s++) {
-      ball.x += ball.vx * sdt;
-      ball.y += ball.vy * sdt;
+    for (let s = 0; s < steps; s++) moveBall(sdt);
+  }
 
-      // walls
-      if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
-      if (ball.x + ball.r > W) { ball.x = W - ball.r; ball.vx = -Math.abs(ball.vx); }
-      if (ball.y - ball.r < 0) { ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
+  function moveBall(dt) {
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
 
-      // paddle
-      if (ball.vy > 0 &&
-          ball.y + ball.r >= paddle.y && ball.y - ball.r <= paddle.y + paddle.h &&
-          ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
-        ball.y = paddle.y - ball.r;
-        const rel = clamp((ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2), -1, 1);
-        const ang = rel * (Math.PI / 3);
-        const sp = clamp(Math.hypot(ball.vx, ball.vy) * 1.01, 300, 360);
-        ball.vx = Math.sin(ang) * sp;
-        ball.vy = -Math.cos(ang) * sp;
-        combo = 0;
-      }
+    // walls
+    if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
+    if (ball.x + ball.r > W) { ball.x = W - ball.r; ball.vx = -Math.abs(ball.vx); }
+    if (ball.y - ball.r < 0) { ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
 
-      // bricks
-      for (const b of bricks) {
-        if (!b.alive) continue;
-        if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
-            ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h) {
-          b.alive = false;
-          bricksCleared++;
-          combo++;
-          score += 10 + combo * 2;
-          const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
-          const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
-          if (overlapX < overlapY) ball.vx = -ball.vx; else ball.vy = -ball.vy;
-          break;
-        }
-      }
+    // paddle
+    if (ball.vy > 0 && ball.y + ball.r >= paddle.y && ball.y - ball.r <= paddle.y + paddle.h &&
+        ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
+      ball.y = paddle.y - ball.r;
+      const rel = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2);
+      const ang = -Math.PI / 2 + Math.max(-1, Math.min(1, rel)) * 1.05;
+      const sp = Math.hypot(ball.vx, ball.vy);
+      ball.vx = Math.cos(ang) * sp;
+      ball.vy = Math.sin(ang) * sp;
+      combo = 0;
+    }
 
-      // miss
-      if (ball.y - ball.r > H) {
-        misses++;
-        combo = 0;
-        ball.live = false;
-        relaunchTimer = 0.6;
+    // bricks
+    for (const b of bricks) {
+      if (!b.alive) continue;
+      const nx = Math.max(b.x, Math.min(ball.x, b.x + b.w));
+      const ny = Math.max(b.y, Math.min(ball.y, b.y + b.h));
+      const dx = ball.x - nx, dy = ball.y - ny;
+      if (dx * dx + dy * dy <= ball.r * ball.r) {
+        b.alive = false;
+        bricksCleared++; combo++;
+        score += 10 + Math.min(combo, 8) * 2;
+        // reflect on dominant axis
+        const overlapX = (ball.r + b.w / 2) - Math.abs(ball.x - (b.x + b.w / 2));
+        const overlapY = (ball.r + b.h / 2) - Math.abs(ball.y - (b.y + b.h / 2));
+        if (overlapX < overlapY) ball.vx = -ball.vx; else ball.vy = -ball.vy;
         break;
       }
     }
 
-    if (bricksCleared >= bricksTotal) {
-      // reset board, keep counters
-      for (const b of bricks) b.alive = true;
-      bricksCleared = 0;
-      ball.live = false;
-      relaunchTimer = 0.6;
+    // miss
+    if (ball.y - ball.r > H) {
+      misses++; combo = 0;
+      resetBall();
     }
   }
 
-  // ---- Draw ----
+  // ---- render ----
   function roundRect(x, y, w, h, r) {
     r = Math.min(r, w / 2, h / 2);
     ctx.beginPath();
@@ -184,7 +175,7 @@
   }
 
   function draw() {
-    ctx.fillStyle = CREAM;
+    ctx.fillStyle = C.bg;
     ctx.fillRect(0, 0, W, H);
 
     // bricks
@@ -192,72 +183,74 @@
       if (!b.alive) continue;
       ctx.save();
       ctx.shadowColor = 'rgba(38,30,24,0.18)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = b.color;
+      ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+      ctx.fillStyle = b.col;
       roundRect(b.x, b.y, b.w, b.h, 7);
       ctx.fill();
       ctx.restore();
+      // subtle top highlight
       ctx.fillStyle = 'rgba(255,255,255,0.16)';
-      roundRect(b.x + 3, b.y + 3, b.w - 6, b.h * 0.34, 5);
+      roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
       ctx.fill();
     }
 
     // paddle
     ctx.save();
     ctx.shadowColor = 'rgba(38,30,24,0.22)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 5;
-    ctx.fillStyle = INK;
+    ctx.shadowBlur = 12; ctx.shadowOffsetY = 5;
+    ctx.fillStyle = C.ink;
     roundRect(paddle.x, paddle.y, paddle.w, paddle.h, paddle.h / 2);
     ctx.fill();
     ctx.restore();
-    ctx.fillStyle = OCHRE;
-    roundRect(paddle.x + 4, paddle.y + 3, paddle.w - 8, paddle.h * 0.35, paddle.h * 0.2);
+    ctx.fillStyle = C.ochre;
+    roundRect(paddle.x + 4, paddle.y + 3, paddle.w - 8, Math.max(3, paddle.h * 0.3), 3);
     ctx.fill();
 
     // ball
     ctx.save();
-    ctx.shadowColor = 'rgba(38,30,24,0.28)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = INK;
+    ctx.shadowColor = 'rgba(38,30,24,0.3)';
+    ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
     ctx.beginPath();
     ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+    ctx.fillStyle = C.crimson;
     ctx.fill();
     ctx.restore();
-    ctx.fillStyle = TERRA;
     ctx.beginPath();
-    ctx.arc(ball.x - ball.r * 0.28, ball.y - ball.r * 0.28, ball.r * 0.42, 0, Math.PI * 2);
+    ctx.arc(ball.x - ball.r * 0.3, ball.y - ball.r * 0.35, ball.r * 0.32, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
     ctx.fill();
 
     // HUD
-    ctx.fillStyle = INK;
-    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.fillStyle = C.ink;
+    ctx.font = `600 ${Math.max(12, Math.min(16, W * 0.013))}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
     ctx.textBaseline = 'top';
-    ctx.fillText(`SCORE ${score}`, 18, 16);
-    ctx.fillStyle = 'rgba(38,30,24,0.62)';
-    ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-    ctx.fillText(`CLEARED ${bricksCleared}/${bricksTotal}   MISSES ${misses}   COMBO ${combo}`, 18, 38);
+    ctx.textAlign = 'left';
+    const pad = Math.max(14, W * 0.02);
+    ctx.globalAlpha = 0.85;
+    ctx.fillText(`SCORE ${score}`, pad, pad);
+    ctx.globalAlpha = 0.55;
+    ctx.fillText(`BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, pad, pad + 20);
+    ctx.globalAlpha = 1;
   }
 
-  // ---- Loop ----
+  // ---- loop ----
   function frame(t) {
     if (!lastT) lastT = t;
     let dt = (t - lastT) / 1000;
     lastT = t;
     dt = Math.min(dt, 0.05);
-    update(dt);
+    step(dt);
     draw();
     window.__gameStats = {
       score, bricksCleared, bricksTotal, misses, combo,
       ballX: Math.round(ball.x), ballY: Math.round(ball.y),
-      paddleX: Math.round(paddle.x)
+      paddleX: Math.round(paddle.x + paddle.w / 2)
     };
     requestAnimationFrame(frame);
   }
 
-  layout();
+  window.addEventListener('resize', resize);
+  resize();
   launch();
   requestAnimationFrame(frame);
 })();
