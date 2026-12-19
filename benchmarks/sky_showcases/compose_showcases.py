@@ -125,12 +125,35 @@ def build_items_and_meta(rep: dict):
                 if not tr.get("moved", True):
                     tag += " · blocked"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 2.2})
-    elif kind == "A_miniPaint":
+    elif kind in ("A_miniPaint", "A2_FableCut"):
         for tr in rep.get("turn_log", []):
             lbls = [x for x in tr.get("labels", []) if not x.startswith("wait")]
             if lbls:
                 txt = " · ".join(lbls[:2]) + f"   {tr['latency_ms']:.0f} ms"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": txt[:64], "life": 3.4})
+    elif kind == "A2_FableCut":
+        turns = rep.get("turn_log", [])
+        cur_stage = "scrub_and_split"
+        step_n = 0
+        for tr in turns:
+            if tr["t_video"] <= t_src:
+                cur_stage = tr["stage"]
+                step_n = tr["turn"]
+            else:
+                break
+        if t_out < 3.4:
+            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
+            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
+            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
+        else:
+            stage_pretty = cur_stage.replace("_", " ")
+            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
+            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
+            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
+            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
+            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
+            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
+
     elif kind == "C_Code_Debug_Play":
         for tr in rep.get("play_log", []):
             acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
@@ -168,10 +191,33 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
                 if tr.get("max_tile", 0) > prev_max and prev_max > 0:
                     add(ts + 0.02, tick(0.24, 880, 14, 0.14) + tick(0.24, 1320, 16, 0.07))
                 prev_max = max(prev_max, tr.get("max_tile", 0))
-    elif kind == "A_miniPaint":
+    elif kind in ("A_miniPaint", "A2_FableCut"):
         for tr in rep.get("turn_log", []):
             ts = tr["t_video"] / speed
             add(ts, tick(0.06, 620, 42, 0.11))
+    elif kind == "A2_FableCut":
+        turns = rep.get("turn_log", [])
+        cur_stage = "scrub_and_split"
+        step_n = 0
+        for tr in turns:
+            if tr["t_video"] <= t_src:
+                cur_stage = tr["stage"]
+                step_n = tr["turn"]
+            else:
+                break
+        if t_out < 3.4:
+            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
+            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
+            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
+        else:
+            stage_pretty = cur_stage.replace("_", " ")
+            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
+            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
+            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
+            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
+            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
+            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
+
     elif kind == "C_Code_Debug_Play":
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
@@ -241,6 +287,29 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
             d.text((88, H - 96), line1, font=SANS, fill=CREAM + (245,))
             d.text((88, H - 64), line2, font=SANS_SM, fill=BRASS + (235,))
 
+    elif kind == "A2_FableCut":
+        turns = rep.get("turn_log", [])
+        cur_stage = "scrub_and_split"
+        step_n = 0
+        for tr in turns:
+            if tr["t_video"] <= t_src:
+                cur_stage = tr["stage"]
+                step_n = tr["turn"]
+            else:
+                break
+        if t_out < 3.4:
+            a = ease(t_out / 0.5) * ease((3.4 - t_out) / 0.6)
+            shadow_text(d, (80, H - 190), "Video Editor Co-Pilot", SERIF_BIG, CREAM, a, dark_bg=True)
+            shadow_text(d, (84, H - 106), "FableCut timeline edited live from pixels  ·  DeepSeek-V4.1 on ummInfer", SERIF_MID, CREAM, a * 0.92, dark_bg=True)
+        else:
+            stage_pretty = cur_stage.replace("_", " ")
+            spd_lbl = f"{speed:.1f}x" if speed > 1.05 else "1x real time"
+            line1 = f"FableCut live  ·  step {step_n} / {rep['turns']}  ·  {stage_pretty}"
+            line2 = f"DeepSeek-V4.1 on H20  ·  median {rep['latency_ms_p50']:.0f} ms/turn  ·  {spd_lbl}  ·  $0 quota"
+            d.rounded_rectangle([54, H - 100, 750, H - 32], radius=18, fill=INK + (172,))
+            d.text((74, H - 92), line1, font=SANS, fill=CREAM + (245,))
+            d.text((74, H - 60), line2, font=SANS_SM, fill=BRASS + (235,))
+
     elif kind == "C_Code_Debug_Play":
         if t_out < 3.6:
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
@@ -269,6 +338,14 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_BIG, "Creative Studio Co-Pilot"),
             (SERIF_MID, f"{rep['turns']} live pixel turns  ·  {rep['total_gui_actions']} GUI actions in real miniPaint"),
             (SERIF_MID, f"Color Corrections, Vignette, custom cream Fill & 'AFTER THE RAIN' layer  ·  p50 {rep['latency_ms_p50']:.0f} ms"),
+            (SANS, "ummInfer  ·  DeepSeek-V4.1 on H20  ·  unlimited open-source computer use  ·  github.com/thinkseek/ummInfer"),
+        ]
+    elif kind == "A2_FableCut":
+        done_n = sum(1 for s in rep.get("stages", []) if s.get("completed"))
+        lines = [
+            (SERIF_BIG, "Video Editor Co-Pilot"),
+            (SERIF_MID, f"{rep['turns']} live pixel turns  ·  {rep['total_gui_actions']} GUI actions in FableCut NLE  ·  {done_n}/{len(rep.get('stages', []))} stages"),
+            (SERIF_MID, f"Timeline split, title overlay, color grading & live playback  ·  p50 {rep['latency_ms_p50']:.0f} ms"),
             (SANS, "ummInfer  ·  DeepSeek-V4.1 on H20  ·  unlimited open-source computer use  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
@@ -391,6 +468,14 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
+    # Normalize frame heights to min common height so screencast (993px) and snapshots (1080px)
+    # align with 0.00 px vertical shift across every frame.
+    sample_heights = set()
+    for f in frames[:: max(1, len(frames) // 40)]:
+        with Image.open(frames_dir / f["file"]) as probe:
+            sample_heights.add(probe.size[1])
+    common_h = min(sample_heights) if sample_heights else H
+
     cached_idx = -1
     cached_im = None
 
@@ -400,6 +485,8 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
         i = max(0, min(len(frames) - 1, i))
         if i != cached_idx:
             im = Image.open(frames_dir / frames[i]["file"]).convert("RGB")
+            if im.size[1] > common_h:
+                im = im.crop((0, 0, im.size[0], common_h))
             if im.size != (W, H):
                 im = im.resize((W, H), Image.Resampling.LANCZOS)
             cached_im = im

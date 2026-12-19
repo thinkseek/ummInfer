@@ -4017,6 +4017,54 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
           }
           check(client.wait_for("response.completed").has_value(),
                 "W150.7 recall query did not complete");
+          // W150.11: Animation-masked repeat guard (6+ identical actions while screen_changed=true
+          // e.g. ball moving while paddle pinned at edge) must inject non-blocking advisory + thinking
+          // WITHOUT throttling turns 1..5 in fast reflex mode!
+          client.send(json{{"type", "input_text"}, {"text", "Play live game and keep moving"}});
+          bool saw_early_reflex = false;
+          bool saw_anim_repeat_hint = false;
+          for (int k = 1; k <= 7; ++k) {
+            if (auto qk = h4.next_submit(h4.vlm_recv)) {
+              const StagePayload spk = StagePayload::from_value(qk->data);
+              const auto& kmsgs = spk.request.inputs.as_map().at("messages").as_array();
+              const auto& kcontent = kmsgs.back().as_map().at("content");
+              std::string k_txt;
+              if (kcontent.is_str()) k_txt = kcontent.as_str();
+              else if (kcontent.is_array()) {
+                for (const auto& p : kcontent.as_array()) {
+                  if (p.is_map() && p.as_map().count("text")) {
+                    k_txt += p.as_map().at("text").as_str();
+                  }
+                }
+              }
+              if (k == 4 && k_txt.find("background animation kept screen pixels changing") == std::string::npos) {
+                saw_early_reflex = true;
+              }
+              if (k == 7 && k_txt.find("background animation kept screen pixels changing") != std::string::npos) {
+                saw_anim_repeat_hint = true;
+              }
+              const std::string reply = (k < 7)
+                  ? "<sky_cmd>\npress left\n</sky_cmd>"
+                  : "<sky_cmd>\ndone pivoted right\n</sky_cmd>";
+              h4.complete(qk->request_id, "vlm", true, text_result(reply));
+            }
+            auto ck = client.wait_for("computer.commands");
+            check(ck.has_value(), "W150.11 anim-repeat step missing commands");
+            check(client.wait_for("response.completed").has_value(),
+                  "W150.11 anim-repeat step missing completed");
+            client.send(json{
+                {"type", "computer.command.results"},
+                {"batch_id", ck ? ck->value("batch_id", "ar") : "ar"},
+                {"aborted", false},
+                {"has_done", k == 7},
+                {"screen_changed", true},
+                {"changed_cells", 48},
+                {"pixel_diff_mad", 6.0},
+                {"results", json::array({{{"kind", k < 7 ? "press" : "done"}, {"ok", true}}})},
+            });
+          }
+          check(saw_early_reflex, "W150.11 animation-masked repeat guard fired too early on turns 1..5");
+          check(saw_anim_repeat_hint, "W150.11 animation-masked repeat guard did not inject advisory hint after 6 identical actions");
         }
       }
     }

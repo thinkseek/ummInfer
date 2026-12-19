@@ -1,417 +1,390 @@
 --- game.v1.html
 +++ game.v2.html
-@@ -16,6 +16,7 @@
+@@ -15,14 +15,19 @@
+ (() => {
    const cv = document.getElementById('c');
    const ctx = cv.getContext('2d');
-   const CREAM = '#FAF3E6', TERRA = '#C85A36', OCHRE = '#D99B43', OLIVE = '#5B7553', INK = '#261E18';
-+  const GOLD = '#E8B93A', GOLD_HI = '#FFF1B8', GOLD_LO = '#A9761A';
-   const ROWS = 5, COLS = 8;
-   const ROW_COLORS = [TERRA, OCHRE, OLIVE, TERRA, OCHRE];
+-  const C = { bg:'#FAF3E6', terra:'#C85A36', ochre:'#D99B43', olive:'#5B7553', ink:'#261E18', crimson:'#A62B1F' };
+-  const ROWS = 5, COLS = 8, BALL_SPEED = 310, PADDLE_FRAC = 0.18;
++  const C = {
++    bg:'#FAF3E6', terra:'#C85A36', ochre:'#D99B43', olive:'#5B7553',
++    ink:'#261E18', crimson:'#A62B1F', gold:'#E8B93A', goldHi:'#FFF1B8',
++    goldLo:'#9C6B12'
++  };
++  const ROWS = 5, COLS = 8, BALL_SPEED = 330, PADDLE_FRAC = 0.22;
+   let W = 0, H = 0, dpr = 1;
  
-@@ -24,6 +25,11 @@
-   let score = 0, bricksCleared = 0, misses = 0, combo = 0;
-   const bricksTotal = ROWS * COLS;
-   let relaunchTimer = 0, lastT = 0;
-+  let particles = [];
-+  let shake = 0;
-+  let paddleTargetX = null;
-+  let comboFlash = 0;
-+  let hudBottom = 0;
+   // ---- game state ----
+-  let bricks = [], paddle = { x:0, y:0, w:0, h:14 }, ball = { x:0, y:0, vx:0, vy:0, r:9 };
++  let bricks = [], paddle = { x:0, y:0, w:0, h:16 }, ball = { x:0, y:0, vx:0, vy:0, r:11 };
+   let score = 0, bricksCleared = 0, misses = 0, combo = 0, bricksTotal = ROWS * COLS;
+-  let relaunchTimer = 0, lastT = 0;
++  let relaunchTimer = 0, lastT = 0, shake = 0, shakeX = 0, shakeY = 0;
++  let particles = [], trail = [], flash = 0;
+   const keys = { left:false, right:false };
  
-   const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+   function resize() {
+@@ -34,30 +39,40 @@
+   }
  
-@@ -33,29 +39,39 @@
-     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+   function layout() {
+-    paddle.w = Math.max(70, W * PADDLE_FRAC);
+-    paddle.h = Math.max(12, Math.min(16, H * 0.018));
+-    paddle.y = H - Math.max(46, H * 0.09);
++    paddle.w = Math.max(110, W * PADDLE_FRAC);
++    paddle.h = Math.max(14, Math.min(18, H * 0.02));
++    paddle.y = H - Math.max(52, H * 0.1);
+     if (paddle.x === 0) paddle.x = (W - paddle.w) / 2;
+     paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
  
-+    // Reserve a dedicated HUD band at the top so bricks never overlap it
-+    hudBottom = Math.max(78, H * 0.115);
-+
-     const margin = Math.max(14, W * 0.035);
-     const gap = Math.max(6, W * 0.012);
+     const margin = Math.max(18, W * 0.045), gap = Math.max(6, W * 0.011);
+-    const top = Math.max(70, H * 0.11);
++    // Reserve generous top space so HUD never overlaps bricks
++    const hudH = Math.max(78, H * 0.115);
++    const top = hudH + Math.max(14, H * 0.02);
      const bw = (W - margin * 2 - gap * (COLS - 1)) / COLS;
-     const bh = clamp(H * 0.042, 18, 34);
--    const top = Math.max(64, H * 0.11);
-+    const top = hudBottom + Math.max(14, H * 0.02);
- 
-     bricks = [];
-     for (let r = 0; r < ROWS; r++) {
-       for (let c = 0; c < COLS; c++) {
-+        // Sprinkle gleaming gold/brass bonus bricks (~15% of board, deterministic-ish)
-+        const isGold = ((r * 3 + c * 5 + 2) % 7 === 0);
-         bricks.push({
-           x: margin + c * (bw + gap), y: top + r * (bh + gap),
--          w: bw, h: bh, alive: true, color: ROW_COLORS[r]
+-    const bh = Math.max(20, Math.min(34, H * 0.045));
++    const bh = Math.max(22, Math.min(36, H * 0.045));
+     const palette = [C.terra, C.ochre, C.olive, C.terra, C.ochre];
+     if (bricks.length === 0) {
+       for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+-        bricks.push({ x: margin + c * (bw + gap), y: top + r * (bh + gap), w: bw, h: bh, alive: true, col: palette[r % palette.length] });
++        // Gold bonus bricks: scattered pattern
++        const isGold = (r === 1 && (c === 2 || c === 5)) ||
++                       (r === 3 && (c === 1 || c === 4 || c === 6)) ||
++                       (r === 0 && c === 7);
++        bricks.push({
++          x: margin + c * (bw + gap), y: top + r * (bh + gap),
 +          w: bw, h: bh, alive: true,
-+          color: isGold ? GOLD : ROW_COLORS[r],
-+          gold: isGold
-         });
++          col: isGold ? C.gold : palette[r % palette.length],
++          gold: isGold, shimmer: Math.random() * Math.PI * 2
++        });
+       }
+     } else {
+-      // reposition existing bricks on resize
+       let i = 0;
+       for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++, i++) {
+         const b = bricks[i];
+         b.x = margin + c * (bw + gap); b.y = top + r * (bh + gap); b.w = bw; b.h = bh;
        }
      }
- 
--    const pw = Math.max(70, W * 0.18), ph = clamp(H * 0.022, 12, 18);
-+    // Wide, clearly visible paddle
-+    const pw = Math.max(110, W * 0.22), ph = clamp(H * 0.028, 16, 22);
-     paddle.w = pw; paddle.h = ph;
--    paddle.y = H - Math.max(46, H * 0.09);
-+    paddle.y = H - Math.max(52, H * 0.10);
-     if (paddle.x === undefined) paddle.x = (W - pw) / 2;
-     paddle.x = clamp(paddle.x, 0, W - pw);
--
--    ball.r = clamp(W * 0.011, 7, 11);
-+    paddleTargetX = null;
-+
-+    // Larger, high-contrast ball
-+    ball.r = clamp(W * 0.014, 9, 14);
-     if (!ball.live) resetBall();
+-    ball.r = Math.max(7, Math.min(11, W * 0.008));
++    ball.r = Math.max(9, Math.min(13, W * 0.009));
    }
  
-@@ -63,7 +79,7 @@
-     ball.x = paddle.x + paddle.w / 2;
-     ball.y = paddle.y - ball.r - 2;
-     const ang = (-Math.PI / 2) + (Math.random() * 0.7 - 0.35);
--    const sp = 310;
-+    const sp = 320;
-     ball.vx = Math.cos(ang) * sp;
-     ball.vy = Math.sin(ang) * sp;
-     ball.live = true;
-@@ -73,35 +89,85 @@
-     ball.x = paddle.x + paddle.w / 2;
-     ball.y = paddle.y - ball.r - 2;
-     const ang = -Math.PI / 2 + (Math.random() * 0.6 - 0.3);
--    const sp = 310;
-+    const sp = 320;
-     ball.vx = Math.cos(ang) * sp;
-     ball.vy = Math.sin(ang) * sp;
-     ball.live = true;
+   function launch() {
+@@ -67,17 +82,19 @@
+     ball.vx = Math.cos(ang) * BALL_SPEED;
+     ball.vy = Math.sin(ang) * BALL_SPEED;
+     relaunchTimer = 0;
++    trail.length = 0;
    }
  
-   // ---- Input ----
+   function resetBall() {
+     ball.x = paddle.x + paddle.w / 2;
+     ball.y = paddle.y - ball.r - 2;
+     ball.vx = 0; ball.vy = 0;
+-    relaunchTimer = 0.6;
++    relaunchTimer = 0.5; // auto-relaunch after 0.5s
++    trail.length = 0;
+   }
+ 
+   // ---- input ----
 -  const NUDGE = 65;
-+  // Discrete taps move the paddle smoothly by ~85px (eased toward a target)
-+  const TAP_STEP = 85;
++  const NUDGE = 85;
    window.addEventListener('keydown', e => {
      const k = e.key;
-     if (['ArrowLeft','ArrowRight','a','A','d','D'].includes(k)) e.preventDefault();
-     if (keys[k]) return;
-     keys[k] = true;
--    if (k === 'ArrowLeft' || k === 'a' || k === 'A') paddle.x -= NUDGE;
--    if (k === 'ArrowRight' || k === 'd' || k === 'D') paddle.x += NUDGE;
--    paddle.x = clamp(paddle.x, 0, W - paddle.w);
-+    const base = paddleTargetX !== null ? paddleTargetX : paddle.x;
-+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
-+      paddleTargetX = clamp(base - TAP_STEP, 0, W - paddle.w);
-+    }
-+    if (k === 'ArrowRight' || k === 'd' || k === 'D') {
-+      paddleTargetX = clamp(base + TAP_STEP, 0, W - paddle.w);
-+    }
+     if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+@@ -93,13 +110,49 @@
+     if (k === 'ArrowRight' || k === 'd' || k === 'D') keys.right = false;
    });
-   window.addEventListener('keyup', e => { keys[e.key] = false; });
-   window.addEventListener('blur', () => { keys = {}; });
-   window.addEventListener('resize', layout);
  
-+  // ---- Particles ----
-+  function spawnBurst(x, y, color, count) {
++  // ---- particles ----
++  function spawnBurst(x, y, color, count, power) {
 +    for (let i = 0; i < count; i++) {
 +      const a = Math.random() * Math.PI * 2;
-+      const sp = 60 + Math.random() * 220;
++      const sp = (0.4 + Math.random() * 0.9) * power;
 +      particles.push({
 +        x, y,
 +        vx: Math.cos(a) * sp,
 +        vy: Math.sin(a) * sp - 40,
 +        life: 0.45 + Math.random() * 0.35,
 +        maxLife: 0.8,
-+        size: 2 + Math.random() * 3.5,
-+        color
++        r: 2 + Math.random() * 3.5,
++        col: color
 +      });
 +    }
 +  }
 +
-   // ---- Update ----
-   function update(dt) {
--    // paddle glide while held
--    const speed = 620;
-+    // Smooth paddle glide: held keys move continuously, taps ease to target
-+    const speed = 640;
-     let dir = 0;
-     if (keys['ArrowLeft'] || keys['a'] || keys['A']) dir -= 1;
-     if (keys['ArrowRight'] || keys['d'] || keys['D']) dir += 1;
--    if (dir) paddle.x = clamp(paddle.x + dir * speed * dt, 0, W - paddle.w);
+   // ---- physics ----
+   function step(dt) {
+     // paddle glide
+-    const glide = 620 * dt;
++    const glide = 680 * dt;
+     if (keys.left) paddle.x -= glide;
+     if (keys.right) paddle.x += glide;
+     paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
 +
-+    if (dir !== 0) {
-+      paddleTargetX = null;
-+      paddle.x = clamp(paddle.x + dir * speed * dt, 0, W - paddle.w);
-+    } else if (paddleTargetX !== null) {
-+      const diff = paddleTargetX - paddle.x;
-+      if (Math.abs(diff) < 0.5) {
-+        paddle.x = paddleTargetX;
-+        paddleTargetX = null;
-+      } else {
-+        // Smooth ease-out so a tap feels fluid and trackable
-+        paddle.x += diff * Math.min(1, dt * 14);
-+      }
-+      paddle.x = clamp(paddle.x, 0, W - paddle.w);
-+    }
++    // decay shake & flash
++    if (shake > 0) {
++      shake = Math.max(0, shake - dt * 28);
++      shakeX = (Math.random() * 2 - 1) * shake;
++      shakeY = (Math.random() * 2 - 1) * shake;
++    } else { shakeX = 0; shakeY = 0; }
++    if (flash > 0) flash = Math.max(0, flash - dt * 3.5);
 +
-+    // Decay screen shake & combo flash
-+    if (shake > 0) shake = Math.max(0, shake - dt * 26);
-+    if (comboFlash > 0) comboFlash = Math.max(0, comboFlash - dt * 2.2);
-+
-+    // Update particles
++    // particles
 +    for (let i = particles.length - 1; i >= 0; i--) {
 +      const p = particles[i];
-+      p.life -= dt;
-+      if (p.life <= 0) { particles.splice(i, 1); continue; }
-+      p.vy += 520 * dt;
 +      p.x += p.vx * dt;
 +      p.y += p.vy * dt;
++      p.vy += 420 * dt;
++      p.vx *= 0.98;
++      p.life -= dt;
++      if (p.life <= 0) particles.splice(i, 1);
 +    }
  
-     if (!ball.live) {
+     if (relaunchTimer > 0) {
        relaunchTimer -= dt;
-@@ -130,7 +196,7 @@
-         ball.y = paddle.y - ball.r;
-         const rel = clamp((ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2), -1, 1);
-         const ang = rel * (Math.PI / 3);
--        const sp = clamp(Math.hypot(ball.vx, ball.vy) * 1.01, 300, 360);
-+        const sp = clamp(Math.hypot(ball.vx, ball.vy) * 1.01, 310, 380);
-         ball.vx = Math.sin(ang) * sp;
-         ball.vy = -Math.cos(ang) * sp;
-         combo = 0;
-@@ -144,7 +210,13 @@
-           b.alive = false;
-           bricksCleared++;
-           combo++;
--          score += 10 + combo * 2;
-+          comboFlash = 1;
-+          const pts = b.gold ? 50 : (10 + combo * 2);
-+          score += pts;
-+          // Warm burst particles
-+          spawnBurst(b.x + b.w / 2, b.y + b.h / 2, b.gold ? GOLD_HI : b.color, b.gold ? 22 : 12);
-+          // Subtle screen shake
-+          shake = Math.min(9, shake + (b.gold ? 6 : 3.5));
-           const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
-           const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
-           if (overlapX < overlapY) ball.vx = -ball.vx; else ball.vy = -ball.vy;
-@@ -157,7 +229,7 @@
-         misses++;
-         combo = 0;
-         ball.live = false;
--        relaunchTimer = 0.6;
-+        relaunchTimer = 0.5; // auto-relaunch after 0.5s, never freeze
-         break;
-       }
+@@ -109,11 +162,18 @@
+       return;
      }
-@@ -167,7 +239,7 @@
-       for (const b of bricks) b.alive = true;
-       bricksCleared = 0;
-       ball.live = false;
--      relaunchTimer = 0.6;
-+      relaunchTimer = 0.5;
-     }
+ 
+-    // substep for reliable collisions
+     const dist = Math.hypot(ball.vx, ball.vy) * dt;
+     const steps = Math.max(1, Math.ceil(dist / (ball.r * 0.8)));
+     const sdt = dt / steps;
+     for (let s = 0; s < steps; s++) moveBall(sdt);
++
++    // trail
++    trail.push({ x: ball.x, y: ball.y, life: 0.22 });
++    if (trail.length > 14) trail.shift();
++    for (let i = trail.length - 1; i >= 0; i--) {
++      trail[i].life -= dt;
++      if (trail[i].life <= 0) trail.splice(i, 1);
++    }
    }
  
-@@ -187,58 +259,174 @@
-     ctx.fillStyle = CREAM;
+   function moveBall(dt) {
+@@ -135,6 +195,7 @@
+       ball.vx = Math.cos(ang) * sp;
+       ball.vy = Math.sin(ang) * sp;
+       combo = 0;
++      flash = Math.max(flash, 0.35);
+     }
+ 
+     // bricks
+@@ -146,7 +207,15 @@
+       if (dx * dx + dy * dy <= ball.r * ball.r) {
+         b.alive = false;
+         bricksCleared++; combo++;
+-        score += 10 + Math.min(combo, 8) * 2;
++        const pts = b.gold ? 50 : (10 + Math.min(combo, 8) * 2);
++        score += pts;
++        // burst particles
++        const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
++        spawnBurst(cx, cy, b.gold ? C.goldHi : b.col, b.gold ? 22 : 12, b.gold ? 260 : 180);
++        if (b.gold) spawnBurst(cx, cy, C.gold, 14, 320);
++        // screen shake
++        shake = Math.min(9, shake + (b.gold ? 7 : 3.5));
++        flash = Math.max(flash, b.gold ? 0.6 : 0.3);
+         // reflect on dominant axis
+         const overlapX = (ball.r + b.w / 2) - Math.abs(ball.x - (b.x + b.w / 2));
+         const overlapY = (ball.r + b.h / 2) - Math.abs(ball.y - (b.y + b.h / 2));
+@@ -178,59 +247,170 @@
+     ctx.fillStyle = C.bg;
      ctx.fillRect(0, 0, W, H);
  
-+    // Apply subtle screen shake
 +    ctx.save();
-+    if (shake > 0.1) {
-+      const sx = (Math.random() * 2 - 1) * shake;
-+      const sy = (Math.random() * 2 - 1) * shake;
-+      ctx.translate(sx, sy);
-+    }
++    ctx.translate(shakeX, shakeY);
 +
      // bricks
++    const t = performance.now() / 1000;
      for (const b of bricks) {
        if (!b.alive) continue;
        ctx.save();
 -      ctx.shadowColor = 'rgba(38,30,24,0.18)';
--      ctx.shadowBlur = 10;
--      ctx.shadowOffsetY = 4;
--      ctx.fillStyle = b.color;
--      roundRect(b.x, b.y, b.w, b.h, 7);
--      ctx.fill();
+-      ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+-      ctx.fillStyle = b.col;
 +      if (b.gold) {
-+        // Gleaming gold/brass bonus brick
 +        ctx.shadowColor = 'rgba(232,185,58,0.75)';
-+        ctx.shadowBlur = 16;
-+        ctx.shadowOffsetY = 3;
-+        const g = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
-+        g.addColorStop(0, GOLD_HI);
-+        g.addColorStop(0.45, GOLD);
-+        g.addColorStop(1, GOLD_LO);
++        ctx.shadowBlur = 16; ctx.shadowOffsetY = 3;
++        const g = ctx.createLinearGradient(b.x, b.y, b.x + b.w, b.y + b.h);
++        const sh = 0.5 + 0.5 * Math.sin(t * 3 + b.shimmer);
++        g.addColorStop(0, C.goldLo);
++        g.addColorStop(0.35 + sh * 0.2, C.gold);
++        g.addColorStop(0.55 + sh * 0.15, C.goldHi);
++        g.addColorStop(1, C.goldLo);
 +        ctx.fillStyle = g;
-+        roundRect(b.x, b.y, b.w, b.h, 7);
-+        ctx.fill();
-+        ctx.restore();
-+        // Specular gleam
-+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
-+        roundRect(b.x + 4, b.y + 3, b.w - 8, b.h * 0.28, 4);
-+        ctx.fill();
-+        // Tiny star sparkle
-+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
-+        ctx.beginPath();
-+        ctx.arc(b.x + b.w * 0.72, b.y + b.h * 0.42, 2.2, 0, Math.PI * 2);
-+        ctx.fill();
 +      } else {
 +        ctx.shadowColor = 'rgba(38,30,24,0.18)';
-+        ctx.shadowBlur = 10;
-+        ctx.shadowOffsetY = 4;
-+        ctx.fillStyle = b.color;
-+        roundRect(b.x, b.y, b.w, b.h, 7);
-+        ctx.fill();
-+        ctx.restore();
-+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
-+        roundRect(b.x + 3, b.y + 3, b.w - 6, b.h * 0.34, 5);
++        ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
++        ctx.fillStyle = b.col;
++      }
+       roundRect(b.x, b.y, b.w, b.h, 7);
+       ctx.fill();
+       ctx.restore();
+-      // subtle top highlight
+-      ctx.fillStyle = 'rgba(255,255,255,0.16)';
++
++      // top highlight
++      ctx.fillStyle = b.gold ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.16)';
+       roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
+       ctx.fill();
+-    }
+-
+-    // paddle
++
++      // gold sparkle
++      if (b.gold) {
++        const sp = 0.5 + 0.5 * Math.sin(t * 5 + b.shimmer * 2);
++        ctx.fillStyle = `rgba(255,255,255,${0.35 + sp * 0.5})`;
++        ctx.beginPath();
++        ctx.arc(b.x + b.w * 0.78, b.y + b.h * 0.32, 2.2 + sp * 1.4, 0, Math.PI * 2);
 +        ctx.fill();
 +      }
 +    }
 +
-+    // Soft paddle trajectory indicator line (shows where ball will travel from paddle)
-+    if (ball.live) {
-+      const sp = Math.hypot(ball.vx, ball.vy) || 1;
-+      const dx = ball.vx / sp, dy = ball.vy / sp;
-+      const startX = ball.x, startY = ball.y;
-+      const len = Math.min(140, H * 0.16);
-+      const grad = ctx.createLinearGradient(startX, startY, startX + dx * len, startY + dy * len);
-+      grad.addColorStop(0, 'rgba(200,90,54,0.42)');
-+      grad.addColorStop(1, 'rgba(200,90,54,0)');
-+      ctx.save();
-+      ctx.strokeStyle = grad;
-+      ctx.lineWidth = 3;
-+      ctx.setLineDash([6, 7]);
-+      ctx.lineCap = 'round';
-+      ctx.beginPath();
-+      ctx.moveTo(startX, startY);
-+      ctx.lineTo(startX + dx * len, startY + dy * len);
-+      ctx.stroke();
-       ctx.restore();
--      ctx.fillStyle = 'rgba(255,255,255,0.16)';
--      roundRect(b.x + 3, b.y + 3, b.w - 6, b.h * 0.34, 5);
--      ctx.fill();
--    }
--
--    // paddle
-+    }
++    // paddle trajectory indicator (soft line from paddle center upward)
++    const pcx = paddle.x + paddle.w / 2;
++    const pcy = paddle.y;
++    const grad = ctx.createLinearGradient(pcx, pcy, pcx, pcy - 130);
++    grad.addColorStop(0, 'rgba(200,90,54,0.35)');
++    grad.addColorStop(1, 'rgba(200,90,54,0)');
++    ctx.strokeStyle = grad;
++    ctx.lineWidth = 3;
++    ctx.setLineDash([6, 8]);
++    ctx.beginPath();
++    ctx.moveTo(pcx, pcy - 6);
++    ctx.lineTo(pcx, pcy - 130);
++    ctx.stroke();
++    ctx.setLineDash([]);
 +
-+    // paddle (wide, high-contrast, clearly visible)
++    // paddle (wide, clearly visible)
      ctx.save();
 -    ctx.shadowColor = 'rgba(38,30,24,0.22)';
--    ctx.shadowBlur = 12;
--    ctx.shadowOffsetY = 5;
+-    ctx.shadowBlur = 12; ctx.shadowOffsetY = 5;
+-    ctx.fillStyle = C.ink;
 +    ctx.shadowColor = 'rgba(38,30,24,0.35)';
-+    ctx.shadowBlur = 16;
-+    ctx.shadowOffsetY = 6;
-     ctx.fillStyle = INK;
++    ctx.shadowBlur = 16; ctx.shadowOffsetY = 6;
++    const pg = ctx.createLinearGradient(paddle.x, paddle.y, paddle.x, paddle.y + paddle.h);
++    pg.addColorStop(0, '#3A2E26');
++    pg.addColorStop(1, C.ink);
++    ctx.fillStyle = pg;
      roundRect(paddle.x, paddle.y, paddle.w, paddle.h, paddle.h / 2);
      ctx.fill();
      ctx.restore();
-+    // Bright ochre top face
-     ctx.fillStyle = OCHRE;
--    roundRect(paddle.x + 4, paddle.y + 3, paddle.w - 8, paddle.h * 0.35, paddle.h * 0.2);
--    ctx.fill();
++    // bright ochre top stripe
+     ctx.fillStyle = C.ochre;
+-    roundRect(paddle.x + 4, paddle.y + 3, paddle.w - 8, Math.max(3, paddle.h * 0.3), 3);
++    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, Math.max(4, paddle.h * 0.34), 3);
+     ctx.fill();
 -
 -    // ball
-+    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, paddle.h * 0.42, paddle.h * 0.22);
-+    ctx.fill();
-+    // Cream highlight stripe for unmistakable contrast
-+    ctx.fillStyle = 'rgba(250,243,230,0.85)';
-+    roundRect(paddle.x + 10, paddle.y + 4, paddle.w - 20, Math.max(2, paddle.h * 0.16), 2);
++    // center marker
++    ctx.fillStyle = 'rgba(255,255,255,0.55)';
++    roundRect(pcx - 10, paddle.y + paddle.h * 0.55, 20, 3, 2);
 +    ctx.fill();
 +
-+    // ball (large, unmistakable contrast: dark ink ring + bright cream core + terracotta accent)
++    // ball trail
++    for (const tr of trail) {
++      const a = Math.max(0, tr.life / 0.22);
++      ctx.beginPath();
++      ctx.arc(tr.x, tr.y, ball.r * (0.4 + a * 0.5), 0, Math.PI * 2);
++      ctx.fillStyle = `rgba(166,43,31,${a * 0.28})`;
++      ctx.fill();
++    }
++
++    // ball (high contrast: crimson core + white ring + glow)
      ctx.save();
--    ctx.shadowColor = 'rgba(38,30,24,0.28)';
--    ctx.shadowBlur = 10;
-+    ctx.shadowColor = 'rgba(38,30,24,0.45)';
-+    ctx.shadowBlur = 14;
-     ctx.shadowOffsetY = 4;
-     ctx.fillStyle = INK;
+-    ctx.shadowColor = 'rgba(38,30,24,0.3)';
+-    ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
++    ctx.shadowColor = 'rgba(166,43,31,0.65)';
++    ctx.shadowBlur = 18; ctx.shadowOffsetY = 3;
      ctx.beginPath();
-+    ctx.arc(ball.x, ball.y, ball.r + 2.5, 0, Math.PI * 2);
-+    ctx.fill();
-+    ctx.restore();
-+    // Bright cream core
-+    ctx.fillStyle = '#FFFDF7';
-+    ctx.beginPath();
      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+     ctx.fillStyle = C.crimson;
      ctx.fill();
--    ctx.restore();
-+    // Terracotta inner accent
-     ctx.fillStyle = TERRA;
+     ctx.restore();
++    // white ring
      ctx.beginPath();
--    ctx.arc(ball.x - ball.r * 0.28, ball.y - ball.r * 0.28, ball.r * 0.42, 0, Math.PI * 2);
--    ctx.fill();
--
--    // HUD
-+    ctx.arc(ball.x, ball.y, ball.r * 0.55, 0, Math.PI * 2);
-+    ctx.fill();
-+    // Specular dot
-+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+-    ctx.arc(ball.x - ball.r * 0.3, ball.y - ball.r * 0.35, ball.r * 0.32, 0, Math.PI * 2);
+-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
++    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
++    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
++    ctx.lineWidth = 2.5;
++    ctx.stroke();
++    // specular highlight
 +    ctx.beginPath();
-+    ctx.arc(ball.x - ball.r * 0.32, ball.y - ball.r * 0.32, ball.r * 0.28, 0, Math.PI * 2);
-+    ctx.fill();
-+
++    ctx.arc(ball.x - ball.r * 0.32, ball.y - ball.r * 0.36, ball.r * 0.34, 0, Math.PI * 2);
++    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+     ctx.fill();
+ 
+-    // HUD
+-    ctx.fillStyle = C.ink;
+-    ctx.font = `600 ${Math.max(12, Math.min(16, W * 0.013))}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
 +    // particles
 +    for (const p of particles) {
-+      const alpha = clamp(p.life / p.maxLife, 0, 1);
-+      ctx.globalAlpha = alpha;
-+      ctx.fillStyle = p.color;
++      const a = Math.max(0, p.life / p.maxLife);
++      ctx.globalAlpha = a;
++      ctx.fillStyle = p.col;
 +      ctx.beginPath();
-+      ctx.arc(p.x, p.y, p.size * (0.5 + alpha * 0.5), 0, Math.PI * 2);
++      ctx.arc(p.x, p.y, p.r * (0.5 + a * 0.6), 0, Math.PI * 2);
 +      ctx.fill();
 +    }
 +    ctx.globalAlpha = 1;
 +
-+    ctx.restore(); // end shake transform
++    // hit flash overlay
++    if (flash > 0) {
++      ctx.fillStyle = `rgba(255,241,184,${flash * 0.18})`;
++      ctx.fillRect(0, 0, W, H);
++    }
 +
-+    // ---- HUD (dedicated top band, never overlaps bricks) ----
-+    // Soft header backdrop
-+    const headerH = hudBottom;
-+    const hg = ctx.createLinearGradient(0, 0, 0, headerH);
-+    hg.addColorStop(0, 'rgba(250,243,230,0.98)');
-+    hg.addColorStop(1, 'rgba(250,243,230,0.0)');
-+    ctx.fillStyle = hg;
-+    ctx.fillRect(0, 0, W, headerH);
-+
-     ctx.fillStyle = INK;
--    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-+    ctx.font = '700 18px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-     ctx.textBaseline = 'top';
--    ctx.fillText(`SCORE ${score}`, 18, 16);
-+    ctx.fillText(`SCORE ${score}`, 18, 14);
-+
-     ctx.fillStyle = 'rgba(38,30,24,0.62)';
-     ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
--    ctx.fillText(`CLEARED ${bricksCleared}/${bricksTotal}   MISSES ${misses}   COMBO ${combo}`, 18, 38);
-+    ctx.fillText(`CLEARED ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, 18, 40);
-+
-+    // Live combo badge (top-right)
-+    const badgeText = `COMBO x${combo}`;
-+    ctx.font = '700 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-+    const tw = ctx.measureText(badgeText).width;
-+    const bw2 = tw + 26, bh2 = 26;
-+    const bx = W - bw2 - 18, by = 14;
-+    const pulse = comboFlash > 0 ? 1 + comboFlash * 0.12 : 1;
-+    ctx.save();
-+    ctx.translate(bx + bw2 / 2, by + bh2 / 2);
-+    ctx.scale(pulse, pulse);
-+    ctx.translate(-(bx + bw2 / 2), -(by + bh2 / 2));
-+    ctx.fillStyle = combo > 0 ? TERRA : 'rgba(38,30,24,0.14)';
-+    roundRect(bx, by, bw2, bh2, 13);
-+    ctx.fill();
-+    ctx.fillStyle = combo > 0 ? '#FFFDF7' : 'rgba(38,30,24,0.55)';
-+    ctx.textBaseline = 'middle';
-+    ctx.fillText(badgeText, bx + 13, by + bh2 / 2 + 1);
 +    ctx.restore();
 +
-+    // Gold legend hint
-+    ctx.fillStyle = 'rgba(169,118,26,0.85)';
-+    ctx.font = '600 11px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-+    ctx.textBaseline = 'top';
-+    ctx.fillText('★ GOLD = +50', W - 118, 44);
++    // ---- HUD (reserved top area, never overlaps bricks) ----
++    const pad = Math.max(16, W * 0.022);
++    const hudFont = Math.max(13, Math.min(17, W * 0.014));
+     ctx.textBaseline = 'top';
+     ctx.textAlign = 'left';
+-    const pad = Math.max(14, W * 0.02);
+-    ctx.globalAlpha = 0.85;
++
++    // Score
++    ctx.fillStyle = C.ink;
++    ctx.font = `700 ${hudFont}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
+     ctx.fillText(`SCORE ${score}`, pad, pad);
+-    ctx.globalAlpha = 0.55;
+-    ctx.fillText(`BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, pad, pad + 20);
+-    ctx.globalAlpha = 1;
++
++    // Bricks / misses
++    ctx.font = `600 ${Math.max(11, hudFont - 2)}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
++    ctx.fillStyle = 'rgba(38,30,24,0.62)';
++    ctx.fillText(`BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, pad, pad + hudFont + 8);
++
++    // Combo badge (live)
++    if (combo >= 2) {
++      const label = `COMBO ×${combo}`;
++      ctx.font = `700 ${Math.max(12, hudFont - 1)}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
++      const tw = ctx.measureText(label).width;
++      const bx = pad, by = pad + hudFont * 2 + 16;
++      const bw2 = tw + 22, bh2 = Math.max(24, hudFont + 12);
++      ctx.save();
++      ctx.shadowColor = 'rgba(200,90,54,0.35)';
++      ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
++      const cg = ctx.createLinearGradient(bx, by, bx + bw2, by + bh2);
++      cg.addColorStop(0, C.terra);
++      cg.addColorStop(1, C.ochre);
++      ctx.fillStyle = cg;
++      roundRect(bx, by, bw2, bh2, bh2 / 2);
++      ctx.fill();
++      ctx.restore();
++      ctx.fillStyle = '#FFF8EC';
++      ctx.textBaseline = 'middle';
++      ctx.fillText(label, bx + 11, by + bh2 / 2 + 1);
++      ctx.textBaseline = 'top';
++    }
    }
  
-   // ---- Loop ----
+   // ---- loop ----

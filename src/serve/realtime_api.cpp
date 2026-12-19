@@ -454,6 +454,7 @@ struct RealtimeSession {
     bool last_batch_screen_changed = true;
     int canvas_clear_count = 0;
     int consecutive_repeat_batches = 0;
+    int consecutive_same_action_streak = 0;
     int consecutive_no_change_batches = 0;
     bool repeat_batch_warning_pending = false;
     int nudge_count = 0;
@@ -570,6 +571,7 @@ struct RealtimeSession {
       last_batch_screen_changed = true;
       canvas_clear_count = 0;
       consecutive_repeat_batches = 0;
+      consecutive_same_action_streak = 0;
       consecutive_no_change_batches = 0;
       repeat_batch_warning_pending = false;
       nudge_count = 0;
@@ -664,6 +666,11 @@ struct RealtimeSession {
               recent_sigs.end();
       const bool same_as_prev = !sig.empty() && (sig == last_batch_sig);
       const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
+      if (!has_done && (same_as_prev || is_alternating)) {
+        consecutive_same_action_streak += 1;
+      } else {
+        consecutive_same_action_streak = 0;
+      }
       const bool is_repeat = !has_done &&
                              (same_as_prev || seen_in_recent_cycle ||
                               canonical_stroke_repeat ||
@@ -3150,9 +3157,13 @@ class RealtimeApi::Impl {
         (!session->sky.last_batch_screen_changed ||
          session->sky.last_batch_draw_or_clear ||
          session->sky.last_batch_is_zoom_hotkey);
+    const bool animation_masked_repeat =
+        session->sky.consecutive_same_action_streak >= 5 &&
+        !session->sky.last_batch_is_scroll;
     if (tool_name == "tool_error" ||
         session->sky.consecutive_no_change_batches >= 1 ||
         stuck_or_draw_repeat ||
+        animation_masked_repeat ||
         session->sky.last_batch_hit_excalidraw_panel) {
       return true;
     }
@@ -3507,9 +3518,13 @@ class RealtimeApi::Impl {
     const bool progressing_reflex =
         screen_changed && !session->sky.last_batch_draw_or_clear &&
         !session->sky.last_batch_is_zoom_hotkey;
+    const bool animation_masked_repeat =
+        session->sky.consecutive_same_action_streak >= 5 &&
+        !session->sky.last_batch_is_scroll;
     const bool need_temp_explore =
         (session->sky.consecutive_repeat_batches >= 2 &&
          !session->sky.last_batch_is_scroll && !progressing_reflex) ||
+        animation_masked_repeat ||
         (session->sky.consecutive_no_change_batches >= 2);
     std::string advisory_hint;
     if (session->sky.last_batch_hit_excalidraw_panel) {
@@ -3543,6 +3558,14 @@ class RealtimeApi::Impl {
               {"count", session->sky.consecutive_repeat_batches},
               {"detail", "检测到相似操作，已附带画面诊断提示由模型自主判断是否换方案…"}});
       }
+    } else if (animation_masked_repeat) {
+      advisory_hint +=
+          "ADVISORY (non-blocking): You repeated the exact same action " +
+          std::to_string(session->sky.consecutive_same_action_streak) +
+          " turns in a row while background animation kept screen pixels changing. "
+          "Inspect the latest screenshot carefully right now: check whether your "
+          "controlled object/paddle/cursor is actually moving toward the target or "
+          "pinned at an edge, and pivot direction or tool immediately if needed.";
     }
     if (!advisory_hint.empty()) {
       obs["hint"] = advisory_hint;
