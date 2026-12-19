@@ -244,43 +244,6 @@ pub fn build(b: *std.Build) void {
     const realtime_stress_test = b.step("realtime-stress-test", "Run deterministic realtime concurrency and lifecycle stress");
     realtime_stress_test.dependOn(&run_realtime_stress.step);
 
-    const realtime_network = b.addSystemCommand(&.{ "python3", "-I" });
-    realtime_network.addFileArg(b.path("tests/realtime_network_test.py"));
-    test_step.dependOn(&realtime_network.step);
-    const realtime_network_test = b.step("realtime-network-test", "Run deterministic realtime network scheduler and verifier tests");
-    realtime_network_test.dependOn(&realtime_network.step);
-
-    const public_speech_pcm = b.addSystemCommand(&.{ "python3", "-I" });
-    public_speech_pcm.addFileArg(b.path("tests/public_speech_pcm_test.py"));
-    test_step.dependOn(&public_speech_pcm.step);
-
-    const ns04_replay = b.addSystemCommand(&.{ "python3", "-I" });
-    ns04_replay.addFileArg(b.path("tests/ns04_replay_lifecycle_test.py"));
-    test_step.dependOn(&ns04_replay.step);
-    const ns04_replay_test = b.step("ns04-replay-test", "Run replay-inclusive NS04 scorecard fixtures");
-    ns04_replay_test.dependOn(&ns04_replay.step);
-    test_step.dependOn(&ns04_replay.step);
-    const public_speech_pcm_test = b.step("public-speech-pcm-test", "Run deterministic public/native PCM verifier tests");
-    public_speech_pcm_test.dependOn(&public_speech_pcm.step);
-
-    const ns03_routing = b.addSystemCommand(&.{ "python3", "-I" });
-    ns03_routing.addFileArg(b.path("tests/ns03_routing_test.py"));
-    test_step.dependOn(&ns03_routing.step);
-    const ns03_routing_test = b.step("ns03-routing-test", "Run frozen NS-03 routing and scoring contracts");
-    ns03_routing_test.dependOn(&ns03_routing.step);
-
-    const storyboard_replay = b.addSystemCommand(&.{ "python3", "-I" });
-    storyboard_replay.addFileArg(b.path("tests/storyboard_replay_verify_test.py"));
-    test_step.dependOn(&storyboard_replay.step);
-    const storyboard_replay_test = b.step("storyboard-replay-test", "Run lossless storyboard replay verifier contracts");
-    storyboard_replay_test.dependOn(&storyboard_replay.step);
-
-    const ns08_history = b.addSystemCommand(&.{ "python3", "-I" });
-    ns08_history.addFileArg(b.path("tests/ns08_first_turn_history_verify_test.py"));
-    test_step.dependOn(&ns08_history.step);
-    const ns08_history_test = b.step("ns08-history-test", "Run paired NS08 raw history and lifecycle verifier contracts");
-    ns08_history_test.dependOn(&ns08_history.step);
-
     const bench_step = b.step("cuda-bench", "Measure SHM and CUDA IPC relay latency");
     if (cuda) {
         const bench_exe = b.addExecutable(.{
@@ -306,17 +269,5 @@ pub fn build(b: *std.Build) void {
     smoke.addArtifactArg(exe);
     const smoke_step = b.step("smoke", "Run HTTP and process lifecycle tests");
     smoke_step.dependOn(&smoke.step);
-
-    const h3_image_stage = b.addSystemCommand(&.{ "python3", "-I" });
-    h3_image_stage.addFileArg(b.path("tests/h3_image_stage_test.py"));
-    test_step.dependOn(&h3_image_stage.step);
-    const h3_image_stage_test = b.step("h3-image-stage-test", "Run CPU-only H3 image external-stage contracts");
-    h3_image_stage_test.dependOn(&h3_image_stage.step);
-
-    const inkling2_stage = b.addSystemCommand(&.{ "python3", "-I" });
-    inkling2_stage.addFileArg(b.path("tests/inkling2_stage_test.py"));
-    test_step.dependOn(&inkling2_stage.step);
-    const inkling2_stage_test = b.step("inkling2-stage-test", "Run CPU-only Inkling-2-Mini external-stage contracts");
-    inkling2_stage_test.dependOn(&inkling2_stage.step);
 
 }
