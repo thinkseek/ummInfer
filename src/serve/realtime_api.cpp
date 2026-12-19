@@ -397,6 +397,7 @@ struct RealtimeSession {
   // Wave 133: Real-time Sky Computer-Use + PR #1 `visual_shared` live screen
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
+  bool computer_async_tools = false;
   int visual_budget_tokens = 16384;
   int max_computer_steps = 1000;
   int computer_step_count = 0;
@@ -463,6 +464,69 @@ struct RealtimeSession {
     std::vector<std::string> session_notes;
     std::vector<std::string> pending_live_utterances;
     std::string last_live_user_message;
+
+    // Wave 151: Non-blocking asynchronous tool queue. Tools may acknowledge
+    // immediately with status="running" while executing off the critical path;
+    // their completions arrive later via `computer.async.result` and drain
+    // automatically into the very next VLM turn alongside live video frames.
+    struct AsyncToolRecord {
+      std::string batch_id;
+      std::string kind;
+      std::string summary;
+      std::string output;
+      std::string error;
+      int step = 0;
+      bool ok = true;
+      int64_t ts_ms = 0;
+    };
+    std::deque<AsyncToolRecord> async_in_flight;
+    std::deque<AsyncToolRecord> async_completed;
+
+    void clear_async_queue() {
+      async_in_flight.clear();
+      async_completed.clear();
+    }
+
+    void track_async_in_flight(AsyncToolRecord rec) {
+      if (rec.batch_id.empty()) return;
+      for (auto& existing : async_in_flight) {
+        if (existing.batch_id == rec.batch_id) {
+          existing = std::move(rec);
+          return;
+        }
+      }
+      async_in_flight.push_back(std::move(rec));
+      while (async_in_flight.size() > 16) {
+        async_in_flight.pop_front();
+      }
+    }
+
+    void complete_async_tool(const std::string& batch_id,
+                             const std::string& kind, bool ok,
+                             const std::string& summary, std::string output,
+                             const std::string& error, int64_t now_ms) {
+      AsyncToolRecord rec;
+      rec.batch_id = batch_id;
+      rec.kind = kind.empty() ? std::string("tool") : kind;
+      rec.summary = summary;
+      rec.ok = ok;
+      rec.output = std::move(output);
+      rec.error = error;
+      rec.ts_ms = now_ms;
+      for (auto it = async_in_flight.begin(); it != async_in_flight.end(); ++it) {
+        if (!batch_id.empty() && it->batch_id == batch_id) {
+          rec.step = it->step;
+          if (rec.kind == "tool" && !it->kind.empty()) rec.kind = it->kind;
+          if (rec.summary.empty()) rec.summary = it->summary;
+          async_in_flight.erase(it);
+          break;
+        }
+      }
+      async_completed.push_back(std::move(rec));
+      while (async_completed.size() > 16) {
+        async_completed.pop_front();
+      }
+    }
 
     static void extract_stroke_fingerprints(
         const std::vector<serve_detail::SkyCommand>& cmds,
@@ -590,6 +654,7 @@ struct RealtimeSession {
       } else {
         goal = new_goal;
         executed_steps.clear();
+        clear_async_queue();
         task_active = sky_looks_like_action_goal(new_goal);
       }
       // Keep `has_unclosed_tool_call` intact so `start_response` can close any
@@ -603,6 +668,7 @@ struct RealtimeSession {
       reset_batch_guards();
       pending_live_utterances.clear();
       last_live_user_message.clear();
+      clear_async_queue();
       stale_batch_discard = true;
       // Keep `has_unclosed_tool_call` intact so the next user turn closes KV.
     }
@@ -614,6 +680,7 @@ struct RealtimeSession {
       retry_count = 0;
       pending_live_utterances.clear();
       last_live_user_message.clear();
+      clear_async_queue();
     }
 
     void push_executed_step(std::string summary) {
@@ -964,6 +1031,9 @@ json effective_session(const RealtimeSession& session,
         {"screen_width", session.screen_ctx.width},
         {"screen_height", session.screen_ctx.height},
         {"vision_grid", serve_detail::sky_vision_grid_to_json(vgrid)}};
+    if (session.computer_async_tools) {
+      effective["computer_use"]["async_tools"] = true;
+    }
   }
   return effective;
 }
@@ -2133,6 +2203,7 @@ class RealtimeApi::Impl {
       throw ProtocolError("audio_output requires turn_detection server_vad");
     }
     bool computer_use = session->computer_use;
+    bool computer_async_tools = session->computer_async_tools;
     int visual_budget_tokens = session->visual_budget_tokens;
     int max_computer_steps = session->max_computer_steps;
     int screen_w = session->screen_ctx.width;
@@ -2203,6 +2274,12 @@ class RealtimeApi::Impl {
           }
           reasoning_effort = cu["reasoning_effort"].get<std::string>();
         }
+        if (cu.contains("async_tools")) {
+          if (!cu["async_tools"].is_boolean()) {
+            throw ProtocolError("computer_use.async_tools must be a boolean");
+          }
+          computer_async_tools = cu["async_tools"].get<bool>();
+        }
       } else {
         throw ProtocolError("computer_use must be a boolean, null, or object");
       }
@@ -2217,6 +2294,7 @@ class RealtimeApi::Impl {
     session->echo_suppression = echo_suppression;
     session->voice = voice;
     session->computer_use = computer_use;
+    session->computer_async_tools = computer_use && computer_async_tools;
     session->visual_budget_tokens = visual_budget_tokens;
     session->max_computer_steps = max_computer_steps;
     session->screen_ctx.width = screen_w;
@@ -2403,6 +2481,8 @@ class RealtimeApi::Impl {
         handle_input_text(wsi, session, event);
       } else if (type == "computer.command.results") {
         handle_computer_results(wsi, session, event);
+      } else if (type == "computer.async.result") {
+        handle_computer_async_result(wsi, session, event);
       } else if (type == "computer.safety.decision") {
         handle_safety_decision(wsi, session, event);
       } else if (type == "computer.interrupt") {
@@ -3017,11 +3097,14 @@ class RealtimeApi::Impl {
       barge_in_response(wsi, session);
     }
     // Passive desktop watcher polls must NEVER hijack an active generation or
-    // burn KV compaction churn while a tool batch is running (computer.command.results
-    // will deliver the exact settled post-action screenshot right at the tail!).
+    // burn KV compaction churn while a synchronous tool batch is running.
+    // In Wave 151 `async_tools` mode, live video frames ALWAYS stream straight
+    // into `visual_live_append` non-blockingly while tools execute in parallel!
     if (is_passive &&
-        (!session->response_request_id.empty() || session->sky.waiting_tool() ||
-         session->sky.waiting_safety())) {
+        (session->sky.waiting_safety() ||
+         (!session->computer_async_tools &&
+          (!session->response_request_id.empty() ||
+           session->sky.waiting_tool())))) {
       return;
     }
     if (live_visual_ctrl_.enabled()) {
@@ -3437,6 +3520,24 @@ class RealtimeApi::Impl {
       }
       results_arr = std::move(compact);
     }
+    const std::string batch_id = event.value("batch_id", std::string(""));
+    const std::string event_status =
+        serve_detail::lower_ascii(event.value("status", std::string("")));
+    bool is_async_running =
+        (event_status == "running" || event_status == "pending" ||
+         event_status == "queued" || event.value("async_pending", false));
+    if (!is_async_running && event.contains("results") &&
+        event["results"].is_array()) {
+      for (const auto& r : event["results"]) {
+        if (!r.is_object()) continue;
+        const std::string rs =
+            serve_detail::lower_ascii(r.value("status", std::string("")));
+        if (rs == "running" || rs == "pending" || rs == "queued") {
+          is_async_running = true;
+          break;
+        }
+      }
+    }
     if (total_cmds > 0) {
       std::string compact_step;
       if (drag_cmds > 0 && failed_cmds == 0) {
@@ -3445,19 +3546,38 @@ class RealtimeApi::Impl {
       } else if (results_arr.size() > 3 || step_brief.size() > 64) {
         compact_step = "#" + std::to_string(session->computer_step_count) +
                        " " + primary_tool + "(" + std::to_string(total_cmds) +
-                       "):" + (failed_cmds == 0 ? "ok" : "err");
+                       "):" +
+                       (is_async_running ? "running"
+                                         : (failed_cmds == 0 ? "ok" : "err"));
       } else {
         compact_step =
-            "#" + std::to_string(session->computer_step_count) + " " + step_brief;
+            "#" + std::to_string(session->computer_step_count) + " " +
+            step_brief + (is_async_running ? "(running)" : "");
       }
       session->sky.push_executed_step(std::move(compact_step));
     }
+    if (is_async_running) {
+      RealtimeSession::SkyAgentLoop::AsyncToolRecord rec;
+      rec.batch_id = batch_id.empty()
+                         ? ("step-" + std::to_string(session->computer_step_count))
+                         : batch_id;
+      rec.kind = primary_tool;
+      rec.summary = event.value("summary", step_brief);
+      rec.step = session->computer_step_count;
+      rec.ok = true;
+      rec.ts_ms = epoch_millis();
+      session->sky.track_async_in_flight(std::move(rec));
+    }
     const bool has_visual_diff =
-        event.contains("screen_changed") && event["screen_changed"].is_boolean();
+        !is_async_running && event.contains("screen_changed") &&
+        event["screen_changed"].is_boolean();
     const bool screen_changed =
         has_visual_diff ? event["screen_changed"].get<bool>() : true;
     session->sky.last_batch_screen_changed = screen_changed;
-    if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
+    if (is_async_running) {
+      session->sky.consecutive_no_change_batches = 0;
+      session->sky.repeat_batch_warning_pending = false;
+    } else if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
       session->sky.consecutive_no_change_batches += 1;
     } else if (screen_changed) {
       session->sky.consecutive_no_change_batches = 0;
@@ -3473,14 +3593,50 @@ class RealtimeApi::Impl {
         session->sky.repeat_batch_warning_pending = false;
       }
     }
+    json completed_async_arr = json::array();
+    while (!session->sky.async_completed.empty()) {
+      auto done_rec = std::move(session->sky.async_completed.front());
+      session->sky.async_completed.pop_front();
+      json cj = {{"batch_id", done_rec.batch_id},
+                 {"tool", done_rec.kind},
+                 {"ok", done_rec.ok}};
+      if (!done_rec.summary.empty()) cj["summary"] = done_rec.summary;
+      if (!done_rec.output.empty()) cj["output"] = done_rec.output;
+      if (!done_rec.ok && !done_rec.error.empty()) cj["error"] = done_rec.error;
+      completed_async_arr.push_back(std::move(cj));
+    }
+    json in_flight_arr = json::array();
+    for (const auto& infl : session->sky.async_in_flight) {
+      json ij = {{"batch_id", infl.batch_id},
+                 {"tool", infl.kind},
+                 {"status", "running"}};
+      if (!infl.summary.empty()) ij["summary"] = infl.summary;
+      in_flight_arr.push_back(std::move(ij));
+    }
+    const bool lean_async_obs =
+        session->computer_async_tools && failed_cmds == 0 &&
+        session->sky.pending_live_utterances.empty() &&
+        !(has_visual_diff && ran_desktop_mutating && !screen_changed) &&
+        primary_tool != "zoom_region";
     json obs = {
-        {"batch_id", event.value("batch_id", std::string(""))},
+        {"batch_id", batch_id},
         {"step", session->computer_step_count},
-        {"max_steps", session->max_computer_steps},
-        {"goal", session->sky.goal},
         {"results", std::move(results_arr)},
         {"screen", format_screen_meta(session->screen_ctx)},
     };
+    if (is_async_running) {
+      obs["status"] = "running";
+    }
+    if (!in_flight_arr.empty()) {
+      obs["in_flight_tools"] = std::move(in_flight_arr);
+    }
+    if (!completed_async_arr.empty()) {
+      obs["completed_async_tools"] = std::move(completed_async_arr);
+    }
+    if (!lean_async_obs) {
+      obs["max_steps"] = session->max_computer_steps;
+      obs["goal"] = session->sky.goal;
+    }
     if (has_visual_diff) {
       obs["screen_changed"] = screen_changed;
       if (event.contains("changed_cells") &&
@@ -3492,7 +3648,7 @@ class RealtimeApi::Impl {
         obs["pixel_diff_mad"] = event["pixel_diff_mad"].get<double>();
       }
     }
-    if (!session->sky.executed_steps.empty()) {
+    if (!lean_async_obs && !session->sky.executed_steps.empty()) {
       obs["completed_steps"] = session->sky.executed_steps;
     }
     if (!session->sky.last_draw_region_summary.empty() && drag_cmds > 0) {
@@ -3648,7 +3804,7 @@ class RealtimeApi::Impl {
           "full-screen coordinate rulers! Read the exact full-screen (x,y) straight off the "
           "numbered ticks (sub-1px accuracy) and execute your precise click/drag/fill_fields "
           "immediately (or call zoom_region with smaller radius=28 if you need 20x micro-zoom).";
-    } else {
+    } else if (!lean_async_obs) {
       obs["next_instruction"] =
           (has_visual_diff && ran_desktop_mutating && !screen_changed)
               ? "Screen pixels did NOT change! Do NOT call finish_task claiming success; "
@@ -3660,6 +3816,85 @@ class RealtimeApi::Impl {
     start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
                    primary_tool,
                    /*temperature_override=*/need_temp_explore ? 0.35 : 0.0);
+  }
+
+  // Wave 151: Non-blocking asynchronous tool completion delivery. Records the
+  // completed result without ever interrupting an active generation; the next
+  // VLM turn drains `async_completed` automatically (or wakes immediately if
+  // `trigger_turn=true` while the loop is idle).
+  void handle_computer_async_result(lws* wsi, RealtimeSession* session,
+                                    const json& event) {
+    if (!session->ready || !session->computer_use) {
+      throw ProtocolError(
+          "computer.async.result requires session.update with computer_use=true");
+    }
+    const std::string fresh_img = normalize_image_data_url(event);
+    if (!fresh_img.empty()) {
+      bool explicit_ts = false;
+      if (update_screen_context_from_json(session->screen_ctx, event,
+                                          explicit_ts)) {
+        apply_frame_timestamp(session, explicit_ts);
+        session->latest_screen_image_url = fresh_img;
+        session->latest_screen_dirty = true;
+      }
+    }
+    const std::string batch_id = event.value("batch_id", std::string(""));
+    const std::string kind = event.value("kind", std::string("tool"));
+    const bool ok = event.value("ok", true);
+    const std::string summary = event.value("summary", std::string(""));
+    std::string output = event.value("output", std::string(""));
+    if (output.size() > 1400) utf8_truncate_safe(output, 1400);
+    const std::string error = event.value("error", std::string(""));
+    session->sky.complete_async_tool(batch_id, kind, ok, summary,
+                                     std::move(output), error, epoch_millis());
+    std::cerr << "realtime sky_async_done sid=" << session->unified_session
+              << " batch=" << batch_id << " kind=" << kind
+              << " ok=" << (ok ? 1 : 0)
+              << " in_flight=" << session->sky.async_in_flight.size()
+              << " completed_q=" << session->sky.async_completed.size() << "\n";
+    send(wsi, session,
+         {{"type", "computer.status"},
+          {"phase", "async_tool_completed"},
+          {"batch_id", batch_id},
+          {"kind", kind},
+          {"ok", ok},
+          {"in_flight_count", session->sky.async_in_flight.size()},
+          {"completed_queued", session->sky.async_completed.size()}});
+    if (event.value("trigger_turn", false) &&
+        session->response_request_id.empty() &&
+        !session->sky.waiting_safety() &&
+        !session->sky.stale_batch_discard &&
+        session->computer_step_count < session->max_computer_steps) {
+      json done_arr = json::array();
+      while (!session->sky.async_completed.empty()) {
+        auto done_rec = std::move(session->sky.async_completed.front());
+        session->sky.async_completed.pop_front();
+        json cj = {{"batch_id", done_rec.batch_id},
+                   {"tool", done_rec.kind},
+                   {"ok", done_rec.ok}};
+        if (!done_rec.summary.empty()) cj["summary"] = done_rec.summary;
+        if (!done_rec.output.empty()) cj["output"] = done_rec.output;
+        if (!done_rec.ok && !done_rec.error.empty()) cj["error"] = done_rec.error;
+        done_arr.push_back(std::move(cj));
+      }
+      json obs = {
+          {"step", session->computer_step_count},
+          {"completed_async_tools", std::move(done_arr)},
+          {"screen", format_screen_meta(session->screen_ctx)},
+      };
+      if (!session->sky.async_in_flight.empty()) {
+        json infl_arr = json::array();
+        for (const auto& infl : session->sky.async_in_flight) {
+          infl_arr.push_back(json{{"batch_id", infl.batch_id},
+                                  {"tool", infl.kind},
+                                  {"status", "running"}});
+        }
+        obs["in_flight_tools"] = std::move(infl_arr);
+      }
+      session->sky.has_unclosed_tool_call = false;
+      start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
+                     kind, /*temperature_override=*/0.0);
+    }
   }
 
   void handle_safety_decision(lws* wsi, RealtimeSession* session,
@@ -3814,18 +4049,24 @@ class RealtimeApi::Impl {
     bool attach_screen = session->computer_use &&
                          session->latest_screen_dirty &&
                          !session->latest_screen_image_url.empty();
+    bool already_live_ingested = false;
     if (attach_screen && live_visual_ctrl_.enabled()) {
       attach_screen = live_visual_ctrl_.prepare_for_query(
           session->unified_session, session->screen_ctx.frame_seq);
       if (!attach_screen) {
         session->latest_screen_dirty = false;
+        already_live_ingested = true;
       }
+    } else if (!attach_screen && session->computer_use &&
+               live_visual_ctrl_.enabled() &&
+               session->screen_ctx.frame_seq > 0) {
+      already_live_ingested = !live_visual_ctrl_.prepare_for_query(
+          session->unified_session, session->screen_ctx.frame_seq);
     }
     // Always place the freshest full screenshot right at the tail of user turns
-    // and repeat-breakout/multi-turn retries (whenever it wasn't just attached
-    // on the immediately preceding turn) so the model ALWAYS sees the exact
-    // current canvas uncompressed right before <|Assistant|>!
-    if (!attach_screen && session->computer_use &&
+    // and repeat-breakout/multi-turn retries when NOT already freshly ingested
+    // by `visual_live_append` (avoiding redundant +100ms ViT re-encode spikes!).
+    if (!attach_screen && !already_live_ingested && session->computer_use &&
         !session->latest_screen_image_url.empty() &&
         (role_override == "user" ||
          session->sky_turns_since_attached_img >= 2) &&

@@ -38,11 +38,11 @@ DEFAULT_OUT_DIR = Path(os.environ.get(
 ))
 
 PROMPT = (
-    "Play Chrome Dino Run LIVE at 1x speed. Emit ONLY ONE tool call — zero prose:\n"
-    "- press(space): JUMP PROACTIVELY as soon as ANY cactus or low obstacle crosses past the right third into the "
-    "CENTER or LEFT half of the screen (roughly middle-right to middle-left — jump slightly early to beat live latency!).\n"
+    "Play Chrome Dino Run LIVE at 1x speed (ultra-fast async mode). Emit ONLY ONE tool call — zero prose:\n"
+    "- press(space): JUMP as soon as a cactus/low obstacle crosses the center into the LEFT HALF approaching the T-Rex "
+    "(do NOT jump while it is still in the right half, and do NOT wait until it touches the T-Rex!).\n"
     "- press(down): DUCK only for a high flying bird at T-Rex head height.\n"
-    "- wait(seconds=0.1): Keep running ONLY when no obstacle is visible or it is still at the far right edge."
+    "- wait(seconds=0.1): Keep running while no obstacle is in the left half (or while already airborne)."
 )
 
 MID_DIRECTIVE = "Speed is picking up — jump a hair earlier as cacti enter the left-center zone!"
@@ -62,7 +62,7 @@ def start_static_server(root: Path):
     return srv, port
 
 
-async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, max_new_tokens: int):
+async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, max_new_tokens: int, async_tools: bool = True):
     ws = await websockets.connect(
         ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None
     )
@@ -76,9 +76,10 @@ async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, max
             "max_new_tokens": max_new_tokens,
             "computer_use": {
                 "enabled": True,
+                "async_tools": async_tools,
                 "screen_width": vlm_w,
                 "screen_height": vlm_h,
-                "budget_tokens": 16384,
+                "visual_budget_tokens": 16384,
                 "max_steps": max_steps,
             },
         },
@@ -290,11 +291,62 @@ async def run_session(args):
         await rec_cdp.start(page)
         await page.wait_for_timeout(120)
 
-        ws = await open_realtime(args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40, args.max_new_tokens)
+        ws = await open_realtime(
+            args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40, args.max_new_tokens,
+            async_tools=args.async_tools,
+        )
 
-        # Warmup turn 0 on idle standing T-Rex BEFORE starting the run so Turn 1 is already ~240 ms warm!
+        # Wave 151: Non-blocking async action worker queue + continuous passive video append.
+        # Key holds (e.g. 195ms full-arc Space jump) run off the main loop while passive video
+        # frames pre-ingest into GPU KV via `visual_live_append` 100% in parallel!
+        ws_send_lock = asyncio.Lock()
+        async def ws_send(payload: dict):
+            async with ws_send_lock:
+                await ws.send(json.dumps(payload))
+
+        action_queue: asyncio.Queue = asyncio.Queue()
+        async_results_completed = 0
+        duck_held_box = [False]
+
+        async def action_worker():
+            nonlocal async_results_completed
+            while True:
+                item = await action_queue.get()
+                if item is None:
+                    action_queue.task_done()
+                    break
+                batch_id, act = item
+                try:
+                    if duck_held_box[0] and act != "duck":
+                        await page.keyboard.up("ArrowDown")
+                        duck_held_box[0] = False
+                    if act == "jump":
+                        await page.keyboard.down("Space")
+                        await asyncio.sleep(0.195)
+                        await page.keyboard.up("Space")
+                    elif act == "duck":
+                        if not duck_held_box[0]:
+                            await page.keyboard.down("ArrowDown")
+                            duck_held_box[0] = True
+                    if args.async_tools and act in ("jump", "duck"):
+                        async_results_completed += 1
+                        await ws_send({
+                            "type": "computer.async.result",
+                            "batch_id": batch_id,
+                            "kind": "press",
+                            "ok": True,
+                            "summary": f"{act} completed",
+                        })
+                except Exception:
+                    pass
+                finally:
+                    action_queue.task_done()
+
+        worker_task = asyncio.create_task(action_worker())
+
+        # Warmup turn 0 on idle standing T-Rex BEFORE starting the run so Turn 1 is already warm!
         grab_w0 = await page.evaluate("() => window.__grabVlmFrame()")
-        await ws.send(json.dumps({
+        await ws_send({
             "type": "input_screen_frame",
             "image": grab_w0["image"],
             "width": args.vlm_w,
@@ -304,10 +356,10 @@ async def run_session(args):
             "ax_elements": "",
             "frame_seq": 1,
             "passive": True,
-        }))
-        await ws.send(json.dumps({"type": "input_text", "text": PROMPT}))
+        })
+        await ws_send({"type": "input_text", "text": PROMPT})
         cmd_w0, _, w0_ttft, w0_tot, _ = await next_commands(ws, timeout=25.0)
-        print(f"[dino] warmup turn 0 before start: {w0_tot:.1f}ms", flush=True)
+        print(f"[dino] warmup turn 0 before start: {w0_tot:.1f}ms (async_tools={args.async_tools})", flush=True)
 
         # Start Dino Run!
         await page.keyboard.press("Space")
@@ -316,30 +368,53 @@ async def run_session(args):
         dialogue.append({
             "t_video": t_play_video,
             "role": "user",
-            "text": "Play Chrome Dino Run live at 1× speed — pure pixels, no cheating!",
+            "text": "Play Chrome Dino Run live at 1× speed with async non-blocking tools & continuous video append!",
         })
 
         t_c0 = time.monotonic()
         grab0 = await page.evaluate("() => window.__grabVlmFrame()")
         cap0_ms = (time.monotonic() - t_c0) * 1000.0
         frame_seq = 2
-        await ws.send(json.dumps({
-            "type": "computer.command.results",
-            "batch_id": (cmd_w0 or {}).get("batch_id", "dino-warmup"),
-            "aborted": False,
-            "has_done": False,
-            "screen_changed": True,
-            "changed_cells": 64,
-            "pixel_diff_mad": 10.0,
-            "image": grab0["image"],
-            "width": args.vlm_w,
-            "height": args.vlm_h,
-            "front_app": "Chrome",
-            "window_title": "Chrome Dino Run",
-            "ax_elements": "",
-            "frame_seq": frame_seq,
-            "results": [{"index": 0, "kind": "wait", "ok": True}],
-        }))
+        if args.async_tools:
+            await ws_send({
+                "type": "input_screen_frame",
+                "image": grab0["image"],
+                "width": args.vlm_w,
+                "height": args.vlm_h,
+                "front_app": "Chrome",
+                "window_title": "Chrome Dino Run",
+                "ax_elements": "",
+                "frame_seq": frame_seq,
+                "passive": True,
+            })
+            await asyncio.sleep(0.13)
+            await ws_send({
+                "type": "computer.command.results",
+                "batch_id": (cmd_w0 or {}).get("batch_id", "dino-warmup"),
+                "aborted": False,
+                "has_done": False,
+                "screen_changed": True,
+                "frame_seq": frame_seq,
+                "results": [{"index": 0, "kind": "wait", "ok": True}],
+            })
+        else:
+            await ws_send({
+                "type": "computer.command.results",
+                "batch_id": (cmd_w0 or {}).get("batch_id", "dino-warmup"),
+                "aborted": False,
+                "has_done": False,
+                "screen_changed": True,
+                "changed_cells": 64,
+                "pixel_diff_mad": 10.0,
+                "image": grab0["image"],
+                "width": args.vlm_w,
+                "height": args.vlm_h,
+                "front_app": "Chrome",
+                "window_title": "Chrome Dino Run",
+                "ax_elements": "",
+                "frame_seq": frame_seq,
+                "results": [{"index": 0, "kind": "wait", "ok": True}],
+            })
 
         directive_sent = False
         run_idx = 1
@@ -347,7 +422,6 @@ async def run_session(args):
         ducks_total = 0
         waits_total = 0
         t_play_start = time.monotonic()
-        duck_held = False
 
         with open(forensics_path, "w") as jf:
             for turn in range(1, args.max_turns + 1):
@@ -357,26 +431,35 @@ async def run_session(args):
 
                 before = await read_dino_forensics(page)
                 action, structured = extract_action(cmd, text)
+                batch_id = (cmd or {}).get("batch_id", f"dino-{turn}")
 
                 t_e0 = time.monotonic()
-                if duck_held and action != "duck":
-                    await page.keyboard.up("ArrowDown")
-                    duck_held = False
                 if action == "jump":
                     jumps_total += 1
-                    # Genuine full-arc Space press (195ms hold): reaches MAX_JUMP_HEIGHT AND ensures the
-                    # post-action screenshot is captured after takeoff (~200ms) so the next ~325ms VLM
-                    # decision lands right as the T-Rex touches down (~520ms) — zero wasted mid-air duplicate!
-                    await page.keyboard.down("Space")
-                    await page.wait_for_timeout(195)
-                    await page.keyboard.up("Space")
                 elif action == "duck":
                     ducks_total += 1
-                    if not duck_held:
-                        await page.keyboard.down("ArrowDown")
-                        duck_held = True
                 else:
                     waits_total += 1
+
+                if args.async_tools:
+                    # Enqueue action NON-BLOCKINGLY! Key press executes on background worker while
+                    # we immediately stream a fresh passive frame into `visual_live_append` in parallel!
+                    if action in ("jump", "duck"):
+                        await action_queue.put((batch_id, action))
+                    elif duck_held_box[0]:
+                        await action_queue.put((batch_id, "wait"))
+                else:
+                    if duck_held_box[0] and action != "duck":
+                        await page.keyboard.up("ArrowDown")
+                        duck_held_box[0] = False
+                    if action == "jump":
+                        await page.keyboard.down("Space")
+                        await page.wait_for_timeout(195)
+                        await page.keyboard.up("Space")
+                    elif action == "duck":
+                        if not duck_held_box[0]:
+                            await page.keyboard.down("ArrowDown")
+                            duck_held_box[0] = True
                 exec_ms = (time.monotonic() - t_e0) * 1000.0
 
                 after = await read_dino_forensics(page)
@@ -384,9 +467,9 @@ async def run_session(args):
 
                 crashed_now = bool(after.get("crashed"))
                 if crashed_now:
-                    if duck_held:
+                    if duck_held_box[0]:
                         await page.keyboard.up("ArrowDown")
-                        duck_held = False
+                        duck_held_box[0] = False
                     crashes.append({
                         "run": run_idx,
                         "turn": turn,
@@ -420,6 +503,7 @@ async def run_session(args):
                     "loop_ms": round(loop_ms, 1),
                     "pixel_mad": grab["mad"],
                     "action": action,
+                    "async_tools": args.async_tools,
                     "structured": structured,
                     "raw_text": text[:120],
                     "raw_commands": (cmd or {}).get("commands", []),
@@ -437,7 +521,7 @@ async def run_session(args):
                     obs = before.get("nearest_obs") or {}
                     print(
                         f"  t={turn:03d} ({t_video:5.1f}s) act={action:4s} tot={total_ms:5.1f}ms "
-                        f"cap={capture_ms:4.1f}ms | score={after.get('score'):4d} spd={after.get('speed'):4.1f} "
+                        f"exec={exec_ms:4.1f}ms cap={capture_ms:4.1f}ms | score={after.get('score'):4d} spd={after.get('speed'):4.1f} "
                         f"obs=({obs.get('type','-')},dx={obs.get('dx','-')},y={obs.get('y','-')}) "
                         f"y={before.get('trex',{}).get('y')}",
                         flush=True,
@@ -447,7 +531,7 @@ async def run_session(args):
                     if run_idx >= args.max_runs or turn >= args.max_turns:
                         await page.wait_for_timeout(1200)
                         break
-                    # Restart for another attempt so we can measure consistency
+                    await action_queue.join()
                     await page.wait_for_timeout(900)
                     await page.keyboard.press("Space")
                     await page.wait_for_timeout(300)
@@ -459,23 +543,55 @@ async def run_session(args):
                     break
 
                 frame_seq += 1
-                await ws.send(json.dumps({
-                    "type": "computer.command.results",
-                    "batch_id": (cmd or {}).get("batch_id", f"dino-{turn}"),
-                    "aborted": False,
-                    "has_done": False,
-                    "screen_changed": grab["changed_cells"] > 0,
-                    "changed_cells": grab["changed_cells"],
-                    "pixel_diff_mad": grab["mad"],
-                    "image": grab["image"],
-                    "width": args.vlm_w,
-                    "height": args.vlm_h,
-                    "front_app": "Chrome",
-                    "window_title": "Chrome Dino Run",
-                    "ax_elements": "",
-                    "frame_seq": frame_seq,
-                    "results": [{"index": 0, "kind": "press" if action != "wait" else "wait", "ok": True}],
-                }))
+                if args.async_tools:
+                    # Stream latest video frame continuously into `visual_live_append` (overlapped
+                    # with background Space hold / game motion!), then send lean non-blocking result!
+                    await ws_send({
+                        "type": "input_screen_frame",
+                        "image": grab["image"],
+                        "width": args.vlm_w,
+                        "height": args.vlm_h,
+                        "front_app": "Chrome",
+                        "window_title": "Chrome Dino Run",
+                        "ax_elements": "",
+                        "frame_seq": frame_seq,
+                        "passive": True,
+                    })
+                    # Let visual_live_append pre-ingest in parallel with the async key hold (195ms)
+                    # or brief wait cadence (~105ms) so VLM decision runs pure text prefill + decode!
+                    await asyncio.sleep(0.145 if action == "jump" else 0.105)
+                    res_payload = {
+                        "type": "computer.command.results",
+                        "batch_id": batch_id,
+                        "aborted": False,
+                        "has_done": False,
+                        "screen_changed": grab["changed_cells"] > 0,
+                        "frame_seq": frame_seq,
+                        "results": [{"index": 0, "kind": "press" if action != "wait" else "wait", "ok": True}],
+                    }
+                    if action in ("jump", "duck"):
+                        res_payload["status"] = "running"
+                        res_payload["summary"] = f"{action} executing async"
+                        res_payload["results"][0]["status"] = "running"
+                    await ws_send(res_payload)
+                else:
+                    await ws_send({
+                        "type": "computer.command.results",
+                        "batch_id": batch_id,
+                        "aborted": False,
+                        "has_done": False,
+                        "screen_changed": grab["changed_cells"] > 0,
+                        "changed_cells": grab["changed_cells"],
+                        "pixel_diff_mad": grab["mad"],
+                        "image": grab["image"],
+                        "width": args.vlm_w,
+                        "height": args.vlm_h,
+                        "front_app": "Chrome",
+                        "window_title": "Chrome Dino Run",
+                        "ax_elements": "",
+                        "frame_seq": frame_seq,
+                        "results": [{"index": 0, "kind": "press" if action != "wait" else "wait", "ok": True}],
+                    })
 
                 if not directive_sent and turn == args.directive_turn and not crashed_now:
                     directive_sent = True
@@ -484,10 +600,12 @@ async def run_session(args):
                         "role": "user",
                         "text": MID_DIRECTIVE,
                     })
-                    await ws.send(json.dumps({"type": "input_text", "text": MID_DIRECTIVE}))
+                    await ws_send({"type": "input_text", "text": MID_DIRECTIVE})
                     print(f"  [DIRECTIVE @ t={turn}] {MID_DIRECTIVE}", flush=True)
 
-        if duck_held:
+        await action_queue.put(None)
+        await worker_task
+        if duck_held_box[0]:
             await page.keyboard.up("ArrowDown")
         await ws.close()
         play_wall_s = time.monotonic() - t_play_start
@@ -509,6 +627,8 @@ async def run_session(args):
     report = {
         "showcase": "dino_live",
         "model": args.model,
+        "async_tools": args.async_tools,
+        "async_results_completed": async_results_completed,
         "vlm_shape": f"{args.vlm_w}x{args.vlm_h}",
         "true_1x_realtime": True,
         "turns": len(turns),
@@ -546,6 +666,7 @@ def main():
     ap.add_argument("--max-runs", type=int, default=5)
     ap.add_argument("--max-new-tokens", type=int, default=28)
     ap.add_argument("--directive-turn", type=int, default=40)
+    ap.add_argument("--sync", dest="async_tools", action="store_false", default=True)
     args = ap.parse_args()
     asyncio.run(run_session(args))
 

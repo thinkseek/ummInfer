@@ -4127,6 +4127,149 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
             });
           }
           check(!wait_triggered_repeat, ("W150.12 passive wait turns falsely triggered:" + wait_diag).c_str());
+
+          // W151: Async non-blocking tool queue + continuous passive video append
+          // + lean observation fast path (`computer_use.async_tools = true`).
+          client.send(json{
+              {"type", "session.update"},
+              {"session",
+               {{"input_audio_format", "pcm16"},
+                {"turn_detection", nullptr},
+                {"audio_output", nullptr},
+                {"reasoning_effort", "none"},
+                {"computer_use",
+                 {{"enabled", true},
+                  {"async_tools", true},
+                  {"visual_budget_tokens", 16384},
+                  {"max_steps", 20},
+                  {"screen_width", 1280},
+                  {"screen_height", 720}}}}}});
+          const auto upd_async = client.wait_for("transcription_session.updated");
+          check(upd_async.has_value() &&
+                    upd_async->at("session").at("computer_use").value("async_tools", false),
+                "W151 session.update did not echo computer_use.async_tools=true");
+
+          client.send(json{{"type", "input_text"}, {"text", "Build and monitor the live preview"}});
+          if (auto qa1 = h4.next_submit(h4.vlm_recv)) {
+            h4.complete(qa1->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nshell zig build\n</sky_cmd>"));
+          }
+          auto acmd1 = client.wait_for("computer.commands");
+          check(acmd1.has_value(), "W151 async step 1 missing commands");
+          check(client.wait_for("response.completed").has_value(),
+                "W151 async step 1 missing completed");
+          const std::string async_bid1 = acmd1 ? acmd1->value("batch_id", "ab1") : "ab1";
+
+          // While tool 1 is executing in background, a passive video frame must NOT be dropped!
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                           {"width", 1280},
+                           {"height", 720},
+                           {"frame_seq", 950},
+                           {"passive", true}});
+          if (auto q_ing = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp_ing = StagePayload::from_value(q_ing->data);
+            check(sp_ing.request.params.at("visual_session_op").as_str() == "append_frame",
+                  "W151 passive frame during async tool execution did not trigger append_frame");
+            h4.complete(q_ing->request_id, "vlm", true,
+                        text_result("{\"status\":\"ok\",\"frame_seq\":950}"));
+          } else {
+            check(false, "W151 passive frame during async tool execution was dropped");
+          }
+          check(client.wait_for("screen.memory.updated").has_value(),
+                "W151 passive frame append_frame did not emit screen.memory.updated");
+
+          // Client immediately acknowledges batch 1 as running (non-blocking!).
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", async_bid1},
+              {"status", "running"},
+              {"summary", "zig build running"},
+              {"aborted", false},
+              {"has_done", false},
+              {"results", json::array({{{"kind", "shell"}, {"ok", true}, {"status", "running"}}})},
+          });
+          if (auto qa2 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp2 = StagePayload::from_value(qa2->data);
+            const auto& m2 = sp2.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string txt2;
+            if (m2.is_str()) txt2 = m2.as_str();
+            else if (m2.is_array()) {
+              for (const auto& p : m2.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) txt2 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o2 = json::parse(txt2);
+            check(o2.value("status", "") == "running" &&
+                      o2.contains("in_flight_tools") &&
+                      o2["in_flight_tools"].size() == 1 &&
+                      o2["in_flight_tools"][0].value("batch_id", "") == async_bid1 &&
+                      !o2.contains("next_instruction") &&
+                      !o2.contains("goal") &&
+                      o2.value("screen", "").find("Frame #950") != std::string::npos,
+                  "W151 async running ack missing in_flight_tools, lean obs, or passive Frame #950");
+            h4.complete(qa2->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nwait 100\n</sky_cmd>"));
+          }
+          auto acmd2 = client.wait_for("computer.commands");
+          check(acmd2.has_value(), "W151 async step 2 missing commands");
+          check(client.wait_for("response.completed").has_value(),
+                "W151 async step 2 missing completed");
+          const std::string async_bid2 = acmd2 ? acmd2->value("batch_id", "ab2") : "ab2";
+
+          // Background tool 1 finishes asynchronously!
+          client.send(json{{"type", "computer.async.result"},
+                           {"batch_id", async_bid1},
+                           {"kind", "shell"},
+                           {"ok", true},
+                           {"summary", "zig build ok"},
+                           {"output", "Compiled in 1.2s"}});
+          const auto st_done = client.wait_for("computer.status");
+          check(st_done.has_value() &&
+                    st_done->value("phase", "") == "async_tool_completed" &&
+                    st_done->value("in_flight_count", -1) == 0 &&
+                    st_done->value("completed_queued", -1) == 1,
+                "W151 computer.async.result did not emit async_tool_completed status");
+
+          // Next turn automatically drains completed_async_tools!
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", async_bid2},
+              {"aborted", false},
+              {"has_done", false},
+              {"screen_changed", true},
+              {"frame_seq", 951},
+              {"results", json::array({{{"kind", "wait"}, {"ok", true}}})},
+          });
+          if (auto qa3 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp3 = StagePayload::from_value(qa3->data);
+            const auto& m3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string txt3;
+            if (m3.is_str()) txt3 = m3.as_str();
+            else if (m3.is_array()) {
+              for (const auto& p : m3.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) txt3 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o3 = json::parse(txt3);
+            check(o3.contains("completed_async_tools") &&
+                      o3["completed_async_tools"].size() == 1 &&
+                      o3["completed_async_tools"][0].value("batch_id", "") == async_bid1 &&
+                      o3["completed_async_tools"][0].value("output", "") == "Compiled in 1.2s" &&
+                      !o3.contains("in_flight_tools"),
+                  "W151 next turn did not drain completed_async_tools cleanly");
+            h4.complete(qa3->request_id, "vlm", true,
+                        text_result("<sky_cmd>\ndone async queue verified\n</sky_cmd>"));
+          }
+          auto acmd3 = client.wait_for("computer.commands");
+          check(acmd3.has_value(), "W151 async step 3 missing done command");
+          check(client.wait_for("response.completed").has_value(),
+                "W151 async step 3 missing completed");
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", acmd3 ? acmd3->value("batch_id", "ab3") : "ab3"},
+                           {"aborted", false},
+                           {"has_done", true},
+                           {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
         }
       }
     }
@@ -4136,7 +4279,7 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
                  "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
                  "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS "
-                 "w150_5_anti_loop_dedup=PASS\n";
+                 "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS\n";
   }
 }
 
