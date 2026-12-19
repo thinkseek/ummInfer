@@ -6,21 +6,25 @@
 
 ---
 
-## 1× Real-Time Live Showcase (Real Public Apps · Pure Pixels · Live Voice Barge-In)
+## Flagship 1× Real-Time Showcase: Building, Playing & Voice-Iterating a Ray-Traced 3D Game (`ThreeRT`)
 
-> **Zero toy pages. Zero speed-up hacks. Strictly 1.0× real time** on real public web applications with live voice commands, mid-action voice interruptions, luminous Skydive-style cursor overlay, and **live Chrome WebAudio** — running on both **`DeepSeek-V4.1`** and the compact single-device **`Inkling-2-Mini`** model.
+> **Unlimited open-source Skydive on H20** — powered by open-weight **`DeepSeek-V4.1`** and single-H20 **`Inkling-2-Mini`** with training-free streaming visual memory (*Later-Use Memory*, inspired by [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
+>
+> **Zero DOM. Zero accessibility tree. Zero hardcoded coordinates. Strictly 1.0× real time.** Our agent builds a native Apple Metal hardware path-traced 3D physics game in [**ThreeRT**](https://github.com/meshy-dev/ThreeRT) (`25 ms` bundle), plays it live purely from continuous rendered pixels, catches a **mid-game voice interruption**, live-upgrades the 3D world to a **golden-hour sunset cathedral with a liquid mirror-chrome floor and patrolling refractive crystal glass shields** (`41 ms` hot re-bundle), dodges a real mid-air shield block, and clears all `5/5` cores to trigger a **28-orb path-traced Victory Cascade**.
 
-[![ummInfer 1x Real-Time Live Showcase](docs/media/umminfer_realtime_poster.png)](docs/media/umminfer_realtime_demo.mp4)
+[![ummInfer x ThreeRT 1x Real-Time Path-Traced 3D Showcase](docs/media/umminfer_realtime_demo_poster.png)](docs/media/umminfer_realtime_demo.mp4)
 
-| 1× Real-Time Public App Showcase | Model | What Happens Live (Zero Speed-Up) | Watch 1× MP4 |
-| :--- | :--- | :--- | :---: |
-| **Google Chrome Music Lab · Song Maker** | `DeepSeek-V4.1` | Switches to **Synth**, lays down an electronic drum groove + 20-note riff, hits **Play** (real live Chrome WebAudio), then handles a **mid-loop voice interrupt** — boosting Tempo live (`120 → 183 BPM`) and painting 16 high-octave harmony notes **while the music keeps playing** | [Song Maker 1×](docs/media/sky_live_song_maker_1x.mp4) |
-| **Live `2048.org` · Rapid-Fire Reflex** | `DeepSeek-V4.1` | **`266–330 ms/move`** pure-pixel 1× real-time play (`44` moves, Score `0 → 204`) stacking bottom-left, then **live mid-game voice interrupt** flipping the entire board to top-right seamlessly | [2048.org 1×](docs/media/sky_live_2048_1x.mp4) |
-| **Live `excalidraw.com` · Compact Co-Design** | `Inkling-2-Mini` | Compact single-device model draws a clean 3-stage diagram (`Screen & Mic → Rolling Memory → Virtual Cursor`, zero text overflow), then handles a **mid-drawing voice interrupt** switching to red stroke & adding `Safety Guardrail` live | [Excalidraw 1×](docs/media/sky_live_excalidraw_inkling2_1x.mp4) |
+| Act / Verification | Model | Live Result (Zero DOM · Pure Pixels) |
+| :--- | :--- | :--- |
+| **Act 1 · Build & Launch V1** | `DeepSeek-V4.1` | Architects `prism_strike_v1.game.ts` (facing chrome mirrors, refractive glass `ior=1.52`, glowing cores + gold `Torus` halos, Rapier 3D shard bursts) & bundles in **`25 ms`** |
+| **Act 2 · Play V1 Live (1×)** | `DeepSeek-V4.1` | **`3/3` hits (`100%` accuracy)** distinguishing floating orbs from floor reflections + smooth `D` camera orbit around crystal monolith (`35.2 ms` Metal HW-RT p50) |
+| **Act 3 · Mid-Game Voice Interrupt** | `DeepSeek-V4.1` | Live voice barge-in upgrades to **Solaris Chrome Cathedral** (`SkyAtmosphere` sunset, `metalness=1.0` chrome floor, 2 patrolling refractive glass shields, `41 ms` re-bundle) |
+| **Act 4 · Play & Verify V2 Live (1×)** | `DeepSeek-V4.1` | **`5/5` full clear** (`Score 1,500`, **`905 ms` median**) — patrolling glass shield blocks Shot 5 → instant tactical pivot (`885 ms`) → times final snipe & triggers **28-orb Victory Cascade** |
+| **Bonus · Single-H20 Verification** | `Inkling-2-Mini` | Compact single-H20 model plays V2 purely from streaming 3D pixels (`3/5` verified in `6` shots, `0` misses, adapts live after glass-shield blocks) |
 
-[![ummInfer 1x Real-Time Preview GIF](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
+[![ummInfer x ThreeRT 1x Real-Time Preview GIF](docs/media/umminfer_realtime_demo.gif)](docs/media/umminfer_realtime_demo.mp4)
 
-*Watch the combined 82s 1× real-time launch reel (with live Chrome audio & voice): [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Reproducible runner & WebAudio tap: [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
+*Watch the full 43.7s 1080p 30 FPS showcase (with voice commands & synced SFX): [docs/media/umminfer_realtime_demo.mp4](docs/media/umminfer_realtime_demo.mp4) · Runnable ThreeRT `.game.ts` sources, live runner & JSON report: [benchmarks/sky_threert_showcase/README.md](benchmarks/sky_threert_showcase/README.md) · Additional 1× public-app demos (Chrome Music Lab Song Maker, `2048.org`, Excalidraw): [benchmarks/sky_live_showcase/README.md](benchmarks/sky_live_showcase/README.md).*
 
 ---
 
