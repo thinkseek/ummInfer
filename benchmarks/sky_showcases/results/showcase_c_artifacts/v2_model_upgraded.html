@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Terracotta Bounce</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#FAF3E6}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const CREAM = '#FAF3E6', TERRA = '#C85A36', OCHRE = '#D99B43', OLIVE = '#5B7553', INK = '#261E18';
+  const GOLD = '#E8B93A', GOLD_HI = '#FFF1B8', GOLD_LO = '#A9761A';
+  const ROWS = 5, COLS = 8;
+  const ROW_COLORS = [TERRA, OCHRE, OLIVE, TERRA, OCHRE];
+
+  let W = 0, H = 0, dpr = 1;
+  let bricks = [], paddle = {}, ball = {}, keys = {}, stats = {};
+  let score = 0, bricksCleared = 0, misses = 0, combo = 0;
+  const bricksTotal = ROWS * COLS;
+  let relaunchTimer = 0, lastT = 0;
+  let particles = [];
+  let shake = 0;
+  let paddleTargetX = null;
+  let comboFlash = 0;
+  let hudBottom = 0;
+
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+
+  function layout() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Reserve a dedicated HUD band at the top so bricks never overlap it
+    hudBottom = Math.max(78, H * 0.115);
+
+    const margin = Math.max(14, W * 0.035);
+    const gap = Math.max(6, W * 0.012);
+    const bw = (W - margin * 2 - gap * (COLS - 1)) / COLS;
+    const bh = clamp(H * 0.042, 18, 34);
+    const top = hudBottom + Math.max(14, H * 0.02);
+
+    bricks = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        // Sprinkle gleaming gold/brass bonus bricks (~15% of board, deterministic-ish)
+        const isGold = ((r * 3 + c * 5 + 2) % 7 === 0);
+        bricks.push({
+          x: margin + c * (bw + gap), y: top + r * (bh + gap),
+          w: bw, h: bh, alive: true,
+          color: isGold ? GOLD : ROW_COLORS[r],
+          gold: isGold
+        });
+      }
+    }
+
+    // Wide, clearly visible paddle
+    const pw = Math.max(110, W * 0.22), ph = clamp(H * 0.028, 16, 22);
+    paddle.w = pw; paddle.h = ph;
+    paddle.y = H - Math.max(52, H * 0.10);
+    if (paddle.x === undefined) paddle.x = (W - pw) / 2;
+    paddle.x = clamp(paddle.x, 0, W - pw);
+    paddleTargetX = null;
+
+    // Larger, high-contrast ball
+    ball.r = clamp(W * 0.014, 9, 14);
+    if (!ball.live) resetBall();
+  }
+
+  function resetBall() {
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 2;
+    const ang = (-Math.PI / 2) + (Math.random() * 0.7 - 0.35);
+    const sp = 320;
+    ball.vx = Math.cos(ang) * sp;
+    ball.vy = Math.sin(ang) * sp;
+    ball.live = true;
+  }
+
+  function launch() {
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 2;
+    const ang = -Math.PI / 2 + (Math.random() * 0.6 - 0.3);
+    const sp = 320;
+    ball.vx = Math.cos(ang) * sp;
+    ball.vy = Math.sin(ang) * sp;
+    ball.live = true;
+  }
+
+  // ---- Input ----
+  // Discrete taps move the paddle smoothly by ~85px (eased toward a target)
+  const TAP_STEP = 85;
+  window.addEventListener('keydown', e => {
+    const k = e.key;
+    if (['ArrowLeft','ArrowRight','a','A','d','D'].includes(k)) e.preventDefault();
+    if (keys[k]) return;
+    keys[k] = true;
+    const base = paddleTargetX !== null ? paddleTargetX : paddle.x;
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+      paddleTargetX = clamp(base - TAP_STEP, 0, W - paddle.w);
+    }
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') {
+      paddleTargetX = clamp(base + TAP_STEP, 0, W - paddle.w);
+    }
+  });
+  window.addEventListener('keyup', e => { keys[e.key] = false; });
+  window.addEventListener('blur', () => { keys = {}; });
+  window.addEventListener('resize', layout);
+
+  // ---- Particles ----
+  function spawnBurst(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 60 + Math.random() * 220;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 40,
+        life: 0.45 + Math.random() * 0.35,
+        maxLife: 0.8,
+        size: 2 + Math.random() * 3.5,
+        color
+      });
+    }
+  }
+
+  // ---- Update ----
+  function update(dt) {
+    // Smooth paddle glide: held keys move continuously, taps ease to target
+    const speed = 640;
+    let dir = 0;
+    if (keys['ArrowLeft'] || keys['a'] || keys['A']) dir -= 1;
+    if (keys['ArrowRight'] || keys['d'] || keys['D']) dir += 1;
+
+    if (dir !== 0) {
+      paddleTargetX = null;
+      paddle.x = clamp(paddle.x + dir * speed * dt, 0, W - paddle.w);
+    } else if (paddleTargetX !== null) {
+      const diff = paddleTargetX - paddle.x;
+      if (Math.abs(diff) < 0.5) {
+        paddle.x = paddleTargetX;
+        paddleTargetX = null;
+      } else {
+        // Smooth ease-out so a tap feels fluid and trackable
+        paddle.x += diff * Math.min(1, dt * 14);
+      }
+      paddle.x = clamp(paddle.x, 0, W - paddle.w);
+    }
+
+    // Decay screen shake & combo flash
+    if (shake > 0) shake = Math.max(0, shake - dt * 26);
+    if (comboFlash > 0) comboFlash = Math.max(0, comboFlash - dt * 2.2);
+
+    // Update particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.vy += 520 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    if (!ball.live) {
+      relaunchTimer -= dt;
+      ball.x = paddle.x + paddle.w / 2;
+      ball.y = paddle.y - ball.r - 2;
+      if (relaunchTimer <= 0) launch();
+      return;
+    }
+
+    // sub-step for stable collisions
+    const steps = Math.max(1, Math.ceil(Math.hypot(ball.vx, ball.vy) * dt / 8));
+    const sdt = dt / steps;
+    for (let s = 0; s < steps; s++) {
+      ball.x += ball.vx * sdt;
+      ball.y += ball.vy * sdt;
+
+      // walls
+      if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
+      if (ball.x + ball.r > W) { ball.x = W - ball.r; ball.vx = -Math.abs(ball.vx); }
+      if (ball.y - ball.r < 0) { ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
+
+      // paddle
+      if (ball.vy > 0 &&
+          ball.y + ball.r >= paddle.y && ball.y - ball.r <= paddle.y + paddle.h &&
+          ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
+        ball.y = paddle.y - ball.r;
+        const rel = clamp((ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2), -1, 1);
+        const ang = rel * (Math.PI / 3);
+        const sp = clamp(Math.hypot(ball.vx, ball.vy) * 1.01, 310, 380);
+        ball.vx = Math.sin(ang) * sp;
+        ball.vy = -Math.cos(ang) * sp;
+        combo = 0;
+      }
+
+      // bricks
+      for (const b of bricks) {
+        if (!b.alive) continue;
+        if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
+            ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h) {
+          b.alive = false;
+          bricksCleared++;
+          combo++;
+          comboFlash = 1;
+          const pts = b.gold ? 50 : (10 + combo * 2);
+          score += pts;
+          // Warm burst particles
+          spawnBurst(b.x + b.w / 2, b.y + b.h / 2, b.gold ? GOLD_HI : b.color, b.gold ? 22 : 12);
+          // Subtle screen shake
+          shake = Math.min(9, shake + (b.gold ? 6 : 3.5));
+          const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
+          const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
+          if (overlapX < overlapY) ball.vx = -ball.vx; else ball.vy = -ball.vy;
+          break;
+        }
+      }
+
+      // miss
+      if (ball.y - ball.r > H) {
+        misses++;
+        combo = 0;
+        ball.live = false;
+        relaunchTimer = 0.5; // auto-relaunch after 0.5s, never freeze
+        break;
+      }
+    }
+
+    if (bricksCleared >= bricksTotal) {
+      // reset board, keep counters
+      for (const b of bricks) b.alive = true;
+      bricksCleared = 0;
+      ball.live = false;
+      relaunchTimer = 0.5;
+    }
+  }
+
+  // ---- Draw ----
+  function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function draw() {
+    ctx.fillStyle = CREAM;
+    ctx.fillRect(0, 0, W, H);
+
+    // Apply subtle screen shake
+    ctx.save();
+    if (shake > 0.1) {
+      const sx = (Math.random() * 2 - 1) * shake;
+      const sy = (Math.random() * 2 - 1) * shake;
+      ctx.translate(sx, sy);
+    }
+
+    // bricks
+    for (const b of bricks) {
+      if (!b.alive) continue;
+      ctx.save();
+      if (b.gold) {
+        // Gleaming gold/brass bonus brick
+        ctx.shadowColor = 'rgba(232,185,58,0.75)';
+        ctx.shadowBlur = 16;
+        ctx.shadowOffsetY = 3;
+        const g = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+        g.addColorStop(0, GOLD_HI);
+        g.addColorStop(0.45, GOLD);
+        g.addColorStop(1, GOLD_LO);
+        ctx.fillStyle = g;
+        roundRect(b.x, b.y, b.w, b.h, 7);
+        ctx.fill();
+        ctx.restore();
+        // Specular gleam
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        roundRect(b.x + 4, b.y + 3, b.w - 8, b.h * 0.28, 4);
+        ctx.fill();
+        // Tiny star sparkle
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.beginPath();
+        ctx.arc(b.x + b.w * 0.72, b.y + b.h * 0.42, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.shadowColor = 'rgba(38,30,24,0.18)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 4;
+        ctx.fillStyle = b.color;
+        roundRect(b.x, b.y, b.w, b.h, 7);
+        ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
+        roundRect(b.x + 3, b.y + 3, b.w - 6, b.h * 0.34, 5);
+        ctx.fill();
+      }
+    }
+
+    // Soft paddle trajectory indicator line (shows where ball will travel from paddle)
+    if (ball.live) {
+      const sp = Math.hypot(ball.vx, ball.vy) || 1;
+      const dx = ball.vx / sp, dy = ball.vy / sp;
+      const startX = ball.x, startY = ball.y;
+      const len = Math.min(140, H * 0.16);
+      const grad = ctx.createLinearGradient(startX, startY, startX + dx * len, startY + dy * len);
+      grad.addColorStop(0, 'rgba(200,90,54,0.42)');
+      grad.addColorStop(1, 'rgba(200,90,54,0)');
+      ctx.save();
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 7]);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.lineTo(startX + dx * len, startY + dy * len);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // paddle (wide, high-contrast, clearly visible)
+    ctx.save();
+    ctx.shadowColor = 'rgba(38,30,24,0.35)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 6;
+    ctx.fillStyle = INK;
+    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, paddle.h / 2);
+    ctx.fill();
+    ctx.restore();
+    // Bright ochre top face
+    ctx.fillStyle = OCHRE;
+    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, paddle.h * 0.42, paddle.h * 0.22);
+    ctx.fill();
+    // Cream highlight stripe for unmistakable contrast
+    ctx.fillStyle = 'rgba(250,243,230,0.85)';
+    roundRect(paddle.x + 10, paddle.y + 4, paddle.w - 20, Math.max(2, paddle.h * 0.16), 2);
+    ctx.fill();
+
+    // ball (large, unmistakable contrast: dark ink ring + bright cream core + terracotta accent)
+    ctx.save();
+    ctx.shadowColor = 'rgba(38,30,24,0.45)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = INK;
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ball.r + 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    // Bright cream core
+    ctx.fillStyle = '#FFFDF7';
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+    ctx.fill();
+    // Terracotta inner accent
+    ctx.fillStyle = TERRA;
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ball.r * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+    // Specular dot
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.beginPath();
+    ctx.arc(ball.x - ball.r * 0.32, ball.y - ball.r * 0.32, ball.r * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+
+    // particles
+    for (const p of particles) {
+      const alpha = clamp(p.life / p.maxLife, 0, 1);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * (0.5 + alpha * 0.5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore(); // end shake transform
+
+    // ---- HUD (dedicated top band, never overlaps bricks) ----
+    // Soft header backdrop
+    const headerH = hudBottom;
+    const hg = ctx.createLinearGradient(0, 0, 0, headerH);
+    hg.addColorStop(0, 'rgba(250,243,230,0.98)');
+    hg.addColorStop(1, 'rgba(250,243,230,0.0)');
+    ctx.fillStyle = hg;
+    ctx.fillRect(0, 0, W, headerH);
+
+    ctx.fillStyle = INK;
+    ctx.font = '700 18px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`SCORE ${score}`, 18, 14);
+
+    ctx.fillStyle = 'rgba(38,30,24,0.62)';
+    ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.fillText(`CLEARED ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, 18, 40);
+
+    // Live combo badge (top-right)
+    const badgeText = `COMBO x${combo}`;
+    ctx.font = '700 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    const tw = ctx.measureText(badgeText).width;
+    const bw2 = tw + 26, bh2 = 26;
+    const bx = W - bw2 - 18, by = 14;
+    const pulse = comboFlash > 0 ? 1 + comboFlash * 0.12 : 1;
+    ctx.save();
+    ctx.translate(bx + bw2 / 2, by + bh2 / 2);
+    ctx.scale(pulse, pulse);
+    ctx.translate(-(bx + bw2 / 2), -(by + bh2 / 2));
+    ctx.fillStyle = combo > 0 ? TERRA : 'rgba(38,30,24,0.14)';
+    roundRect(bx, by, bw2, bh2, 13);
+    ctx.fill();
+    ctx.fillStyle = combo > 0 ? '#FFFDF7' : 'rgba(38,30,24,0.55)';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeText, bx + 13, by + bh2 / 2 + 1);
+    ctx.restore();
+
+    // Gold legend hint
+    ctx.fillStyle = 'rgba(169,118,26,0.85)';
+    ctx.font = '600 11px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillText('★ GOLD = +50', W - 118, 44);
+  }
+
+  // ---- Loop ----
+  function frame(t) {
+    if (!lastT) lastT = t;
+    let dt = (t - lastT) / 1000;
+    lastT = t;
+    dt = Math.min(dt, 0.05);
+    update(dt);
+    draw();
+    window.__gameStats = {
+      score, bricksCleared, bricksTotal, misses, combo,
+      ballX: Math.round(ball.x), ballY: Math.round(ball.y),
+      paddleX: Math.round(paddle.x)
+    };
+    requestAnimationFrame(frame);
+  }
+
+  layout();
+  launch();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

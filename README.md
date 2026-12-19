@@ -6,6 +6,19 @@
 
 ---
 
+## Live Unlimited Open-Source Computer-Use Showcases (A · B · C)
+
+> OpenAI Skydive requires \$100–\$500/mo Pro tiers, caps Fastest mode at ~2.7 hrs/week, and streams your desktop to closed clouds. `ummInfer` is **100% open source, pure C++20/CUDA, self-hosted on H20 with `$0` quota limits** — running open-weight **`DeepSeek-V4.1`** and single-H20 **`Inkling-2-Mini`** with training-free streaming visual memory (*Later-Use Memory*, [Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
+>
+> All three showcases below are **100% live-recorded** with raw JSON logs and verifiable artifacts in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
+
+| Showcase A · Creative Studio Co-Pilot (`miniPaint`) | Showcase B · Classic `2048` Pure-Vision Speedrun | Showcase C · 100% Model-Authored Code → Debug → Play |
+| :---: | :---: | :---: |
+| [![Showcase A: miniPaint Live Co-Pilot](docs/media/showcase_a_minipaint_poster.png)](docs/media/showcase_a_minipaint.mp4) | [![Showcase B: 2048 Dual-Model Speedrun](docs/media/showcase_b_2048_poster.png)](docs/media/showcase_b_2048.mp4) | [![Showcase C: Live Code, Visual Debug & Play](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |
+| **78 turns / 80 pixel GUI actions** (`p50 1.17 s`, `2×` playback): opens `Image → Color Corrections`, drags sliders, applies `Effects → Vignette`, picks custom cream Fill, places `AFTER THE RAIN` title layer. [MP4](docs/media/showcase_a_minipaint.mp4) · [Report](benchmarks/sky_showcases/results/showcase_a_minipaint_report.json) | **`DeepSeek-V4.1`**: **283 unbroken moves** (`84.5%` valid), **score 2,736**, **tile 256**, **`p50 454 ms`** (`471 ms` early → **`449 ms`** late — zero drift!). **`Inkling-2-Mini` (1× H20)**: **200 moves**, **score 2,036**, **tile 256** (`2,038 ms` → **`1,530 ms`**). [DS-V4.1 MP4](docs/media/showcase_b_2048.mp4) · [Inkling MP4](docs/media/showcase_b_2048_inkling2.mp4) | **Zero hand-written game code**: `DeepSeek-V4.1` writes V1 (`266L`, `20.4s`, `0` errors), critiques its own live Chrome screenshot, patches V2 (**`+236L` real diff**), then plays its own build live (`75` turns, **`p50 378 ms`**, **score 298**, **12 bricks**, **combo ×2**). [MP4](docs/media/showcase_c_code_debug_play.mp4) · [V1](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
+
+---
+
 ## Live 3D Showcase: `Solaris Run`
 
 DeepSeek-V4.1 on H20 plays a 3-lane runner whose every frame is hardware path-traced in [ThreeRT](https://github.com/meshy-dev/ThreeRT). The model sees only the rendered frames and a one-line HUD title. It gets no DOM and no coordinates. Before each action lands, the game advances by the model's measured latency, so the world never waits for it.
