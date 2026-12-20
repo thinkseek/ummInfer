@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 class CdpRecorder:
-    def __init__(self, out_dir: Path, quality: int = 90):
+    def __init__(self, out_dir: Path, quality: int = 90, target_size: tuple[int, int] | None = None):
         self.out_dir = Path(out_dir)
         self.frames_dir = self.out_dir / "cdp_frames"
         self.frames_dir.mkdir(parents=True, exist_ok=True)
@@ -24,7 +24,29 @@ class CdpRecorder:
         self.index = []
         self._running = False
         self._count = 0
-        self._sc_size = None
+        self._sc_size = target_size
+
+    def _normalize_frame_bytes(self, raw: bytes) -> bytes | None:
+        """Enforce 0.00 px constant frame geometry; drop transient Chrome resize/squish frames."""
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw))
+        if self._sc_size is None:
+            self._sc_size = im.size
+            return raw
+        if im.size == self._sc_size:
+            return raw
+        # Same width & taller (e.g. Chrome transiently expanding 633 -> 720 during screenshot):
+        # exact top-crop preserves 0.00 px vertical alignment.
+        if im.size[0] == self._sc_size[0] and im.size[1] > self._sc_size[1]:
+            buf = io.BytesIO()
+            im.crop((0, 0, self._sc_size[0], self._sc_size[1])).save(
+                buf, format="JPEG", quality=self.quality
+            )
+            return buf.getvalue()
+        # Transient aspect-squeezed or clipped frame (e.g. 1125x633 or 1280x633 when locked to 1280x720):
+        # drop cleanly so downstream video never bounces or stretches.
+        return None
 
     async def start(self, page):
         self.cdp = await page.context.new_cdp_session(page)
@@ -39,15 +61,13 @@ class CdpRecorder:
             data = params.get("data", "")
             if data:
                 raw = base64.b64decode(data)
-                if self._sc_size is None:
-                    import io
-                    from PIL import Image
-                    self._sc_size = Image.open(io.BytesIO(raw)).size
-                idx = self._count
-                self._count += 1
-                fname = f"f_{idx:06d}.jpg"
-                (self.frames_dir / fname).write_bytes(raw)
-                self.index.append({"t": t, "file": fname})
+                norm = self._normalize_frame_bytes(raw)
+                if norm is not None:
+                    idx = self._count
+                    self._count += 1
+                    fname = f"f_{idx:06d}.jpg"
+                    (self.frames_dir / fname).write_bytes(norm)
+                    self.index.append({"t": t, "file": fname})
             if sid is not None:
                 asyncio.create_task(self._ack(sid))
 
@@ -75,18 +95,13 @@ class CdpRecorder:
         # frames at height H_sc (e.g. 993 on headless macOS Chrome), crop top H_sc rows so
         # snapshot frames align 0.00 px with screencast frames.
         jpg = await page.screenshot(type="jpeg", quality=self.quality)
-        if self._sc_size is not None:
-            import io
-            from PIL import Image
-            im = Image.open(io.BytesIO(jpg))
-            if im.size != self._sc_size and im.size[0] == self._sc_size[0] and im.size[1] > self._sc_size[1]:
-                buf = io.BytesIO()
-                im.crop((0, 0, self._sc_size[0], self._sc_size[1])).save(buf, format="JPEG", quality=self.quality)
-                jpg = buf.getvalue()
+        norm = self._normalize_frame_bytes(jpg)
+        if norm is None:
+            return
         idx = self._count
         self._count += 1
         fname = f"f_{idx:06d}.jpg"
-        (self.frames_dir / fname).write_bytes(jpg)
+        (self.frames_dir / fname).write_bytes(norm)
         self.index.append({"t": t, "file": fname})
 
     def now(self) -> float:

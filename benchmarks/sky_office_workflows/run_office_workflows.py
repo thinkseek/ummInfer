@@ -272,9 +272,17 @@ MID_TASK_STEER = (
 
 def compose_marathon_media(report: dict, frames_dir: Path, frames_meta: Path, out_mp4: Path, out_gif: Path, out_poster: Path):
     meta = json.loads(frames_meta.read_text(encoding="utf-8"))
-    frames = meta.get("frames", [])
-    if not frames:
+    raw_frames = meta.get("frames", [])
+    if not raw_frames:
         return
+    # Strictly lock to exact native 1280x720 frames (zero Chrome screencast height-bounce jitter!)
+    frames = []
+    for fr in raw_frames:
+        p = frames_dir / fr["file"]
+        if p.exists() and Image.open(p).size == (VIEW_W, VIEW_H):
+            frames.append(fr)
+    if not frames:
+        frames = raw_frames
     fps = 24
     frame_out = Path("/tmp/office_marathon_compose")
     if frame_out.exists():
@@ -289,10 +297,12 @@ def compose_marathon_media(report: dict, frames_dir: Path, frames_meta: Path, ou
         font_bold = ImageFont.load_default()
         font_sm = ImageFont.load_default()
 
+    t_start_f = frames[0]["t"]
     t_end = frames[-1]["t"]
-    # Compress full ~60-step marathon cleanly into ~45s @ ~1.6-2.0x crisp showcase reel
-    target_dur = min(48.0, max(28.0, t_end / 1.8))
-    speed = max(1.2, t_end / target_dur)
+    span = max(1.0, t_end - t_start_f)
+    # Compress full ~68-step marathon cleanly into ~42s crisp rock-solid showcase reel
+    target_dur = min(44.0, max(28.0, span / 1.7))
+    speed = max(1.2, span / target_dur)
     n_out = int(target_dur * fps)
     turns_trace = report.get("turns_trace", [])
 
@@ -300,7 +310,7 @@ def compose_marathon_media(report: dict, frames_dir: Path, frames_meta: Path, ou
     ti = 0
     idx = 0
     for k in range(n_out):
-        target_t = (k / fps) * speed
+        target_t = t_start_f + (k / fps) * speed
         while fi + 1 < len(frames) and frames[fi + 1]["t"] <= target_t:
             fi += 1
         while ti + 1 < len(turns_trace) and turns_trace[ti + 1]["t"] <= target_t:
@@ -308,7 +318,9 @@ def compose_marathon_media(report: dict, frames_dir: Path, frames_meta: Path, ou
         src = frames_dir / frames[fi]["file"]
         if not src.exists():
             continue
-        im = Image.open(src).convert("RGB").resize((1280, 720), Image.Resampling.LANCZOS)
+        im = Image.open(src).convert("RGB")
+        if im.size != (VIEW_W, VIEW_H):
+            im = im.resize((VIEW_W, VIEW_H), Image.Resampling.LANCZOS)
         draw = ImageDraw.Draw(im, "RGBA")
         cur_turn = turns_trace[ti]["turn"] if turns_trace else 0
         cur_gates = turns_trace[ti].get("gates_passed", 0) if turns_trace else 0
@@ -408,13 +420,17 @@ async def main_async(args):
     html_path.write_text(render_enterprise_close_suite(), encoding="utf-8")
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, channel="chrome")
+        browser = await p.chromium.launch(
+            headless=True,
+            channel="chrome",
+            args=[f"--window-size={VIEW_W},{VIEW_H + 140}"],
+        )
         context = await browser.new_context(viewport={"width": VIEW_W, "height": VIEW_H}, device_scale_factor=1)
         page = await context.new_page()
         await page.goto(html_path.as_uri(), wait_until="load")
         await asyncio.sleep(0.2)
 
-        rec = CdpRecorder(out_dir, quality=84)
+        rec = CdpRecorder(out_dir, quality=84, target_size=(VIEW_W, VIEW_H))
         await rec.start(page)
 
         t_start = time.monotonic()
@@ -703,7 +719,21 @@ def main():
     ap.add_argument("--out-dir", default="/tmp/sky_office_marathon")
     ap.add_argument("--report-out", default=str(ROOT / "benchmarks" / "sky_office_workflows" / "results" / "office_workflows_report.json"))
     ap.add_argument("--compose", action="store_true")
+    ap.add_argument("--recompose-only", action="store_true", help="Re-compose video/GIF from existing report and frames")
     args = ap.parse_args()
+    if args.recompose_only:
+        out_dir = Path(args.out_dir)
+        report = json.loads(Path(args.report_out).read_text(encoding="utf-8"))
+        compose_marathon_media(
+            report,
+            out_dir / "cdp_frames",
+            out_dir / "cdp_frames.json",
+            ROOT / "docs" / "media" / "showcase_office_workflows.mp4",
+            ROOT / "docs" / "media" / "showcase_office_workflows.gif",
+            ROOT / "docs" / "media" / "showcase_office_workflows_poster.png",
+        )
+        print("Re-composed jitter-free docs/media/showcase_office_workflows.{mp4,gif,_poster.png}")
+        return
     asyncio.run(main_async(args))
 
 
