@@ -3237,7 +3237,8 @@ class SkyTagStreamFilter {
 };
 
 inline std::string default_sky_system_prompt(int screen_w, int screen_h,
-                                             bool voice_output = false) {
+                                             bool voice_output = false,
+                                             bool async_tools = false) {
   const int cx = screen_w / 2;
   const int cy = screen_h / 2;
   const int x25 = screen_w / 4;
@@ -3355,8 +3356,23 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
          "through browser tabs, unless the user explicitly asks to browse a site on screen. Extract "
          "verified numbers only, check arithmetic carefully, and never fabricate prices.\n"
       << "- [Form & App Skill]: Use `fill_fields` for multi-field forms; do NOT click Submit, Pay, "
-         "Send, or Delete unless explicitly instructed (Guardian protects destructive/sensitive actions).\n"
-      << "- [Pure Visual Q&A vs Completion]: ";
+         "Send, or Delete unless explicitly instructed (Guardian protects destructive/sensitive actions).\n";
+  if (async_tools) {
+    oss << "- [Full-Duplex Async Tool Queue (`async_tools=true`)]: Tools run asynchronously in a "
+           "non-blocking queue and immediately return `status=\"running\"` while executing off the "
+           "critical path.\n"
+           "  * `in_flight_tools` lists every currently running background tool (`batch_id`, `tool`, "
+           "`summary`, `elapsed_ms`). You CAN and SHOULD dispatch supplementary/overlapping tool "
+           "calls on independent UI panels, units, or controls while earlier slow jobs are still "
+           "running — never stall idly, and do not blindly duplicate an identical job already running.\n"
+           "  * `completed_async_tools` delivers finished outputs and errors from earlier background "
+           "jobs as soon as they finish — immediately act on them (use returned data, place ready "
+           "items, or recover immediately if any tool returned `ok=false`).\n"
+           "  * Live video frames stream continuously in parallel (`visual_live_append`), so always "
+           "ground your next decision in the freshest screen frame plus `in_flight_tools` and "
+           "`completed_async_tools`.\n";
+  }
+  oss << "- [Pure Visual Q&A vs Completion]: ";
   if (voice_output) {
     oss << "Speak concisely in the user's language (1 short sentence, no Markdown). ";
   } else {

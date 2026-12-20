@@ -12,6 +12,15 @@
 >
 > All showcases below are **100% live-recorded** with raw JSON logs and verifiable artifacts in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
 
+### Flagship Hardcore Showcase: `Command & Conquer: Tiberian Dawn` · Live `1.0×` RTS (Wave 152 Full-Duplex Async)
+
+[![Command & Conquer Live 1x RTS over Wave 152 Full-Duplex Async](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
+
+**Dense real-time strategy UI, multi-minute span, sub-second reaction — 100% unmodified open-source HTML5 [`command-and-conquer`](https://github.com/adityaravishankar/command-and-conquer) at true `1.0×` real time (zero clock pause, zero DOM/unit-position hints, real Nod AI attacking):**
+- **180 continuous turns across `150.3s` (`2m30s`)** of unbroken live combat & base building from raw `640×535` pixels (`0.00 px` static jitter), with **`261.3 ms` median e2e latency** (`403.1 ms` early → **`206.9 ms` last 40 turns** — flat/accelerating across 180 live frames!).
+- **Complete Wave 152 Full-Duplex Async Tool Pipeline in action**: **`180` continuous live frames** (`visual_live_append`), **`162` async tool completions**, **`35` overlapping concurrent multi-tool turns** (`Power Plant` & `$2,000` `Refinery` ticking inside `in_flight_tools` with live `elapsed_ms` while simultaneously microing tanks & base commands), **`14` async error recoveries** (`ok: false` handled cleanly), and **4 non-blocking mid-battle user directives** — deploying Construction Yard, building & placing Power Plant, completing Refinery (`READY`), and destroying a Nod raider.
+- Watch: [Full 150s `1.0×` MP4](docs/media/showcase_cnc_rts_async.mp4) · [Preview GIF](docs/media/showcase_cnc_rts_async.gif) · [Forensic Report](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) · [Runner](benchmarks/sky_showcases/run_cnc_rts_async.py)
+
 | Official Google Chrome `Dino Run` · Live `1.0×` | Classic `2048` Pure-Vision Dual-Model Speedrun | 100% Model-Authored Code → Visual Debug → Live Play |
 | :---: | :---: | :---: |
 | [![Chrome Dino Run Live 1x](docs/media/showcase_dino_1x_live_poster.png)](docs/media/showcase_dino_1x_live.mp4) | [![Showcase B: 2048 Dual-Model Speedrun](docs/media/showcase_b_2048_poster.png)](docs/media/showcase_b_2048.mp4) | [![Showcase C: Live Code, Visual Debug & Play](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |

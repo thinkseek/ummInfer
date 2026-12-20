@@ -1,0 +1,4367 @@
+{
+  "showcase": "cnc_rts_async",
+  "model": "deepseek-v41-native",
+  "async_tools": true,
+  "visual_budget_tokens": 8192,
+  "turns": 180,
+  "play_wall_s": 150.27,
+  "latency_ms_p50": 261.3,
+  "latency_ms_p90": 1384.3,
+  "latency_ms_first40_p50": 403.1,
+  "latency_ms_last40_p50": 206.9,
+  "live_frames_sent": 180,
+  "async_results_completed": 162,
+  "async_errors_recovered": 14,
+  "max_concurrent_in_flight": 2,
+  "overlapping_async_turns": 35,
+  "peak_gdi_buildings": 2,
+  "peak_gdi_units": 3,
+  "init_nod_total": 10,
+  "min_nod_total": 9,
+  "nod_destroyed": 1,
+  "final_state": {
+    "turn": 180,
+    "t_video": 149.262,
+    "latency_ms": 206.3,
+    "batch_id": "sky-173",
+    "cmds": "press d",
+    "in_flight_count": 1,
+    "in_flight_ids": [
+      "sky-173"
+    ],
+    "async_done_total": 161,
+    "async_errors_total": 14,
+    "cash": 700,
+    "sidebar_visible": true,
+    "deploy_mode": false,
+    "gdi_buildings": [
+      "construction-yard",
+      "power-plant"
+    ],
+    "gdi_units": 1,
+    "nod_buildings": 4,
+    "nod_units": 5,
+    "text": ""
+  },
+  "dialogue": [
+    {
+      "t_video": 0.22,
+      "role": "user",
+      "text": "Command GDI live: deploy MCV, build Power Plant + Refinery + Weapons Factory, and crush Nod forces!"
+    },
+    {
+      "t_video": 23.435,
+      "role": "user",
+      "text": "Great base start! While Power Plant / tech builds in async queue, select your yellow tanks and destroy the red Nod raiders on the southwest beach!"
+    },
+    {
+      "t_video": 52.775,
+      "role": "user",
+      "text": "Economy & tech check: build Refinery (Sidebar Slot 3) and Barracks/Weapons Factory while keeping your tanks attacking Nod forces!"
+    },
+    {
+      "t_video": 94.227,
+      "role": "user",
+      "text": "Push the offensive: train reinforcements in the right sidebar column while sweeping your tanks west & north into the fog!"
+    },
+    {
+      "t_video": 128.174,
+      "role": "user",
+      "text": "Final assault: keep structures & reinforcements rolling in the async queue and crush remaining Nod units & buildings!"
+    }
+  ],
+  "cdp_meta_path": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_cnc_rts_v5/cdp_frames.json",
+  "forensics_path": "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_cnc_rts_v5/session_forensics.jsonl",
+  "turns_trace": [
+    {
+      "turn": 1,
+      "t_video": 3.437,
+      "latency_ms": 3211.7,
+      "batch_id": "sky-1",
+      "cmds": "click 468,300",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-1"
+      ],
+      "async_done_total": 0,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [],
+      "gdi_units": 3,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 2,
+      "t_video": 4.259,
+      "latency_ms": 579.0,
+      "batch_id": "sky-2",
+      "cmds": "click 410,240",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-2"
+      ],
+      "async_done_total": 1,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [],
+      "gdi_units": 3,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 3,
+      "t_video": 4.872,
+      "latency_ms": 395.0,
+      "batch_id": "sky-3",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-3"
+      ],
+      "async_done_total": 2,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [],
+      "gdi_units": 3,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 4,
+      "t_video": 5.338,
+      "latency_ms": 246.9,
+      "batch_id": "sky-4",
+      "cmds": "click 468,300",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-4"
+      ],
+      "async_done_total": 3,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [],
+      "gdi_units": 3,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 5,
+      "t_video": 5.902,
+      "latency_ms": 345.9,
+      "batch_id": "sky-5",
+      "cmds": "click 450,270",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-5"
+      ],
+      "async_done_total": 4,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [],
+      "gdi_units": 3,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 6,
+      "t_video": 6.81,
+      "latency_ms": 689.8,
+      "batch_id": "sky-6",
+      "cmds": "click 450,270",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-6"
+      ],
+      "async_done_total": 5,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 7,
+      "t_video": 7.204,
+      "latency_ms": 177.9,
+      "batch_id": "sky-7",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-7"
+      ],
+      "async_done_total": 6,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 8,
+      "t_video": 7.656,
+      "latency_ms": 230.9,
+      "batch_id": "sky-8",
+      "cmds": "drag 420,315->470,360",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-8"
+      ],
+      "async_done_total": 7,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 9,
+      "t_video": 8.065,
+      "latency_ms": 190.6,
+      "batch_id": "sky-9",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-9"
+      ],
+      "async_done_total": 8,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 10,
+      "t_video": 8.514,
+      "latency_ms": 234.1,
+      "batch_id": "sky-10",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-10"
+      ],
+      "async_done_total": 9,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 11,
+      "t_video": 9.422,
+      "latency_ms": 692.2,
+      "batch_id": "sky-11",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-11"
+      ],
+      "async_done_total": 10,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 12,
+      "t_video": 10.26,
+      "latency_ms": 619.1,
+      "batch_id": "sky-12",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-12"
+      ],
+      "async_done_total": 11,
+      "async_errors_total": 0,
+      "cash": 3000,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 13,
+      "t_video": 10.664,
+      "latency_ms": 190.2,
+      "batch_id": "sky-13",
+      "cmds": "click 532,223",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-12",
+        "sky-13"
+      ],
+      "async_done_total": 11,
+      "async_errors_total": 0,
+      "cash": 2985,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 14,
+      "t_video": 11.13,
+      "latency_ms": 248.9,
+      "batch_id": "sky-14",
+      "cmds": "click 532,223",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-12",
+        "sky-14"
+      ],
+      "async_done_total": 12,
+      "async_errors_total": 0,
+      "cash": 2958,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 15,
+      "t_video": 13.307,
+      "latency_ms": 1958.7,
+      "batch_id": "sky-15",
+      "cmds": "drag 380,315->470,375",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-12",
+        "sky-15"
+      ],
+      "async_done_total": 13,
+      "async_errors_total": 0,
+      "cash": 2826,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 16,
+      "t_video": 14.583,
+      "latency_ms": 1051.7,
+      "batch_id": "sky-16",
+      "cmds": "click 435,330",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-12",
+        "sky-16"
+      ],
+      "async_done_total": 14,
+      "async_errors_total": 0,
+      "cash": 2751,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 17,
+      "t_video": 15.504,
+      "latency_ms": 700.7,
+      "batch_id": "sky-17",
+      "cmds": "right_click 470,360",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-17"
+      ],
+      "async_done_total": 16,
+      "async_errors_total": 0,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 18,
+      "t_video": 15.935,
+      "latency_ms": 211.7,
+      "batch_id": "sky-18",
+      "cmds": "click 532,223",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-18"
+      ],
+      "async_done_total": 17,
+      "async_errors_total": 0,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 19,
+      "t_video": 16.325,
+      "latency_ms": 174.9,
+      "batch_id": "sky-19",
+      "cmds": "click 400,300",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-19"
+      ],
+      "async_done_total": 18,
+      "async_errors_total": 0,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 20,
+      "t_video": 17.411,
+      "latency_ms": 867.2,
+      "batch_id": "sky-20",
+      "cmds": "click 385,255",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-20"
+      ],
+      "async_done_total": 19,
+      "async_errors_total": 1,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 21,
+      "t_video": 18.698,
+      "latency_ms": 1069.9,
+      "batch_id": "sky-21",
+      "cmds": "click 410,290",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-21"
+      ],
+      "async_done_total": 20,
+      "async_errors_total": 2,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 22,
+      "t_video": 19.917,
+      "latency_ms": 997.9,
+      "batch_id": "sky-22",
+      "cmds": "click 360,240",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-22"
+      ],
+      "async_done_total": 21,
+      "async_errors_total": 3,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 23,
+      "t_video": 21.086,
+      "latency_ms": 950.7,
+      "batch_id": "sky-23",
+      "cmds": "click 450,240",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-23"
+      ],
+      "async_done_total": 22,
+      "async_errors_total": 4,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 6,
+      "text": ""
+    },
+    {
+      "turn": 24,
+      "t_video": 22.229,
+      "latency_ms": 924.0,
+      "batch_id": "sky-24",
+      "cmds": "click 360,260",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-24"
+      ],
+      "async_done_total": 23,
+      "async_errors_total": 5,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 25,
+      "t_video": 23.435,
+      "latency_ms": 992.3,
+      "batch_id": "sky-25",
+      "cmds": "click 420,260",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-25"
+      ],
+      "async_done_total": 24,
+      "async_errors_total": 6,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 26,
+      "t_video": 24.737,
+      "latency_ms": 1083.4,
+      "batch_id": "sky-26",
+      "cmds": "click 360,260",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-26"
+      ],
+      "async_done_total": 25,
+      "async_errors_total": 7,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 27,
+      "t_video": 26.64,
+      "latency_ms": 1683.7,
+      "batch_id": "sky-27",
+      "cmds": "drag 430,315->480,360",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-27"
+      ],
+      "async_done_total": 26,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": true,
+      "gdi_buildings": [
+        "construction-yard"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 28,
+      "t_video": 27.091,
+      "latency_ms": 222.6,
+      "batch_id": "sky-28",
+      "cmds": "click 450,330",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-28"
+      ],
+      "async_done_total": 27,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 29,
+      "t_video": 27.494,
+      "latency_ms": 185.2,
+      "batch_id": "sky-29",
+      "cmds": "click 360,420",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-29"
+      ],
+      "async_done_total": 28,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 30,
+      "t_video": 27.884,
+      "latency_ms": 173.1,
+      "batch_id": "sky-30",
+      "cmds": "click 340,400",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-30"
+      ],
+      "async_done_total": 29,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 31,
+      "t_video": 28.283,
+      "latency_ms": 182.3,
+      "batch_id": "sky-31",
+      "cmds": "click 360,415",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-31"
+      ],
+      "async_done_total": 30,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 32,
+      "t_video": 28.693,
+      "latency_ms": 189.7,
+      "batch_id": "sky-32",
+      "cmds": "click 360,415",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-32"
+      ],
+      "async_done_total": 31,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 33,
+      "t_video": 29.084,
+      "latency_ms": 173.1,
+      "batch_id": "sky-33",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-33"
+      ],
+      "async_done_total": 32,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 34,
+      "t_video": 29.479,
+      "latency_ms": 175.4,
+      "batch_id": "sky-34",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-34"
+      ],
+      "async_done_total": 33,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 35,
+      "t_video": 29.871,
+      "latency_ms": 175.2,
+      "batch_id": "sky-35",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-35"
+      ],
+      "async_done_total": 34,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 36,
+      "t_video": 30.499,
+      "latency_ms": 411.3,
+      "batch_id": "sky-36",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-36"
+      ],
+      "async_done_total": 35,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 37,
+      "t_video": 31.478,
+      "latency_ms": 758.3,
+      "batch_id": "sky-37",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-37"
+      ],
+      "async_done_total": 36,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 38,
+      "t_video": 31.935,
+      "latency_ms": 242.2,
+      "batch_id": "sky-38",
+      "cmds": "click 305,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-38"
+      ],
+      "async_done_total": 37,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 39,
+      "t_video": 35.372,
+      "latency_ms": 3220.1,
+      "batch_id": "sky-39",
+      "cmds": "zoom_region 400,330,120",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-39"
+      ],
+      "async_done_total": 38,
+      "async_errors_total": 8,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 40,
+      "t_video": 36.368,
+      "latency_ms": 780.3,
+      "batch_id": "sky-40",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-40"
+      ],
+      "async_done_total": 39,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 41,
+      "t_video": 37.463,
+      "latency_ms": 876.5,
+      "batch_id": "sky-41",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-41"
+      ],
+      "async_done_total": 40,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 42,
+      "t_video": 37.856,
+      "latency_ms": 175.0,
+      "batch_id": "sky-42",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-42"
+      ],
+      "async_done_total": 41,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 43,
+      "t_video": 38.766,
+      "latency_ms": 688.8,
+      "batch_id": "sky-43",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-43"
+      ],
+      "async_done_total": 42,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 44,
+      "t_video": 39.175,
+      "latency_ms": 185.1,
+      "batch_id": "sky-44",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-44"
+      ],
+      "async_done_total": 43,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 45,
+      "t_video": 39.567,
+      "latency_ms": 176.2,
+      "batch_id": "sky-45",
+      "cmds": "click 360,385",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-45"
+      ],
+      "async_done_total": 44,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 46,
+      "t_video": 41.475,
+      "latency_ms": 1690.9,
+      "batch_id": "sky-46",
+      "cmds": "zoom_region 360,385,100",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-46"
+      ],
+      "async_done_total": 45,
+      "async_errors_total": 9,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 47,
+      "t_video": 42.701,
+      "latency_ms": 1009.4,
+      "batch_id": "sky-47",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-47"
+      ],
+      "async_done_total": 46,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 48,
+      "t_video": 43.079,
+      "latency_ms": 156.2,
+      "batch_id": "sky-48",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-48"
+      ],
+      "async_done_total": 47,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 49,
+      "t_video": 43.843,
+      "latency_ms": 547.0,
+      "batch_id": "sky-49",
+      "cmds": "click 330,375",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-49"
+      ],
+      "async_done_total": 48,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 50,
+      "t_video": 44.234,
+      "latency_ms": 173.8,
+      "batch_id": "sky-50",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-50"
+      ],
+      "async_done_total": 49,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 51,
+      "t_video": 44.609,
+      "latency_ms": 158.6,
+      "batch_id": "sky-51",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-51"
+      ],
+      "async_done_total": 50,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 52,
+      "t_video": 45.006,
+      "latency_ms": 175.8,
+      "batch_id": "sky-52",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-52"
+      ],
+      "async_done_total": 51,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 53,
+      "t_video": 45.4,
+      "latency_ms": 175.2,
+      "batch_id": "sky-53",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-53"
+      ],
+      "async_done_total": 52,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 54,
+      "t_video": 45.776,
+      "latency_ms": 160.1,
+      "batch_id": "sky-54",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-54"
+      ],
+      "async_done_total": 53,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 55,
+      "t_video": 46.383,
+      "latency_ms": 390.9,
+      "batch_id": "sky-55",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-55"
+      ],
+      "async_done_total": 54,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 56,
+      "t_video": 46.799,
+      "latency_ms": 197.0,
+      "batch_id": "sky-56",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-56"
+      ],
+      "async_done_total": 55,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 57,
+      "t_video": 47.182,
+      "latency_ms": 160.7,
+      "batch_id": "sky-57",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-57"
+      ],
+      "async_done_total": 56,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 2,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 58,
+      "t_video": 47.62,
+      "latency_ms": 222.2,
+      "batch_id": "sky-58",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-58"
+      ],
+      "async_done_total": 57,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 59,
+      "t_video": 48.087,
+      "latency_ms": 251.4,
+      "batch_id": "sky-59",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-59"
+      ],
+      "async_done_total": 58,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 60,
+      "t_video": 48.69,
+      "latency_ms": 384.1,
+      "batch_id": "sky-60",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-60"
+      ],
+      "async_done_total": 59,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 61,
+      "t_video": 49.653,
+      "latency_ms": 745.3,
+      "batch_id": "sky-61",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-61"
+      ],
+      "async_done_total": 60,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 62,
+      "t_video": 50.05,
+      "latency_ms": 177.1,
+      "batch_id": "sky-62",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-62"
+      ],
+      "async_done_total": 61,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 63,
+      "t_video": 50.428,
+      "latency_ms": 157.8,
+      "batch_id": "sky-63",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-63"
+      ],
+      "async_done_total": 62,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 64,
+      "t_video": 51.035,
+      "latency_ms": 386.9,
+      "batch_id": "sky-64",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-64"
+      ],
+      "async_done_total": 63,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 65,
+      "t_video": 52.775,
+      "latency_ms": 1522.8,
+      "batch_id": "sky-65",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-65"
+      ],
+      "async_done_total": 64,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 66,
+      "t_video": 53.179,
+      "latency_ms": 185.7,
+      "batch_id": "sky-66",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-66"
+      ],
+      "async_done_total": 65,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 67,
+      "t_video": 53.684,
+      "latency_ms": 288.1,
+      "batch_id": "sky-67",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-67"
+      ],
+      "async_done_total": 66,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 68,
+      "t_video": 54.102,
+      "latency_ms": 194.1,
+      "batch_id": "sky-68",
+      "cmds": "click 310,355",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-68"
+      ],
+      "async_done_total": 67,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 69,
+      "t_video": 56.096,
+      "latency_ms": 1778.0,
+      "batch_id": "sky-69",
+      "cmds": "click 530,320",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-69"
+      ],
+      "async_done_total": 68,
+      "async_errors_total": 10,
+      "cash": 2700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 70,
+      "t_video": 56.688,
+      "latency_ms": 370.6,
+      "batch_id": "sky-70",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-70"
+      ],
+      "async_done_total": 68,
+      "async_errors_total": 10,
+      "cash": 2673,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 71,
+      "t_video": 57.42,
+      "latency_ms": 514.9,
+      "batch_id": "sky-71",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-71"
+      ],
+      "async_done_total": 69,
+      "async_errors_total": 10,
+      "cash": 2628,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 72,
+      "t_video": 57.847,
+      "latency_ms": 210.0,
+      "batch_id": "sky-72",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-72"
+      ],
+      "async_done_total": 70,
+      "async_errors_total": 10,
+      "cash": 2601,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 73,
+      "t_video": 58.26,
+      "latency_ms": 197.2,
+      "batch_id": "sky-73",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-73"
+      ],
+      "async_done_total": 71,
+      "async_errors_total": 10,
+      "cash": 2577,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 74,
+      "t_video": 58.676,
+      "latency_ms": 196.7,
+      "batch_id": "sky-74",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-74"
+      ],
+      "async_done_total": 72,
+      "async_errors_total": 10,
+      "cash": 2553,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 75,
+      "t_video": 59.843,
+      "latency_ms": 950.7,
+      "batch_id": "sky-75",
+      "cmds": "click 310,355",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-75"
+      ],
+      "async_done_total": 73,
+      "async_errors_total": 10,
+      "cash": 2481,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 76,
+      "t_video": 62.257,
+      "latency_ms": 2196.8,
+      "batch_id": "cnc-76",
+      "cmds": "wait",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-69"
+      ],
+      "async_done_total": 74,
+      "async_errors_total": 10,
+      "cash": 2337,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "It looks like no specific instruction was included with the screenshot. I can see **Command & Conque"
+    },
+    {
+      "turn": 77,
+      "t_video": 62.789,
+      "latency_ms": 313.1,
+      "batch_id": "cnc-77",
+      "cmds": "wait",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-69"
+      ],
+      "async_done_total": 74,
+      "async_errors_total": 10,
+      "cash": 2307,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "<system_warning>You are commanding GDI forces LIVE in Command & Conquer (Tiberian Dawn) at 1x real t"
+    },
+    {
+      "turn": 78,
+      "t_video": 63.251,
+      "latency_ms": 245.8,
+      "batch_id": "cnc-78",
+      "cmds": "wait",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-69"
+      ],
+      "async_done_total": 74,
+      "async_errors_total": 10,
+      "cash": 2277,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "<system_warning>You are commanding GDI forces LIVE in Command & Conquer (Tiberian Dawn) at 1x real t"
+    },
+    {
+      "turn": 79,
+      "t_video": 65.955,
+      "latency_ms": 2487.7,
+      "batch_id": "sky-76",
+      "cmds": "zoom_region 560,280,120; zoom_region 320,300,160",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-76"
+      ],
+      "async_done_total": 74,
+      "async_errors_total": 10,
+      "cash": 2115,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 80,
+      "t_video": 67.166,
+      "latency_ms": 991.4,
+      "batch_id": "sky-77",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-77"
+      ],
+      "async_done_total": 75,
+      "async_errors_total": 11,
+      "cash": 2043,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 81,
+      "t_video": 68.463,
+      "latency_ms": 1080.2,
+      "batch_id": "sky-78",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-78"
+      ],
+      "async_done_total": 76,
+      "async_errors_total": 11,
+      "cash": 1965,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 82,
+      "t_video": 69.389,
+      "latency_ms": 679.5,
+      "batch_id": "sky-79",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-79"
+      ],
+      "async_done_total": 77,
+      "async_errors_total": 11,
+      "cash": 1911,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 83,
+      "t_video": 69.998,
+      "latency_ms": 390.5,
+      "batch_id": "sky-80",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-80"
+      ],
+      "async_done_total": 78,
+      "async_errors_total": 11,
+      "cash": 1872,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 84,
+      "t_video": 71.721,
+      "latency_ms": 1506.4,
+      "batch_id": "sky-81",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-81"
+      ],
+      "async_done_total": 79,
+      "async_errors_total": 11,
+      "cash": 1770,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 85,
+      "t_video": 72.126,
+      "latency_ms": 184.6,
+      "batch_id": "sky-82",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-82"
+      ],
+      "async_done_total": 80,
+      "async_errors_total": 11,
+      "cash": 1746,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 86,
+      "t_video": 74.155,
+      "latency_ms": 1812.4,
+      "batch_id": "sky-83",
+      "cmds": "right_click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-83"
+      ],
+      "async_done_total": 81,
+      "async_errors_total": 11,
+      "cash": 1623,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 87,
+      "t_video": 74.556,
+      "latency_ms": 177.1,
+      "batch_id": "sky-84",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-84"
+      ],
+      "async_done_total": 82,
+      "async_errors_total": 11,
+      "cash": 1599,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 88,
+      "t_video": 76.12,
+      "latency_ms": 1344.1,
+      "batch_id": "sky-85",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-85"
+      ],
+      "async_done_total": 83,
+      "async_errors_total": 11,
+      "cash": 1506,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 89,
+      "t_video": 76.839,
+      "latency_ms": 434.0,
+      "batch_id": "sky-86",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-86"
+      ],
+      "async_done_total": 84,
+      "async_errors_total": 11,
+      "cash": 1461,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 90,
+      "t_video": 77.244,
+      "latency_ms": 178.9,
+      "batch_id": "sky-87",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-87"
+      ],
+      "async_done_total": 85,
+      "async_errors_total": 11,
+      "cash": 1437,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 91,
+      "t_video": 77.638,
+      "latency_ms": 177.6,
+      "batch_id": "sky-88",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-88"
+      ],
+      "async_done_total": 86,
+      "async_errors_total": 11,
+      "cash": 1413,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 92,
+      "t_video": 79.009,
+      "latency_ms": 1148.7,
+      "batch_id": "sky-89",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-89"
+      ],
+      "async_done_total": 87,
+      "async_errors_total": 11,
+      "cash": 1332,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 93,
+      "t_video": 82.351,
+      "latency_ms": 3122.0,
+      "batch_id": "sky-90",
+      "cmds": "double_click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-90"
+      ],
+      "async_done_total": 88,
+      "async_errors_total": 11,
+      "cash": 1131,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 94,
+      "t_video": 82.744,
+      "latency_ms": 175.3,
+      "batch_id": "sky-91",
+      "cmds": "press d",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-91"
+      ],
+      "async_done_total": 89,
+      "async_errors_total": 11,
+      "cash": 1107,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 95,
+      "t_video": 83.15,
+      "latency_ms": 187.1,
+      "batch_id": "sky-92",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-92"
+      ],
+      "async_done_total": 90,
+      "async_errors_total": 11,
+      "cash": 1083,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 96,
+      "t_video": 83.543,
+      "latency_ms": 176.5,
+      "batch_id": "sky-93",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-93"
+      ],
+      "async_done_total": 91,
+      "async_errors_total": 11,
+      "cash": 1059,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 97,
+      "t_video": 83.938,
+      "latency_ms": 179.2,
+      "batch_id": "sky-94",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-94"
+      ],
+      "async_done_total": 92,
+      "async_errors_total": 11,
+      "cash": 1038,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 98,
+      "t_video": 84.332,
+      "latency_ms": 178.1,
+      "batch_id": "sky-95",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-95"
+      ],
+      "async_done_total": 93,
+      "async_errors_total": 11,
+      "cash": 1014,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 99,
+      "t_video": 84.729,
+      "latency_ms": 179.6,
+      "batch_id": "sky-96",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-96"
+      ],
+      "async_done_total": 94,
+      "async_errors_total": 11,
+      "cash": 990,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 100,
+      "t_video": 85.127,
+      "latency_ms": 178.3,
+      "batch_id": "sky-97",
+      "cmds": "click 450,245",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-97"
+      ],
+      "async_done_total": 95,
+      "async_errors_total": 11,
+      "cash": 966,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 101,
+      "t_video": 86.726,
+      "latency_ms": 1384.3,
+      "batch_id": "cnc-101",
+      "cmds": "wait",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-69"
+      ],
+      "async_done_total": 96,
+      "async_errors_total": 11,
+      "cash": 870,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "当前屏幕显示的是《Command & Conquer: Tiberian Dawn》的实时对局画面：左侧是已探明的地图区域（草地、山脊、海岸线，以及几辆红色敌方车辆和一辆白色车辆），右侧是侧边栏，包含"
+    },
+    {
+      "turn": 102,
+      "t_video": 87.45,
+      "latency_ms": 507.0,
+      "batch_id": "sky-98",
+      "cmds": "press d",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-98"
+      ],
+      "async_done_total": 96,
+      "async_errors_total": 11,
+      "cash": 825,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 103,
+      "t_video": 88.379,
+      "latency_ms": 708.0,
+      "batch_id": "sky-99",
+      "cmds": "click 450,250",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-99"
+      ],
+      "async_done_total": 97,
+      "async_errors_total": 11,
+      "cash": 771,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 104,
+      "t_video": 89.215,
+      "latency_ms": 619.4,
+      "batch_id": "sky-100",
+      "cmds": "zoom_region 450,250,84",
+      "in_flight_count": 2,
+      "in_flight_ids": [
+        "sky-69",
+        "sky-100"
+      ],
+      "async_done_total": 98,
+      "async_errors_total": 11,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 105,
+      "t_video": 91.263,
+      "latency_ms": 1830.9,
+      "batch_id": "sky-101",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-101"
+      ],
+      "async_done_total": 100,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 106,
+      "t_video": 91.876,
+      "latency_ms": 393.2,
+      "batch_id": "sky-102",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-102"
+      ],
+      "async_done_total": 101,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 107,
+      "t_video": 92.958,
+      "latency_ms": 864.7,
+      "batch_id": "sky-103",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-103"
+      ],
+      "async_done_total": 102,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 108,
+      "t_video": 93.392,
+      "latency_ms": 218.4,
+      "batch_id": "sky-104",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-104"
+      ],
+      "async_done_total": 103,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 109,
+      "t_video": 93.835,
+      "latency_ms": 222.4,
+      "batch_id": "sky-105",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-105"
+      ],
+      "async_done_total": 104,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 110,
+      "t_video": 94.227,
+      "latency_ms": 176.7,
+      "batch_id": "sky-106",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-106"
+      ],
+      "async_done_total": 105,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 111,
+      "t_video": 94.626,
+      "latency_ms": 179.0,
+      "batch_id": "sky-107",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-107"
+      ],
+      "async_done_total": 106,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 112,
+      "t_video": 95.143,
+      "latency_ms": 299.5,
+      "batch_id": "sky-108",
+      "cmds": "click 450,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-108"
+      ],
+      "async_done_total": 107,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 113,
+      "t_video": 101.56,
+      "latency_ms": 6201.6,
+      "batch_id": "sky-109",
+      "cmds": "zoom_region 560,300,120; zoom_region 420,300,120",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-109"
+      ],
+      "async_done_total": 108,
+      "async_errors_total": 12,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 114,
+      "t_video": 102.799,
+      "latency_ms": 1018.2,
+      "batch_id": "sky-110",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-110"
+      ],
+      "async_done_total": 109,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 115,
+      "t_video": 103.197,
+      "latency_ms": 178.4,
+      "batch_id": "sky-111",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-111"
+      ],
+      "async_done_total": 110,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 116,
+      "t_video": 103.633,
+      "latency_ms": 220.6,
+      "batch_id": "sky-112",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-112"
+      ],
+      "async_done_total": 111,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 117,
+      "t_video": 104.025,
+      "latency_ms": 176.2,
+      "batch_id": "sky-113",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-113"
+      ],
+      "async_done_total": 112,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 118,
+      "t_video": 104.712,
+      "latency_ms": 469.9,
+      "batch_id": "sky-114",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-114"
+      ],
+      "async_done_total": 113,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 119,
+      "t_video": 106.118,
+      "latency_ms": 1184.5,
+      "batch_id": "sky-115",
+      "cmds": "click 595,230",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-115"
+      ],
+      "async_done_total": 114,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 120,
+      "t_video": 108.135,
+      "latency_ms": 1796.4,
+      "batch_id": "cnc-120",
+      "cmds": "wait",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 115,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "当前画面是《命令与征服：泰伯利亚黎明》的实时战局：资金 700，右侧建造栏有发电厂、兵营、精炼厂三个可选项，地图上已有一座建造厂、一辆采矿车和两辆坦克，右侧小地图显示已探明区域。你"
+    },
+    {
+      "turn": 121,
+      "t_video": 108.45,
+      "latency_ms": 96.0,
+      "batch_id": "cnc-121",
+      "cmds": "wait",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 115,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 122,
+      "t_video": 108.835,
+      "latency_ms": 165.7,
+      "batch_id": "cnc-122",
+      "cmds": "wait",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 115,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": "<｜CURSOR｜>"
+    },
+    {
+      "turn": 123,
+      "t_video": 110.549,
+      "latency_ms": 1494.9,
+      "batch_id": "sky-116",
+      "cmds": "zoom_region 270,250,120",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-116"
+      ],
+      "async_done_total": 115,
+      "async_errors_total": 13,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 124,
+      "t_video": 111.575,
+      "latency_ms": 807.0,
+      "batch_id": "sky-117",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-117"
+      ],
+      "async_done_total": 116,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 125,
+      "t_video": 111.948,
+      "latency_ms": 157.2,
+      "batch_id": "sky-118",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-118"
+      ],
+      "async_done_total": 117,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 126,
+      "t_video": 112.327,
+      "latency_ms": 157.1,
+      "batch_id": "sky-119",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 118,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 127,
+      "t_video": 114.267,
+      "latency_ms": 1722.2,
+      "batch_id": "sky-120",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-120"
+      ],
+      "async_done_total": 118,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 128,
+      "t_video": 115.119,
+      "latency_ms": 630.7,
+      "batch_id": "sky-121",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-121"
+      ],
+      "async_done_total": 119,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 129,
+      "t_video": 115.901,
+      "latency_ms": 564.2,
+      "batch_id": "sky-122",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-122"
+      ],
+      "async_done_total": 120,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 130,
+      "t_video": 117.376,
+      "latency_ms": 1255.6,
+      "batch_id": "sky-123",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-123"
+      ],
+      "async_done_total": 121,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 131,
+      "t_video": 118.433,
+      "latency_ms": 841.2,
+      "batch_id": "sky-124",
+      "cmds": "wait 2000",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 122,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 132,
+      "t_video": 119.024,
+      "latency_ms": 371.8,
+      "batch_id": "sky-125",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-125"
+      ],
+      "async_done_total": 122,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 133,
+      "t_video": 119.423,
+      "latency_ms": 183.5,
+      "batch_id": "sky-126",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-126"
+      ],
+      "async_done_total": 123,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 134,
+      "t_video": 120.073,
+      "latency_ms": 435.1,
+      "batch_id": "sky-127",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-127"
+      ],
+      "async_done_total": 124,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 135,
+      "t_video": 120.847,
+      "latency_ms": 555.6,
+      "batch_id": "sky-128",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-128"
+      ],
+      "async_done_total": 125,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 136,
+      "t_video": 121.346,
+      "latency_ms": 278.5,
+      "batch_id": "sky-129",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 126,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 137,
+      "t_video": 121.726,
+      "latency_ms": 165.8,
+      "batch_id": "sky-130",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-130"
+      ],
+      "async_done_total": 126,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 138,
+      "t_video": 122.122,
+      "latency_ms": 177.6,
+      "batch_id": "sky-131",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-131"
+      ],
+      "async_done_total": 127,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 139,
+      "t_video": 122.515,
+      "latency_ms": 177.4,
+      "batch_id": "sky-132",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-132"
+      ],
+      "async_done_total": 128,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 140,
+      "t_video": 122.892,
+      "latency_ms": 160.0,
+      "batch_id": "sky-133",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-133"
+      ],
+      "async_done_total": 129,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 141,
+      "t_video": 123.267,
+      "latency_ms": 159.4,
+      "batch_id": "sky-134",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 130,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 142,
+      "t_video": 123.646,
+      "latency_ms": 164.8,
+      "batch_id": "sky-135",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-135"
+      ],
+      "async_done_total": 130,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 143,
+      "t_video": 124.376,
+      "latency_ms": 506.8,
+      "batch_id": "sky-136",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-136"
+      ],
+      "async_done_total": 131,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 144,
+      "t_video": 125.325,
+      "latency_ms": 732.2,
+      "batch_id": "sky-137",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-137"
+      ],
+      "async_done_total": 132,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 145,
+      "t_video": 125.847,
+      "latency_ms": 301.5,
+      "batch_id": "sky-138",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-138"
+      ],
+      "async_done_total": 133,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 146,
+      "t_video": 126.229,
+      "latency_ms": 164.4,
+      "batch_id": "sky-139",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 134,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 147,
+      "t_video": 126.968,
+      "latency_ms": 520.2,
+      "batch_id": "sky-140",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-140"
+      ],
+      "async_done_total": 134,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 148,
+      "t_video": 127.405,
+      "latency_ms": 220.2,
+      "batch_id": "sky-141",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-141"
+      ],
+      "async_done_total": 135,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 149,
+      "t_video": 127.799,
+      "latency_ms": 176.1,
+      "batch_id": "sky-142",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-142"
+      ],
+      "async_done_total": 136,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 150,
+      "t_video": 128.174,
+      "latency_ms": 157.8,
+      "batch_id": "sky-143",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-143"
+      ],
+      "async_done_total": 137,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 151,
+      "t_video": 128.552,
+      "latency_ms": 159.2,
+      "batch_id": "sky-144",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 138,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 152,
+      "t_video": 129.03,
+      "latency_ms": 261.3,
+      "batch_id": "sky-145",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-145"
+      ],
+      "async_done_total": 138,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 153,
+      "t_video": 130.098,
+      "latency_ms": 853.1,
+      "batch_id": "sky-146",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-146"
+      ],
+      "async_done_total": 139,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 154,
+      "t_video": 130.822,
+      "latency_ms": 502.0,
+      "batch_id": "sky-147",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-147"
+      ],
+      "async_done_total": 140,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 155,
+      "t_video": 132.384,
+      "latency_ms": 1346.5,
+      "batch_id": "sky-148",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-148"
+      ],
+      "async_done_total": 141,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 156,
+      "t_video": 132.812,
+      "latency_ms": 207.6,
+      "batch_id": "sky-149",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 142,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 157,
+      "t_video": 133.738,
+      "latency_ms": 707.2,
+      "batch_id": "sky-150",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-150"
+      ],
+      "async_done_total": 142,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 158,
+      "t_video": 137.346,
+      "latency_ms": 3389.0,
+      "batch_id": "sky-151",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-151"
+      ],
+      "async_done_total": 143,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 159,
+      "t_video": 137.744,
+      "latency_ms": 177.8,
+      "batch_id": "sky-152",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-152"
+      ],
+      "async_done_total": 144,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 160,
+      "t_video": 138.121,
+      "latency_ms": 158.2,
+      "batch_id": "sky-153",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-153"
+      ],
+      "async_done_total": 145,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 161,
+      "t_video": 138.498,
+      "latency_ms": 158.7,
+      "batch_id": "sky-154",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 146,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 162,
+      "t_video": 138.878,
+      "latency_ms": 165.1,
+      "batch_id": "sky-155",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-155"
+      ],
+      "async_done_total": 146,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 163,
+      "t_video": 139.271,
+      "latency_ms": 177.1,
+      "batch_id": "sky-156",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-156"
+      ],
+      "async_done_total": 147,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 164,
+      "t_video": 139.663,
+      "latency_ms": 175.6,
+      "batch_id": "sky-157",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-157"
+      ],
+      "async_done_total": 148,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 165,
+      "t_video": 140.039,
+      "latency_ms": 157.6,
+      "batch_id": "sky-158",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-158"
+      ],
+      "async_done_total": 149,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 166,
+      "t_video": 140.767,
+      "latency_ms": 508.4,
+      "batch_id": "sky-159",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 150,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 167,
+      "t_video": 141.383,
+      "latency_ms": 400.2,
+      "batch_id": "sky-160",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-160"
+      ],
+      "async_done_total": 150,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 168,
+      "t_video": 141.863,
+      "latency_ms": 261.5,
+      "batch_id": "sky-161",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-161"
+      ],
+      "async_done_total": 151,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 169,
+      "t_video": 143.096,
+      "latency_ms": 1011.0,
+      "batch_id": "sky-162",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-162"
+      ],
+      "async_done_total": 152,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 170,
+      "t_video": 143.476,
+      "latency_ms": 163.9,
+      "batch_id": "sky-163",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-163"
+      ],
+      "async_done_total": 153,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 171,
+      "t_video": 143.853,
+      "latency_ms": 158.0,
+      "batch_id": "sky-164",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 154,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 172,
+      "t_video": 145.129,
+      "latency_ms": 1055.6,
+      "batch_id": "sky-165",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-165"
+      ],
+      "async_done_total": 154,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 173,
+      "t_video": 146.175,
+      "latency_ms": 827.2,
+      "batch_id": "sky-166",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-166"
+      ],
+      "async_done_total": 155,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 174,
+      "t_video": 146.816,
+      "latency_ms": 421.5,
+      "batch_id": "sky-167",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-167"
+      ],
+      "async_done_total": 156,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 175,
+      "t_video": 147.19,
+      "latency_ms": 158.3,
+      "batch_id": "sky-168",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-168"
+      ],
+      "async_done_total": 157,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 176,
+      "t_video": 147.568,
+      "latency_ms": 159.2,
+      "batch_id": "sky-169",
+      "cmds": "wait 1500",
+      "in_flight_count": 0,
+      "in_flight_ids": [],
+      "async_done_total": 158,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 177,
+      "t_video": 148.047,
+      "latency_ms": 260.4,
+      "batch_id": "sky-170",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-170"
+      ],
+      "async_done_total": 158,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 178,
+      "t_video": 148.447,
+      "latency_ms": 181.2,
+      "batch_id": "sky-171",
+      "cmds": "click 310,370",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-171"
+      ],
+      "async_done_total": 159,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 179,
+      "t_video": 148.842,
+      "latency_ms": 177.7,
+      "batch_id": "sky-172",
+      "cmds": "click 270,250",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-172"
+      ],
+      "async_done_total": 160,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    },
+    {
+      "turn": 180,
+      "t_video": 149.262,
+      "latency_ms": 206.3,
+      "batch_id": "sky-173",
+      "cmds": "press d",
+      "in_flight_count": 1,
+      "in_flight_ids": [
+        "sky-173"
+      ],
+      "async_done_total": 161,
+      "async_errors_total": 14,
+      "cash": 700,
+      "sidebar_visible": true,
+      "deploy_mode": false,
+      "gdi_buildings": [
+        "construction-yard",
+        "power-plant"
+      ],
+      "gdi_units": 1,
+      "nod_buildings": 4,
+      "nod_units": 5,
+      "text": ""
+    }
+  ]
+}
