@@ -398,6 +398,7 @@ struct RealtimeSession {
   // watching (text-first, zero TTS overhead when audio_output == false).
   bool computer_use = false;
   bool computer_async_tools = false;
+  std::string computer_skill_profile;
   int visual_budget_tokens = 16384;
   int max_computer_steps = 1000;
   int computer_step_count = 0;
@@ -458,6 +459,7 @@ struct RealtimeSession {
     int consecutive_repeat_batches = 0;
     int consecutive_same_action_streak = 0;
     int consecutive_pingpong_streak = 0;
+    int consecutive_short_cycle_streak = 0;
     int consecutive_no_change_batches = 0;
     bool repeat_batch_warning_pending = false;
     int nudge_count = 0;
@@ -678,6 +680,7 @@ struct RealtimeSession {
       consecutive_repeat_batches = 0;
       consecutive_same_action_streak = 0;
       consecutive_pingpong_streak = 0;
+      consecutive_short_cycle_streak = 0;
       consecutive_no_change_batches = 0;
       repeat_batch_warning_pending = false;
       nudge_count = 0;
@@ -776,6 +779,14 @@ struct RealtimeSession {
       const bool same_as_prev = !sig.empty() && (sig == last_batch_sig);
       const bool exact_pingpong = !sig.empty() && !same_as_prev &&
                                   (sig == prev_prev_batch_sig);
+      bool exact_short_cycle = false;
+      if (!sig.empty() && !same_as_prev && !exact_pingpong) {
+        const size_t n = recent_sigs.size();
+        if ((n >= 3 && recent_sigs[n - 3] == sig) ||
+            (n >= 4 && recent_sigs[n - 4] == sig)) {
+          exact_short_cycle = true;
+        }
+      }
       const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
       if (!has_done && !batch_is_scroll && same_as_prev) {
         consecutive_same_action_streak += 1;
@@ -786,6 +797,11 @@ struct RealtimeSession {
         consecutive_pingpong_streak += 1;
       } else {
         consecutive_pingpong_streak = 0;
+      }
+      if (!has_done && !batch_is_scroll && exact_short_cycle) {
+        consecutive_short_cycle_streak += 1;
+      } else {
+        consecutive_short_cycle_streak = 0;
       }
       const bool is_repeat = !has_done &&
                              (same_as_prev || seen_in_recent_cycle ||
@@ -826,7 +842,7 @@ struct RealtimeSession {
       last_batch_sig = sig;
       if (!sig.empty()) {
         recent_sigs.push_back(sig);
-        if (recent_sigs.size() > 6) {
+        if (recent_sigs.size() > 12) {
           recent_sigs.pop_front();
         }
       }
@@ -2254,6 +2270,7 @@ class RealtimeApi::Impl {
     }
     bool computer_use = session->computer_use;
     bool computer_async_tools = session->computer_async_tools;
+    std::string computer_skill_profile = session->computer_skill_profile;
     int visual_budget_tokens = session->visual_budget_tokens;
     int max_computer_steps = session->max_computer_steps;
     int screen_w = session->screen_ctx.width;
@@ -2330,6 +2347,20 @@ class RealtimeApi::Impl {
           }
           computer_async_tools = cu["async_tools"].get<bool>();
         }
+        if (cu.contains("skill_profile")) {
+          if (!cu["skill_profile"].is_string()) {
+            throw ProtocolError("computer_use.skill_profile must be a string");
+          }
+          const std::string sp =
+              serve_detail::lower_ascii(cu["skill_profile"].get<std::string>());
+          if (!sp.empty() && sp != "general" && sp != "rts" && sp != "reflex" &&
+              sp != "workspace" && sp != "board") {
+            throw ProtocolError(
+                "computer_use.skill_profile must be one of: general, rts, "
+                "reflex, workspace, board");
+          }
+          computer_skill_profile = (sp == "general") ? std::string("") : sp;
+        }
       } else {
         throw ProtocolError("computer_use must be a boolean, null, or object");
       }
@@ -2345,6 +2376,8 @@ class RealtimeApi::Impl {
     session->voice = voice;
     session->computer_use = computer_use;
     session->computer_async_tools = computer_use && computer_async_tools;
+    session->computer_skill_profile =
+        computer_use ? computer_skill_profile : std::string("");
     session->visual_budget_tokens = visual_budget_tokens;
     session->max_computer_steps = max_computer_steps;
     session->screen_ctx.width = screen_w;
@@ -3109,10 +3142,10 @@ class RealtimeApi::Impl {
     payload.request.params["visual_budget_tokens"] =
         Value(static_cast<int64_t>(session->visual_budget_tokens));
     payload.request.params["visual_system_prompt"] = Value(
-        serve_detail::default_sky_system_prompt(session->screen_ctx.width,
-                                                session->screen_ctx.height,
-                                                session->audio_output,
-                                                session->computer_async_tools));
+        serve_detail::default_sky_system_prompt(
+            session->screen_ctx.width, session->screen_ctx.height,
+            session->audio_output, session->computer_async_tools,
+            session->computer_skill_profile));
     payload.request.params["visual_tools_json"] =
         Value(serve_detail::sky_native_tool_specs_json());
     payload.request.metadata["request_type"] = Value("chat");
@@ -3167,7 +3200,8 @@ class RealtimeApi::Impl {
       job.meta = format_screen_meta(session->screen_ctx);
       job.system_prompt = serve_detail::default_sky_system_prompt(
           session->screen_ctx.width, session->screen_ctx.height,
-          session->audio_output, session->computer_async_tools);
+          session->audio_output, session->computer_async_tools,
+          session->computer_skill_profile);
       job.tools_json = serve_detail::sky_native_tool_specs_json();
       job.budget_tokens = std::max(2048, session->visual_budget_tokens);
       job.frame_seq = session->screen_ctx.frame_seq;
@@ -3308,9 +3342,11 @@ class RealtimeApi::Impl {
         (!session->sky.last_batch_screen_changed ||
          session->sky.last_batch_draw_or_clear ||
          session->sky.last_batch_is_zoom_hotkey);
+    const int same_action_limit = session->computer_async_tools ? 3 : 5;
     const bool animation_masked_repeat =
-        (session->sky.consecutive_same_action_streak >= 5 ||
-         session->sky.consecutive_pingpong_streak >= 6) &&
+        (session->sky.consecutive_same_action_streak >= same_action_limit ||
+         session->sky.consecutive_pingpong_streak >= 6 ||
+         session->sky.consecutive_short_cycle_streak >= 6) &&
         !session->sky.last_batch_is_scroll;
     if (tool_name == "tool_error" ||
         session->sky.last_async_had_error ||
@@ -3710,6 +3746,20 @@ class RealtimeApi::Impl {
           "completed_async_tools). Diagnose the error and issue corrective "
           "tool call(s) immediately.";
     }
+    if (event.contains("pending_actionable") &&
+        event["pending_actionable"].is_array() &&
+        !event["pending_actionable"].empty()) {
+      json pa = json::array();
+      for (const auto& item : event["pending_actionable"]) {
+        if (!item.is_string()) continue;
+        std::string s = item.get<std::string>();
+        if (s.empty()) continue;
+        if (s.size() > 240) utf8_truncate_safe(s, 240);
+        pa.push_back(std::move(s));
+        if (pa.size() >= 4) break;
+      }
+      if (!pa.empty()) obs["pending_actionable"] = std::move(pa);
+    }
     if (!lean_async_obs) {
       obs["max_steps"] = session->max_computer_steps;
       obs["goal"] = session->sky.goal;
@@ -3757,9 +3807,11 @@ class RealtimeApi::Impl {
     const bool progressing_reflex =
         screen_changed && !session->sky.last_batch_draw_or_clear &&
         !session->sky.last_batch_is_zoom_hotkey;
+    const int same_action_limit = session->computer_async_tools ? 3 : 5;
     const bool animation_masked_repeat =
-        (session->sky.consecutive_same_action_streak >= 5 ||
-         session->sky.consecutive_pingpong_streak >= 6) &&
+        (session->sky.consecutive_same_action_streak >= same_action_limit ||
+         session->sky.consecutive_pingpong_streak >= 6 ||
+         session->sky.consecutive_short_cycle_streak >= 6) &&
         !session->sky.last_batch_is_scroll;
     const bool need_temp_explore =
         (session->sky.consecutive_repeat_batches >= 2 &&
@@ -3800,7 +3852,14 @@ class RealtimeApi::Impl {
       }
     }
     if (advisory_hint.empty() && animation_masked_repeat) {
-      if (session->sky.consecutive_pingpong_streak >= 6) {
+      if (session->sky.consecutive_short_cycle_streak >= 6) {
+        advisory_hint +=
+            "ADVISORY (non-blocking): You repeated the same 3-4 step action loop (" +
+            std::to_string(session->sky.consecutive_short_cycle_streak) +
+            " turns in a row) while background animation kept pixels changing. "
+            "Break the cycle RIGHT NOW: check `pending_actionable` / sidebar READY icons / "
+            "live enemies, and execute a completely different target or drag-select move!";
+      } else if (session->sky.consecutive_pingpong_streak >= 6) {
         advisory_hint +=
             "ADVISORY (non-blocking): You alternated back and forth between the same two actions " +
             std::to_string(session->sky.consecutive_pingpong_streak) +
@@ -3987,7 +4046,8 @@ class RealtimeApi::Impl {
           job.meta = format_screen_meta(session->screen_ctx);
           job.system_prompt = serve_detail::default_sky_system_prompt(
               session->screen_ctx.width, session->screen_ctx.height,
-              session->audio_output, session->computer_async_tools);
+              session->audio_output, session->computer_async_tools,
+              session->computer_skill_profile);
           job.tools_json = serve_detail::sky_native_tool_specs_json();
           job.budget_tokens = std::max(2048, session->visual_budget_tokens);
           job.frame_seq = session->screen_ctx.frame_seq;
@@ -4303,8 +4363,13 @@ class RealtimeApi::Impl {
     // scratchpad (~0.35s) for crisp multi-part geometry & self-correction.
     const bool adaptive_think = sky_needs_compact_thinking(session, tool_name);
     if (adaptive_think) {
+      const int64_t think_budget = session->computer_async_tools ? 64 : 192;
       payload.request.params["reasoning_effort"] = Value("minimal");
-      payload.request.params["max_thinking_tokens"] = Value(int64_t{192});
+      payload.request.params["max_thinking_tokens"] = Value(think_budget);
+      // Reserve headroom beyond thinking tokens so DSML tool calls never
+      // truncate mid-tag when the client configured a tight max_new_tokens!
+      payload.request.params["max_new_tokens"] =
+          Value(std::max<int64_t>(session->max_tokens, think_budget + 96));
     } else if (!session->reasoning_effort.empty()) {
       payload.request.params["reasoning_effort"] =
           Value(session->reasoning_effort);
@@ -4327,10 +4392,10 @@ class RealtimeApi::Impl {
       payload.request.params["visual_frame_meta"] =
           Value(format_screen_meta(session->screen_ctx));
       payload.request.params["visual_system_prompt"] = Value(
-          serve_detail::default_sky_system_prompt(session->screen_ctx.width,
-                                                  session->screen_ctx.height,
-                                                  session->audio_output,
-                                                  session->computer_async_tools));
+          serve_detail::default_sky_system_prompt(
+              session->screen_ctx.width, session->screen_ctx.height,
+              session->audio_output, session->computer_async_tools,
+              session->computer_skill_profile));
       payload.request.params["visual_tools_json"] =
           Value(serve_detail::sky_native_tool_specs_json());
       if (role_override == "tool" && !tool_name.empty()) {
@@ -5129,7 +5194,8 @@ class RealtimeApi::Impl {
                   job.meta = format_screen_meta(session->screen_ctx);
                   job.system_prompt = serve_detail::default_sky_system_prompt(
                       session->screen_ctx.width, session->screen_ctx.height,
-                      session->audio_output, session->computer_async_tools);
+                      session->audio_output, session->computer_async_tools,
+                      session->computer_skill_profile);
                   job.tools_json = serve_detail::sky_native_tool_specs_json();
                   job.budget_tokens = std::max(2048, session->visual_budget_tokens);
                   job.frame_seq = session->screen_ctx.frame_seq;

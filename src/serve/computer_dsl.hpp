@@ -3236,9 +3236,9 @@ class SkyTagStreamFilter {
   std::vector<std::string> parse_errors_;
 };
 
-inline std::string default_sky_system_prompt(int screen_w, int screen_h,
-                                             bool voice_output = false,
-                                             bool async_tools = false) {
+inline std::string default_sky_system_prompt(
+    int screen_w, int screen_h, bool voice_output = false,
+    bool async_tools = false, const std::string& domain_skill = "") {
   const int cx = screen_w / 2;
   const int cy = screen_h / 2;
   const int x25 = screen_w / 4;
@@ -3358,19 +3358,57 @@ inline std::string default_sky_system_prompt(int screen_w, int screen_h,
       << "- [Form & App Skill]: Use `fill_fields` for multi-field forms; do NOT click Submit, Pay, "
          "Send, or Delete unless explicitly instructed (Guardian protects destructive/sensitive actions).\n";
   if (async_tools) {
-    oss << "- [Full-Duplex Async Tool Queue (`async_tools=true`)]: Tools run asynchronously in a "
-           "non-blocking queue and immediately return `status=\"running\"` while executing off the "
-           "critical path.\n"
-           "  * `in_flight_tools` lists every currently running background tool (`batch_id`, `tool`, "
-           "`summary`, `elapsed_ms`). You CAN and SHOULD dispatch supplementary/overlapping tool "
-           "calls on independent UI panels, units, or controls while earlier slow jobs are still "
-           "running — never stall idly, and do not blindly duplicate an identical job already running.\n"
-           "  * `completed_async_tools` delivers finished outputs and errors from earlier background "
-           "jobs as soon as they finish — immediately act on them (use returned data, place ready "
-           "items, or recover immediately if any tool returned `ok=false`).\n"
-           "  * Live video frames stream continuously in parallel (`visual_live_append`), so always "
-           "ground your next decision in the freshest screen frame plus `in_flight_tools` and "
-           "`completed_async_tools`.\n";
+    oss << "- [Full-Duplex Async Tool Queue & Universal Realtime Core Skill (`async_tools=true`)]: "
+           "Tools execute asynchronously off the critical path and immediately acknowledge with "
+           "`status=\"running\"` while live video streams continuously via `visual_live_append`.\n"
+           "  * OVP RULE (Observe -> Verify -> Pivot, Max 2 Tries): Before acting, verify on the "
+           "latest live frame whether your last action produced the expected visual change "
+           "(selection brackets appeared, unit moved, panel opened, build started). NEVER repeat "
+           "the exact same coordinate or unproductive key more than TWICE in a row — if 2 tries "
+           "show no expected change, PIVOT IMMEDIATELY (pick a new target, drag-select, right-click "
+           "to cancel stuck mode, or explore a fresh region). NEVER invent unverified hotkeys; "
+           "click visible UI controls.\n"
+           "  * ASYNC CONCURRENCY & ZERO DEAD AIR: `in_flight_tools` lists currently running "
+           "background jobs (`batch_id`, `tool`, `summary`, `elapsed_ms`). NEVER re-click or "
+           "duplicate a job already in `in_flight_tools`, and NEVER call `wait` while controllable "
+           "units, unexplored areas, or parallel tasks exist — immediately switch threads and "
+           "dispatch supplementary high-tempo actions!\n"
+           "  * INTERRUPT PRIORITY (P0 -> P1 -> P2): "
+           "[P0] Handle `completed_async_tools` READY/error items, `pending_actionable` alerts, "
+           "or imminent threats on your VERY FIRST action of this turn. "
+           "[P1] React immediately to newly appeared targets, enemies, or UI changes. "
+           "[P2] Actively explore unknown regions and advance primary goals at crisp 1-2 tool calls "
+           "per turn (zero prose; skip `zoom_region` for targets >= 16px).\n";
+  }
+  const std::string sk = lower_ascii(domain_skill);
+  if (sk == "rts") {
+    oss << "- [Domain Skill — Real-Time Strategy (`skill_profile=rts`)]:\n"
+           "  * MACRO-MICRO INTERLEAVING: Click 1 sidebar build icon to start a multi-second "
+           "background build (`in_flight_tools`), then IMMEDIATELY spend the next 4-8 turns "
+           "drag-selecting combat units, attacking visible enemies, and pushing units into "
+           "unexplored black fog of war — never sit idle watching a build bar!\n"
+           "  * SELECTION-STATE DISCIPLINE: A friendly unit with white corner brackets around it is "
+           "ALREADY SELECTED — NEVER click on that friendly unit again! Left-click directly on "
+           "enemy units/structures to attack, or on clear terrain / black fog-of-war edges to "
+           "move and scout!\n"
+           "  * READY-PLACEMENT PRIORITY (P0): The instant `completed_async_tools` or "
+           "`pending_actionable` shows a building READY, click its sidebar slot ONCE, then click "
+           "clear open ground directly adjacent to your base to place it (if blocked, shift 40-80px "
+           "to a different open side — never click the same blocked tile twice). NEVER call "
+           "`zoom_region` or `wait` during active RTS battle.\n";
+  } else if (sk == "reflex") {
+    oss << "- [Domain Skill — High-Speed Reflex (`skill_profile=reflex`)]: "
+           "Anticipate moving hazards 200-300ms ahead of contact; emit single atomic key/click "
+           "actions at maximum cadence; NEVER call `zoom_region` or `wait`.\n";
+  } else if (sk == "workspace") {
+    oss << "- [Domain Skill — Interactive Workspace / IDE (`skill_profile=workspace`)]: "
+           "Verify input focus before typing; offload slow builds/tests/renders into "
+           "`in_flight_tools` while inspecting or editing the next file/panel; reserve "
+           "`zoom_region` strictly for <16px micro-icons.\n";
+  } else if (sk == "board") {
+    oss << "- [Domain Skill — Board & Grid Strategy (`skill_profile=board`)]: "
+           "Maintain core positional invariants across turns; immediately discard directions that "
+           "cause zero board movement; verify piece/score updates on each live frame.\n";
   }
   oss << "- [Pure Visual Q&A vs Completion]: ";
   if (voice_output) {

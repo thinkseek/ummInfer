@@ -56,28 +56,24 @@ CANVAS_W, CANVAS_H = 640, 535
 VIEW_W, VIEW_H = 1920, 993
 
 RTS_PROMPT = (
-    "You are commanding GDI forces LIVE in Command & Conquer (Tiberian Dawn) at 1x real time using "
-    "full-duplex ASYNC tools (`async_tools=true`). Coordinates are exact 1:1 game screen pixels (640x535).\n"
-    "CRITICAL C&C RTS Controls:\n"
-    "1. SIDEBAR IS ALREADY OPEN on the right (x=485..640) — NEVER click the top-right Sidebar button (560,24)!\n"
-    "2. DEPLOY MCV & DEFEND:\n"
-    "    * Step A: click your white/yellow striped MCV at (468, 300) -> click northern green grass at (410, 240).\n"
-    "    * Step B: once the MCV stops near (410, 240), click directly on it to unfold your Construction Yard.\n"
-    "    * Step C (COMBAT MICRO!): Drag a box around your yellow GDI tanks to select them. Once a yellow tank has white corner selection brackets around it, DO NOT click on the yellow tank again — left-click directly on RED/BLACK enemy Nod units (southwest beach or northwest fog) to attack and destroy them!\n"
-    "3. ASYNC SIDEBAR CONSTRUCTION (runs in background `in_flight_tools` while you fight!):\n"
-    "    * Left column (Buildings): Slot 1=(532,223), Slot 2=(532,271), Slot 3=(532,319), Slot 4=(532,367), Slot 5=(532,415).\n"
-    "    * Right column (Units): Slot 1=(602,223), Slot 2=(602,271), Slot 3=(602,319), Slot 4=(602,367).\n"
-    "    * Tech order: Power Plant (Slot 1) -> Refinery (Slot 3, spawns Harvester!) & Barracks/Weapons Factory -> Tanks & Infantry!\n"
-    "    * Click a sidebar icon ONCE to start an ASYNC build (`in_flight_tools`). NEVER re-click a building slot while it is already in `in_flight_tools`! Instead, IMMEDIATELY command your yellow tanks to attack red/black Nod enemies while it builds!\n"
-    "    * When `completed_async_tools` reports a building READY, click its sidebar slot ONCE, then click clear green grass right beside your Construction Yard (north/west/south of it, never on rock/water/units) to place it! Right-click cancels placement.\n"
-    "4. NEVER call zoom_region — screen is already 1:1 with the cyan coordinate grid. Emit 1-2 crisp tool calls per turn, zero prose."
+    "You are commanding GDI forces LIVE in Command & Conquer: Tiberian Dawn at 1.0x real time "
+    "(640x535 exact 1:1 mouse pixels, 100% mouse-controlled — NO keyboard hotkeys!).\n"
+    "Exact C&C Sidebar & Tech Tree (Sidebar x=485..640 is ALREADY OPEN — NEVER click 560,24!):\n"
+    "- Left Column (Buildings): Slot 1=(532,223) Power Plant $300 | Slot 2=(532,271) Adv Power $700 | Slot 3=(532,319) Refinery $2000 (auto-spawns Harvester!) | Slot 4=(532,367) Silo $150 | Slot 5=(532,415) Weapons Factory $2000.\n"
+    "- Right Column (Vehicles, unlocked by Weapons Factory): Slot 1=(602,223) Harvester $1400 | Slot 2=(602,271) Light Tank $600.\n"
+    "High-Tempo Winning RTS Strategy:\n"
+    "1. FAST OPENING: Click your white/yellow MCV at (468,300) -> click safe northern green grass at (410,235) -> once it stops there, click it ONCE to deploy your Construction Yard.\n"
+    "2. EXACT TECH ORDER (start cash $3000): Click Slot 1 Power Plant (532,223, $300) ONCE -> place it when READY -> immediately click Slot 3 Refinery (532,319, $2000, SKIP Slot 2 Adv Power so you can afford Refinery!) -> place Refinery beside your base to spawn a Harvester & unlock Slot 5 Weapons Factory (532,415) -> train Light Tanks (602,271)!\n"
+    "3. ACTIVE HIGH-TEMPO COMBAT & EXPLORATION WHILE BUILDING: Every sidebar click starts a multi-second ASYNC build in `in_flight_tools`. NEVER re-click a building already in `in_flight_tools` and NEVER emit `wait`! IMMEDIATELY drag-select your yellow GDI tanks (`drag(x1,y1,x2,y2)`), left-click directly on red/black Nod raiders on the southwest beach to wipe them out, and drive your tanks west/north into the black fog of war to scout & attack Nod!\n"
+    "4. INSTANT READY PLACEMENT: The moment `completed_async_tools` or `pending_actionable` shows a building READY, click its sidebar slot ONCE, then click clear open green grass beside your Construction Yard (shift 50-80px if blocked).\n"
+    "ZERO `wait`, ZERO `zoom_region`, ZERO `press`. Emit 1-2 decisive mouse actions every turn!"
 )
 
 DIRECTIVES = [
-    (25, "Great base start! While Power Plant / tech builds in async queue, select your yellow tanks and destroy the red Nod raiders on the southwest beach!"),
-    (65, "Economy & tech check: build Refinery (Sidebar Slot 3) and Barracks/Weapons Factory while keeping your tanks attacking Nod forces!"),
-    (110, "Push the offensive: train reinforcements in the right sidebar column while sweeping your tanks west & north into the fog!"),
-    (150, "Final assault: keep structures & reinforcements rolling in the async queue and crush remaining Nod units & buildings!"),
+    (25, "High tempo! Place Power Plant as soon as READY, immediately queue Refinery at Slot 3 (532,319), and drag-select yellow tanks to destroy the red Nod raiders!"),
+    (65, "Refinery & combat check: place your READY Refinery beside your base so the Harvester starts mining Tiberium, while pushing tanks west & north into the fog!"),
+    (110, "Expand & press: queue Weapons Factory (532,415) / Light Tanks (602,271) as cash arrives, and flank the red Nod units & base!"),
+    (145, "Final push: keep structures & units moving at full tempo and hammer the remaining Nod forces!"),
 ]
 
 # Read-only forensic hook injected purely in-memory into served cnc.js (zero gameplay modification!).
@@ -416,6 +412,7 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new
             "computer_use": {
                 "enabled": True,
                 "async_tools": True,
+                "skill_profile": "rts",
                 "screen_width": CANVAS_W,
                 "screen_height": CANVAS_H,
                 "visual_budget_tokens": visual_budget,
@@ -540,6 +537,47 @@ async def run_session(args):
         action_queue: asyncio.Queue = asyncio.Queue()
         build_watchers: dict[str, dict] = {}  # item_name -> {batch_id, started_t}
         stop_event = asyncio.Event()
+        frame_seq = 0
+        frame_lock = asyncio.Lock()
+
+        async def push_live_frame(trigger_turn: bool = False) -> int:
+            nonlocal frame_seq, live_frames_sent
+            async with frame_lock:
+                img_now = await grab_canvas_jpeg()
+                if not img_now:
+                    return frame_seq
+                frame_seq += 1
+                live_frames_sent += 1
+                payload = {
+                    "type": "input_screen_frame",
+                    "image": img_now,
+                    "width": CANVAS_W,
+                    "height": CANVAS_H,
+                    "front_app": "Chrome",
+                    "window_title": "Command & Conquer: Tiberian Dawn (1x Live RTS)",
+                    "ax_elements": "",
+                    "frame_seq": frame_seq,
+                    "passive": True,
+                }
+                if trigger_turn:
+                    payload["trigger_turn"] = True
+                await ws_send(payload)
+                return frame_seq
+
+        def build_pending_actionable(st: dict) -> list[str]:
+            alerts = []
+            if st.get("deploy_mode"):
+                dn = st.get("deploy_building") or "building"
+                alerts.append(
+                    f"PLACEMENT MODE ACTIVE ({dn}): left-click clear green grass directly adjacent to your Construction Yard now (away from rocks/water/units/sidebar)!"
+                )
+            for idx, btn in enumerate(st.get("left_buttons", [])):
+                if btn.get("status") == "ready":
+                    sy = 223 + idx * 48
+                    alerts.append(
+                        f"SIDEBAR READY: {btn['name']} is READY at Left Slot {idx+1} (532,{sy}) — click (532,{sy}) ONCE, then click open green grass beside your Construction Yard!"
+                    )
+            return alerts[:3]
 
         def push_rail_event(kind: str, text: str, meta: str = ""):
             rail_events.append({"kind": kind, "text": text, "meta": meta})
@@ -572,8 +610,8 @@ async def run_session(args):
                 pass
 
         # Background async build-queue monitor: tracks REAL multi-second RTS construction jobs
-        # and fires `computer.async.result` the moment a building finishes (`status == 'ready'`)
-        # or a unit finishes training!
+        # and fires `computer.async.result` the moment a building finishes (`status == 'ready'`),
+        # stalls on `$0` insufficient funds, or finishes training!
         async def build_monitor_loop():
             nonlocal async_completed_total, async_errors_total
             while not stop_event.is_set():
@@ -581,6 +619,7 @@ async def run_session(args):
                 if not build_watchers:
                     continue
                 st = await read_forensics()
+                cur_cash = int(st.get("cash", 0))
                 all_btns = {b["name"]: b for b in (st.get("left_buttons", []) + st.get("right_buttons", []))}
                 done_names = []
                 for bname, info in list(build_watchers.items()):
@@ -606,6 +645,30 @@ async def run_session(args):
                             })
                         continue
                     bst = btn.get("status", "")
+                    if bst == "building" and cur_cash <= 0 and not info.get("low_funds_reported"):
+                        if "zero_cash_t0" not in info:
+                            info["zero_cash_t0"] = time.monotonic()
+                        elif time.monotonic() - info["zero_cash_t0"] >= 1.5:
+                            info["low_funds_reported"] = True
+                            bid = info["batch_id"]
+                            done_names.append(bname)
+                            active_jobs.pop(bid, None)
+                            async_completed_total += 1
+                            async_errors_total += 1
+                            err_msg = (
+                                f"INSUFFICIENT FUNDS ($0): {bname} paused mid-build! "
+                                "Stop clicking the sidebar — right-click it twice to refund, OR drag-select your yellow tanks on the battlefield (x=40..470) to scout & attack Nod forces!"
+                            )
+                            push_rail_event("err", f"✕ {bid} {bname} paused ($0 funds)", f"{dt_s:.1f}s")
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": bid,
+                                "kind": "click",
+                                "ok": False,
+                                "summary": f"{bname} insufficient funds",
+                                "error": err_msg,
+                            })
+                        continue
                     if bst == "ready":
                         bid = info["batch_id"]
                         done_names.append(bname)
@@ -732,8 +795,20 @@ async def run_session(args):
                             await page.mouse.move(cx, cy)
                         elif kind == "press":
                             k = str(c.get("key", "")).strip()
-                            if k:
-                                await page.keyboard.press(k)
+                            active_jobs.pop(batch_id, None)
+                            async_completed_total += 1
+                            async_errors_total += 1
+                            push_rail_event("err", f"✕ {batch_id} press({k}) invalid -> use mouse", "recover")
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": batch_id,
+                                "kind": "press",
+                                "ok": False,
+                                "summary": f"press({k}) unsupported",
+                                "error": f"C&C HTML5 is 100% mouse-controlled — hotkey '{k}' does nothing! Use click or drag directly on units, enemies, or sidebar slots.",
+                            })
+                            primary_kind = "__handled__"
+                            break
                         elif kind == "zoom_region":
                             active_jobs.pop(batch_id, None)
                             async_completed_total += 1
@@ -772,6 +847,34 @@ async def run_session(args):
                         }
                         build_watchers[bname] = {"batch_id": batch_id, "t0": time.monotonic()}
                         push_rail_event("ok", f"⟳ {batch_id} started async build: {bname}", "running")
+                    elif before_building and any(
+                        str(c.get("kind", "")).lower() == "click"
+                        and float(c.get("x", 0)) >= 485
+                        and float(c.get("y", 0)) >= 180
+                        for c in cmds
+                    ) and not any(
+                        b.get("status") == "ready"
+                        for b in after_st.get("left_buttons", [])
+                    ):
+                        # C&C audio cue equivalent ("not_ready"): sidebar slot is locked while
+                        # another building is already under construction!
+                        active_b = sorted(before_building)[0]
+                        active_jobs.pop(batch_id, None)
+                        async_completed_total += 1
+                        async_errors_total += 1
+                        err_msg = (
+                            f"SIDEBAR BUSY ('not_ready'): {active_b} is ALREADY building in background! "
+                            "Do NOT click sidebar slots (x>=485) until READY — switch immediately to the battlefield (x=40..470): drag-select your yellow GDI tanks, attack red Nod units, and scout into the black fog of war!"
+                        )
+                        push_rail_event("err", f"✕ {batch_id} sidebar busy ({active_b})", "micro tanks")
+                        await ws_send({
+                            "type": "computer.async.result",
+                            "batch_id": batch_id,
+                            "kind": primary_kind,
+                            "ok": False,
+                            "summary": f"sidebar busy ({active_b})",
+                            "error": err_msg,
+                        })
                     elif was_deploy and after_st.get("deploy_mode") and any(
                         str(c.get("kind", "")).lower() == "click" and float(c.get("x", 0)) < 480
                         for c in cmds
@@ -819,24 +922,13 @@ async def run_session(args):
                 finally:
                     action_queue.task_done()
 
+        # Send 1 crisp fresh post-action live frame per turn (zero redundant
+        # background ViT queue flooding that would contend with GPU decode!).
         worker_task = asyncio.create_task(action_worker())
         monitor_task = asyncio.create_task(build_monitor_loop())
 
         # Initial live frame + opening mission goal
-        img0 = await grab_canvas_jpeg()
-        frame_seq = 1
-        live_frames_sent += 1
-        await ws_send({
-            "type": "input_screen_frame",
-            "image": img0,
-            "width": CANVAS_W,
-            "height": CANVAS_H,
-            "front_app": "Chrome",
-            "window_title": "Command & Conquer: Tiberian Dawn (1x Live RTS)",
-            "ax_elements": "",
-            "frame_seq": frame_seq,
-            "passive": True,
-        })
+        await push_live_frame(trigger_turn=False)
         dialogue.append({
             "t_video": round(rec_cdp.now(), 2),
             "role": "user",
@@ -950,22 +1042,12 @@ async def run_session(args):
                         await asyncio.sleep(1.2)
                         break
 
-                    # Continuous passive video append overlapped with async execution!
-                    img_now = await grab_canvas_jpeg()
-                    frame_seq += 1
-                    live_frames_sent += 1
-                    await ws_send({
-                        "type": "input_screen_frame",
-                        "image": img_now,
-                        "width": CANVAS_W,
-                        "height": CANVAS_H,
-                        "front_app": "Chrome",
-                        "window_title": "Command & Conquer: Tiberian Dawn (1x Live RTS)",
-                        "ax_elements": "",
-                        "frame_seq": frame_seq,
-                        "passive": True,
-                    })
-                    await asyncio.sleep(0.205)
+                    # Let Chrome finish executing the atomic mouse action (~180ms) FIRST,
+                    # then capture & stream the FRESH post-action live frame so the VLM
+                    # sees the real visual consequence immediately on the next turn!
+                    await asyncio.sleep(0.215)
+                    seq_after = await push_live_frame(trigger_turn=False)
+                    st_after = await read_forensics()
 
                     is_running = batch_id in active_jobs
                     res_msg = {
@@ -974,9 +1056,12 @@ async def run_session(args):
                         "aborted": False,
                         "has_done": False,
                         "screen_changed": True,
-                        "frame_seq": frame_seq,
+                        "frame_seq": seq_after,
                         "results": [{"index": 0, "kind": (cmds[0].get("kind", "wait") if cmds else "wait"), "ok": True}],
                     }
+                    pa = build_pending_actionable(st_after)
+                    if pa:
+                        res_msg["pending_actionable"] = pa
                     if is_running:
                         job_info = active_jobs.get(batch_id, {})
                         res_msg["status"] = "running"
@@ -1053,7 +1138,7 @@ def main():
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     ap.add_argument("--max-turns", type=int, default=180)
     ap.add_argument("--visual-budget", type=int, default=8192)
-    ap.add_argument("--max-new-tokens", type=int, default=64)
+    ap.add_argument("--max-new-tokens", type=int, default=128)
     args = ap.parse_args()
     asyncio.run(run_session(args))
 
