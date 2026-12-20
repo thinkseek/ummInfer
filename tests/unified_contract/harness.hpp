@@ -423,6 +423,7 @@ struct Harness {
   PullSocket asr_recv;
   PullSocket vlm_recv;
   PullSocket vlm2_recv;
+  std::unique_ptr<PullSocket> vlm3_recv;
   PullSocket image_recv;
   PullSocket tts_recv;
   PullSocket video_recv;
@@ -435,7 +436,8 @@ struct Harness {
   std::mutex abort_mu;
   std::vector<std::string> aborted_legs;
 
-  explicit Harness(const char* tag, bool start_pump_thread = false)
+  explicit Harness(const char* tag, bool start_pump_thread = false,
+                   bool enable_vlm3 = false)
       : dir(IpcDir::create(tag)),
         asr_recv(dir.endpoint("asr"), true),
         vlm_recv(dir.endpoint("vlm"), true),
@@ -448,6 +450,10 @@ struct Harness {
     asr_recv.start();
     vlm_recv.start();
     vlm2_recv.start();
+    if (enable_vlm3) {
+      vlm3_recv = std::make_unique<PullSocket>(dir.endpoint("vlm3"), true);
+      vlm3_recv->start();
+    }
     image_recv.start();
     tts_recv.start();
     video_recv.start();
@@ -455,6 +461,9 @@ struct Harness {
     coordinator.register_stage("vlm", dir.endpoint("vlm"));
     // Optional legs stay out of the readiness gate, matching production wiring.
     coordinator.register_stage("vlm2", dir.endpoint("vlm2"));
+    if (enable_vlm3) {
+      coordinator.register_stage("vlm3", dir.endpoint("vlm3"));
+    }
     coordinator.register_stage("image", dir.endpoint("image"));
     coordinator.register_stage("tts", dir.endpoint("tts"));
     coordinator.register_stage("video", dir.endpoint("video"));
@@ -483,9 +492,11 @@ struct Harness {
     asr_recv.close();
     vlm_recv.close();
     vlm2_recv.close();
+    if (vlm3_recv) vlm3_recv->close();
     image_recv.close();
     tts_recv.close();
     video_recv.close();
+    vlm3_recv.reset();
   }
 
   std::optional<SubmitMessage> next_submit(PullSocket& socket) {
@@ -495,6 +506,7 @@ struct Harness {
     const char* leg = (&socket == &asr_recv)     ? "asr"
                       : (&socket == &vlm_recv)   ? "vlm"
                       : (&socket == &vlm2_recv)  ? "vlm2"
+                      : (vlm3_recv && &socket == vlm3_recv.get()) ? "vlm3"
                       : (&socket == &image_recv) ? "image"
                       : (&socket == &video_recv) ? "video"
                                                  : "tts";
@@ -857,6 +869,7 @@ void test_realtime_barge_in_history_before_and_after_vlm();
 void test_realtime_deterministic_coordinator_history_stress();
 void test_realtime_playback_completion_and_default_exclusion();
 void test_realtime_spoken_audio_format_and_leg_error();
+void run_w155_tri_lane_reflex_subtest();
 void test_retire_wait_fallback_order();
 void test_retired_cross_thread_order();
 void test_retired_reentry_exception_drains();

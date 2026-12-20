@@ -272,7 +272,7 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
             d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(196 * a),))
             d.text((82, H - 190), "Command & Conquer · Live 1× RTS", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
-            d.text((86, H - 106), f"{rep['model']}  ·  Wave 153 full-duplex async & RTS skill  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
+            d.text((86, H - 106), f"{rep['model']}  ·  full-duplex async & RTS play  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
 
     draw_danmaku(d, t_out, items)
     return ov
@@ -303,7 +303,7 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_BIG, "Command & Conquer · Live 1× RTS"),
             (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  peak {rep['peak_gdi_buildings']} GDI buildings  ·  {rep['nod_destroyed']} Nod destroyed"),
             (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {rep['async_results_completed']} async results  ·  {rep['overlapping_async_turns']} overlapping turns  ·  {rep['async_errors_recovered']} recoveries"),
-            (SANS, f"ummInfer  ·  {rep['model']}  ·  Wave 153 full-duplex async + Core/RTS skill  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
+            (SANS, f"ummInfer  ·  {rep['model']}  ·  full-duplex async RTS  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})

@@ -41,33 +41,34 @@ WS_URL = os.environ.get("SKY_DSV41_WS", "ws://127.0.0.1:43501/v1/realtime?intent
 VIEW_W, VIEW_H = 1920, 993  # Exact 1:1 match with macOS Chrome Page.startScreencast (0.00 px jitter)
 VLM_W, VLM_H = 420, 378     # 10x9 exact 42px cells: ~100 vision tokens so live-append ingest fits inside the async overlap window
 
-BUILD_PROMPT = """Write a complete, self-contained single-file HTML5 Canvas arcade game named "Terracotta Bounce" (a crisp brick-breaker game).
+BUILD_PROMPT = """Write a complete, self-contained single-file HTML5 Canvas arcade game named "Terracotta Bastion" (a multi-wave brick-breaker with moving mid-lane patrol bumpers).
 Requirements:
 - Warm non-AI editorial daylight aesthetic: travertine cream background (#FAF3E6), terracotta (#C85A36), ochre (#D99B43), olive (#5B7553), deep espresso ink (#261E18) — NO dark neon blue/purple.
 - Canvas fills 100% of the viewport cleanly (responsive resize, no scrollbars, crisp DPR scaling).
-- 5 rows × 8 columns of rounded brick tiles with soft warm shadows, a wide responsive paddle at the bottom (width ~18% of canvas so it's fun to play in real time), and a bold high-contrast espresso/crimson ball that auto-launches immediately on page load (no click-to-start barrier!).
-- Smooth 60fps physics with moderate, playable ball speed (~280-340 px/s) so a real-time vision player can track and intercept it cleanly.
-- Controls: ArrowLeft / ArrowRight (and A / D) move the paddle smoothly both on keydown hold AND on single discrete key presses (each ArrowLeft/ArrowRight press should nudge the paddle cleanly by ~65px if tapped, or glide smoothly if held).
-- If the ball misses the paddle, increment a `misses` counter and immediately auto-relaunch from the paddle after 0.6s (never freeze on a Game Over screen; track score, bricks cleared, and misses cleanly in a subtle top-left HUD AND expose `window.__gameStats = { score, bricksCleared, bricksTotal, misses, combo, ballX, ballY, paddleX }`).
-- Keep the code clean and concise (~140–200 lines total) with zero external libraries or CDN URLs.
+- 5 rows × 8 columns of rounded brick tiles with soft warm shadows (top row armored 2-HP bricks with warm bronze rim), a slowly oscillating mid-lane olive bumper bar that dynamically deflects the ball, a wide responsive paddle at the bottom (width ~19% of canvas so it's fun to play in real time), and a bold high-contrast espresso/crimson ball that auto-launches immediately on page load (no click-to-start barrier!).
+- Smooth 60fps physics with moderate, playable ball speed (~280-340 px/s) and automatic next-wave respawn (`wave` increments when all bricks clear).
+- Controls: ArrowLeft / ArrowRight (and A / D) move the paddle smoothly both on keydown hold AND on single discrete key presses (each ArrowLeft/ArrowRight press should nudge the paddle cleanly by ~70px if tapped, or glide smoothly if held).
+- If the ball misses the paddle, increment a `misses` counter and immediately auto-relaunch from the paddle after 0.55s (never freeze on a Game Over screen; track score, wave, bricks cleared, and misses cleanly in a subtle top-left HUD AND expose `window.__gameStats = { score, wave, bricksCleared, bricksTotal, misses, combo, powerupsCaught, ballX, ballY, paddleX }`).
+- Keep the code clean and concise (~160–220 lines total) with zero external libraries or CDN URLs.
 Output ONLY the complete HTML document inside a single ```html ... ``` code fence."""
 
 UPGRADE_PROMPT = """Look closely at the live screenshot of the game you just wrote running in Chrome.
-First, write 2 short sentences of honest visual critique describing what you see on screen (layout, spacing, ball/paddle clarity, any defects).
+First, write 2 short sentences of honest visual critique describing what you see on screen (layout, spacing, ball/paddle/bumper clarity, any defects).
 Then upgrade `game.html` to:
 1. Fix any visual/layout/playability flaw you noticed in the screenshot (ensure the HUD never overlaps the bricks, paddle is wide & clearly visible, ball contrast is unmistakable, and discrete ArrowLeft/ArrowRight taps move the paddle smoothly by ~85px so a live player can track the ball accurately).
-2. Add gleaming gold/brass bonus bricks (+50 pts), warm burst particles + subtle screen-shake on brick hit, a live combo badge, and a soft paddle trajectory indicator line.
-3. Keep `window.__gameStats = { score, bricksCleared, bricksTotal, misses, combo, ballX, ballY, paddleX }` updated every frame and never freeze on miss (auto-relaunch after 0.5s).
+2. Add gleaming gold/brass bonus bricks (+50 pts), falling catchable brass power-up orbs dropped by gold bricks (temporarily widening the paddle + awarding +100 pts, incrementing `powerupsCaught`), warm burst particles + subtle screen-shake on brick hit, a live combo/wave badge, and a soft paddle trajectory indicator line.
+3. Keep `window.__gameStats = { score, wave, bricksCleared, bricksTotal, misses, combo, powerupsCaught, ballX, ballY, paddleX }` updated every frame and never freeze on miss (auto-relaunch after 0.5s).
 Output your 2-sentence visual critique FIRST, followed by the complete upgraded HTML inside a single ```html ... ``` code fence."""
 
 PLAY_PROMPT = (
-    "You are now playing Terracotta Bounce — the exact HTML5 game you just built and upgraded! "
+    "You are now playing Terracotta Bastion — the exact multi-wave HTML5 game you just built and upgraded! "
     "The screenshot shows the live game canvas directly.\n"
-    "Look at the horizontal position of the falling ball vs your horizontal paddle at the bottom:\n"
-    "  - If the ball is to the LEFT of the paddle center -> press(left) (or twice if far)\n"
-    "  - If the ball is to the RIGHT of the paddle center -> press(right) (or twice if far)\n"
-    "  - If the paddle is already centered under the ball (or pinned at the edge while ball is opposite) -> switch direction or wait(150).\n"
-    "NEVER blindly spam the same arrow key when the paddle hits the wall — actively track the ball left AND right! Emit 1-2 presses (or wait), no prose."
+    "Output ONLY <sky_cmd>press left</sky_cmd>, <sky_cmd>press right</sky_cmd>, or <sky_cmd>wait 120</sky_cmd> (1-2 commands, zero prose).\n"
+    "Track the falling ball (and catch falling gold power-up orbs when safe) vs your bottom paddle:\n"
+    "  - Ball LEFT of paddle center -> <sky_cmd>press left</sky_cmd> (twice if far)\n"
+    "  - Ball RIGHT of paddle center -> <sky_cmd>press right</sky_cmd> (twice if far)\n"
+    "  - Paddle already centered under ball -> <sky_cmd>wait 120</sky_cmd>.\n"
+    "NEVER spam the same key when pinned at a wall — actively track left AND right!"
 )
 
 WORKSPACE_HTML = """<!doctype html>
@@ -264,9 +265,12 @@ async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True):
             "computer_use": {
                 "enabled": True,
                 "async_tools": async_tools,
-                "screen_width": VIEW_W,
-                "screen_height": VIEW_H,
-                "visual_budget_tokens": 16384,
+                "fuse_frame_query": True,
+                "compact_action_tags": True,
+                "skill_profile": "reflex",
+                "screen_width": VLM_W,
+                "screen_height": VLM_H,
+                "visual_budget_tokens": 8192,
                 "max_steps": max_steps,
             },
         },
@@ -580,28 +584,23 @@ async def run_session(args):
                         flush=True,
                     )
 
-                # Continuous passive video frame append overlapped with async key execution!
+                # True Single-Pass Fused Frame+Query: wait briefly for key actuation,
+                # grab fresh canvas frame, and fuse inline into computer.command.results!
+                await asyncio.sleep(0.095)
                 img_now = await grab_game_jpeg()
                 seq += 1
-                hud = f"Terracotta Bounce | score {st.get('score', 0)} | bricks {st.get('bricksCleared', 0)}"
-                await ws_send({
-                    "type": "input_screen_frame",
-                    "image": img_now,
-                    "width": VLM_W,
-                    "height": VLM_H,
-                    "front_app": "Chrome",
-                    "window_title": hud,
-                    "ax_elements": "",
-                    "frame_seq": seq,
-                    "passive": True,
-                })
-                await asyncio.sleep(0.135)
+                hud = f"Terracotta Bastion | score {st.get('score', 0)} | bricks {st.get('bricksCleared', 0)}"
                 res_msg = {
                     "type": "computer.command.results",
                     "batch_id": batch_id,
                     "aborted": False,
                     "has_done": False,
                     "screen_changed": True,
+                    "image": img_now,
+                    "width": VLM_W,
+                    "height": VLM_H,
+                    "front_app": "Chrome",
+                    "window_title": hud,
                     "frame_seq": seq,
                     "results": [{"index": i, "kind": "press" if keys_to_run else "wait", "ok": True} for i in range(max(1, len(acts)))],
                 }

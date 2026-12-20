@@ -309,14 +309,25 @@ std::string UnifiedEngine::submit(StagePayload payload) {
     }
     vlm_payload.request.metadata = record.vlm_metadata;
     record.phase = Phase::kVlm;
-    std::string target_vlm = config_.vlm_stage;
-    if (!config_.vlm_secondary_stage.empty()) {
-      auto lane_it = vlm_payload.request.params.find("vlm_lane");
-      if (lane_it != vlm_payload.request.params.end() &&
-          lane_it->second.is_int() && lane_it->second.as_int() == 1) {
-        target_vlm = config_.vlm_secondary_stage;
+    auto resolve_vlm_stage = [&](const StagePayload& p) -> std::string {
+      std::vector<std::string> lanes;
+      lanes.push_back(config_.vlm_stage);
+      if (!config_.vlm_secondary_stage.empty()) {
+        lanes.push_back(config_.vlm_secondary_stage);
       }
-    }
+      for (const auto& ex : config_.vlm_extra_stages) {
+        if (!ex.empty()) lanes.push_back(ex);
+      }
+      auto lane_it = p.request.params.find("vlm_lane");
+      if (lane_it != p.request.params.end() && lane_it->second.is_int()) {
+        const int64_t idx = lane_it->second.as_int();
+        if (idx >= 0 && static_cast<size_t>(idx) < lanes.size()) {
+          return lanes[static_cast<size_t>(idx)];
+        }
+      }
+      return config_.vlm_stage;
+    };
+    const std::string target_vlm = resolve_vlm_stage(vlm_payload);
     request_id = coordinator_.submit(vlm_payload, target_vlm);
     record.vlm_id = request_id;
     record.vlm_started = record.started;
@@ -469,10 +480,18 @@ void UnifiedEngine::handle_stream(const StreamMessage& msg) {
     if (record_it != records_.end() && record_it->second.phase != Phase::kDone) {
       Record& record = record_it->second;
       const std::string& unified_id = record_it->first;
-      const bool from_vlm =
-          (msg.from_stage == config_.vlm_stage) ||
-          (!config_.vlm_secondary_stage.empty() &&
-           msg.from_stage == config_.vlm_secondary_stage);
+      auto is_vlm_stage = [&](const std::string& st) {
+        if (st == config_.vlm_stage) return true;
+        if (!config_.vlm_secondary_stage.empty() &&
+            st == config_.vlm_secondary_stage) {
+          return true;
+        }
+        for (const auto& ex : config_.vlm_extra_stages) {
+          if (!ex.empty() && st == ex) return true;
+        }
+        return false;
+      };
+      const bool from_vlm = is_vlm_stage(msg.from_stage);
       if (from_vlm) {
         if (record.phase == Phase::kVlm) {
           const std::string_view thinking =
@@ -698,12 +717,20 @@ void UnifiedEngine::start_vlm_locked(const std::string& request_id,
   record.vlm_state = LegState::kRunning;
   record.public_info.current_stage = kVlmStageId;
   record.vlm_started = std::chrono::steady_clock::now();
-  std::string target_vlm = config_.vlm_stage;
+  std::vector<std::string> vlm_lanes;
+  vlm_lanes.push_back(config_.vlm_stage);
   if (!config_.vlm_secondary_stage.empty()) {
-    auto lane_it = vlm_payload.request.params.find("vlm_lane");
-    if (lane_it != vlm_payload.request.params.end() &&
-        lane_it->second.is_int() && lane_it->second.as_int() == 1) {
-      target_vlm = config_.vlm_secondary_stage;
+    vlm_lanes.push_back(config_.vlm_secondary_stage);
+  }
+  for (const auto& ex : config_.vlm_extra_stages) {
+    if (!ex.empty()) vlm_lanes.push_back(ex);
+  }
+  std::string target_vlm = config_.vlm_stage;
+  auto lane_it = vlm_payload.request.params.find("vlm_lane");
+  if (lane_it != vlm_payload.request.params.end() && lane_it->second.is_int()) {
+    const int64_t idx = lane_it->second.as_int();
+    if (idx >= 0 && static_cast<size_t>(idx) < vlm_lanes.size()) {
+      target_vlm = vlm_lanes[static_cast<size_t>(idx)];
     }
   }
   coordinator_.submit(vlm_payload, target_vlm);

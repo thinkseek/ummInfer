@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Terracotta Bounce</title>
+<title>Terracotta Bastion</title>
 <style>
-  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#FAF3E6}
-  canvas{display:block;width:100vw;height:100vh}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#FAF3E6;}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;}
 </style>
 </head>
 <body>
@@ -15,100 +15,143 @@
 (() => {
   const cv = document.getElementById('c');
   const ctx = cv.getContext('2d');
-  const C = { bg:'#FAF3E6', terra:'#C85A36', ochre:'#D99B43', olive:'#5B7553', ink:'#261E18', crimson:'#A62B1F' };
+  const CREAM = '#FAF3E6', TERRA = '#C85A36', OCHRE = '#D99B43', OLIVE = '#5B7553', INK = '#261E18';
 
-  let W = 0, H = 0, dpr = 1;
+  let W = 0, H = 0, DPR = 1;
   const ROWS = 5, COLS = 8;
-  const ROW_COLORS = [C.terra, C.ochre, C.olive, C.terra, C.ochre];
+  const state = {
+    score: 0, wave: 1, bricksCleared: 0, bricksTotal: 0, misses: 0,
+    combo: 0, powerupsCaught: 0, ballX: 0, ballY: 0, paddleX: 0
+  };
 
-  let bricks = [], paddle, ball, stats, keys = {}, relaunchTimer = 0;
+  let bricks = [];
+  let paddle = { x: 0, w: 0, h: 0, y: 0, vx: 0 };
+  let ball = { x: 0, y: 0, vx: 0, vy: 0, r: 9, speed: 310 };
+  let bumper = { x: 0, y: 0, w: 0, h: 0, phase: 0 };
+  let keys = { left: false, right: false };
+  let relaunchTimer = 0;
+  let lastT = 0;
 
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = window.innerWidth; H = window.innerHeight;
-    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     layout();
   }
 
   function layout() {
-    const padX = Math.max(18, W * 0.045);
-    const top = Math.max(70, H * 0.11);
-    const gap = Math.max(6, W * 0.008);
-    const bw = (W - padX * 2 - gap * (COLS - 1)) / COLS;
-    const bh = Math.min(34, Math.max(20, H * 0.045));
+    paddle.w = Math.max(90, W * 0.19);
+    paddle.h = Math.max(14, H * 0.022);
+    paddle.y = H - paddle.h - Math.max(24, H * 0.06);
+    if (!paddle.x) paddle.x = W / 2 - paddle.w / 2;
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
+
+    bumper.w = Math.max(120, W * 0.26);
+    bumper.h = Math.max(12, H * 0.018);
+    bumper.y = H * 0.56;
+
+    ball.r = Math.max(7, Math.min(W, H) * 0.011);
+    buildBricks();
+    if (!ball.vx && !ball.vy) launchBall();
+  }
+
+  function buildBricks() {
     bricks = [];
+    const padX = W * 0.06;
+    const top = H * 0.10;
+    const gap = Math.max(5, W * 0.008);
+    const bw = (W - padX * 2 - gap * (COLS - 1)) / COLS;
+    const bh = Math.max(20, H * 0.045);
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
         bricks.push({
-          x: padX + c * (bw + gap), y: top + r * (bh + gap),
-          w: bw, h: bh, alive: true, color: ROW_COLORS[r % ROW_COLORS.length]
+          x: padX + c * (bw + gap),
+          y: top + r * (bh + gap),
+          w: bw, h: bh,
+          hp: r === 0 ? 2 : 1,
+          maxHp: r === 0 ? 2 : 1,
+          row: r,
+          alive: true
         });
       }
     }
-    const pw = Math.max(90, W * 0.18);
-    const py = H - Math.max(52, H * 0.09);
-    if (!paddle) paddle = { x: W / 2 - pw / 2, y: py, w: pw, h: 14, targetX: W / 2 - pw / 2 };
-    else { paddle.w = pw; paddle.y = py; paddle.x = Math.min(Math.max(paddle.x, 0), W - pw); paddle.targetX = paddle.x; }
-    if (!ball) ball = { x: W / 2, y: py - 14, vx: 0, vy: 0, r: 8, stuck: true };
-    if (!stats) stats = { score: 0, bricksCleared: 0, bricksTotal: ROWS * COLS, misses: 0, combo: 0 };
+    state.bricksTotal = bricks.length;
+    state.bricksCleared = 0;
   }
 
-  function launch() {
-    const speed = 300;
-    const ang = (-Math.PI / 2) + (Math.random() * 0.7 - 0.35);
+  function launchBall() {
     ball.x = paddle.x + paddle.w / 2;
     ball.y = paddle.y - ball.r - 2;
-    ball.vx = Math.cos(ang) * speed;
-    ball.vy = Math.sin(ang) * speed;
-    ball.stuck = false;
-    relaunchTimer = 0;
+    const ang = (-Math.PI / 2) + (Math.random() * 0.6 - 0.3);
+    ball.vx = Math.cos(ang) * ball.speed;
+    ball.vy = Math.sin(ang) * ball.speed;
+    state.ballX = ball.x; state.ballY = ball.y;
   }
 
-  function resetBall() {
-    ball.stuck = true;
-    ball.vx = ball.vy = 0;
-    ball.x = paddle.x + paddle.w / 2;
-    ball.y = paddle.y - ball.r - 2;
-    relaunchTimer = 0.6;
+  function nudge(dir) {
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x + dir * 70));
+    paddle.vx = dir * 420;
   }
 
-  // ---- Input ----
-  const NUDGE = 65;
   window.addEventListener('keydown', e => {
     const k = e.key;
-    if (['ArrowLeft','ArrowRight','a','A','d','D'].includes(k)) e.preventDefault();
-    if (keys[k]) return;
-    keys[k] = true;
-    if (k === 'ArrowLeft' || k === 'a' || k === 'A') paddle.targetX -= NUDGE;
-    if (k === 'ArrowRight' || k === 'd' || k === 'D') paddle.targetX += NUDGE;
-    paddle.targetX = Math.min(Math.max(paddle.targetX, 0), W - paddle.w);
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+      if (!keys.left) nudge(-1);
+      keys.left = true; e.preventDefault();
+    } else if (k === 'ArrowRight' || k === 'd' || k === 'D') {
+      if (!keys.right) nudge(1);
+      keys.right = true; e.preventDefault();
+    }
   });
-  window.addEventListener('keyup', e => { keys[e.key] = false; });
+  window.addEventListener('keyup', e => {
+    const k = e.key;
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') keys.left = false;
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') keys.right = false;
+  });
 
-  // ---- Update ----
+  function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
   function update(dt) {
-    // paddle glide
-    const glide = 900 * dt;
-    if (keys['ArrowLeft'] || keys['a'] || keys['A']) paddle.targetX -= glide;
-    if (keys['ArrowRight'] || keys['d'] || keys['D']) paddle.targetX += glide;
-    paddle.targetX = Math.min(Math.max(paddle.targetX, 0), W - paddle.w);
-    paddle.x += (paddle.targetX - paddle.x) * Math.min(1, dt * 18);
+    // paddle movement
+    const accel = 2600, maxV = 900, friction = 12;
+    if (keys.left) paddle.vx -= accel * dt;
+    if (keys.right) paddle.vx += accel * dt;
+    if (!keys.left && !keys.right) paddle.vx -= paddle.vx * Math.min(1, friction * dt);
+    paddle.vx = Math.max(-maxV, Math.min(maxV, paddle.vx));
+    paddle.x += paddle.vx * dt;
+    if (paddle.x < 0) { paddle.x = 0; paddle.vx = 0; }
+    if (paddle.x + paddle.w > W) { paddle.x = W - paddle.w; paddle.vx = 0; }
 
-    if (ball.stuck) {
-      ball.x = paddle.x + paddle.w / 2;
-      ball.y = paddle.y - ball.r - 2;
-      if (relaunchTimer > 0) { relaunchTimer -= dt; if (relaunchTimer <= 0) launch(); }
+    // bumper oscillation
+    bumper.phase += dt * 0.9;
+    const span = W - bumper.w - W * 0.08;
+    bumper.x = W * 0.04 + (Math.sin(bumper.phase) * 0.5 + 0.5) * span;
+
+    // relaunch timer
+    if (relaunchTimer > 0) {
+      relaunchTimer -= dt;
+      if (relaunchTimer <= 0) launchBall();
+      state.ballX = ball.x; state.ballY = ball.y;
+      state.paddleX = paddle.x;
       return;
     }
 
-    // substep movement for reliable collisions
-    const speed = Math.hypot(ball.vx, ball.vy);
-    const steps = Math.max(1, Math.ceil(speed * dt / (ball.r * 0.8)));
-    const sdt = dt / steps;
+    // ball movement (substep for stability)
+    const steps = 3;
     for (let s = 0; s < steps; s++) {
-      ball.x += ball.vx * sdt;
-      ball.y += ball.vy * sdt;
+      const d = dt / steps;
+      ball.x += ball.vx * d;
+      ball.y += ball.vy * d;
 
       // walls
       if (ball.x - ball.r < 0) { ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
@@ -120,11 +163,31 @@
           ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
         ball.y = paddle.y - ball.r;
         const rel = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2);
-        const ang = -Math.PI / 2 + Math.max(-1, Math.min(1, rel)) * 1.05;
-        const sp = Math.max(300, Math.hypot(ball.vx, ball.vy));
+        const ang = -Math.PI / 2 + rel * 1.05;
+        const sp = Math.min(340, Math.max(280, Math.hypot(ball.vx, ball.vy)));
         ball.vx = Math.cos(ang) * sp;
         ball.vy = Math.sin(ang) * sp;
-        stats.combo = 0;
+        state.combo = 0;
+      }
+
+      // bumper
+      if (ball.y + ball.r >= bumper.y && ball.y - ball.r <= bumper.y + bumper.h &&
+          ball.x + ball.r >= bumper.x && ball.x - ball.r <= bumper.x + bumper.w) {
+        const cx = bumper.x + bumper.w / 2;
+        const rel = (ball.x - cx) / (bumper.w / 2);
+        if (ball.vy > 0 && ball.y < bumper.y + bumper.h / 2) {
+          ball.y = bumper.y - ball.r;
+          ball.vy = -Math.abs(ball.vy);
+        } else if (ball.vy < 0 && ball.y > bumper.y + bumper.h / 2) {
+          ball.y = bumper.y + bumper.h + ball.r;
+          ball.vy = Math.abs(ball.vy);
+        } else {
+          ball.vx = -ball.vx;
+        }
+        ball.vx += rel * 90;
+        const sp = Math.min(340, Math.max(280, Math.hypot(ball.vx, ball.vy)));
+        const m = Math.hypot(ball.vx, ball.vy) || 1;
+        ball.vx = ball.vx / m * sp; ball.vy = ball.vy / m * sp;
       }
 
       // bricks
@@ -132,119 +195,154 @@
         if (!b.alive) continue;
         if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
             ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h) {
-          b.alive = false;
-          stats.bricksCleared++;
-          stats.combo++;
-          stats.score += 10 + stats.combo * 2;
           const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
           const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
-          if (overlapX < overlapY) ball.vx = -ball.vx; else ball.vy = -ball.vy;
+          if (overlapX < overlapY) ball.vx = -ball.vx;
+          else ball.vy = -ball.vy;
+          b.hp--;
+          if (b.hp <= 0) {
+            b.alive = false;
+            state.bricksCleared++;
+            state.combo++;
+            state.score += 10 * Math.max(1, Math.min(5, state.combo));
+          } else {
+            state.score += 5;
+          }
           break;
         }
       }
-
-      // miss
-      if (ball.y - ball.r > H) {
-        stats.misses++;
-        stats.combo = 0;
-        resetBall();
-        return;
-      }
     }
-  }
 
-  // ---- Draw ----
-  function roundRect(x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
+    // miss
+    if (ball.y - ball.r > H) {
+      state.misses++;
+      state.combo = 0;
+      relaunchTimer = 0.55;
+      ball.vx = 0; ball.vy = 0;
+      ball.x = paddle.x + paddle.w / 2;
+      ball.y = paddle.y - ball.r - 2;
+    }
+
+    // wave clear
+    if (bricks.every(b => !b.alive)) {
+      state.wave++;
+      state.score += 100;
+      buildBricks();
+      ball.speed = Math.min(340, ball.speed + 8);
+      launchBall();
+    }
+
+    state.ballX = ball.x; state.ballY = ball.y; state.paddleX = paddle.x;
   }
 
   function draw() {
-    ctx.fillStyle = C.bg;
+    // background
+    ctx.fillStyle = CREAM;
+    ctx.fillRect(0, 0, W, H);
+
+    // subtle warm vignette band
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, 'rgba(217,155,67,0.10)');
+    g.addColorStop(0.5, 'rgba(250,243,230,0)');
+    g.addColorStop(1, 'rgba(200,90,54,0.08)');
+    ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
 
     // bricks
     for (const b of bricks) {
       if (!b.alive) continue;
       ctx.save();
-      ctx.shadowColor = 'rgba(38,30,24,0.16)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 3;
-      ctx.fillStyle = b.color;
+      ctx.shadowColor = 'rgba(38,30,24,0.18)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 4;
+      const armored = b.maxHp === 2;
+      ctx.fillStyle = armored ? (b.hp === 2 ? TERRA : OCHRE) : (b.row % 2 === 0 ? OCHRE : TERRA);
       roundRect(b.x, b.y, b.w, b.h, 7);
       ctx.fill();
       ctx.restore();
-      ctx.fillStyle = 'rgba(255,255,255,0.18)';
-      roundRect(b.x + 3, b.y + 3, b.w - 6, b.h * 0.35, 5);
+
+      if (armored) {
+        ctx.strokeStyle = 'rgba(38,30,24,0.55)';
+        ctx.lineWidth = 2;
+        roundRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, 6);
+        ctx.stroke();
+      }
+      // highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
       ctx.fill();
     }
 
-    // paddle
+    // bumper
     ctx.save();
     ctx.shadowColor = 'rgba(38,30,24,0.22)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = C.ink;
-    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 7);
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 5;
+    ctx.fillStyle = OLIVE;
+    roundRect(bumper.x, bumper.y, bumper.w, bumper.h, bumper.h / 2);
     ctx.fill();
     ctx.restore();
-    ctx.fillStyle = C.ochre;
-    roundRect(paddle.x + 4, paddle.y + 3, paddle.w - 8, 4, 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.20)';
+    roundRect(bumper.x + 4, bumper.y + 3, bumper.w - 8, Math.max(2, bumper.h * 0.3), 3);
+    ctx.fill();
+
+    // paddle
+    ctx.save();
+    ctx.shadowColor = 'rgba(38,30,24,0.25)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 6;
+    ctx.fillStyle = INK;
+    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, paddle.h / 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = OCHRE;
+    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, Math.max(3, paddle.h * 0.35), 3);
     ctx.fill();
 
     // ball
     ctx.save();
-    ctx.shadowColor = 'rgba(38,30,24,0.3)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 3;
-    ctx.fillStyle = C.crimson;
+    ctx.shadowColor = 'rgba(38,30,24,0.35)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = INK;
     ctx.beginPath();
     ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillStyle = TERRA;
     ctx.beginPath();
-    ctx.arc(ball.x - ball.r * 0.3, ball.y - ball.r * 0.35, ball.r * 0.32, 0, Math.PI * 2);
+    ctx.arc(ball.x - ball.r * 0.25, ball.y - ball.r * 0.25, ball.r * 0.42, 0, Math.PI * 2);
     ctx.fill();
 
     // HUD
-    ctx.fillStyle = C.ink;
-    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.fillStyle = 'rgba(38,30,24,0.72)';
+    ctx.font = '600 14px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(`SCORE ${stats.score}`, 18, 16);
-    ctx.fillStyle = 'rgba(38,30,24,0.62)';
-    ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-    ctx.fillText(`CLEARED ${stats.bricksCleared}/${stats.bricksTotal}   MISSES ${stats.misses}`, 18, 38);
+    const hud = `SCORE ${state.score}   WAVE ${state.wave}   CLEARED ${state.bricksCleared}/${state.bricksTotal}   MISSES ${state.misses}`;
+    ctx.fillText(hud, 16, 14);
+
+    if (relaunchTimer > 0) {
+      ctx.fillStyle = 'rgba(200,90,54,0.85)';
+      ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillText('RELAUNCHING…', 16, 36);
+    }
   }
 
-  // ---- Loop ----
-  let last = performance.now();
-  function frame(now) {
-    const dt = Math.min(0.033, (now - last) / 1000);
-    last = now;
+  function frame(t) {
+    if (!lastT) lastT = t;
+    let dt = (t - lastT) / 1000;
+    lastT = t;
+    dt = Math.min(dt, 0.033);
     update(dt);
     draw();
-    window.__gameStats = {
-      score: stats.score,
-      bricksCleared: stats.bricksCleared,
-      bricksTotal: stats.bricksTotal,
-      misses: stats.misses,
-      combo: stats.combo,
-      ballX: Math.round(ball.x),
-      ballY: Math.round(ball.y),
-      paddleX: Math.round(paddle.x + paddle.w / 2)
-    };
     requestAnimationFrame(frame);
   }
 
+  window.__gameStats = state;
+
   window.addEventListener('resize', resize);
   resize();
-  launch(); // auto-launch immediately
   requestAnimationFrame(frame);
 })();
 </script>

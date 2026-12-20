@@ -85,14 +85,23 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
-FONT_HDR = _load_font(26)
-FONT_SM = _load_font(16)
-FONT_TILE = {
-    1: _load_font(42),
-    2: _load_font(40),
-    3: _load_font(34),
-    4: _load_font(28),
-}
+_FONT_CACHE = {}
+
+
+def _get_fonts(size: int):
+    if size not in _FONT_CACHE:
+        s = size / 448.0
+        _FONT_CACHE[size] = (
+            _load_font(max(10, int(round(26 * s)))),
+            _load_font(max(8, int(round(16 * s)))),
+            {
+                1: _load_font(max(12, int(round(42 * s)))),
+                2: _load_font(max(11, int(round(40 * s)))),
+                3: _load_font(max(9, int(round(34 * s)))),
+                4: _load_font(max(8, int(round(28 * s)))),
+            },
+        )
+    return _FONT_CACHE[size]
 
 
 class Game2048:
@@ -198,26 +207,36 @@ class Game2048:
 def render_board_image(game: Game2048, size: int = BOARD_SIZE) -> Image.Image:
     im = Image.new("RGB", (size, size), (250, 248, 239))
     d = ImageDraw.Draw(im)
+    sc = size / 448.0
+    font_hdr, font_sm, font_tile = _get_fonts(size)
 
     # Clean classic 2048 top bar (Title + Score pill)
-    d.text((22, 14), "2048", font=FONT_HDR, fill=(119, 110, 101))
-    d.rounded_rectangle([size - 166, 10, size - 20, 48], radius=6, fill=(187, 173, 160))
-    d.text((size - 154, 13), "SCORE", font=FONT_SM, fill=(238, 228, 218))
+    d.text((int(22 * sc), int(14 * sc)), "2048", font=font_hdr, fill=(119, 110, 101))
+    d.rounded_rectangle(
+        [size - int(166 * sc), int(10 * sc), size - int(20 * sc), int(48 * sc)],
+        radius=max(2, int(6 * sc)),
+        fill=(187, 173, 160),
+    )
+    d.text((size - int(154 * sc), int(13 * sc)), "SCORE", font=font_sm, fill=(238, 228, 218))
     sc_txt = str(game.score)
-    sb = d.textbbox((0, 0), sc_txt, font=FONT_SM)
-    d.text((size - 28 - (sb[2] - sb[0]), 28), sc_txt, font=FONT_SM, fill=(255, 255, 255))
+    sb = d.textbbox((0, 0), sc_txt, font=font_sm)
+    d.text((size - int(28 * sc) - (sb[2] - sb[0]), int(28 * sc)), sc_txt, font=font_sm, fill=(255, 255, 255))
 
     # 4x4 grid area
-    pad = 16
-    top = 58
+    pad = max(4, int(16 * sc))
+    top = max(20, int(58 * sc))
     grid_side = size - pad * 2
     # Keep strictly square inside remaining height
-    grid_side = min(grid_side, size - top - 14)
+    grid_side = min(grid_side, size - top - max(4, int(14 * sc)))
     gx0 = (size - grid_side) // 2
     gy0 = top
-    d.rounded_rectangle([gx0, gy0, gx0 + grid_side, gy0 + grid_side], radius=8, fill=(187, 173, 160))
+    d.rounded_rectangle(
+        [gx0, gy0, gx0 + grid_side, gy0 + grid_side],
+        radius=max(3, int(8 * sc)),
+        fill=(187, 173, 160),
+    )
 
-    gap = 10
+    gap = max(3, int(10 * sc))
     cell = (grid_side - gap * 5) // 4
     for r in range(4):
         for c in range(4):
@@ -225,10 +244,10 @@ def render_board_image(game: Game2048, size: int = BOARD_SIZE) -> Image.Image:
             bg, fg = TILE_STYLE.get(v, ((60, 58, 50), (249, 246, 242)))
             x0 = gx0 + gap + c * (cell + gap)
             y0 = gy0 + gap + r * (cell + gap)
-            d.rounded_rectangle([x0, y0, x0 + cell, y0 + cell], radius=6, fill=bg)
+            d.rounded_rectangle([x0, y0, x0 + cell, y0 + cell], radius=max(2, int(6 * sc)), fill=bg)
             if v > 0:
                 s = str(v)
-                f = FONT_TILE[min(4, len(s))]
+                f = font_tile[min(4, len(s))]
                 bb = d.textbbox((0, 0), s, font=f)
                 tw, th = bb[2] - bb[0], bb[3] - bb[1]
                 d.text((x0 + (cell - tw) / 2 - bb[0], y0 + (cell - th) / 2 - bb[1]), s, font=f, fill=fg)
@@ -249,7 +268,12 @@ def extract_direction(cmd_ev, text: str):
             d = KEY_MAP.get(str(c.get("key", "")).lower().strip())
             if d:
                 return d
-    low = (text or "").lower()
+    stripped = (text or "").strip()
+    if len(stripped) == 1:
+        one_map = {"l": "left", "d": "down", "r": "right", "u": "up"}
+        if stripped.lower() in one_map:
+            return one_map[stripped.lower()]
+    low = stripped.lower()
     for token in ("left", "down", "right", "up"):
         if token in low:
             return token
@@ -265,7 +289,9 @@ async def open_realtime(
     board_px: int = BOARD_SIZE,
     fuse_frame_query: bool = False,
     compact_action_tags: bool = False,
+    single_token_action: bool = False,
     interleaved_dual_engine: bool = False,
+    max_thinking_tokens: int = 0,
 ):
     ws = await websockets.connect(
         ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None
@@ -283,8 +309,12 @@ async def open_realtime(
         cu["fuse_frame_query"] = True
     if compact_action_tags:
         cu["compact_action_tags"] = True
+    if single_token_action:
+        cu["single_token_action"] = True
     if interleaved_dual_engine:
         cu["interleaved_dual_engine"] = True
+    if max_thinking_tokens > 0:
+        cu["max_thinking_tokens"] = max_thinking_tokens
     await ws.send(json.dumps({
         "type": "session.update",
         "session": {
@@ -332,28 +362,48 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
         max_steps=args.max_moves + 100,
         visual_budget=args.visual_budget,
         reasoning_effort=args.reasoning_effort,
-        max_new_tokens=args.max_new_tokens,
+        max_new_tokens=1 if args.single_token_action else args.max_new_tokens,
         board_px=args.board_px,
         fuse_frame_query=args.fuse_frame_query,
         compact_action_tags=args.compact_action_tags,
+        single_token_action=args.single_token_action,
         interleaved_dual_engine=args.interleaved_dual_engine,
+        max_thinking_tokens=args.max_thinking_tokens,
     )
     dual_active = bool(effective_cu.get("interleaved_dual_engine", False))
-    prompt_text = (
-        "Play 2048 from pixels to reach the 2048 tile. Output ONLY <sky_cmd>press left</sky_cmd> (or down/right/up).\n"
-        "Grandmaster 2048 Snake Strategy:\n"
-        "1. Anchor the largest tile in BOTTOM-LEFT (r3,c0) with bottom row r3 strictly descending left->right (r3: c0>=c1>=c2>=c3), and build row r2 in REVERSE snake right->left (c3>=c2>=c1>=c0) so equal tiles align vertically above r3[3] and cascade down->left (16->32->64->128->256->512->1024->2048).\n"
-        "2. NEVER let r2 mirror r3 left->right (avoid parallel deadlock like r3=[128,64,32,16] under r2=[64,32,16,8]!). When r3 is 100% FULL (4 non-zero tiles, no horizontal merges inside r3), pressing right is SAFE and helps build the right->left snake on r2!\n"
-        "3. ACTIVE MERGE PRIORITY: Before choosing, visually scan all 4 rows and 4 columns for adjacent equal pairs (prioritizing the largest mergeable pair and keeping empty cells >= 4). NEVER press up unless left, down, and right are ALL blocked! If chg=0/blocked, immediately pick a different valid direction."
-        if args.compact_action_tags else BENCH_PROMPT
-    )
+    if args.single_token_action:
+        prompt_text = (
+            "2048 from pixels: keep max tile bottom-left, merge pairs, never repeat blocked move (blk=1). "
+            "Reply ONLY 1 letter: L, D, R, or U."
+        )
+    elif args.prompt_style == "gm_think":
+        prompt_text = (
+            "Play 2048 strictly from the board image to reach tile 2048. Output ONLY <sky_cmd>press left</sky_cmd> (or down/right/up).\n"
+            "Strategy: anchor max tile at bottom-left (r3,c0), bottom row r3 descending left->right (c0>=c1>=c2>=c3), row r2 descending right->left (c3>=c2>=c1>=c0).\n"
+            "Think VERY concisely (<280 tokens): read the 4x4 grid, then check ALL 4 moves in 4 short lines:\n"
+            "L: valid? merges? empties? keeps r3[0] max?\n"
+            "D: valid? merges? empties? keeps r3[0] max?\n"
+            "R: valid? merges? empties? safe (r3 full)?\n"
+            "U: valid? emergency only.\n"
+            "Pick the best valid move (never break bottom-left anchor; maximize merges, monotonicity, and empty cells; if chg=0 never repeat that move)."
+        )
+    elif args.compact_action_tags:
+        prompt_text = (
+            "Play 2048 from pixels to reach the 2048 tile. Output ONLY <sky_cmd>press left</sky_cmd> (or down/right/up).\n"
+            "Grandmaster 2048 Snake Strategy:\n"
+            "1. Anchor the largest tile in BOTTOM-LEFT (r3,c0) with bottom row r3 strictly descending left->right (r3: c0>=c1>=c2>=c3), and build row r2 in REVERSE snake right->left (c3>=c2>=c1>=c0) so equal tiles align vertically above r3[3] and cascade down->left (16->32->64->128->256->512->1024->2048).\n"
+            "2. NEVER let r2 mirror r3 left->right (avoid parallel deadlock like r3=[128,64,32,16] under r2=[64,32,16,8]!). When r3 is 100% FULL (4 non-zero tiles, no horizontal merges inside r3), pressing right is SAFE and helps build the right->left snake on r2!\n"
+            "3. ACTIVE MERGE PRIORITY: Before choosing, visually scan all 4 rows and 4 columns for adjacent equal pairs (prioritizing the largest mergeable pair and keeping empty cells >= 4). NEVER press up unless left, down, and right are ALL blocked! If chg=0/blocked, immediately pick a different valid direction."
+        )
+    else:
+        prompt_text = BENCH_PROMPT
 
     t_attempt_start = time.monotonic()
     render_ms_list = []
     decision_ms_list = []
     valid_action_intervals_ms = []
     last_valid_ts = None
-    lane_counts = {0: 0, 1: 0}
+    lane_counts = {i: 0 for i in range(max(2, args.lanes))}
     superseded_count = 0
     milestones_reached = {}
     trace = []
@@ -408,25 +458,26 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
         await ws.send(json.dumps({"type": "input_text", "text": prompt_text}))
 
         last_dispatch_ts = time.monotonic()
-        # In Dual-Engine Interleaved mode, stagger Lane 1 at ~50% phase right
-        # after Lane 0 starts so BOTH physical engines run continuously in
-        # parallel, halving the effective inter-action period!
+        # In N-Lane Interleaved mode (2 or 3 physical engines), stagger Lanes
+        # 1..N-1 evenly at 360/N phase right after Lane 0 starts so ALL physical
+        # engines run continuously in parallel, dividing effective action period by N!
         if dual_active:
-            stagger_s = max(0.015, args.stagger_ms / 1000.0)
-            await asyncio.sleep(stagger_s)
-            seq_box[0] += 1
-            await ws.send(json.dumps({
-                "type": "input_screen_frame",
-                "image": encode_board_jpeg(game, size=args.board_px),
-                "width": args.board_px,
-                "height": args.board_px,
-                "front_app": "Bench2048",
-                "window_title": "2048",
-                "ax_elements": "",
-                "frame_seq": seq_box[0],
-                "trigger_turn": True,
-            }))
-            last_dispatch_ts = time.monotonic()
+            stagger_s = max(0.010, args.stagger_ms / 1000.0)
+            for _li in range(1, max(2, args.lanes)):
+                await asyncio.sleep(stagger_s)
+                seq_box[0] += 1
+                await ws.send(json.dumps({
+                    "type": "input_screen_frame",
+                    "image": encode_board_jpeg(game, size=args.board_px),
+                    "width": args.board_px,
+                    "height": args.board_px,
+                    "front_app": "Bench2048",
+                    "window_title": "2048",
+                    "ax_elements": "",
+                    "frame_seq": seq_box[0],
+                    "trigger_turn": True,
+                }))
+                last_dispatch_ts = time.monotonic()
 
         consec_invalid = 0
         for turn in range(1, args.max_moves + 1):
@@ -539,11 +590,9 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
             render_ms_list.append((time.monotonic() - t_r) * 1000.0)
             seq_box[0] += 1
             if args.fuse_frame_query:
-                if dual_active and args.stagger_ms > 0:
-                    # 180-degree phase-locked stagger: keep Lane 0 and Lane 1
-                    # smoothly half a period apart so effective action interval
-                    # stays uniformly ~T/2 instead of bunching into [10ms, T]!
-                    min_gap = (args.stagger_ms * 0.85) / 1000.0
+                if dual_active and args.loop_stagger_ms > 0:
+                    # Optional phase-lock pacing when loop_stagger_ms > 0.
+                    min_gap = (args.loop_stagger_ms * 0.85) / 1000.0
                     since_disp = time.monotonic() - last_dispatch_ts
                     if since_disp < min_gap:
                         await asyncio.sleep(min_gap - since_disp)
@@ -743,11 +792,16 @@ def main():
     ap.add_argument("--board-px", type=int, default=BOARD_SIZE)
     ap.add_argument("--fuse-frame-query", action="store_true")
     ap.add_argument("--compact-action-tags", action="store_true")
+    ap.add_argument("--single-token-action", action="store_true")
     ap.add_argument("--interleaved-dual-engine", action="store_true")
+    ap.add_argument("--lanes", type=int, default=2)
     ap.add_argument("--stagger-ms", type=float, default=60.0)
+    ap.add_argument("--loop-stagger-ms", type=float, default=0.0)
     ap.add_argument("--video-fps", type=float, default=0.0)
     ap.add_argument("--report-suffix", default="")
+    ap.add_argument("--prompt-style", default="default", choices=["default", "compact", "gm_think"])
     ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--max-thinking-tokens", type=int, default=0)
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--out-dir", default="/tmp/bench_2048_time")
     ap.add_argument("--compare", nargs="+", help="Print Markdown comparison table from one or more report_*.json files")

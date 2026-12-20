@@ -3249,11 +3249,55 @@ inline std::string sky_fast_action_tool_specs_json() {
   return kFastSpecs;
 }
 
+// Wave 155: 1-Token Atomic Reflex parser (`L`/`D`/`R`/`U` or `left`/`down`...)
+// enabling `decode_ms = 0.00 ms` straight out of a single fused prefill pass!
+inline bool parse_single_token_reflex_command(std::string_view raw,
+                                              SkyCommand& out) {
+  std::string s = lower_ascii(trim_ascii(raw));
+  if (s.empty()) return false;
+  // Strip any leading punctuation/brackets/quotes
+  while (!s.empty() &&
+         (s.front() == '"' || s.front() == '\'' || s.front() == '<' ||
+          s.front() == '[' || s.front() == '(' || s.front() == ' ')) {
+    s.erase(s.begin());
+  }
+  if (s.empty()) return false;
+  std::string key;
+  if (s == "l" || s.rfind("left", 0) == 0 || s.front() == 'l') {
+    key = "left";
+  } else if (s == "d" || s.rfind("down", 0) == 0 || s.front() == 'd') {
+    key = "down";
+  } else if (s == "r" || s.rfind("right", 0) == 0 || s.front() == 'r') {
+    key = "right";
+  } else if (s == "u" || s.rfind("up", 0) == 0 || s.front() == 'u') {
+    key = "up";
+  } else if (s == "s" || s.rfind("space", 0) == 0) {
+    key = "space";
+  } else {
+    return false;
+  }
+  out = SkyCommand{};
+  out.kind = SkyCommandKind::kPress;
+  out.text = key;
+  out.raw = "press " + key;
+  return true;
+}
+
 inline std::string default_sky_system_prompt(
     int screen_w, int screen_h, bool voice_output = false,
     bool async_tools = false, const std::string& domain_skill = "",
-    bool compact_action_tags = false) {
+    bool compact_action_tags = false, bool single_token_action = false) {
   const std::string sk = lower_ascii(domain_skill);
+  if (single_token_action) {
+    if (sk == "board") {
+      return "You play 2048 from pixels (anchor largest tile bottom-left, "
+             "keep bottom row descending left->right, prefer L/D, avoid U unless "
+             "blocked; if blk=X or chg=0 pick a DIFFERENT direction). "
+             "Output EXACTLY ONE uppercase letter: L, D, R, or U.";
+    }
+    return "Real-time visual reflex agent. Output EXACTLY ONE uppercase letter "
+           "action: L (left), D (down), R (right), U (up), or S (space).";
+  }
   // Wave 154: Ultra-compact realtime fast-action system prompt (~260 tokens vs
   // ~2,500 tokens) when running fast interactive profiles (`board`/`reflex`/`rts`)
   // in `async_tools=true` mode — cuts KV prefix 8x-18x and accelerates every

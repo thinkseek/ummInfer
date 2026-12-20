@@ -960,7 +960,10 @@ int main() {
   RUN(test_public_http_nonstream_mixed_rejections());
   RUN(test_public_http_nonstream_text_only_compatible());
   RUN(test_openai_client_nonstream_mixed_roundtrip());
+  ControlPlaneContext::close();
   RUN(test_realtime_spoken_audio_format_and_leg_error());
+  ControlPlaneContext::close();
+  RUN(run_w155_tri_lane_reflex_subtest());
   RUN(test_realtime_barge_in_history_before_and_after_vlm());
   RUN(test_realtime_playback_completion_and_default_exclusion());
   RUN(test_realtime_deterministic_coordinator_history_stress());

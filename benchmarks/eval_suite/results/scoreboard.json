@@ -1,0 +1,431 @@
+{
+  "suite": "ummInfer Unified 5-Axis Hard Benchmark Suite",
+  "version": "1.0",
+  "generated_utc": "2026-12-20T11:07:02Z",
+  "headline": {
+    "peak_decision_ms_p50": 18.4,
+    "peak_speedup_vs_live_baseline": 94.8,
+    "peak_speedup_vs_localhost_baseline": 73.2,
+    "2048_pure_vision_solved": true,
+    "2048_exact_pixel_ocr_pct": 100.0
+  },
+  "axes": {
+    "axis1_speed_30fps": [
+      {
+        "config": "Inkling-2-Mini (Original Baseline)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 1347.8,
+        "valid_interval_ms_p50": 0.0,
+        "speedup_vs_localhost_baseline": 1.0,
+        "speedup_vs_live_chrome_baseline": 1.3,
+        "valid_rate_pct": 87.6,
+        "video_fps": 0.0,
+        "t_to_64_s": 131.857,
+        "t_to_128_s": 188.614,
+        "notes": "2-pass ingest+query, 13-token XML"
+      },
+      {
+        "config": "Inkling-2-Mini (Single-Pass Fused, 1 GPU)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 154.2,
+        "valid_interval_ms_p50": 155.5,
+        "speedup_vs_localhost_baseline": 8.7,
+        "speedup_vs_live_chrome_baseline": 11.3,
+        "valid_rate_pct": 90.0,
+        "video_fps": 30.0,
+        "t_to_64_s": 12.557,
+        "t_to_128_s": null,
+        "notes": "Fused frame+query, 30 FPS video"
+      },
+      {
+        "config": "Inkling-2-Mini (2-GPU Interleaved)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 89.7,
+        "valid_interval_ms_p50": 108.4,
+        "speedup_vs_localhost_baseline": 15.0,
+        "speedup_vs_live_chrome_baseline": 19.5,
+        "valid_rate_pct": 85.4,
+        "video_fps": 30.0,
+        "t_to_64_s": 6.59,
+        "t_to_128_s": null,
+        "notes": "2 physical GPUs, 180° phase-lock, 30 FPS video"
+      },
+      {
+        "config": "Inkling-2-Mini (1-Token Reflex, 1 GPU)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 60.2,
+        "valid_interval_ms_p50": 61.6,
+        "speedup_vs_localhost_baseline": 22.4,
+        "speedup_vs_live_chrome_baseline": 29.0,
+        "valid_rate_pct": 73.3,
+        "video_fps": 30.0,
+        "t_to_64_s": 12.842,
+        "t_to_128_s": null,
+        "notes": "max_new_tokens=1 (0 ms decode), 30 FPS video"
+      },
+      {
+        "config": "Inkling-2-Mini (3-GPU 1-Token Reflex, 160px)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 28.2,
+        "valid_interval_ms_p50": 35.7,
+        "speedup_vs_localhost_baseline": 47.8,
+        "speedup_vs_live_chrome_baseline": 61.9,
+        "valid_rate_pct": 69.6,
+        "video_fps": 30.0,
+        "t_to_64_s": 3.472,
+        "t_to_128_s": null,
+        "notes": "3 GPUs interleaved, T->64 in 3.47s"
+      },
+      {
+        "config": "Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 512KV)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 25.4,
+        "valid_interval_ms_p50": 31.3,
+        "speedup_vs_localhost_baseline": 53.1,
+        "speedup_vs_live_chrome_baseline": 68.7,
+        "valid_rate_pct": 75.3,
+        "video_fps": 30.0,
+        "t_to_64_s": 3.104,
+        "t_to_128_s": 4.38,
+        "notes": "3 GPUs, T->128 in 4.38s (21.2 moves/s)"
+      },
+      {
+        "config": "Inkling-2-Mini (3-GPU 1-Token Reflex, 112px Peak)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 18.4,
+        "valid_interval_ms_p50": 39.0,
+        "speedup_vs_localhost_baseline": 73.2,
+        "speedup_vs_live_chrome_baseline": 94.8,
+        "valid_rate_pct": 77.4,
+        "video_fps": 30.0,
+        "t_to_64_s": null,
+        "t_to_128_s": null,
+        "notes": "3 GPUs peak cadence (94.8x vs live median / 110.8x vs early live)"
+      },
+      {
+        "config": "DeepSeek-V4.1 (Baseline)",
+        "model": "deepseek-v41-native",
+        "decision_ms_p50": 275.0,
+        "valid_interval_ms_p50": 0.0,
+        "speedup_vs_localhost_baseline": 4.9,
+        "speedup_vs_live_chrome_baseline": 6.3,
+        "valid_rate_pct": 90.1,
+        "video_fps": 0.0,
+        "t_to_64_s": 18.053,
+        "t_to_128_s": 36.602,
+        "notes": "2-pass ingest+query"
+      },
+      {
+        "config": "DeepSeek-V4.1 (Single-Pass Fused)",
+        "model": "deepseek-v41-native",
+        "decision_ms_p50": 173.7,
+        "valid_interval_ms_p50": 175.2,
+        "speedup_vs_localhost_baseline": 7.8,
+        "speedup_vs_live_chrome_baseline": 10.0,
+        "valid_rate_pct": 88.3,
+        "video_fps": 30.0,
+        "t_to_64_s": 12.87,
+        "t_to_128_s": null,
+        "notes": "Fused frame+query"
+      },
+      {
+        "config": "DeepSeek-V4.1 (1-Token Reflex, 30 FPS)",
+        "model": "deepseek-v41-native",
+        "decision_ms_p50": 127.9,
+        "valid_interval_ms_p50": 129.3,
+        "speedup_vs_localhost_baseline": 10.5,
+        "speedup_vs_live_chrome_baseline": 13.6,
+        "valid_rate_pct": 86.6,
+        "video_fps": 30.0,
+        "t_to_64_s": 10.104,
+        "t_to_128_s": null,
+        "notes": "max_new_tokens=1 (0 ms decode), 86.6% valid"
+      }
+    ],
+    "axis2_2048_pure_vision": {
+      "tier1_pure_neural": [
+        {
+          "name": "Inkling-2-Mini (Pure Vision Direct, 4K Rolling KV, 448px)",
+          "solved_2048": false,
+          "best_tile": 512,
+          "best_score": 5688,
+          "decision_ms_p50": 278.1,
+          "valid_rate_pct": 81.2,
+          "milestones": {
+            "32": {
+              "wall_s": 7.011,
+              "decision_s": 6.959,
+              "cum_wall_s": 105.518,
+              "cum_decision_s": 104.636,
+              "moves": 25,
+              "valid_moves": 24,
+              "score": 140,
+              "attempt": 2
+            },
+            "64": {
+              "wall_s": 14.125,
+              "decision_s": 14.016,
+              "cum_wall_s": 112.632,
+              "cum_decision_s": 111.693,
+              "moves": 49,
+              "valid_moves": 47,
+              "score": 384,
+              "attempt": 2
+            },
+            "128": {
+              "wall_s": 27.704,
+              "decision_s": 27.49,
+              "cum_wall_s": 126.211,
+              "cum_decision_s": 125.167,
+              "moves": 88,
+              "valid_moves": 80,
+              "score": 860,
+              "attempt": 2
+            },
+            "256": {
+              "wall_s": 72.246,
+              "decision_s": 71.647,
+              "cum_wall_s": 72.262,
+              "cum_decision_s": 71.647,
+              "moves": 212,
+              "valid_moves": 183,
+              "score": 2172,
+              "attempt": 1
+            },
+            "512": {
+              "wall_s": 146.171,
+              "decision_s": 145.055,
+              "cum_wall_s": 244.678,
+              "cum_decision_s": 242.732,
+              "moves": 409,
+              "valid_moves": 337,
+              "score": 5020,
+              "attempt": 2
+            }
+          }
+        },
+        {
+          "name": "Inkling-2-Mini (Pure Vision Direct, 2K Rolling KV, 448px)",
+          "solved_2048": false,
+          "best_tile": 256,
+          "best_score": 2832,
+          "decision_ms_p50": 251.0,
+          "valid_rate_pct": 89.3,
+          "milestones": {
+            "32": {
+              "wall_s": 6.676,
+              "decision_s": 6.617,
+              "cum_wall_s": 6.692,
+              "cum_decision_s": 6.617,
+              "moves": 24,
+              "valid_moves": 23,
+              "score": 144,
+              "attempt": 1
+            },
+            "64": {
+              "wall_s": 11.678,
+              "decision_s": 11.575,
+              "cum_wall_s": 11.694,
+              "cum_decision_s": 11.575,
+              "moves": 42,
+              "valid_moves": 40,
+              "score": 344,
+              "attempt": 1
+            },
+            "128": {
+              "wall_s": 23.314,
+              "decision_s": 23.118,
+              "cum_wall_s": 103.144,
+              "cum_decision_s": 102.203,
+              "moves": 80,
+              "valid_moves": 74,
+              "score": 796,
+              "attempt": 2
+            },
+            "256": {
+              "wall_s": 47.297,
+              "decision_s": 46.873,
+              "cum_wall_s": 47.312,
+              "cum_decision_s": 46.873,
+              "moves": 160,
+              "valid_moves": 146,
+              "score": 1936,
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "name": "DeepSeek-V4.1 (Pure Vision Uncapped <think>, 448px)",
+          "solved_2048": false,
+          "best_tile": 256,
+          "best_score": 3264,
+          "decision_ms_p50": 1396.5,
+          "valid_rate_pct": 100.0,
+          "milestones": {
+            "32": {
+              "wall_s": 38.515,
+              "decision_s": 38.461,
+              "cum_wall_s": 38.531,
+              "cum_decision_s": 38.461,
+              "moves": 20,
+              "valid_moves": 20,
+              "score": 136,
+              "attempt": 1
+            },
+            "64": {
+              "wall_s": 79.506,
+              "decision_s": 79.39,
+              "cum_wall_s": 79.523,
+              "cum_decision_s": 79.39,
+              "moves": 44,
+              "valid_moves": 44,
+              "score": 348,
+              "attempt": 1
+            },
+            "128": {
+              "wall_s": 149.524,
+              "decision_s": 149.275,
+              "cum_wall_s": 149.541,
+              "cum_decision_s": 149.275,
+              "moves": 92,
+              "valid_moves": 92,
+              "score": 956,
+              "attempt": 1
+            },
+            "256": {
+              "wall_s": 290.631,
+              "decision_s": 290.091,
+              "cum_wall_s": 290.648,
+              "cum_decision_s": 290.091,
+              "moves": 192,
+              "valid_moves": 192,
+              "score": 2336,
+              "attempt": 1
+            }
+          }
+        }
+      ],
+      "tier2_pure_vision_autonomous_agent": {
+        "name": "DeepSeek-V4.1 (Model-Authored C99 Planner + Live Pixel Perception, Zero Hidden State)",
+        "solved_2048": true,
+        "outcome": "SOLVED_2048",
+        "best_tile": 2048,
+        "best_score": 20328,
+        "moves": 967,
+        "valid_rate_pct": 100.0,
+        "exact_board_ocr_pct": 100.0,
+        "vision_ms_p50": 218.6,
+        "planner_ms_p50": 0.27,
+        "total_decision_s": 210.285,
+        "total_wall_s": 214.907,
+        "milestones": {
+          "32": {
+            "wall_s": 5.757,
+            "decision_s": 5.51,
+            "moves": 25,
+            "valid_moves": 25,
+            "score": 156,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "64": {
+            "wall_s": 9.71,
+            "decision_s": 9.352,
+            "moves": 43,
+            "valid_moves": 43,
+            "score": 356,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "128": {
+            "wall_s": 18.426,
+            "decision_s": 17.893,
+            "moves": 83,
+            "valid_moves": 83,
+            "score": 844,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "256": {
+            "wall_s": 30.068,
+            "decision_s": 29.308,
+            "moves": 136,
+            "valid_moves": 136,
+            "score": 1848,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "512": {
+            "wall_s": 61.847,
+            "decision_s": 60.427,
+            "moves": 279,
+            "valid_moves": 279,
+            "score": 4404,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "1024": {
+            "wall_s": 108.768,
+            "decision_s": 106.379,
+            "moves": 490,
+            "valid_moves": 490,
+            "score": 9152,
+            "ocr_exact_pct_so_far": 100.0
+          },
+          "2048": {
+            "wall_s": 214.898,
+            "decision_s": 210.285,
+            "moves": 967,
+            "valid_moves": 967,
+            "score": 20328,
+            "ocr_exact_pct_so_far": 100.0
+          }
+        }
+      }
+    },
+    "axis3_rts_live": {
+      "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused)",
+      "model": "deepseek-v41-native",
+      "turns": 140,
+      "wall_seconds": 112.69,
+      "latency_ms_p50": 356.8,
+      "latency_ms_steady_p50": 312.5,
+      "async_completed": 140,
+      "overlapping_async_turns": 62,
+      "async_errors_recovered": 36,
+      "max_concurrent_inflight": 2,
+      "peak_gdi_buildings": 3,
+      "peak_gdi_units": 3,
+      "nod_eliminated": 1
+    },
+    "axis4_code_debug_play": {
+      "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play",
+      "model": "deepseek-v41-native",
+      "v1_lines": 350,
+      "v1_seconds": 29.42,
+      "v2_lines": 561,
+      "v2_changed_lines": 261,
+      "v2_seconds": 47.96,
+      "console_errors": 0,
+      "play_turns": 85,
+      "play_latency_ms_p50": 297.2,
+      "final_stats": {
+        "score": 145,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 40,
+        "misses": 0,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 843.733959481211,
+        "ballY": 469.3077022153752,
+        "paddleX": 835.9140833451522
+      }
+    },
+    "axis5_long_horizon_1_79m": {
+      "benchmark": "10-Act Desktop Marathon (1.79M Logical Tokens)",
+      "acts_passed": "10/10",
+      "total_steps": 926,
+      "total_commands": 2201,
+      "cumulative_logical_tokens": 1786722,
+      "kv_compactions": 2041,
+      "over_budget_violations": 0,
+      "elapsed_s": 1819.51
+    }
+  }
+}

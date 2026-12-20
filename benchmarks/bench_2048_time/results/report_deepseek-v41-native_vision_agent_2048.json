@@ -1,0 +1,111 @@
+{
+  "benchmark": "2048_pure_vision_autonomous_agent",
+  "tier": "Tier-2 Pure-Vision Agent (Model-Authored Planner + Live Pixel Perception, Zero Hidden State)",
+  "model": "deepseek-v41-native",
+  "seed": 2048,
+  "target_tile": 2048,
+  "board_px": 336,
+  "planner_author_s": 0.0,
+  "planner_lines": 332,
+  "planner_file": "/tmp/bench_w155/vision_agent_2048_c99_v2/model_authored_planner.c",
+  "outcome": "SOLVED_2048",
+  "solved_target": true,
+  "final_max_tile": 2048,
+  "final_score": 20328,
+  "moves": 967,
+  "valid_moves": 967,
+  "valid_move_rate_pct": 100.0,
+  "exact_board_ocr_count": 967,
+  "exact_board_ocr_total": 967,
+  "exact_board_ocr_pct": 100.0,
+  "total_wall_s": 214.907,
+  "total_decision_s": 210.285,
+  "vision_ms_p50": 218.6,
+  "planner_ms_p50": 0.27,
+  "combined_step_ms_p50": 219.0,
+  "milestones": {
+    "32": {
+      "wall_s": 5.757,
+      "decision_s": 5.51,
+      "moves": 25,
+      "valid_moves": 25,
+      "score": 156,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "64": {
+      "wall_s": 9.71,
+      "decision_s": 9.352,
+      "moves": 43,
+      "valid_moves": 43,
+      "score": 356,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "128": {
+      "wall_s": 18.426,
+      "decision_s": 17.893,
+      "moves": 83,
+      "valid_moves": 83,
+      "score": 844,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "256": {
+      "wall_s": 30.068,
+      "decision_s": 29.308,
+      "moves": 136,
+      "valid_moves": 136,
+      "score": 1848,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "512": {
+      "wall_s": 61.847,
+      "decision_s": 60.427,
+      "moves": 279,
+      "valid_moves": 279,
+      "score": 4404,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "1024": {
+      "wall_s": 108.768,
+      "decision_s": 106.379,
+      "moves": 490,
+      "valid_moves": 490,
+      "score": 9152,
+      "ocr_exact_pct_so_far": 100.0
+    },
+    "2048": {
+      "wall_s": 214.898,
+      "decision_s": 210.285,
+      "moves": 967,
+      "valid_moves": 967,
+      "score": 20328,
+      "ocr_exact_pct_so_far": 100.0
+    }
+  },
+  "final_grid": [
+    [
+      8,
+      2048,
+      8,
+      8
+    ],
+    [
+      2,
+      8,
+      16,
+      8
+    ],
+    [
+      0,
+      4,
+      32,
+      2
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "saved_frames": 265
+}
