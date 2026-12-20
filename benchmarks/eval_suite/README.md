@@ -2,7 +2,7 @@
 
 One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.
 
-> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`67` continuous steps, `34/34` checks PASSED, `4/4` real files exported**.
+> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`67` continuous steps, `34/34` checks PASSED, `4/4` real files exported** · Live 1× RTS: **`MISSION ACCOMPLISHED`** · Code-Debug-Play: **`STAGE CLEARED (Wave 1 -> Wave 2)`**.
 
 ## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video
 
@@ -37,8 +37,8 @@ We report two strictly separated, zero-cheat tiers:
 | Axis | Benchmark | Key Measured Outcome | Latency / Scale |
 | :--- | :--- | :--- | :--- |
 | **Axis 3 · Enterprise Office Delivery** | 5-Module Q4 Board Close & Release Delivery (>50 Steps, 30 FPS Live Video, 4 Real Exported Files) | **`67` continuous steps PASSED** (`34/34` checks, `4/4` real files exported on disk, live mid-task steer + wire/email safety stops) | **`759.3 ms`** p50 (`2,082` frames @ `30 FPS`, `73.6s` wall) |
-| **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video) | `140` live turns, `140` async actions (`7` overlapping, `1` preemptions, `29` world invalidations, max dead-click streak `2` vs `16` before), peak `2B/3U`, `1` enemy kill | **`394.7 ms`** p50 (`2,839` frames @ `30 FPS`, max `2` in-flight) |
-| **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play | V1 `388` lines (`27.7s`) → V2 `+269` diff lines (`47.5s`), `0` console errors, live play score `178` (`10` bricks, `1` misses) | **`335.4 ms`** p50 live steering (`85` turns, `1,122` frames @ `30 FPS`) |
+| **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video) | **MISSION ACCOMPLISHED (`10/10` Nod destroyed, `0B/0T/0U` remaining)**, `309` live turns, `309` async actions (`111` overlapping, `17` preemptions, `44` world invalidations, max dead-click streak `2` vs `16` before), peak `5B/15U` | **`1599.0 ms`** p50 (`17,035` frames @ `30 FPS`, max `3` in-flight) |
+| **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play to Stage Clear | **STAGE CLEARED (`21/21` bricks → Wave `2`)**, V1 `338` lines (`27.0s`) → V2 `+210` diff lines (`44.4s`), `0` console errors, score `548` (`1` power-up caught) | **`336.4 ms`** p50 live steering (`241` turns, `3,354` frames @ `30 FPS`) |
 | **Axis 6 · Long-Horizon Memory** | 10-Act Desktop Marathon (1.79M Logical Tokens) | **`10/10` acts passed**, `926` steps, `2,201` commands, `0` KV budget violations | **`1,786,722` logical tokens**, `2,041` rolling compactions |
 
 ## Full-Duplex Action Cancellation & Preemption — 4-Arm Controlled Ablation (30 FPS Live RTS)

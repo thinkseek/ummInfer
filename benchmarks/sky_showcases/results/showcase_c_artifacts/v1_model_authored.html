@@ -13,244 +13,215 @@
 <canvas id="c"></canvas>
 <script>
 (() => {
-  const cv = document.getElementById('c');
-  const ctx = cv.getContext('2d');
-  const CREAM='#FAF3E6', TERRA='#C85A36', OCHRE='#D99B43', OLIVE='#5B7553', INK='#261E18', CRIMSON='#A8231C';
-
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  const CREAM='#FAF3E6', TERRA='#C85A36', OCHRE='#D99B43', OLIVE='#5B7553', INK='#261E18', CRIM='#A81E22';
   let W=0,H=0,DPR=1;
-  const ROWS=5, COLS=8;
-  let bricks=[], brickW=0, brickH=0, brickTop=0, brickLeft=0, gap=8;
 
-  const paddle={x:0,y:0,w:0,h:16,targetX:0,vx:0};
-  const ball={x:0,y:0,vx:0,vy:0,r:9,speed:310};
-  const bumper={y:0,h:14,x:0,w:0,phase:0,amp:0,baseX:0};
+  // ---- game state ----
+  const S = {
+    score:0, wave:1, bricksCleared:0, bricksTotal:21, misses:0, combo:0, powerupsCaught:0,
+    ballX:0, ballY:0, paddleX:0
+  };
+  window.__gameStats = S;
 
-  let score=0, wave=1, bricksCleared=0, bricksTotal=0, misses=0, combo=0, powerupsCaught=0;
-  let relaunchTimer=0, launched=false;
-  const keys={left:false,right:false};
+  const ROWS=3, COLS=7;
+  let bricks=[], brickGeom={x:0,y:0,w:0,h:0,gap:8};
+  let paddle={x:0,y:0,w:0,h:16,targetX:0};
+  let ball={x:0,y:0,vx:0,vy:0,r:9,speed:380};
+  let bumper={x:0,y:0,w:0,h:14,phase:0,amp:0,cx:0};
+  let keys={left:false,right:false};
+  let relaunchTimer=0, bannerTimer=0, bannerText='';
+  let last=performance.now();
 
-  function resize(){
+  function layout(){
     DPR = Math.min(window.devicePixelRatio||1, 2);
     W = window.innerWidth; H = window.innerHeight;
     cv.width = Math.round(W*DPR); cv.height = Math.round(H*DPR);
     ctx.setTransform(DPR,0,0,DPR,0,0);
-    layout();
-  }
 
-  function layout(){
-    gap = Math.max(6, Math.min(10, W*0.008));
-    const margin = Math.max(24, W*0.06);
-    brickW = (W - margin*2 - gap*(COLS-1)) / COLS;
-    brickH = Math.max(18, Math.min(34, H*0.045));
-    brickLeft = margin;
-    brickTop = Math.max(84, H*0.13);
+    // bricks
+    const mx = Math.max(24, W*0.06);
+    const bw = (W - mx*2 - brickGeom.gap*(COLS-1)) / COLS;
+    const bh = Math.max(26, Math.min(46, H*0.055));
+    brickGeom = {x:mx, y:Math.max(96, H*0.13), w:bw, h:bh, gap:8};
 
-    paddle.w = Math.max(90, W*0.19);
-    paddle.h = Math.max(14, Math.min(20, H*0.022));
-    paddle.y = H - Math.max(46, H*0.075);
-    if(!launched) paddle.x = W/2;
-    paddle.x = Math.max(paddle.w/2, Math.min(W-paddle.w/2, paddle.x));
+    // paddle
+    paddle.w = Math.max(120, W*0.20);
+    paddle.h = 16;
+    paddle.y = H - Math.max(48, H*0.07);
+    if(!paddle.x) paddle.x = W/2;
+    paddle.x = Math.min(Math.max(paddle.x, paddle.w/2), W - paddle.w/2);
     paddle.targetX = paddle.x;
 
-    bumper.h = Math.max(12, Math.min(18, H*0.02));
-    bumper.y = brickTop + (ROWS*(brickH+gap)) + Math.max(40, H*0.09);
-    bumper.w = Math.max(120, W*0.26);
-    bumper.amp = Math.max(40, W*0.16);
-    bumper.baseX = W/2;
+    // bumper (mid-lane patrol)
+    bumper.w = Math.max(90, W*0.16);
+    bumper.h = 14;
+    bumper.y = H*0.60;
+    bumper.cx = W/2;
+    bumper.amp = Math.max(40, W*0.28);
 
+    // ball
     ball.r = Math.max(7, Math.min(11, W*0.008));
-
-    // reposition bricks if resized
-    if(bricks.length){
-      bricks.forEach((b,i)=>{
-        const r=Math.floor(i/COLS), c=i%COLS;
-        b.x = brickLeft + c*(brickW+gap);
-        b.y = brickTop + r*(brickH+gap);
-        b.w = brickW; b.h = brickH;
-      });
-    }
+    if(!ball.x){ ball.x = W/2; ball.y = paddle.y - 40; }
+    ball.x = Math.min(Math.max(ball.x, ball.r), W-ball.r);
+    ball.y = Math.min(ball.y, H-ball.r);
   }
 
-  function buildWave(){
-    bricks=[]; bricksCleared=0;
-    for(let r=0;r<ROWS;r++){
-      for(let c=0;c<COLS;c++){
-        bricks.push({
-          x: brickLeft + c*(brickW+gap),
-          y: brickTop + r*(brickH+gap),
-          w: brickW, h: brickH,
-          hp: r===0 ? 2 : 1,
-          maxhp: r===0 ? 2 : 1,
-          row: r, alive: true
-        });
-      }
+  function makeBricks(){
+    bricks = [];
+    const {x,y,w,h,gap} = brickGeom;
+    for(let r=0;r<ROWS;r++) for(let c=0;c<COLS;c++){
+      bricks.push({
+        x: x + c*(w+gap), y: y + r*(h+gap), w, h,
+        hp: r===0?2:1, maxHp: r===0?2:1, alive:true,
+        col: r===0?OCHRE:(r===1?TERRA:OLIVE)
+      });
     }
-    bricksTotal = bricks.length;
+    S.bricksTotal = bricks.length;
   }
 
   function launchBall(){
-    launched = true;
     const ang = (-Math.PI/2) + (Math.random()*0.7 - 0.35);
-    ball.speed = 300 + Math.min(40, (wave-1)*6);
-    ball.x = paddle.x;
-    ball.y = paddle.y - paddle.h/2 - ball.r - 2;
+    ball.x = paddle.x; ball.y = paddle.y - paddle.h/2 - ball.r - 2;
     ball.vx = Math.cos(ang)*ball.speed;
     ball.vy = Math.sin(ang)*ball.speed;
     relaunchTimer = 0;
   }
 
-  function resetBall(){
-    launched = false;
-    ball.x = paddle.x;
-    ball.y = paddle.y - paddle.h/2 - ball.r - 2;
-    ball.vx = 0; ball.vy = 0;
-    relaunchTimer = 0.55;
+  function resetWave(){
+    makeBricks();
+    S.bricksCleared = 0;
+    S.combo = 0;
+    launchBall();
   }
 
-  // ---------- Input ----------
+  // ---- input ----
   const NUDGE = 70;
-  window.addEventListener('keydown', e=>{
+  function nudge(dir){
+    paddle.targetX = clamp(paddle.targetX + dir*NUDGE, paddle.w/2, W-paddle.w/2);
+  }
+  function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+
+  addEventListener('keydown', e=>{
     const k = e.key;
-    if(k==='ArrowLeft'||k==='a'||k==='A'){
-      e.preventDefault();
-      if(!keys.left){ paddle.targetX -= NUDGE; }
-      keys.left = true;
-    } else if(k==='ArrowRight'||k==='d'||k==='D'){
-      e.preventDefault();
-      if(!keys.right){ paddle.targetX += NUDGE; }
-      keys.right = true;
-    }
+    if(k==='ArrowLeft'||k==='a'||k==='A'){ if(!keys.left) nudge(-1); keys.left=true; e.preventDefault(); }
+    else if(k==='ArrowRight'||k==='d'||k==='D'){ if(!keys.right) nudge(1); keys.right=true; e.preventDefault(); }
   });
-  window.addEventListener('keyup', e=>{
+  addEventListener('keyup', e=>{
     const k = e.key;
     if(k==='ArrowLeft'||k==='a'||k==='A') keys.left=false;
-    if(k==='ArrowRight'||k==='d'||k==='D') keys.right=false;
+    else if(k==='ArrowRight'||k==='d'||k==='D') keys.right=false;
   });
+  addEventListener('resize', ()=>{ layout(); });
 
-  // ---------- Update ----------
+  // ---- update ----
   function update(dt){
-    // paddle movement
-    const glide = 620; // px/s while held
-    if(keys.left) paddle.targetX -= glide*dt;
-    if(keys.right) paddle.targetX += glide*dt;
-    paddle.targetX = Math.max(paddle.w/2, Math.min(W-paddle.w/2, paddle.targetX));
-    const diff = paddle.targetX - paddle.x;
-    paddle.x += diff * Math.min(1, dt*18);
-    paddle.vx = diff * 18;
+    // paddle glide
+    const glide = 620*dt;
+    if(keys.left) paddle.targetX -= glide;
+    if(keys.right) paddle.targetX += glide;
+    paddle.targetX = clamp(paddle.targetX, paddle.w/2, W-paddle.w/2);
+    paddle.x += (paddle.targetX - paddle.x) * Math.min(1, dt*18);
 
     // bumper oscillation
-    bumper.phase += dt*0.9;
-    bumper.x = bumper.baseX + Math.sin(bumper.phase)*bumper.amp;
+    bumper.phase += dt*1.15;
+    bumper.x = bumper.cx + Math.sin(bumper.phase)*bumper.amp - bumper.w/2;
 
-    // relaunch countdown
-    if(!launched){
-      ball.x = paddle.x;
-      ball.y = paddle.y - paddle.h/2 - ball.r - 2;
-      if(relaunchTimer>0){
-        relaunchTimer -= dt;
-        if(relaunchTimer<=0) launchBall();
-      }
-      return;
+    // relaunch delay
+    if(relaunchTimer>0){
+      relaunchTimer -= dt;
+      ball.x = paddle.x; ball.y = paddle.y - paddle.h/2 - ball.r - 2;
+      if(relaunchTimer<=0) launchBall();
+    } else {
+      // move ball with substeps for stability
+      const steps = Math.max(1, Math.ceil(ball.speed*dt/8));
+      const sdt = dt/steps;
+      for(let i=0;i<steps;i++) stepBall(sdt);
     }
 
-    // ball movement (substeps for stability)
-    const steps = Math.max(1, Math.ceil((ball.speed*dt)/6));
-    const sdt = dt/steps;
-    for(let s=0;s<steps;s++){
-      ball.x += ball.vx*sdt;
-      ball.y += ball.vy*sdt;
+    if(bannerTimer>0) bannerTimer -= dt;
 
-      // walls
-      if(ball.x - ball.r < 0){ ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
-      if(ball.x + ball.r > W){ ball.x = W - ball.r; ball.vx = -Math.abs(ball.vx); }
-      if(ball.y - ball.r < 0){ ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
+    S.ballX = ball.x; S.ballY = ball.y; S.paddleX = paddle.x;
+  }
 
-      // paddle
-      if(ball.vy > 0 &&
-         ball.y + ball.r >= paddle.y - paddle.h/2 &&
-         ball.y - ball.r <= paddle.y + paddle.h/2 &&
-         ball.x >= paddle.x - paddle.w/2 - ball.r &&
-         ball.x <= paddle.x + paddle.w/2 + ball.r){
-        ball.y = paddle.y - paddle.h/2 - ball.r;
-        const rel = (ball.x - paddle.x) / (paddle.w/2);
-        const clamped = Math.max(-1, Math.min(1, rel));
-        const ang = clamped * (Math.PI/3); // up to 60deg
+  function stepBall(dt){
+    ball.x += ball.vx*dt; ball.y += ball.vy*dt;
+
+    // walls
+    if(ball.x - ball.r < 0){ ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
+    if(ball.x + ball.r > W){ ball.x = W-ball.r; ball.vx = -Math.abs(ball.vx); }
+    if(ball.y - ball.r < 0){ ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
+
+    // paddle
+    if(ball.vy>0 && ball.y+ball.r > paddle.y-paddle.h/2 && ball.y-ball.r < paddle.y+paddle.h/2){
+      if(Math.abs(ball.x - paddle.x) < paddle.w/2 + ball.r){
+        const rel = clamp((ball.x - paddle.x)/(paddle.w/2), -1, 1);
+        const ang = rel * (Math.PI/3);
         const sp = Math.hypot(ball.vx, ball.vy);
-        ball.vx = Math.sin(ang)*sp + paddle.vx*0.12;
-        ball.vy = -Math.abs(Math.cos(ang)*sp);
-        // renormalize
-        const nsp = Math.hypot(ball.vx, ball.vy);
-        ball.vx = ball.vx/nsp*sp; ball.vy = ball.vy/nsp*sp;
+        ball.vx = Math.sin(ang)*sp;
+        ball.vy = -Math.cos(ang)*sp;
+        ball.y = paddle.y - paddle.h/2 - ball.r - 1;
+        S.combo = 0;
       }
+    }
 
-      // bumper (olive bar)
-      if(ball.y + ball.r >= bumper.y - bumper.h/2 &&
-         ball.y - ball.r <= bumper.y + bumper.h/2 &&
-         ball.x >= bumper.x - bumper.w/2 - ball.r &&
-         ball.x <= bumper.x + bumper.w/2 + ball.r){
-        const fromTop = ball.vy > 0 && ball.y < bumper.y;
-        if(fromTop){
-          ball.y = bumper.y - bumper.h/2 - ball.r;
-          ball.vy = -Math.abs(ball.vy);
+    // bumper (olive patrol bar)
+    if(ball.y+ball.r > bumper.y-bumper.h/2 && ball.y-ball.r < bumper.y+bumper.h/2 &&
+       ball.x+ball.r > bumper.x && ball.x-ball.r < bumper.x+bumper.w){
+      const rel = clamp((ball.x - (bumper.x+bumper.w/2))/(bumper.w/2), -1, 1);
+      const sp = Math.hypot(ball.vx, ball.vy);
+      const ang = rel*(Math.PI/2.6);
+      ball.vx = Math.sin(ang)*sp;
+      ball.vy = (ball.y < bumper.y ? -1 : 1)*Math.abs(Math.cos(ang)*sp);
+      if(ball.vy > -60 && ball.y < bumper.y) ball.vy = -Math.abs(ball.vy);
+      ball.y = ball.y < bumper.y ? bumper.y-bumper.h/2-ball.r-1 : bumper.y+bumper.h/2+ball.r+1;
+      S.combo = 0;
+    }
+
+    // bricks
+    for(const b of bricks){
+      if(!b.alive) continue;
+      if(ball.x+ball.r > b.x && ball.x-ball.r < b.x+b.w &&
+         ball.y+ball.r > b.y && ball.y-ball.r < b.y+b.h){
+        // resolve axis
+        const ox = Math.min(ball.x+ball.r-b.x, b.x+b.w-(ball.x-ball.r));
+        const oy = Math.min(ball.y+ball.r-b.y, b.y+b.h-(ball.y-ball.r));
+        if(ox < oy){ ball.vx = -ball.vx; ball.x += ball.vx>0?ox:-ox; }
+        else { ball.vy = -ball.vy; ball.y += ball.vy>0?oy:-oy; }
+        b.hp--;
+        if(b.hp<=0){
+          b.alive=false;
+          S.bricksCleared++; S.combo++;
+          S.score += 10 + Math.min(S.combo,5)*2;
         } else {
-          ball.y = bumper.y + bumper.h/2 + ball.r;
-          ball.vy = Math.abs(ball.vy);
+          S.score += 4;
         }
-        // dynamic deflection from bumper motion
-        const bvx = Math.cos(bumper.phase)*bumper.amp*0.9;
-        ball.vx += bvx*0.35;
-        const sp = Math.hypot(ball.vx, ball.vy);
-        ball.vx = ball.vx/sp*ball.speed; ball.vy = ball.vy/sp*ball.speed;
+        break;
       }
-
-      // bricks
-      for(const b of bricks){
-        if(!b.alive) continue;
-        if(ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
-           ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h){
-          // determine axis
-          const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
-          const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
-          if(overlapX < overlapY){
-            ball.vx = -ball.vx;
-            ball.x += ball.vx > 0 ? overlapX : -overlapX;
-          } else {
-            ball.vy = -ball.vy;
-            ball.y += ball.vy > 0 ? overlapY : -overlapY;
-          }
-          b.hp--;
-          if(b.hp<=0){
-            b.alive = false;
-            bricksCleared++;
-            combo++;
-            score += 10 + Math.min(40, combo*2);
-          } else {
-            score += 5;
-          }
-          break;
-        }
-      }
-    }
-
-    // miss
-    if(ball.y - ball.r > H){
-      misses++;
-      combo = 0;
-      resetBall();
     }
 
     // wave clear
     if(bricks.every(b=>!b.alive)){
-      wave++;
-      score += 100;
-      buildWave();
-      resetBall();
+      S.wave++;
+      S.score += 50;
+      bannerText = 'WAVE CLEARED!';
+      bannerTimer = 1.6;
+      resetWave();
+      return;
+    }
+
+    // miss
+    if(ball.y - ball.r > H){
+      S.misses++;
+      S.combo = 0;
+      relaunchTimer = 0.55;
+      ball.vx = 0; ball.vy = 0;
+      ball.x = paddle.x; ball.y = paddle.y - paddle.h/2 - ball.r - 2;
     }
   }
 
-  // ---------- Draw ----------
+  // ---- draw ----
   function roundRect(x,y,w,h,r){
-    r = Math.min(r, w/2, h/2);
     ctx.beginPath();
     ctx.moveTo(x+r,y);
     ctx.arcTo(x+w,y,x+w,y+h,r);
@@ -265,122 +236,101 @@
     ctx.fillStyle = CREAM;
     ctx.fillRect(0,0,W,H);
 
-    // subtle warm vignette bands
+    // subtle warm vignette band
     const g = ctx.createLinearGradient(0,0,0,H);
-    g.addColorStop(0,'rgba(217,155,67,0.06)');
+    g.addColorStop(0,'rgba(217,155,67,0.10)');
     g.addColorStop(0.5,'rgba(250,243,230,0)');
-    g.addColorStop(1,'rgba(200,90,54,0.05)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0,0,W,H);
+    g.addColorStop(1,'rgba(200,90,54,0.08)');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
 
     // bricks
     for(const b of bricks){
       if(!b.alive) continue;
-      const rowColors = [TERRA, OCHRE, OLIVE, TERRA, OCHRE];
-      const base = rowColors[b.row % rowColors.length];
       ctx.save();
       ctx.shadowColor = 'rgba(38,30,24,0.18)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = base;
-      roundRect(b.x, b.y, b.w, b.h, 7);
-      ctx.fill();
+      ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+      ctx.fillStyle = b.col;
+      roundRect(b.x, b.y, b.w, b.h, 8); ctx.fill();
       ctx.restore();
 
       // highlight
-      ctx.fillStyle = 'rgba(255,255,255,0.18)';
-      roundRect(b.x+3, b.y+3, b.w-6, b.h*0.35, 5);
-      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      roundRect(b.x+4, b.y+4, b.w-8, b.h*0.32, 5); ctx.fill();
 
-      // armored rim
-      if(b.maxhp===2){
-        ctx.strokeStyle = b.hp===2 ? '#8C5A2B' : 'rgba(140,90,43,0.45)';
+      // armored bronze rim
+      if(b.maxHp===2){
+        ctx.strokeStyle = b.hp===2 ? '#8A5A2B' : 'rgba(138,90,43,0.45)';
         ctx.lineWidth = 3;
-        roundRect(b.x+1.5, b.y+1.5, b.w-3, b.h-3, 6);
-        ctx.stroke();
+        roundRect(b.x+1.5, b.y+1.5, b.w-3, b.h-3, 7); ctx.stroke();
+      }
+      if(b.hp===1 && b.maxHp===2){
+        ctx.fillStyle='rgba(38,30,24,0.18)';
+        roundRect(b.x,b.y,b.w,b.h,8); ctx.fill();
       }
     }
 
     // bumper
     ctx.save();
-    ctx.shadowColor = 'rgba(38,30,24,0.22)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 4;
+    ctx.shadowColor='rgba(38,30,24,0.22)'; ctx.shadowBlur=12; ctx.shadowOffsetY=5;
     ctx.fillStyle = OLIVE;
-    roundRect(bumper.x - bumper.w/2, bumper.y - bumper.h/2, bumper.w, bumper.h, bumper.h/2);
-    ctx.fill();
+    roundRect(bumper.x, bumper.y-bumper.h/2, bumper.w, bumper.h, 7); ctx.fill();
     ctx.restore();
-    ctx.fillStyle = 'rgba(255,255,255,0.22)';
-    roundRect(bumper.x - bumper.w/2 + 4, bumper.y - bumper.h/2 + 3, bumper.w - 8, bumper.h*0.35, 4);
-    ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.25)';
+    roundRect(bumper.x+5, bumper.y-bumper.h/2+3, bumper.w-10, 4, 2); ctx.fill();
 
     // paddle
     ctx.save();
-    ctx.shadowColor = 'rgba(38,30,24,0.25)';
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 5;
+    ctx.shadowColor='rgba(38,30,24,0.25)'; ctx.shadowBlur=14; ctx.shadowOffsetY=6;
     ctx.fillStyle = INK;
-    roundRect(paddle.x - paddle.w/2, paddle.y - paddle.h/2, paddle.w, paddle.h, paddle.h/2);
-    ctx.fill();
+    roundRect(paddle.x-paddle.w/2, paddle.y-paddle.h/2, paddle.w, paddle.h, 8); ctx.fill();
     ctx.restore();
-    ctx.fillStyle = OCHRE;
-    roundRect(paddle.x - paddle.w/2 + 5, paddle.y - paddle.h/2 + 3, paddle.w - 10, paddle.h*0.32, 4);
-    ctx.fill();
+    ctx.fillStyle = TERRA;
+    roundRect(paddle.x-paddle.w/2+4, paddle.y-paddle.h/2+3, paddle.w-8, 5, 3); ctx.fill();
 
     // ball
     ctx.save();
-    ctx.shadowColor = 'rgba(168,35,28,0.45)';
-    ctx.shadowBlur = 14;
-    ctx.fillStyle = CRIMSON;
-    ctx.beginPath();
-    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2);
-    ctx.fill();
+    ctx.shadowColor='rgba(38,30,24,0.35)'; ctx.shadowBlur=12; ctx.shadowOffsetY=4;
+    ctx.fillStyle = CRIM;
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2); ctx.fill();
     ctx.restore();
     ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.beginPath();
-    ctx.arc(ball.x - ball.r*0.3, ball.y - ball.r*0.35, ball.r*0.32, 0, Math.PI*2);
-    ctx.fill();
+    ctx.beginPath(); ctx.arc(ball.x-ball.r*0.3, ball.y-ball.r*0.35, ball.r*0.32, 0, Math.PI*2); ctx.fill();
 
     // HUD
     ctx.fillStyle = INK;
-    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    const hudY = 18;
-    ctx.fillText(`SCORE ${score}`, 22, hudY);
-    ctx.fillStyle = 'rgba(38,30,24,0.72)';
-    ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
-    ctx.fillText(`WAVE ${wave}   BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, 22, hudY + 22);
+    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.textAlign='left'; ctx.textBaseline='top';
+    ctx.fillText(`SCORE ${S.score}`, 20, 18);
+    ctx.fillStyle = 'rgba(38,30,24,0.62)';
+    ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+    ctx.fillText(`WAVE ${S.wave}   BRICKS ${S.bricksCleared}/${S.bricksTotal}   MISSES ${S.misses}`, 20, 40);
 
-    // relaunch hint
-    if(!launched && relaunchTimer>0){
-      ctx.fillStyle = 'rgba(38,30,24,0.55)';
-      ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('relaunching…', W/2, paddle.y - 34);
+    // banner
+    if(bannerTimer>0){
+      const a = Math.min(1, bannerTimer/0.4);
+      ctx.globalAlpha = a;
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle = TERRA;
+      ctx.font = '800 42px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
+      ctx.fillText(bannerText, W/2, H*0.42);
+      ctx.globalAlpha = 1;
     }
   }
 
-  // ---------- Loop ----------
-  let last = performance.now();
+  // ---- loop ----
   function frame(now){
-    let dt = (now - last)/1000;
+    const dt = Math.min(0.033, (now-last)/1000);
     last = now;
-    if(dt > 0.05) dt = 0.05;
     update(dt);
     draw();
-    window.__gameStats = {
-      score, wave, bricksCleared, bricksTotal, misses, combo, powerupsCaught,
-      ballX: ball.x, ballY: ball.y, paddleX: paddle.x
-    };
     requestAnimationFrame(frame);
   }
 
-  window.addEventListener('resize', resize);
-  resize();
-  buildWave();
+  // ---- boot ----
+  layout();
+  makeBricks();
   paddle.x = W/2; paddle.targetX = W/2;
-  launchBall();
+  launchBall();          // auto-launch immediately, no click barrier
   requestAnimationFrame(frame);
 })();
 </script>

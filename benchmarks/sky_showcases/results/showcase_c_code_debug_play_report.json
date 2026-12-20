@@ -1,70 +1,76 @@
 {
   "showcase": "Code_Debug_Play",
   "model": "deepseek-v41-native",
+  "stage_cleared": true,
   "async_tools": true,
   "action_preemption": true,
   "video_fps": 30.0,
-  "live_video_frames_sent": 1122,
+  "live_video_frames_sent": 3354,
   "natural_preemptions": 0,
-  "async_results_completed": 70,
-  "v1_lines": 388,
-  "v1_codegen_seconds": 27.74,
+  "async_results_completed": 189,
+  "v1_lines": 338,
+  "v1_codegen_seconds": 26.98,
   "v1_usage": {},
-  "v2_lines": 595,
-  "v2_changed_lines": 269,
-  "v2_upgrade_seconds": 47.52,
+  "v2_lines": 507,
+  "v2_changed_lines": 210,
+  "v2_upgrade_seconds": 44.38,
   "v2_usage": {},
-  "visual_critique": "The layout is clean and the HUD sits well clear of the brick grid, with warm terracotta/ochre/olive tones that read nicely against the cream background. However, the paddle looks somewhat narrow and thin for tracking fast bounces, the crimson ball is a bit small against the open playfield, and the scene lacks bonus bri",
+  "visual_critique": "The layout is clean and warm with well-spaced brick rows, but the ball is small and low-contrast near the olive bumper while the dark paddle blends into the bottom edge and feels narrow for tracking. The HUD is plain and lacks combo/power-up feedback, and the bricks have no gold bonus variety or hit particles.",
   "console_errors": [],
-  "play_turns": 85,
-  "play_latency_ms_p50": 335.4,
-  "play_latency_ms_p90": 404.0,
+  "play_turns": 241,
+  "play_latency_ms_p50": 336.4,
+  "play_latency_ms_p90": 584.1,
   "final_game_stats": {
-    "score": 178,
-    "wave": 1,
-    "bricksCleared": 10,
-    "bricksTotal": 40,
-    "misses": 1,
-    "combo": 8,
-    "powerupsCaught": 0,
-    "ballX": 243.68203608274635,
-    "ballY": 722.0315974144717,
-    "paddleX": 248.94129481469042
+    "score": 548,
+    "wave": 2,
+    "bricksCleared": 0,
+    "bricksTotal": 21,
+    "misses": 6,
+    "combo": 0,
+    "powerupsCaught": 1,
+    "ballX": 717.5154975913516,
+    "ballY": 762.3192868224885,
+    "paddleX": 701.6929527223347
   },
-  "wall_seconds": 119.84,
-  "cdp_frames_meta": "/tmp/sky_showcase_c_30fps_v2/cdp_frames.json",
+  "wall_seconds": 192.22,
+  "cdp_frames_meta": "/tmp/sky_showcase_c_cleared/cdp_frames.json",
   "dialogue": [
     {
-      "t": 0.035,
+      "t": 0.044,
       "who": "you",
       "text": "Build a warm-palette HTML5 brick-breaker game from scratch, run it, visually inspect it, and play it live."
     },
     {
-      "t": 31.674,
+      "t": 30.881,
       "who": "you",
       "text": "Inspect the live game visually — fix any rough edges, add gold bonus bricks, warm hit sparks, and a combo counter."
     },
     {
-      "t": 79.258,
+      "t": 75.323,
       "who": "model",
-      "text": "The layout is clean and the HUD sits well clear of the brick grid, with warm terracotta/ochre/olive tones that read nicely against the cream background. However, the paddle looks s"
+      "text": "The layout is clean and warm with well-spaced brick rows, but the ball is small and low-contrast near the olive bumper while the dark paddle blends into the bottom edge and feels n"
     },
     {
-      "t": 81.411,
+      "t": 77.479,
       "who": "you",
       "text": "Now play your own game live — keep the ball alive and clear those gold bricks!"
     },
     {
-      "t": 97.589,
+      "t": 94.113,
       "who": "you",
       "text": "Keep chasing the ball — push that score higher!"
+    },
+    {
+      "t": 190.694,
+      "who": "model",
+      "text": "Wave 1 cleared! (0/21 bricks, score 548)"
     }
   ],
   "play_log": [
     {
       "turn": 1,
-      "t_video": 82.056,
-      "latency_ms": 567.3,
+      "t_video": 78.206,
+      "latency_ms": 645.8,
       "actions": [
         "left"
       ],
@@ -73,40 +79,40 @@
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 485.5576418836909,
-        "ballY": 687.7589522439168,
+        "ballX": 317.276171011603,
+        "ballY": 798.0177392846498,
         "paddleX": 537.5
       }
     },
     {
       "turn": 2,
-      "t_video": 82.491,
-      "latency_ms": 334.8,
+      "t_video": 78.632,
+      "latency_ms": 322.9,
       "actions": [
-        "right"
+        "left"
       ],
       "async_tools": true,
       "stats": {
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 477.3873787799737,
-        "ballY": 821.8332418367249,
-        "paddleX": 395.862194022862
+        "ballX": 252.81015469272285,
+        "ballY": 860.0731262052645,
+        "paddleX": 395.8169565287041
       }
     },
     {
       "turn": 3,
-      "t_video": 82.872,
-      "latency_ms": 282.4,
+      "t_video": 79.079,
+      "latency_ms": 346.2,
       "actions": [
         "left"
       ],
@@ -115,40 +121,40 @@
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 449.1928263880964,
-        "ballY": 863.8462816943539,
-        "paddleX": 548.8273953195959
+        "ballX": 121.4045363639606,
+        "ballY": 743.7425048210584,
+        "paddleX": 254.1581823161118
       }
     },
     {
       "turn": 4,
-      "t_video": 83.238,
-      "latency_ms": 267.0,
+      "t_video": 79.496,
+      "latency_ms": 316.7,
       "actions": [
-        "wait"
+        "left"
       ],
       "async_tools": true,
       "stats": {
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 384.59922260753143,
-        "ballY": 770.3041698963015,
-        "paddleX": 395.8308798099293
+        "ballX": 19.399015756328453,
+        "ballY": 636.0462006684799,
+        "paddleX": 123.64777248375468
       }
     },
     {
       "turn": 5,
-      "t_video": 83.656,
-      "latency_ms": 317.7,
+      "t_video": 80.134,
+      "latency_ms": 536.4,
       "actions": [
         "left"
       ],
@@ -157,19 +163,19 @@
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 311.19820080398216,
-        "ballY": 664.007475087879,
-        "paddleX": 395.78800169636247
+        "ballX": 204.33052261767307,
+        "ballY": 472.3302395071067,
+        "paddleX": 123.62500002961352
       }
     },
     {
       "turn": 6,
-      "t_video": 84.159,
-      "latency_ms": 404.0,
+      "t_video": 80.836,
+      "latency_ms": 603.0,
       "actions": [
         "right"
       ],
@@ -178,313 +184,313 @@
         "score": 12,
         "wave": 1,
         "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 220.1999577905109,
-        "ballY": 532.2271234247378,
-        "paddleX": 242.78911629858953
+        "ballX": 413.6158707426153,
+        "ballY": 287.0543365158595,
+        "paddleX": 152.58961359999967
       }
     },
     {
       "turn": 7,
-      "t_video": 84.573,
-      "latency_ms": 314.5,
+      "t_video": 81.236,
+      "latency_ms": 299.2,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 12,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 1,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
-        "combo": 1,
+        "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 149.74061360663845,
-        "ballY": 430.19045934177893,
-        "paddleX": 384.48606191131796
+        "ballX": 404.5117886792802,
+        "ballY": 318.28812299122615,
+        "paddleX": 276.5707292934964
       }
     },
     {
       "turn": 8,
-      "t_video": 84.985,
-      "latency_ms": 313.0,
+      "t_video": 81.673,
+      "latency_ms": 337.9,
       "actions": [
-        "left"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 76.3572066391351,
-        "ballY": 410.55827059055247,
-        "paddleX": 242.797310926852
+        "ballX": 273.13537159903524,
+        "ballY": 434.5928931262367,
+        "paddleX": 429.6063344024681
       }
     },
     {
       "turn": 9,
-      "t_video": 85.424,
-      "latency_ms": 336.6,
+      "t_video": 82.082,
+      "latency_ms": 305.9,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 18.48241802298407,
-        "ballY": 521.1149961244383,
-        "paddleX": 129.0033491904109
+        "ballX": 156.33037752902447,
+        "ballY": 537.9978899121983,
+        "paddleX": 429.62499642413223
       }
     },
     {
       "turn": 10,
-      "t_video": 85.839,
-      "latency_ms": 315.7,
+      "t_video": 82.49,
+      "latency_ms": 308.3,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 91.86582499048741,
-        "ballY": 627.3861817668401,
-        "paddleX": 129.00000013289596
+        "ballX": 34.648774956590785,
+        "ballY": 645.7200453139733,
+        "paddleX": 287.9419567190388
       }
     },
     {
       "turn": 11,
-      "t_video": 86.52,
-      "latency_ms": 581.9,
+      "t_video": 82.931,
+      "latency_ms": 340.4,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 212.22799969258782,
-        "ballY": 801.6903131865546,
-        "paddleX": 129.00000000000003
+        "ballX": 107.00276130883657,
+        "ballY": 757.7335080823659,
+        "paddleX": 146.22130071503312
       }
     },
     {
       "turn": 12,
-      "t_video": 87.249,
-      "latency_ms": 626.2,
+      "t_video": 83.41,
+      "latency_ms": 379.0,
       "actions": [
-        "right"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 0,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 341.41520725371794,
-        "ballY": 988.7745367826595,
-        "paddleX": 129.00000000000003
+        "ballX": 248.13239539392708,
+        "ballY": 882.6725954490033,
+        "paddleX": 123.62572818772111
       }
     },
     {
       "turn": 13,
-      "t_video": 87.71,
-      "latency_ms": 355.6,
+      "t_video": 83.818,
+      "latency_ms": 309.8,
       "actions": [
-        "wait"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 0,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
+        "misses": 0,
+        "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 270.5718708139706,
-        "ballY": 895.85,
-        "paddleX": 270.5718708139706
+        "ballX": 364.9665907124555,
+        "ballY": 986.103443484161,
+        "paddleX": 123.62500013914561
       }
     },
     {
       "turn": 14,
-      "t_video": 88.088,
-      "latency_ms": 280.2,
+      "t_video": 84.23,
+      "latency_ms": 313.4,
       "actions": [
         "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 258.14647702245463,
-        "ballY": 819.3531963566564,
-        "paddleX": 270.57599963171015
+        "ballX": 276.51891487940907,
+        "ballY": 897.85,
+        "paddleX": 276.51891487940907
       }
     },
     {
       "turn": 15,
-      "t_video": 88.458,
-      "latency_ms": 270.8,
+      "t_video": 84.681,
+      "latency_ms": 351.4,
       "actions": [
-        "left"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 239.91508927603505,
-        "ballY": 707.1476847725999,
-        "paddleX": 270.5759999999507
+        "ballX": 258.2396765849993,
+        "ballY": 782.332004263192,
+        "paddleX": 276.5569974974027
       }
     },
     {
       "turn": 16,
-      "t_video": 88.87,
-      "latency_ms": 313.2,
+      "t_video": 85.086,
+      "latency_ms": 304.6,
       "actions": [
-        "right"
+        "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 219.20280093363417,
-        "ballY": 579.673411181332,
-        "paddleX": 129.00928291743097
+        "ballX": 233.81047950798882,
+        "ballY": 628.2566514965254,
+        "paddleX": 276.5569999995203
       }
     },
     {
       "turn": 17,
-      "t_video": 89.287,
-      "latency_ms": 316.3,
+      "t_video": 85.498,
+      "latency_ms": 313.0,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 26,
+        "score": 38,
         "wave": 1,
-        "bricksCleared": 2,
-        "bricksTotal": 40,
+        "bricksCleared": 3,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 198.49051259123337,
-        "ballY": 452.199137590065,
-        "paddleX": 270.702686276285
+        "ballX": 203.87867159185816,
+        "ballY": 753.8998171919571,
+        "paddleX": 123.66300377192583
       }
     },
     {
       "turn": 18,
-      "t_video": 89.688,
-      "latency_ms": 299.7,
+      "t_video": 85.945,
+      "latency_ms": 348.2,
       "actions": [
-        "right"
+        "left"
       ],
       "async_tools": true,
       "stats": {
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 178.6035338659325,
-        "ballY": 403.73810921925485,
-        "paddleX": 129.01394597049676
+        "ballX": 157.8816346186524,
+        "ballY": 879.9628042642191,
+        "paddleX": 265.32283634278855
       }
     },
     {
       "turn": 19,
-      "t_video": 90.105,
-      "latency_ms": 316.0,
+      "t_video": 86.387,
+      "latency_ms": 339.3,
       "actions": [
-        "left"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 157.88627377885027,
-        "ballY": 531.2429815319797,
-        "paddleX": 270.70271382525175
+        "ballX": 37.20373538652259,
+        "ballY": 752.53794547709,
+        "paddleX": 123.70717791463244
       }
     },
     {
       "turn": 20,
-      "t_video": 90.522,
-      "latency_ms": 317.5,
+      "t_video": 86.8,
+      "latency_ms": 314.0,
       "actions": [
-        "wait"
+        "left"
       ],
       "async_tools": true,
       "stats": {
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 137.17398543644939,
-        "ballY": 658.7172551232476,
-        "paddleX": 129.07729996615654
+        "ballX": 85.64844189436117,
+        "ballY": 639.2997209682609,
+        "paddleX": 123.69300272316396
       }
     },
     {
       "turn": 21,
-      "t_video": 90.889,
-      "latency_ms": 268.3,
+      "t_video": 87.249,
+      "latency_ms": 350.1,
       "actions": [
         "wait"
       ],
@@ -493,1357 +499,4633 @@
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 118.94259769002986,
-        "ballY": 770.9227667073036,
-        "paddleX": 129.0680012417173
+        "ballX": 206.3263411264909,
+        "ballY": 511.8748621811317,
+        "paddleX": 123.62500446853099
       }
     },
     {
       "turn": 22,
-      "t_video": 91.271,
-      "latency_ms": 283.5,
+      "t_video": 87.659,
+      "latency_ms": 311.1,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 99.88590032651024,
-        "ballY": 888.2076660532782,
-        "paddleX": 129.06800000011222
+        "ballX": 318.0740758154427,
+        "ballY": 393.8794429442503,
+        "paddleX": 123.62500000059873
       }
     },
     {
       "turn": 23,
-      "t_video": 91.673,
-      "latency_ms": 301.0,
+      "t_video": 88.068,
+      "latency_ms": 307.9,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
         "score": 38,
         "wave": 1,
         "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 70.05942799067209,
-        "ballY": 787.718888262343,
-        "paddleX": 129.00000403924733
+        "ballX": 425.34331957733616,
+        "ballY": 280.61290180013543,
+        "paddleX": 265.15971605867907
       }
     },
     {
       "turn": 24,
-      "t_video": 92.122,
-      "latency_ms": 348.5,
+      "t_video": 88.515,
+      "latency_ms": 348.8,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 38,
+        "score": 54,
         "wave": 1,
-        "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksCleared": 4,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 35.489216344556475,
-        "ballY": 652.5702646410024,
-        "paddleX": 129.00000000007108
+        "ballX": 382.4623528928659,
+        "ballY": 242.13495292904324,
+        "paddleX": 406.82472099878
       }
     },
     {
       "turn": 25,
-      "t_video": 92.591,
-      "latency_ms": 368.6,
+      "t_video": 88.958,
+      "latency_ms": 344.1,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 38,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 3,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 1,
+        "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 18.63252595097131,
-        "ballY": 512.4361584594078,
-        "paddleX": 129.00000000000003
+        "ballX": 407.96462542109936,
+        "ballY": 369.55981171617253,
+        "paddleX": 559.8263801768301
       }
     },
     {
       "turn": 26,
-      "t_video": 93.278,
-      "latency_ms": 588.6,
+      "t_video": 89.366,
+      "latency_ms": 307.9,
       "actions": [
-        "left"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 72.40841073381777,
-        "ballY": 343.49202932343,
-        "paddleX": 129.00000000000003
+        "ballX": 515.2338691829927,
+        "ballY": 482.82635286028744,
+        "paddleX": 418.1743955255431
       }
     },
     {
       "turn": 27,
-      "t_video": 93.97,
-      "latency_ms": 592.4,
+      "t_video": 89.78,
+      "latency_ms": 315.5,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 124.90903882038529,
-        "ballY": 548.7377390630392,
-        "paddleX": 129.00000000000003
+        "ballX": 626.954786561005,
+        "ballY": 600.793455461883,
+        "paddleX": 418.13300556076797
       }
     },
     {
       "turn": 28,
-      "t_video": 94.56,
-      "latency_ms": 487.2,
+      "t_video": 90.219,
+      "latency_ms": 339.3,
       "actions": [
-        "wait"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 170.99497207928457,
-        "ballY": 728.9058708640217,
-        "paddleX": 129.00000000000003
+        "ballX": 747.6595031040757,
+        "ballY": 728.246630884298,
+        "paddleX": 559.8308352889115
       }
     },
     {
       "turn": 29,
-      "t_video": 94.952,
-      "latency_ms": 293.6,
+      "t_video": 90.632,
+      "latency_ms": 314.1,
       "actions": [
         "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
         "combo": 2,
         "powerupsCaught": 0,
-        "ballX": 200.44111013252018,
-        "ballY": 844.0224651619322,
-        "paddleX": 129.00000000000003
+        "ballX": 854.9019295550286,
+        "ballY": 841.4848553931265,
+        "paddleX": 701.4475716565394
       }
     },
     {
       "turn": 30,
-      "t_video": 95.359,
-      "latency_ms": 303.9,
+      "t_video": 91.08,
+      "latency_ms": 349.1,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 2,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 188.35238930977624,
-        "ballY": 835.9802686209993,
-        "paddleX": 270.6980617193136
+        "ballX": 965.0489497576416,
+        "ballY": 824.2577002281773,
+        "paddleX": 843.1867634965404
       }
     },
     {
       "turn": 31,
-      "t_video": 95.773,
-      "latency_ms": 316.0,
+      "t_video": 91.764,
+      "latency_ms": 584.1,
       "actions": [
         "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 2,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 138.0285660667664,
-        "ballY": 717.0088008515951,
-        "paddleX": 129.00928456412552
+        "ballX": 1013.2687796090827,
+        "ballY": 605.6625987527743,
+        "paddleX": 951.3749494809467
       }
     },
     {
       "turn": 32,
-      "t_video": 96.199,
-      "latency_ms": 326.5,
+      "t_video": 92.427,
+      "latency_ms": 564.2,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 68,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 5,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 2,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 85.70000208501429,
-        "ballY": 593.2978889617873,
-        "paddleX": 281.99153315743683
+        "ballX": 864.5303462075171,
+        "ballY": 392.4412135559607,
+        "paddleX": 951.3749999999678
       }
     },
     {
       "turn": 33,
-      "t_video": 96.591,
-      "latency_ms": 287.5,
+      "t_video": 93.163,
+      "latency_ms": 633.4,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 39.40981382236584,
-        "ballY": 483.86241116958047,
-        "paddleX": 140.37689204177744
+        "ballX": 700.9091442672709,
+        "ballY": 456.90857235648485,
+        "paddleX": 951.3749999999999
       }
     },
     {
       "turn": 34,
-      "t_video": 97.038,
-      "latency_ms": 348.5,
+      "t_video": 93.601,
+      "latency_ms": 337.1,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 52,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 4,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 33.82850287641459,
-        "ballY": 355.3835042911747,
-        "paddleX": 129.0002002368515
+        "ballX": 604.2269312566215,
+        "ballY": 595.5056713750571,
+        "paddleX": 809.6833029132172
       }
     },
     {
       "turn": 35,
-      "t_video": 97.488,
-      "latency_ms": 350.7,
+      "t_video": 94.014,
+      "latency_ms": 314.6,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 68,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 3,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 88.16180759690937,
-        "ballY": 326.425746413205,
-        "paddleX": 129.00000000353475
+        "ballX": 511.24867563341104,
+        "ballY": 728.7930269278806,
+        "paddleX": 656.7009785185037
       }
     },
     {
       "turn": 36,
-      "t_video": 98.108,
-      "latency_ms": 519.6,
+      "t_video": 94.43,
+      "latency_ms": 316.7,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 68,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 3,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 164.64387445507603,
-        "ballY": 507.23839469341453,
-        "paddleX": 129.00000000000003
+        "ballX": 418.2704200101998,
+        "ballY": 862.0803824807053,
+        "paddleX": 515.0479169603182
       }
     },
     {
       "turn": 37,
-      "t_video": 98.902,
-      "latency_ms": 694.4,
+      "t_video": 95.25,
+      "latency_ms": 719.4,
       "actions": [
-        "right"
+        "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 68,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 3,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 259.2410684705536,
-        "ballY": 730.8773452664275,
-        "paddleX": 129.00000000000003
+        "ballX": 394.62953335802405,
+        "ballY": 632.3933581632845,
+        "paddleX": 373.37500555278683
       }
     },
     {
       "turn": 38,
-      "t_video": 99.305,
-      "latency_ms": 300.2,
+      "t_video": 95.689,
+      "latency_ms": 340.2,
       "actions": [
         "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 68,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 3,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 307.5480742233825,
-        "ballY": 845.0808180472334,
-        "paddleX": 270.6980566226708
+        "ballX": 398.633061298695,
+        "ballY": 456.9390285956496,
+        "paddleX": 373.37500000036255
       }
     },
     {
       "turn": 39,
-      "t_video": 99.74,
-      "latency_ms": 336.6,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 68,
-        "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 3,
-        "powerupsCaught": 0,
-        "ballX": 285.0365001746522,
-        "ballY": 842.596159187162,
-        "paddleX": 423.70352562504667
-      }
-    },
-    {
-      "turn": 40,
-      "t_video": 100.188,
-      "latency_ms": 348.4,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 68,
-        "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 3,
-        "powerupsCaught": 0,
-        "ballX": 195.02670756292974,
-        "ballY": 736.0199553047069,
-        "paddleX": 270.6496508857796
-      }
-    },
-    {
-      "turn": 41,
-      "t_video": 100.625,
-      "latency_ms": 337.0,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 68,
-        "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 3,
-        "powerupsCaught": 0,
-        "ballX": 105.01691495120721,
-        "ballY": 629.4437514222521,
-        "paddleX": 129.00412535588498
-      }
-    },
-    {
-      "turn": 42,
-      "t_video": 101.073,
-      "latency_ms": 348.8,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 68,
-        "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 3,
-        "powerupsCaught": 0,
-        "ballX": 18.34748575418647,
-        "ballY": 526.8227088838797,
-        "paddleX": 270.63780754199405
-      }
-    },
-    {
-      "turn": 43,
-      "t_video": 101.555,
-      "latency_ms": 382.9,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 68,
-        "wave": 1,
-        "bricksCleared": 5,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 3,
-        "powerupsCaught": 0,
-        "ballX": 96.36443137315638,
-        "ballY": 412.3361823132604,
-        "paddleX": 129.00182975039795
-      }
-    },
-    {
-      "turn": 44,
-      "t_video": 101.99,
-      "latency_ms": 334.4,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 86,
-        "wave": 1,
-        "bricksCleared": 6,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 4,
-        "powerupsCaught": 0,
-        "ballX": 167.4692731705963,
-        "ballY": 309.7151397748864,
-        "paddleX": 129.00000004835462
-      }
-    },
-    {
-      "turn": 45,
-      "t_video": 102.436,
-      "latency_ms": 347.8,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 77.47948273501001,
-        "ballY": 261.87507860598697,
-        "paddleX": 129.00000000000085
-      }
-    },
-    {
-      "turn": 46,
-      "t_video": 102.915,
-      "latency_ms": 378.7,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 36.3178986130693,
-        "ballY": 376.33792157574413,
-        "paddleX": 270.71016159334874
-      }
-    },
-    {
-      "turn": 47,
-      "t_video": 103.324,
-      "latency_ms": 307.1,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 116.34660533295914,
-        "ballY": 471.096008627679,
-        "paddleX": 129.01390221502535
-      }
-    },
-    {
-      "turn": 48,
-      "t_video": 103.759,
-      "latency_ms": 336.3,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 206.35639794468165,
-        "ballY": 577.6722125101344,
-        "paddleX": 129.0000002446811
-      }
-    },
-    {
-      "turn": 49,
-      "t_video": 104.172,
-      "latency_ms": 314.9,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 286.3451003122986,
-        "ballY": 672.3829323603426,
-        "paddleX": 129.00000000001458
-      }
-    },
-    {
-      "turn": 50,
-      "t_video": 104.651,
-      "latency_ms": 379.8,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 383.0156175772893,
-        "ballY": 786.8457753300999,
-        "paddleX": 281.99748971190394
-      }
-    },
-    {
-      "turn": 51,
-      "t_video": 105.124,
-      "latency_ms": 369.2,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 476.365773603713,
-        "ballY": 897.3771405566364,
-        "paddleX": 423.7092485353218
-      }
-    },
-    {
-      "turn": 52,
-      "t_video": 105.537,
-      "latency_ms": 314.5,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 534.1153697798671,
-        "ballY": 786.4342992029004,
-        "paddleX": 423.71199989082425
-      }
-    },
-    {
-      "turn": 53,
-      "t_video": 105.974,
-      "latency_ms": 336.3,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 593.0758385260092,
-        "ballY": 665.7432413144426,
-        "paddleX": 565.349805865416
-      }
-    },
-    {
-      "turn": 54,
-      "t_video": 106.388,
-      "latency_ms": 315.9,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 649.7774940222417,
-        "ballY": 549.6759350090638,
-        "paddleX": 565.3559997549482
-      }
-    },
-    {
-      "turn": 55,
-      "t_video": 106.833,
-      "latency_ms": 345.9,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 106,
-        "wave": 1,
-        "bricksCleared": 7,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 5,
-        "powerupsCaught": 0,
-        "ballX": 711.0103833270285,
-        "ballY": 424.33327161232614,
-        "paddleX": 707.0638702259148
-      }
-    },
-    {
-      "turn": 56,
-      "t_video": 107.273,
-      "latency_ms": 335.4,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 769.9708520731709,
-        "ballY": 428.4194559068293,
-        "paddleX": 565.4301918411893
-      }
-    },
-    {
-      "turn": 57,
-      "t_video": 107.716,
-      "latency_ms": 344.8,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 831.2037413779576,
-        "ballY": 553.7621193035669,
-        "paddleX": 718.4183596116808
-      }
-    },
-    {
-      "turn": 58,
-      "t_video": 108.156,
-      "latency_ms": 335.4,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 890.1642101240998,
-        "ballY": 674.4531771920249,
-        "paddleX": 860.0618079564471
-      }
-    },
-    {
-      "turn": 59,
-      "t_video": 108.538,
-      "latency_ms": 282.1,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 942.3210245030431,
-        "ballY": 781.217272480845,
-        "paddleX": 860.0679994477263
-      }
-    },
-    {
-      "turn": 60,
-      "t_video": 108.952,
-      "latency_ms": 314.4,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 999.0226799992753,
-        "ballY": 897.2845787862235,
-        "paddleX": 945.9966004251962
-      }
-    },
-    {
-      "turn": 61,
-      "t_video": 109.326,
-      "latency_ms": 272.8,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 1050.591856376555,
-        "ballY": 795.4590755767543,
-        "paddleX": 945.9999996958778
-      }
-    },
-    {
-      "turn": 62,
-      "t_video": 109.773,
-      "latency_ms": 347.8,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 1022.7265493659628,
-        "ballY": 674.4109941664025,
-        "paddleX": 945.9999999999919
-      }
-    },
-    {
-      "turn": 63,
-      "t_video": 110.177,
-      "latency_ms": 304.9,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 966.6908230188212,
-        "ballY": 558.055131878557,
-        "paddleX": 945.9999999999999
-      }
-    },
-    {
-      "turn": 64,
-      "t_video": 110.622,
-      "latency_ms": 345.2,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 128,
-        "wave": 1,
-        "bricksCleared": 8,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 6,
-        "powerupsCaught": 0,
-        "ballX": 908.4088253562755,
-        "ballY": 437.0349803439348,
-        "paddleX": 945.9999999999999
-      }
-    },
-    {
-      "turn": 65,
-      "t_video": 111.033,
-      "latency_ms": 310.1,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 852.3596482826945,
-        "ballY": 414.5911729648463,
-        "paddleX": 945.9999999999999
-      }
-    },
-    {
-      "turn": 66,
-      "t_video": 111.509,
-      "latency_ms": 372.3,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 787.352287400377,
-        "ballY": 549.5762623640683,
-        "paddleX": 804.3578349451002
-      }
-    },
-    {
-      "turn": 67,
-      "t_video": 111.955,
-      "latency_ms": 346.8,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 729.0702897378317,
-        "ballY": 670.5964138986903,
-        "paddleX": 945.9938074814661
-      }
-    },
-    {
-      "turn": 68,
-      "t_video": 112.369,
-      "latency_ms": 314.9,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 673.0211126642495,
-        "ballY": 786.9802060622667,
-        "paddleX": 804.2972857098534
-      }
-    },
-    {
-      "turn": 69,
-      "t_video": 112.812,
-      "latency_ms": 342.1,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 613.8623604187806,
-        "ballY": 883.3047290020237,
-        "paddleX": 662.6481250091525
-      }
-    },
-    {
-      "turn": 70,
-      "t_video": 113.26,
-      "latency_ms": 344.1,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 565.6704537261373,
-        "ballY": 752.4263805622344,
-        "paddleX": 521.0041361814932
-      }
-    },
-    {
-      "turn": 71,
-      "t_video": 113.738,
-      "latency_ms": 378.6,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 515.6896943067378,
-        "ballY": 616.6899116091175,
-        "paddleX": 662.6412439527951
-      }
-    },
-    {
-      "turn": 72,
-      "t_video": 114.148,
-      "latency_ms": 310.9,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 471.0433579886817,
-        "ballY": 495.4405325699879,
-        "paddleX": 520.9412611029028
-      }
-    },
-    {
-      "turn": 73,
-      "t_video": 114.59,
-      "latency_ms": 340.3,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 442.68833644405856,
-        "ballY": 581.7756806154161,
-        "paddleX": 379.29419208003213
-      }
-    },
-    {
-      "turn": 74,
-      "t_video": 115.037,
-      "latency_ms": 348.5,
-      "actions": [
-        "left"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 417.70965539997667,
-        "ballY": 718.9896283550614,
-        "paddleX": 532.2823434727562
-      }
-    },
-    {
-      "turn": 75,
-      "t_video": 115.487,
-      "latency_ms": 350.0,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 392.7254223040959,
-        "ballY": 856.2340748605964,
-        "paddleX": 390.58013185714793
-      }
-    },
-    {
-      "turn": 76,
-      "t_video": 115.857,
-      "latency_ms": 269.6,
-      "actions": [
-        "wait"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 381.02919417038714,
-        "ballY": 830.7574900480951,
-        "paddleX": 390.5760005517017
-      }
-    },
-    {
-      "turn": 77,
-      "t_video": 116.267,
+      "t_video": 96.104,
       "latency_ms": 312.1,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 152,
+        "score": 80,
         "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
+        "bricksCleared": 6,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 7,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 374.55401433072336,
-        "ballY": 701.7739199236655,
-        "paddleX": 390.57600000003504
+        "ballX": 402.33943849888044,
+        "ballY": 294.50730926703557,
+        "paddleX": 514.9900171311936
       }
     },
     {
-      "turn": 78,
-      "t_video": 116.674,
-      "latency_ms": 303.2,
-      "actions": [
-        "right"
-      ],
-      "async_tools": true,
-      "stats": {
-        "score": 152,
-        "wave": 1,
-        "bricksCleared": 9,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 7,
-        "powerupsCaught": 0,
-        "ballX": 368.33684693786324,
-        "ballY": 577.9298775574341,
-        "paddleX": 248.94591699129487
-      }
-    },
-    {
-      "turn": 79,
-      "t_video": 117.088,
-      "latency_ms": 314.5,
+      "turn": 40,
+      "t_video": 96.547,
+      "latency_ms": 340.8,
       "actions": [
         "wait"
       ],
       "async_tools": true,
       "stats": {
-        "score": 152,
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 406.19439106930855,
+        "ballY": 271.12839691054967,
+        "paddleX": 373.3952735584192
+      }
+    },
+    {
+      "turn": 41,
+      "t_video": 96.951,
+      "latency_ms": 303.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 409.75308257212697,
+        "ballY": 427.08780097066926,
+        "paddleX": 373.3750038839625
+      }
+    },
+    {
+      "turn": 42,
+      "t_video": 97.397,
+      "latency_ms": 347.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 413.75661051279775,
+        "ballY": 602.5421305383044,
+        "paddleX": 514.9987248889021
+      }
+    },
+    {
+      "turn": 43,
+      "t_video": 97.839,
+      "latency_ms": 342.0,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 417.76013845346864,
+        "ballY": 777.9964601059396,
+        "paddleX": 373.38917971158827
+      }
+    },
+    {
+      "turn": 44,
+      "t_video": 98.283,
+      "latency_ms": 343.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 438.2643769836297,
+        "ballY": 856.9988132764407,
+        "paddleX": 373.37500133564185
+      }
+    },
+    {
+      "turn": 45,
+      "t_video": 98.697,
+      "latency_ms": 314.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 501.5415739044267,
+        "ballY": 707.2685589727539,
+        "paddleX": 526.4050620910162
+      }
+    },
+    {
+      "turn": 46,
+      "t_video": 99.141,
+      "latency_ms": 343.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 569.8590849753443,
+        "ballY": 545.6116145469886,
+        "paddleX": 384.8131737714608
+      }
+    },
+    {
+      "turn": 47,
+      "t_video": 99.55,
+      "latency_ms": 308.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 92,
+        "wave": 1,
+        "bricksCleared": 7,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 630.5705798137003,
+        "ballY": 401.9524766006247,
+        "paddleX": 526.4015660453539
+      }
+    },
+    {
+      "turn": 48,
+      "t_video": 99.997,
+      "latency_ms": 348.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 698.8880908846178,
+        "ballY": 373.508262029428,
+        "paddleX": 668.0728160461025
+      }
+    },
+    {
+      "turn": 49,
+      "t_video": 100.446,
+      "latency_ms": 348.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 767.1904202864082,
+        "ballY": 535.1292826897641,
+        "paddleX": 526.3892354687944
+      }
+    },
+    {
+      "turn": 50,
+      "t_video": 100.882,
+      "latency_ms": 336.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 832.9877742822651,
+        "ballY": 690.82288205449,
+        "paddleX": 668.0667476422576
+      }
+    },
+    {
+      "turn": 51,
+      "t_video": 101.296,
+      "latency_ms": 315.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 896.2497895339345,
+        "ballY": 840.5172125927485,
+        "paddleX": 809.7020870835111
+      }
+    },
+    {
+      "turn": 52,
+      "t_video": 101.699,
+      "latency_ms": 303.8,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 903.3780643784618,
+        "ballY": 809.6945781058791,
+        "paddleX": 951.3335574952664
+      }
+    },
+    {
+      "turn": 53,
+      "t_video": 102.079,
+      "latency_ms": 280.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 873.5271189774776,
+        "ballY": 663.1785525842067,
+        "paddleX": 951.3749886773129
+      }
+    },
+    {
+      "turn": 54,
+      "t_video": 102.516,
+      "latency_ms": 336.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 839.7910348818953,
+        "ballY": 497.593279087753,
+        "paddleX": 809.7512691787607
+      }
+    },
+    {
+      "turn": 55,
+      "t_video": 102.958,
+      "latency_ms": 342.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 104,
+        "wave": 1,
+        "bricksCleared": 8,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 804.7547139887216,
+        "ballY": 325.6261129825033,
+        "paddleX": 951.3608233049283
+      }
+    },
+    {
+      "turn": 56,
+      "t_video": 103.433,
+      "latency_ms": 374.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
         "wave": 1,
         "bricksCleared": 9,
-        "bricksTotal": 40,
+        "bricksTotal": 21,
         "misses": 1,
-        "combo": 7,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 361.86011280635114,
-        "ballY": 448.9153464224107,
-        "paddleX": 401.9193163094624
+        "ballX": 768.4259421470445,
+        "ballY": 355.5792071117116,
+        "paddleX": 809.7409398750472
+      }
+    },
+    {
+      "turn": 57,
+      "t_video": 103.847,
+      "latency_ms": 315.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 735.9900948490532,
+        "ballY": 514.7825879993711,
+        "paddleX": 951.3460103695095
+      }
+    },
+    {
+      "turn": 58,
+      "t_video": 104.289,
+      "latency_ms": 341.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 700.9537739558789,
+        "ballY": 686.7497541046198,
+        "paddleX": 809.6771980466194
+      }
+    },
+    {
+      "turn": 59,
+      "t_video": 104.699,
+      "latency_ms": 308.8,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 669.8103776063906,
+        "ballY": 839.6094573092854,
+        "paddleX": 667.9924052240397
+      }
+    },
+    {
+      "turn": 60,
+      "t_video": 105.113,
+      "latency_ms": 315.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 647.6639551000808,
+        "ballY": 801.8211121531417,
+        "paddleX": 667.9510055620335
+      }
+    },
+    {
+      "turn": 61,
+      "t_video": 105.518,
+      "latency_ms": 304.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 632.990226284297,
+        "ballY": 646.5127682606103,
+        "paddleX": 667.951000001064
+      }
+    },
+    {
+      "turn": 62,
+      "t_video": 105.964,
+      "latency_ms": 347.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 616.4786129343363,
+        "ballY": 471.7520542955384,
+        "paddleX": 514.9015977103192
+      }
+    },
+    {
+      "turn": 63,
+      "t_video": 106.403,
+      "latency_ms": 340.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 116,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 599.9743364487837,
+        "ballY": 297.0689945024145,
+        "paddleX": 656.5127894581437
+      }
+    },
+    {
+      "turn": 64,
+      "t_video": 106.822,
+      "latency_ms": 319.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 584.6879794549409,
+        "ballY": 257.90062895969936,
+        "paddleX": 798.1420817423616
+      }
+    },
+    {
+      "turn": 65,
+      "t_video": 107.297,
+      "latency_ms": 373.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 567.571074791329,
+        "ballY": 439.0678121103381,
+        "paddleX": 939.8050575654418
+      }
+    },
+    {
+      "turn": 66,
+      "t_video": 108.0,
+      "latency_ms": 601.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 541.8920493637074,
+        "ballY": 710.857413922268,
+        "paddleX": 951.3749963906439
+      }
+    },
+    {
+      "turn": 67,
+      "t_video": 108.574,
+      "latency_ms": 475.9,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 1,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 520.4940843180921,
+        "ballY": 937.3358064035514,
+        "paddleX": 951.3749999999864
+      }
+    },
+    {
+      "turn": 68,
+      "t_video": 108.998,
+      "latency_ms": 319.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 951.3749999999999,
+        "ballY": 897.85,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 69,
+      "t_video": 109.412,
+      "latency_ms": 314.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 826.0811505162623,
+        "ballY": 841.4772106218976,
+        "paddleX": 809.7599806218911
+      }
+    },
+    {
+      "turn": 70,
+      "t_video": 109.819,
+      "latency_ms": 306.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 869.4963535581669,
+        "ballY": 684.911183589115,
+        "paddleX": 809.7310038930971
+      }
+    },
+    {
+      "turn": 71,
+      "t_video": 110.264,
+      "latency_ms": 345.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 914.6623377116996,
+        "ballY": 522.0314041459839,
+        "paddleX": 951.3547719820593
+      }
+    },
+    {
+      "turn": 72,
+      "t_video": 110.676,
+      "latency_ms": 313.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 120,
+        "wave": 1,
+        "bricksCleared": 9,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 958.0775407536042,
+        "ballY": 365.46537711320127,
+        "paddleX": 951.3749972827173
+      }
+    },
+    {
+      "turn": 73,
+      "t_video": 111.149,
+      "latency_ms": 369.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 132,
+        "wave": 1,
+        "bricksCleared": 10,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 1006.7034018658289,
+        "ballY": 420.4055787562049,
+        "paddleX": 951.3749999998747
+      }
+    },
+    {
+      "turn": 74,
+      "t_video": 111.882,
+      "latency_ms": 633.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 132,
+        "wave": 1,
+        "bricksCleared": 10,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 1047.952665993554,
+        "ballY": 696.0309369555408,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 75,
+      "t_video": 112.607,
+      "latency_ms": 625.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 132,
+        "wave": 1,
+        "bricksCleared": 10,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1013.9901121819335,
+        "ballY": 831.2819859412936,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 76,
+      "t_video": 113.347,
+      "latency_ms": 639.1,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 132,
+        "wave": 1,
+        "bricksCleared": 10,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1025.004247843719,
+        "ballY": 560.9730677238991,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 77,
+      "t_video": 114.118,
+      "latency_ms": 671.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 132,
+        "wave": 1,
+        "bricksCleared": 10,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 927.3607839200874,
+        "ballY": 278.3522473266832,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 78,
+      "t_video": 114.838,
+      "latency_ms": 621.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 144,
+        "wave": 1,
+        "bricksCleared": 11,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 833.9709937867918,
+        "ballY": 493.2260247504241,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 79,
+      "t_video": 115.484,
+      "latency_ms": 544.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 144,
+        "wave": 1,
+        "bricksCleared": 11,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 735.6462844584354,
+        "ballY": 437.98053538809324,
+        "paddleX": 951.3749999999999
       }
     },
     {
       "turn": 80,
-      "t_video": 117.507,
-      "latency_ms": 320.4,
+      "t_video": 115.896,
+      "latency_ms": 313.0,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 144,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 11,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 355.38493296668736,
-        "ballY": 414.470554876746,
-        "paddleX": 401.9319994967266
+        "ballX": 664.2040486423044,
+        "ballY": 292.05655648951705,
+        "paddleX": 798.4809868677684
       }
     },
     {
       "turn": 81,
-      "t_video": 117.95,
-      "latency_ms": 344.5,
+      "t_video": 116.368,
+      "latency_ms": 373.6,
       "actions": [
-        "right"
+        "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 156,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 348.3906196497197,
-        "ballY": 553.7951025387571,
-        "paddleX": 248.9376401002512
+        "ballX": 581.3235095882084,
+        "ballY": 382.10532660131713,
+        "paddleX": 656.8059536296262
       }
     },
     {
       "turn": 82,
-      "t_video": 118.39,
-      "latency_ms": 337.8,
+      "t_video": 116.782,
+      "latency_ms": 314.5,
       "actions": [
-        "left"
+        "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 156,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 341.6558730714041,
-        "ballY": 687.9491614319759,
-        "paddleX": 390.5698078658707
+        "ballX": 512.7451368016722,
+        "ballY": 522.1797364945986,
+        "paddleX": 515.196445223046
       }
     },
     {
       "turn": 83,
-      "t_video": 118.84,
-      "latency_ms": 351.5,
+      "t_video": 117.229,
+      "latency_ms": 348.1,
       "actions": [
         "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 156,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 334.6615597544364,
-        "ballY": 827.2737090939863,
-        "paddleX": 237.58164033775807
+        "ballX": 435.5751749263504,
+        "ballY": 679.8028534037675,
+        "paddleX": 668.1363785364134
       }
     },
     {
       "turn": 84,
-      "t_video": 119.287,
-      "latency_ms": 348.3,
+      "t_video": 117.67,
+      "latency_ms": 341.0,
       "actions": [
         "left"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 156,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
         "powerupsCaught": 0,
-        "ballX": 301.145181677303,
-        "ballY": 837.6891791563505,
-        "paddleX": 390.57036030246763
+        "ballX": 358.4052130510288,
+        "ballY": 837.4259703129362,
+        "paddleX": 809.784814231001
       }
     },
     {
       "turn": 85,
-      "t_video": 119.693,
-      "latency_ms": 305.4,
+      "t_video": 118.091,
+      "latency_ms": 319.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 2,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 286.94582835448136,
+        "ballY": 983.3849765708254,
+        "paddleX": 668.1159526246797
+      }
+    },
+    {
+      "turn": 86,
+      "t_video": 118.499,
+      "latency_ms": 303.5,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 526.4844473899111,
+        "ballY": 897.85,
+        "paddleX": 526.4844473899111
+      }
+    },
+    {
+      "turn": 87,
+      "t_video": 118.908,
+      "latency_ms": 310.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 558.9885002829185,
+        "ballY": 805.9831785908221,
+        "paddleX": 526.4430055533326
+      }
+    },
+    {
+      "turn": 88,
+      "t_video": 119.322,
+      "latency_ms": 309.4,
       "actions": [
         "right"
       ],
       "async_tools": true,
       "stats": {
-        "score": 178,
+        "score": 156,
         "wave": 1,
-        "bricksCleared": 10,
-        "bricksTotal": 40,
-        "misses": 1,
-        "combo": 8,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
         "powerupsCaught": 0,
-        "ballX": 243.68203608274635,
-        "ballY": 722.0315974144717,
-        "paddleX": 248.94129481469042
+        "ballX": 613.2420791155615,
+        "ballY": 652.8350481423903,
+        "paddleX": 526.4430000007452
+      }
+    },
+    {
+      "turn": 89,
+      "t_video": 119.767,
+      "latency_ms": 344.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 575.2438122509872,
+        "ballY": 724.9453655909693,
+        "paddleX": 668.134745552108
+      }
+    },
+    {
+      "turn": 90,
+      "t_video": 120.216,
+      "latency_ms": 351.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 499.6573948511189,
+        "ballY": 883.3339494745712,
+        "paddleX": 668.1549986690678
+      }
+    },
+    {
+      "turn": 91,
+      "t_video": 120.631,
+      "latency_ms": 315.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 367.4397879482357,
+        "ballY": 827.3630000000005,
+        "paddleX": 526.5523458970383
+      }
+    },
+    {
+      "turn": 92,
+      "t_video": 121.034,
+      "latency_ms": 303.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 232.33982495786339,
+        "ballY": 749.3630000000005,
+        "paddleX": 384.9083527094772
+      }
+    },
+    {
+      "turn": 93,
+      "t_video": 121.446,
+      "latency_ms": 313.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 91.63321350338859,
+        "ballY": 668.1259999999997,
+        "paddleX": 231.90506769611218
+      }
+    },
+    {
+      "turn": 94,
+      "t_video": 122.132,
+      "latency_ms": 587.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 156.02203490931942,
+        "ballY": 534.8630000000014,
+        "paddleX": 123.62505060802765
+      }
+    },
+    {
+      "turn": 95,
+      "t_video": 122.818,
+      "latency_ms": 587.1,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 392.41319515172387,
+        "ballY": 398.3825000000006,
+        "paddleX": 123.62500000001583
+      }
+    },
+    {
+      "turn": 96,
+      "t_video": 123.232,
+      "latency_ms": 314.1,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 527.5131581420961,
+        "ballY": 320.3825000000002,
+        "paddleX": 265.2276590284993
+      }
+    },
+    {
+      "turn": 97,
+      "t_video": 123.647,
+      "latency_ms": 316.9,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 156,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 668.2197695965688,
+        "ballY": 239.1455000000002,
+        "paddleX": 406.8840034807776
+      }
+    },
+    {
+      "turn": 98,
+      "t_video": 124.089,
+      "latency_ms": 343.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 820.207227960738,
+        "ballY": 245.153499999999,
+        "paddleX": 548.6107946879741
+      }
+    },
+    {
+      "turn": 99,
+      "t_video": 124.81,
+      "latency_ms": 621.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1062.2388116579923,
+        "ballY": 384.8905000000009,
+        "paddleX": 690.2689527846582
+      }
+    },
+    {
+      "turn": 100,
+      "t_video": 125.533,
+      "latency_ms": 621.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 828.900064766848,
+        "ballY": 524.6470000000011,
+        "paddleX": 831.9809528412327
+      }
+    },
+    {
+      "turn": 101,
+      "t_video": 126.265,
+      "latency_ms": 633.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 581.2280576147458,
+        "ballY": 667.6405000000011,
+        "paddleX": 951.3749700636489
+      }
+    },
+    {
+      "turn": 102,
+      "t_video": 126.699,
+      "latency_ms": 335.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 434.8810227054262,
+        "ballY": 752.1340000000001,
+        "paddleX": 798.4016204823213
+      }
+    },
+    {
+      "turn": 103,
+      "t_video": 127.148,
+      "latency_ms": 350.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 282.89356434125733,
+        "ballY": 839.884,
+        "paddleX": 645.3936206602136
+      }
+    },
+    {
+      "turn": 104,
+      "t_video": 127.595,
+      "latency_ms": 348.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 3,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 130.93988096783548,
+        "ballY": 927.6145000000004,
+        "paddleX": 492.3936665850729
+      }
+    },
+    {
+      "turn": 105,
+      "t_video": 128.345,
+      "latency_ms": 650.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 350.59502316511555,
+        "ballY": 897.85,
+        "paddleX": 350.59502316511555
+      }
+    },
+    {
+      "turn": 106,
+      "t_video": 128.922,
+      "latency_ms": 476.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 188.83283806923805,
+        "ballY": 731.3660350191128,
+        "paddleX": 208.8838194022184
+      }
+    },
+    {
+      "turn": 107,
+      "t_video": 129.305,
+      "latency_ms": 283.1,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 163.38860754408924,
+        "ballY": 584.0208083947575,
+        "paddleX": 208.88300022386844
+      }
+    },
+    {
+      "turn": 108,
+      "t_video": 129.714,
+      "latency_ms": 309.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 160,
+        "wave": 1,
+        "bricksCleared": 12,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 136.84272280214955,
+        "ballY": 430.29600231822434,
+        "paddleX": 123.64133332845307
+      }
+    },
+    {
+      "turn": 109,
+      "t_video": 130.131,
+      "latency_ms": 318.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 109.19518384341885,
+        "ballY": 339.6731908654391,
+        "paddleX": 276.5869487436142
+      }
+    },
+    {
+      "turn": 110,
+      "t_video": 130.545,
+      "latency_ms": 315.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 81.54764488468858,
+        "ballY": 499.77757639414745,
+        "paddleX": 135.00998317671142
+      }
+    },
+    {
+      "turn": 111,
+      "t_video": 130.954,
+      "latency_ms": 307.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 53.89346945477294,
+        "ballY": 659.920393124375,
+        "paddleX": 123.62652546879495
+      }
+    },
+    {
+      "turn": 112,
+      "t_video": 131.365,
+      "latency_ms": 310.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 27.3475847128331,
+        "ballY": 813.6451992009082,
+        "paddleX": 123.6250002922441
+      }
+    },
+    {
+      "turn": 113,
+      "t_video": 132.049,
+      "latency_ms": 585.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 146.80598128860802,
+        "ballY": 796.2933103886031,
+        "paddleX": 123.62500000000013
+      }
+    },
+    {
+      "turn": 114,
+      "t_video": 132.73,
+      "latency_ms": 581.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 363.0570764063201,
+        "ballY": 640.5666748075654,
+        "paddleX": 123.62500000000001
+      }
+    },
+    {
+      "turn": 115,
+      "t_video": 133.142,
+      "latency_ms": 311.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 302.0048951734115,
+        "ballY": 652.640400564075,
+        "paddleX": 265.30797133978945
+      }
+    },
+    {
+      "turn": 116,
+      "t_video": 133.585,
+      "latency_ms": 339.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 137.87307894865697,
+        "ballY": 714.8873878306352,
+        "paddleX": 407.03483361807076
+      }
+    },
+    {
+      "turn": 117,
+      "t_video": 134.006,
+      "latency_ms": 321.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 27.907816732365585,
+        "ballY": 772.5014622479847,
+        "paddleX": 265.4339823202088
+      }
+    },
+    {
+      "turn": 118,
+      "t_video": 134.467,
+      "latency_ms": 359.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 198.0929281122649,
+        "ballY": 837.0441615532582,
+        "paddleX": 123.77091981964439
+      }
+    },
+    {
+      "turn": 119,
+      "t_video": 134.896,
+      "latency_ms": 331.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 350.00875712633706,
+        "ballY": 894.6582359706086,
+        "paddleX": 123.62501960205026
+      }
+    },
+    {
+      "turn": 120,
+      "t_video": 135.386,
+      "latency_ms": 388.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 4,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 532.3369244499928,
+        "ballY": 963.806188943904,
+        "paddleX": 265.2641367316269
+      }
+    },
+    {
+      "turn": 121,
+      "t_video": 135.865,
+      "latency_ms": 375.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 406.9030566832322,
+        "ballY": 897.85,
+        "paddleX": 406.9030566832322
+      }
+    },
+    {
+      "turn": 122,
+      "t_video": 136.246,
+      "latency_ms": 281.8,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 565.3646409476083,
+        "ballY": 872.5259880969136,
+        "paddleX": 559.8353853334156
+      }
+    },
+    {
+      "turn": 123,
+      "t_video": 136.653,
+      "latency_ms": 308.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 601.4846628699576,
+        "ballY": 714.1178295559797,
+        "paddleX": 559.9129895738816
+      }
+    },
+    {
+      "turn": 124,
+      "t_video": 137.031,
+      "latency_ms": 278.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 633.286928931209,
+        "ballY": 574.6456438795203,
+        "paddleX": 559.9129999959316
+      }
+    },
+    {
+      "turn": 125,
+      "t_video": 137.444,
+      "latency_ms": 314.1,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 669.4069508535575,
+        "ballY": 416.23748533858884,
+        "paddleX": 701.5280179472247
+      }
+    },
+    {
+      "turn": 126,
+      "t_video": 137.883,
+      "latency_ms": 338.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 172,
+        "wave": 1,
+        "bricksCleared": 13,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 708.4228170682884,
+        "ballY": 245.12929680421672,
+        "paddleX": 559.8591958056938
+      }
+    },
+    {
+      "turn": 127,
+      "t_video": 138.296,
+      "latency_ms": 315.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 743.0949168444462,
+        "ballY": 301.0320956961407,
+        "paddleX": 418.2424515294806
+      }
+    },
+    {
+      "turn": 128,
+      "t_video": 138.708,
+      "latency_ms": 311.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 779.2236089592873,
+        "ballY": 459.47827827897095,
+        "paddleX": 571.2309764480826
+      }
+    },
+    {
+      "turn": 129,
+      "t_video": 139.148,
+      "latency_ms": 339.9,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 816.7915530278268,
+        "ballY": 624.236451816621,
+        "paddleX": 712.892723557485
+      }
+    },
+    {
+      "turn": 130,
+      "t_video": 139.562,
+      "latency_ms": 315.4,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 852.9115749501753,
+        "ballY": 782.644610357552,
+        "paddleX": 865.9428734648238
+      }
+    },
+    {
+      "turn": 131,
+      "t_video": 139.973,
+      "latency_ms": 310.0,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 885.1118962831296,
+        "ballY": 860.1393409140587,
+        "paddleX": 865.9809948914649
+      }
+    },
+    {
+      "turn": 132,
+      "t_video": 140.415,
+      "latency_ms": 341.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 905.6629515754635,
+        "ballY": 692.3673444355891,
+        "paddleX": 865.9809999995097
+      }
+    },
+    {
+      "turn": 133,
+      "t_video": 140.829,
+      "latency_ms": 315.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 925.417380820471,
+        "ballY": 531.0987386835586,
+        "paddleX": 865.9809999999883
+      }
+    },
+    {
+      "turn": 134,
+      "t_video": 141.268,
+      "latency_ms": 338.9,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 946.7555785167101,
+        "ballY": 356.9007727968262,
+        "paddleX": 951.3693887069436
+      }
+    },
+    {
+      "turn": 135,
+      "t_video": 141.644,
+      "latency_ms": 277.5,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 184,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 964.1390969065802,
+        "ballY": 214.9874965877638,
+        "paddleX": 951.3749978023723
+      }
+    },
+    {
+      "turn": 136,
+      "t_video": 142.048,
+      "latency_ms": 303.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 983.106383747682,
+        "ballY": 335.1085961417058,
+        "paddleX": 951.374999999579
+      }
+    },
+    {
+      "turn": 137,
+      "t_video": 142.465,
+      "latency_ms": 318.1,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1002.8655548143996,
+        "ballY": 496.41591255282117,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 138,
+      "t_video": 142.873,
+      "latency_ms": 309.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1022.6199840594074,
+        "ballY": 657.6845183048553,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 139,
+      "t_video": 143.281,
+      "latency_ms": 308.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1041.587270900509,
+        "ballY": 812.5271546486207,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 140,
+      "t_video": 143.696,
+      "latency_ms": 316.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 1025.9991837417083,
+        "ballY": 852.0942163942832,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 141,
+      "t_video": 144.32,
+      "latency_ms": 524.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 839.1646793427727,
+        "ballY": 690.5533666534075,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 142,
+      "t_video": 145.05,
+      "latency_ms": 628.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 622.7989355780793,
+        "ballY": 503.4792166455769,
+        "paddleX": 951.3749999999999
+      }
+    },
+    {
+      "turn": 143,
+      "t_video": 145.479,
+      "latency_ms": 330.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 499.8946966193005,
+        "ballY": 397.21375319689986,
+        "paddleX": 809.759984607187
+      }
+    },
+    {
+      "turn": 144,
+      "t_video": 145.905,
+      "latency_ms": 326.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 188,
+        "wave": 1,
+        "bricksCleared": 14,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 372.06366747661974,
+        "ballY": 286.68848840498185,
+        "paddleX": 668.1072757275734
+      }
+    },
+    {
+      "turn": 145,
+      "t_video": 146.348,
+      "latency_ms": 343.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 244.2031365963134,
+        "ballY": 330.20888521590905,
+        "paddleX": 526.395254230388
+      }
+    },
+    {
+      "turn": 146,
+      "t_video": 147.101,
+      "latency_ms": 654.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 18.042815939080512,
+        "ballY": 525.7516223252658,
+        "paddleX": 373.37502125537645
+      }
+    },
+    {
+      "turn": 147,
+      "t_video": 147.821,
+      "latency_ms": 621.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 211.2603732130011,
+        "ballY": 708.5404631973827,
+        "paddleX": 231.73104719909801
+      }
+    },
+    {
+      "turn": 148,
+      "t_video": 148.556,
+      "latency_ms": 634.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 5,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 427.5966152400621,
+        "ballY": 895.5891054127336,
+        "paddleX": 123.62501735506135
+      }
+    },
+    {
+      "turn": 149,
+      "t_video": 148.983,
+      "latency_ms": 327.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 265.316749072426,
+        "ballY": 897.85,
+        "paddleX": 265.316749072426
+      }
+    },
+    {
+      "turn": 150,
+      "t_video": 149.363,
+      "latency_ms": 280.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 406.8286168461181,
+        "ballY": 897.85,
+        "paddleX": 406.8286168461181
+      }
+    },
+    {
+      "turn": 151,
+      "t_video": 149.743,
+      "latency_ms": 281.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 398.84918701784926,
+        "ballY": 800.7227652227112,
+        "paddleX": 406.9129768861398
+      }
+    },
+    {
+      "turn": 152,
+      "t_video": 150.184,
+      "latency_ms": 339.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 384.3372599162519,
+        "ballY": 625.8237830307105,
+        "paddleX": 406.9129999984851
+      }
+    },
+    {
+      "turn": 153,
+      "t_video": 150.598,
+      "latency_ms": 315.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 371.4409940319655,
+        "ballY": 470.3968875227491,
+        "paddleX": 406.9130000000036
+      }
+    },
+    {
+      "turn": 154,
+      "t_video": 150.988,
+      "latency_ms": 290.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 358.5415032749901,
+        "ballY": 314.931125574304,
+        "paddleX": 406.9130000000038
+      }
+    },
+    {
+      "turn": 155,
+      "t_video": 151.417,
+      "latency_ms": 329.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 345.10345877891103,
+        "ballY": 152.9746680645123,
+        "paddleX": 265.2299603226866
+      }
+    },
+    {
+      "turn": 156,
+      "t_video": 151.83,
+      "latency_ms": 314.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 200,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 331.6686391555214,
+        "ballY": 22.61752468220356,
+        "paddleX": 406.871596508773
+      }
+    },
+    {
+      "turn": 157,
+      "t_video": 152.242,
+      "latency_ms": 313.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 204,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 318.2305946594419,
+        "ballY": 88.95286395153646,
+        "paddleX": 265.2299547750881
+      }
+    },
+    {
+      "turn": 158,
+      "t_video": 152.715,
+      "latency_ms": 369.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 204,
+        "wave": 1,
+        "bricksCleared": 15,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 303.18011381874095,
+        "ballY": 106.84110121777843,
+        "paddleX": 406.9030700158043
+      }
+    },
+    {
+      "turn": 159,
+      "t_video": 153.17,
+      "latency_ms": 356.3,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 288.1328578507294,
+        "ballY": 29.108220243555685,
+        "paddleX": 265.2831817564134
+      }
+    },
+    {
+      "turn": 160,
+      "t_video": 153.639,
+      "latency_ms": 368.4,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 273.0856018827174,
+        "ballY": 210.4590315564196,
+        "paddleX": 265.2690006534361
+      }
+    },
+    {
+      "turn": 161,
+      "t_video": 154.081,
+      "latency_ms": 342.4,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 259.10900364753473,
+        "ballY": 378.90618462755776,
+        "paddleX": 265.2690000000632
+      }
+    },
+    {
+      "turn": 162,
+      "t_video": 154.496,
+      "latency_ms": 314.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 245.67418402414503,
+        "ballY": 540.8237756968656,
+        "paddleX": 265.26900000000205
+      }
+    },
+    {
+      "turn": 163,
+      "t_video": 154.903,
+      "latency_ms": 307.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 232.23936440075536,
+        "ballY": 702.7413667661734,
+        "paddleX": 265.26900000000205
+      }
+    },
+    {
+      "turn": 164,
+      "t_video": 155.312,
+      "latency_ms": 308.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 219.3366487710914,
+        "ballY": 858.2459951551023,
+        "paddleX": 265.26900000000205
+      }
+    },
+    {
+      "turn": 165,
+      "t_video": 155.728,
+      "latency_ms": 316.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 284.3309123452436,
+        "ballY": 804.1830917125009,
+        "paddleX": 123.65398034985748
+      }
+    },
+    {
+      "turn": 166,
+      "t_video": 156.168,
+      "latency_ms": 339.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 387.46261003995966,
+        "ballY": 662.1827292812521,
+        "paddleX": 265.25482076699456
+      }
+    },
+    {
+      "turn": 167,
+      "t_video": 156.578,
+      "latency_ms": 310.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 479.1352302130407,
+        "ballY": 535.9601848979199,
+        "paddleX": 406.87166211074356
+      }
+    },
+    {
+      "turn": 168,
+      "t_video": 157.048,
+      "latency_ms": 370.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 586.0942597999826,
+        "ballY": 388.6900312386689,
+        "paddleX": 548.5470816923378
+      }
+    },
+    {
+      "turn": 169,
+      "t_video": 157.429,
+      "latency_ms": 282.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 254,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 673.9166299257939,
+        "ballY": 267.7688337194384,
+        "paddleX": 548.5569972762526
+      }
+    },
+    {
+      "turn": 170,
+      "t_video": 157.835,
+      "latency_ms": 306.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 258,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 707.9843240294217,
+        "ballY": 136.276498108104,
+        "paddleX": 690.2400458568177
+      }
+    },
+    {
+      "turn": 171,
+      "t_video": 158.28,
+      "latency_ms": 344.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 258,
+        "wave": 1,
+        "bricksCleared": 16,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 608.6799582269304,
+        "ballY": 14.944791228003162,
+        "paddleX": 831.8927254454107
+      }
+    },
+    {
+      "turn": 172,
+      "t_video": 158.728,
+      "latency_ms": 348.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 505.54826053221365,
+        "ballY": 113.26239072408039,
+        "paddleX": 690.2831798990007
+      }
+    },
+    {
+      "turn": 173,
+      "t_video": 159.2,
+      "latency_ms": 371.1,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 394.78481720808816,
+        "ballY": 57.00845414374925,
+        "paddleX": 690.26900045697
+      }
+    },
+    {
+      "turn": 174,
+      "t_video": 159.68,
+      "latency_ms": 380.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 287.8257876211468,
+        "ballY": 204.27860780300009,
+        "paddleX": 548.6349183531619
+      }
+    },
+    {
+      "turn": 175,
+      "t_video": 160.162,
+      "latency_ms": 381.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 177.0852624520659,
+        "ballY": 356.7554414180634,
+        "paddleX": 395.70213947520466
+      }
+    },
+    {
+      "turn": 176,
+      "t_video": 160.61,
+      "latency_ms": 347.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 73.95356475734992,
+        "ballY": 498.7558038493111,
+        "paddleX": 254.06318778648728
+      }
+    },
+    {
+      "turn": 177,
+      "t_video": 161.258,
+      "latency_ms": 547.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 0,
+        "ballX": 93.71587454367125,
+        "ballY": 703.8674384722259,
+        "paddleX": 123.6251537974881
+      }
+    },
+    {
+      "turn": 178,
+      "t_video": 161.975,
+      "latency_ms": 614.2,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 265.7661148321281,
+        "ballY": 880.6488870441057,
+        "paddleX": 123.62500000003364
+      }
+    },
+    {
+      "turn": 179,
+      "t_video": 162.382,
+      "latency_ms": 304.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 400.37854562733025,
+        "ballY": 789.5996221134833,
+        "paddleX": 123.62500000000001
+      }
+    },
+    {
+      "turn": 180,
+      "t_video": 162.802,
+      "latency_ms": 320.9,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 308,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 0,
+        "ballX": 534.9909764225323,
+        "ballY": 698.5503571828606,
+        "paddleX": 265.24008364542203
+      }
+    },
+    {
+      "turn": 181,
+      "t_video": 163.212,
+      "latency_ms": 310.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 664.1762681791994,
+        "ballY": 613.4749999999999,
+        "paddleX": 406.87155722011255
+      }
+    },
+    {
+      "turn": 182,
+      "t_video": 163.648,
+      "latency_ms": 336.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 632.7166544528626,
+        "ballY": 779.5475184375462,
+        "paddleX": 548.604743518382
+      }
+    },
+    {
+      "turn": 183,
+      "t_video": 164.28,
+      "latency_ms": 533.9,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 553.9284279307828,
+        "ballY": 788.6635542350903,
+        "paddleX": 690.336599173605
+      }
+    },
+    {
+      "turn": 184,
+      "t_video": 164.745,
+      "latency_ms": 360.1,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 471.70710734761485,
+        "ballY": 626.3238144374648,
+        "paddleX": 690.3369999815276
+      }
+    },
+    {
+      "turn": 185,
+      "t_video": 165.182,
+      "latency_ms": 337.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 395.35370355703395,
+        "ballY": 475.5698297518489,
+        "paddleX": 548.7132764157498
+      }
+    },
+    {
+      "turn": 186,
+      "t_video": 165.596,
+      "latency_ms": 313.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 321.92544747686594,
+        "ballY": 330.5913265935301,
+        "paddleX": 407.022399149365
+      }
+    },
+    {
+      "turn": 187,
+      "t_video": 166.001,
+      "latency_ms": 304.9,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 248.51481276845092,
+        "ballY": 185.64761549261164,
+        "paddleX": 254.01906556244646
+      }
+    },
+    {
+      "turn": 188,
+      "t_video": 166.413,
+      "latency_ms": 312.9,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 178.02932577045087,
+        "ballY": 46.47938591899525,
+        "paddleX": 253.9810072925269
+      }
+    },
+    {
+      "turn": 189,
+      "t_video": 166.828,
+      "latency_ms": 315.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 408,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 104.6010696902849,
+        "ballY": 114.05117218021228,
+        "paddleX": 253.9810000009852
+      }
+    },
+    {
+      "turn": 190,
+      "t_video": 167.267,
+      "latency_ms": 340.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 412,
+        "wave": 1,
+        "bricksCleared": 17,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 25.322518189283024,
+        "ballY": 15.485273584697469,
+        "paddleX": 179.26117287967065
+      }
+    },
+    {
+      "turn": 191,
+      "t_video": 167.681,
+      "latency_ms": 314.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 62.539115248499925,
+        "ballY": 116.91397130329794,
+        "paddleX": 179.25625094310217
+      }
+    },
+    {
+      "turn": 192,
+      "t_video": 168.16,
+      "latency_ms": 380.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 147.72082628558175,
+        "ballY": 67.6733596748036,
+        "paddleX": 179.25625000003026
+      }
+    },
+    {
+      "turn": 193,
+      "t_video": 168.797,
+      "latency_ms": 536.7,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 259.29935220341525,
+        "ballY": 287.9766670898373,
+        "paddleX": 179.25624999999997
+      }
+    },
+    {
+      "turn": 194,
+      "t_video": 169.219,
+      "latency_ms": 322.9,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 335.67037736574923,
+        "ballY": 438.76544383285363,
+        "paddleX": 179.25624999999997
+      }
+    },
+    {
+      "turn": 195,
+      "t_video": 169.631,
+      "latency_ms": 312.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 406.1558643637487,
+        "ballY": 577.93367340647,
+        "paddleX": 320.8589161918402
+      }
+    },
+    {
+      "turn": 196,
+      "t_video": 170.08,
+      "latency_ms": 350.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 485.4344158647476,
+        "ballY": 734.463139619393,
+        "paddleX": 473.81361612037426
+      }
+    },
+    {
+      "turn": 197,
+      "t_video": 170.485,
+      "latency_ms": 306.7,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 558.8626719449135,
+        "ballY": 879.4416427777069,
+        "paddleX": 473.83224750325263
+      }
+    },
+    {
+      "turn": 198,
+      "t_video": 170.896,
+      "latency_ms": 309.3,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 575.9263862891274,
+        "ballY": 768.933202153776,
+        "paddleX": 615.4349145528632
+      }
+    },
+    {
+      "turn": 199,
+      "t_video": 171.273,
+      "latency_ms": 277.4,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 582.0500932683308,
+        "ballY": 619.6107158470112,
+        "paddleX": 615.4762386484355
+      }
+    },
+    {
+      "turn": 200,
+      "t_video": 171.679,
+      "latency_ms": 305.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 588.4438697881095,
+        "ballY": 463.7027649823618,
+        "paddleX": 473.80555053979236
+      }
+    },
+    {
+      "turn": 201,
+      "t_video": 172.093,
+      "latency_ms": 314.9,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 595.1013236699888,
+        "ballY": 301.36521854343243,
+        "paddleX": 615.3792743522939
+      }
+    },
+    {
+      "turn": 202,
+      "t_video": 172.505,
+      "latency_ms": 311.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 601.7603755964868,
+        "ballY": 138.98870485860223,
+        "paddleX": 768.3702838175501
+      }
+    },
+    {
+      "turn": 203,
+      "t_video": 172.982,
+      "latency_ms": 376.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 609.483725239099,
+        "ballY": 68.1258688570307,
+        "paddleX": 626.7712020003419
+      }
+    },
+    {
+      "turn": 204,
+      "t_video": 173.411,
+      "latency_ms": 330.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 616.1411791209778,
+        "ballY": 230.46341529595387,
+        "paddleX": 485.14923640478946
+      }
+    },
+    {
+      "turn": 205,
+      "t_video": 173.853,
+      "latency_ms": 341.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 623.3323799055327,
+        "ballY": 405.8160218670462,
+        "paddleX": 626.8180553933228
+      }
+    },
+    {
+      "turn": 206,
+      "t_video": 174.298,
+      "latency_ms": 344.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 630.2583052833685,
+        "ballY": 574.7000656179633,
+        "paddleX": 485.20847317587123
+      }
+    },
+    {
+      "turn": 207,
+      "t_video": 174.745,
+      "latency_ms": 348.5,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 637.4479080233044,
+        "ballY": 750.0137049431476,
+        "paddleX": 626.8119746414576
+      }
+    },
+    {
+      "turn": 208,
+      "t_video": 175.181,
+      "latency_ms": 337.1,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 645.7140743834368,
+        "ballY": 885.920328603529,
+        "paddleX": 626.8322480999833
+      }
+    },
+    {
+      "turn": 209,
+      "t_video": 175.663,
+      "latency_ms": 383.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 672.7673018813015,
+        "ballY": 699.424292222194,
+        "paddleX": 473.909386807137
+      }
+    },
+    {
+      "turn": 210,
+      "t_video": 176.069,
+      "latency_ms": 307.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 655.4889934161217,
+        "ballY": 678.2472119029486,
+        "paddleX": 615.5153322932076
+      }
+    },
+    {
+      "turn": 211,
+      "t_video": 176.546,
+      "latency_ms": 376.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 578.2818891830256,
+        "ballY": 843.0737729449711,
+        "paddleX": 757.1783316254333
+      }
+    },
+    {
+      "turn": 212,
+      "t_video": 176.993,
+      "latency_ms": 347.4,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 495.6997774680884,
+        "ballY": 803.037418018004,
+        "paddleX": 604.2748830640116
+      }
+    },
+    {
+      "turn": 213,
+      "t_video": 177.407,
+      "latency_ms": 313.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 414.78975752280513,
+        "ballY": 662.1425304299408,
+        "paddleX": 462.6412367262627
+      }
+    },
+    {
+      "turn": 214,
+      "t_video": 177.883,
+      "latency_ms": 371.7,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 320.90616740866335,
+        "ballY": 498.65575976246043,
+        "paddleX": 320.90719987514643
+      }
+    },
+    {
+      "turn": 215,
+      "t_video": 178.33,
+      "latency_ms": 348.0,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 424,
+        "wave": 1,
+        "bricksCleared": 18,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 236.75275492116688,
+        "ballY": 352.1129014045464,
+        "paddleX": 320.90025065297334
+      }
+    },
+    {
+      "turn": 216,
+      "t_video": 178.765,
+      "latency_ms": 336.1,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 152.59934243366763,
+        "ballY": 298.74230560607174,
+        "paddleX": 167.9268688122216
+      }
+    },
+    {
+      "turn": 217,
+      "t_video": 179.278,
+      "latency_ms": 414.2,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 52.24838874732965,
+        "ballY": 473.4911976290023,
+        "paddleX": 167.9002504196228
+      }
+    },
+    {
+      "turn": 218,
+      "t_video": 179.694,
+      "latency_ms": 313.5,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 45.29405342766388,
+        "ballY": 614.3860852170701,
+        "paddleX": 123.63094761026242
+      }
+    },
+    {
+      "turn": 219,
+      "t_video": 180.099,
+      "latency_ms": 304.6,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 122.98010234296372,
+        "ballY": 749.666822219534,
+        "paddleX": 123.62500113943044
+      }
+    },
+    {
+      "turn": 220,
+      "t_video": 180.513,
+      "latency_ms": 315.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 203.89012228824967,
+        "ballY": 890.561709807602,
+        "paddleX": 123.62500000015308
+      }
+    },
+    {
+      "turn": 221,
+      "t_video": 180.928,
+      "latency_ms": 315.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 310.604831028841,
+        "ballY": 787.9413597208301,
+        "paddleX": 123.62500000000004
+      }
+    },
+    {
+      "turn": 222,
+      "t_video": 181.367,
+      "latency_ms": 339.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 428.2477813364528,
+        "ballY": 657.7618729960781,
+        "paddleX": 265.3227662253075
+      }
+    },
+    {
+      "turn": 223,
+      "t_video": 181.778,
+      "latency_ms": 311.6,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 532.8686846884796,
+        "ballY": 541.9921182982017,
+        "paddleX": 407.0076961924675
+      }
+    },
+    {
+      "turn": 224,
+      "t_video": 182.187,
+      "latency_ms": 309.2,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 641.8041216703664,
+        "ballY": 421.4480547962431,
+        "paddleX": 548.6640104193717
+      }
+    },
+    {
+      "turn": 225,
+      "t_video": 182.837,
+      "latency_ms": 551.6,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 436,
+        "wave": 1,
+        "bricksCleared": 19,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 811.7444493096624,
+        "ballY": 233.39815832498607,
+        "paddleX": 690.4048029238106
+      }
+    },
+    {
+      "turn": 226,
+      "t_video": 183.25,
+      "latency_ms": 312.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 920.7060349802166,
+        "ballY": 286.4656146197513,
+        "paddleX": 690.4049999736043
+      }
+    },
+    {
+      "turn": 227,
+      "t_video": 183.668,
+      "latency_ms": 319.0,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 1029.641471962107,
+        "ballY": 407.0096781217143,
+        "paddleX": 832.0879687554849
+      }
+    },
+    {
+      "turn": 228,
+      "t_video": 184.127,
+      "latency_ms": 358.3,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 986.9050826911433,
+        "ballY": 537.2181000513414,
+        "paddleX": 951.36603768508
+      }
+    },
+    {
+      "turn": 229,
+      "t_video": 184.569,
+      "latency_ms": 341.8,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 869.2098350062001,
+        "ballY": 667.4554571858395,
+        "paddleX": 951.3749994125924
+      }
+    },
+    {
+      "turn": 230,
+      "t_video": 185.012,
+      "latency_ms": 343.4,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 755.9337157057823,
+        "ballY": 792.8027646967598,
+        "paddleX": 951.3749999999446
+      }
+    },
+    {
+      "turn": 231,
+      "t_video": 185.428,
+      "latency_ms": 316.7,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 1,
+        "powerupsCaught": 1,
+        "ballX": 646.9721300352243,
+        "ballY": 913.3757634035975,
+        "paddleX": 809.6919571031111
+      }
+    },
+    {
+      "turn": 232,
+      "t_video": 185.829,
+      "latency_ms": 301.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 517.3471948699414,
+        "ballY": 822.4844628469446,
+        "paddleX": 668.0603506099693
+      }
+    },
+    {
+      "turn": 233,
+      "t_video": 186.272,
+      "latency_ms": 344.3,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 368.9620303545309,
+        "ballY": 728.771641142898,
+        "paddleX": 526.3891839484261
+      }
+    },
+    {
+      "turn": 234,
+      "t_video": 186.901,
+      "latency_ms": 523.9,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 160.13464215984692,
+        "ballY": 596.8864633980724,
+        "paddleX": 384.7312806459111
+      }
+    },
+    {
+      "turn": 235,
+      "t_video": 187.633,
+      "latency_ms": 630.8,
+      "actions": [
+        "left"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 97.6179408361324,
+        "ballY": 444.1762141634547,
+        "paddleX": 243.08703301033395
+      }
+    },
+    {
+      "turn": 236,
+      "t_video": 188.3,
+      "latency_ms": 567.0,
+      "actions": [
+        "wait"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 317.42583120496266,
+        "ballY": 305.3562876125244,
+        "paddleX": 123.62508737113028
+      }
+    },
+    {
+      "turn": 237,
+      "t_video": 188.696,
+      "latency_ms": 297.1,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 443.81701689108996,
+        "ballY": 225.53378859216525,
+        "paddleX": 123.62500002393251
+      }
+    },
+    {
+      "turn": 238,
+      "t_video": 189.108,
+      "latency_ms": 313.8,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 581.2216792323588,
+        "ballY": 138.7557156942183,
+        "paddleX": 276.65497064216163
+      }
+    },
+    {
+      "turn": 239,
+      "t_video": 189.528,
+      "latency_ms": 318.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 718.6263415736275,
+        "ballY": 51.97764279627137,
+        "paddleX": 418.3080802196208
+      }
+    },
+    {
+      "turn": 240,
+      "t_video": 189.964,
+      "latency_ms": 336.4,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 486,
+        "wave": 1,
+        "bricksCleared": 20,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 861.4717932804613,
+        "ballY": 54.7821048468795,
+        "paddleX": 559.9606744882865
+      }
+    },
+    {
+      "turn": 241,
+      "t_video": 190.693,
+      "latency_ms": 630.5,
+      "actions": [
+        "right"
+      ],
+      "async_tools": true,
+      "stats": {
+        "score": 548,
+        "wave": 2,
+        "bricksCleared": 0,
+        "bricksTotal": 21,
+        "misses": 6,
+        "combo": 0,
+        "powerupsCaught": 1,
+        "ballX": 717.5154975913516,
+        "ballY": 762.3192868224885,
+        "paddleX": 701.6929527223347
       }
     }
   ]

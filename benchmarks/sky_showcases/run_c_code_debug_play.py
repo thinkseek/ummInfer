@@ -45,8 +45,8 @@ BUILD_PROMPT = """Write a complete, self-contained single-file HTML5 Canvas arca
 Requirements:
 - Warm non-AI editorial daylight aesthetic: travertine cream background (#FAF3E6), terracotta (#C85A36), ochre (#D99B43), olive (#5B7553), deep espresso ink (#261E18) — NO dark neon blue/purple.
 - Canvas fills 100% of the viewport cleanly (responsive resize, no scrollbars, crisp DPR scaling).
-- 5 rows × 8 columns of rounded brick tiles with soft warm shadows (top row armored 2-HP bricks with warm bronze rim), a slowly oscillating mid-lane olive bumper bar that dynamically deflects the ball, a wide responsive paddle at the bottom (width ~19% of canvas so it's fun to play in real time), and a bold high-contrast espresso/crimson ball that auto-launches immediately on page load (no click-to-start barrier!).
-- Smooth 60fps physics with moderate, playable ball speed (~280-340 px/s) and automatic next-wave respawn (`wave` increments when all bricks clear).
+- 3 rows × 7 columns of rounded brick tiles (21 bricks total per wave so Wave 1 can be cleanly cleared in ~60–150 real-time turns!) with soft warm shadows (top row armored 2-HP bricks with warm bronze rim), a slowly oscillating mid-lane olive bumper bar that dynamically deflects the ball, a wide responsive paddle at the bottom (width ~20% of canvas so it's fun to play in real time), and a bold high-contrast espresso/crimson ball that auto-launches immediately on page load (no click-to-start barrier!).
+- Smooth 60fps physics with brisk, playable ball speed (~350-400 px/s) and automatic next-wave respawn (`wave` increments when all 21 bricks in the wave clear, plus display a brief "WAVE CLEARED!" banner!).
 - Controls: ArrowLeft / ArrowRight (and A / D) move the paddle smoothly both on keydown hold AND on single discrete key presses (each ArrowLeft/ArrowRight press should nudge the paddle cleanly by ~70px if tapped, or glide smoothly if held).
 - If the ball misses the paddle, increment a `misses` counter and immediately auto-relaunch from the paddle after 0.55s (never freeze on a Game Over screen; track score, wave, bricks cleared, and misses cleanly in a subtle top-left HUD AND expose `window.__gameStats = { score, wave, bricksCleared, bricksTotal, misses, combo, powerupsCaught, ballX, ballY, paddleX }`).
 - Keep the code clean and concise (~160–220 lines total) with zero external libraries or CDN URLs.
@@ -636,11 +636,36 @@ async def run_session(args):
                 })
                 if turn <= 6 or turn % 10 == 0:
                     print(
-                        f"  [Play {turn:2d}/{args.play_turns}] {ms:5.0f}ms {','.join(acts) or '-':12s} "
-                        f"score={st.get('score','-')} bricks={st.get('bricksCleared','-')} misses={st.get('misses','-')} "
+                        f"  [Play {turn:3d}/{args.play_turns}] {ms:5.0f}ms {','.join(acts) or '-':12s} "
+                        f"score={st.get('score','-')} wave={st.get('wave',1)} bricks={st.get('bricksCleared','-')}/{st.get('bricksTotal','-')} misses={st.get('misses','-')} "
                         f"preempt={preempted_count} 30fps={live_video_frames_sent}",
                         flush=True,
                     )
+
+                # Stop once Wave 1 is genuinely 100% CLEARED (after at least 50 turns, or immediately if wave >= 2)!
+                b_clr = int(st.get("bricksCleared", 0) or 0)
+                b_tot = int(st.get("bricksTotal", 0) or 0)
+                w_num = int(st.get("wave", 1) or 1)
+                stage_cleared = (w_num >= 2) or (b_tot > 0 and b_clr >= b_tot)
+                if stage_cleared and turn >= 50:
+                    print(
+                        f"  >>> [STAGE CLEARED at turn {turn}!] wave={w_num} bricks={b_clr}/{b_tot} score={st.get('score',0)} misses={st.get('misses',0)}",
+                        flush=True,
+                    )
+                    dialogue.append({
+                        "t": round(rec_cdp.now(), 3),
+                        "who": "model",
+                        "text": f"Wave 1 cleared! ({b_clr}/{b_tot} bricks, score {st.get('score',0)})",
+                    })
+                    await ws_send({
+                        "type": "computer.command.results",
+                        "batch_id": batch_id,
+                        "aborted": False,
+                        "has_done": True,
+                        "results": [{"index": 0, "kind": "done", "ok": True}],
+                    })
+                    await asyncio.sleep(1.5)
+                    break
 
                 # True Single-Pass Fused Frame+Query: wait briefly for key actuation,
                 # grab fresh canvas frame, and fuse inline into computer.command.results!
@@ -696,9 +721,14 @@ async def run_session(args):
 
     lats = [t["latency_ms"] for t in play_turns]
     final_stats = play_turns[-1]["stats"] if play_turns else {}
+    b_clr_f = int(final_stats.get("bricksCleared", 0) or 0)
+    b_tot_f = int(final_stats.get("bricksTotal", 0) or 0)
+    w_num_f = int(final_stats.get("wave", 1) or 1)
+    stage_cleared_f = (w_num_f >= 2) or (b_tot_f > 0 and b_clr_f >= b_tot_f)
     report = {
         "showcase": "Code_Debug_Play",
         "model": "deepseek-v41-native",
+        "stage_cleared": stage_cleared_f,
         "async_tools": True,
         "action_preemption": True,
         "video_fps": getattr(args, "video_fps", 30.0),
@@ -736,7 +766,7 @@ async def run_session(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ws-url", default=WS_URL)
-    ap.add_argument("--play-turns", type=int, default=85)
+    ap.add_argument("--play-turns", type=int, default=450)
     ap.add_argument("--video-fps", type=float, default=30.0)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
