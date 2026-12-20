@@ -415,7 +415,9 @@ struct RealtimeSession {
   bool computer_async_tools = false;
   bool computer_fuse_frame_query = false;
   bool computer_compact_action_tags = false;
+  bool computer_single_token_action = false;
   bool computer_interleaved_dual_engine = false;
+  int computer_max_thinking_tokens = 0;
   std::string computer_skill_profile;
   int visual_budget_tokens = 16384;
   int max_computer_steps = 1000;
@@ -423,10 +425,11 @@ struct RealtimeSession {
   uint64_t video_frames_received = 0;
   uint64_t video_frames_coalesced = 0;
 
-  // Wave 154: Dual-Engine Shared-KV Interleaved Async Pool (2 physical VLM
+  // Wave 154/155: N-Way Shared-KV Interleaved Async Pool (up to 4 physical VLM
   // lanes). Only active when `computer_interleaved_dual_engine` is requested
   // AND `unified_->has_dual_vlm()` is true so single-GPU deployments never
   // suffer lock contention or latency regression.
+  static constexpr int kMaxVlmLanes = 4;
   struct DualLaneState {
     std::string request_id;
     int64_t segment = -1;
@@ -449,9 +452,9 @@ struct RealtimeSession {
       generation_complete = false;
     }
   };
-  DualLaneState dual_lanes[2];
-  int64_t dual_lane_last_frame_seq[2] = {0, 0};
-  bool dual_lane_seeded[2] = {false, false};
+  DualLaneState dual_lanes[kMaxVlmLanes];
+  int64_t dual_lane_last_frame_seq[kMaxVlmLanes] = {0, 0, 0, 0};
+  bool dual_lane_seeded[kMaxVlmLanes] = {false, false, false, false};
   int next_vlm_lane = 0;
   uint64_t interleave_seq_counter = 0;
   uint64_t last_committed_interleave_seq = 0;
@@ -1161,6 +1164,13 @@ json effective_session(const RealtimeSession& session,
     if (session.computer_compact_action_tags) {
       effective["computer_use"]["compact_action_tags"] = true;
     }
+    if (session.computer_single_token_action) {
+      effective["computer_use"]["single_token_action"] = true;
+    }
+    if (session.computer_max_thinking_tokens > 0) {
+      effective["computer_use"]["max_thinking_tokens"] =
+          session.computer_max_thinking_tokens;
+    }
     if (session.computer_interleaved_dual_engine) {
       effective["computer_use"]["interleaved_dual_engine"] = true;
     }
@@ -1293,11 +1303,34 @@ class RealtimeApi::Impl {
           << "realtime secondary live streaming-video control channel enabled endpoint="
           << vis_ctrl_ep_secondary << "\n";
     }
+    std::string vis_ctrl_ep_tertiary;
+    if (const char* env_ep3 = std::getenv("UMM_VLM_TERTIARY_CONTROL_ENDPOINT");
+        env_ep3 != nullptr && *env_ep3 != '\0') {
+      vis_ctrl_ep_tertiary = env_ep3;
+    } else if (!config_.vlm_tertiary_ctrl_endpoint.empty()) {
+      vis_ctrl_ep_tertiary = config_.vlm_tertiary_ctrl_endpoint;
+    }
+    if (!vis_ctrl_ep_tertiary.empty()) {
+      live_visual_ctrl_tertiary_.start(
+          vis_ctrl_ep_tertiary, [this](std::string sid, json rep) {
+            {
+              std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
+              if (live_vis_replies_.size() < 128) {
+                live_vis_replies_.emplace_back(std::move(sid), std::move(rep));
+              }
+            }
+            if (running_ && context_) lws_cancel_service(context_);
+          });
+      std::cerr
+          << "realtime tertiary live streaming-video control channel enabled endpoint="
+          << vis_ctrl_ep_tertiary << "\n";
+    }
   }
 
   ~Impl() {
     live_visual_ctrl_.stop();
     live_visual_ctrl_secondary_.stop();
+    live_visual_ctrl_tertiary_.stop();
     atd_client_.stop();
     if (context_) lws_context_destroy(context_);
   }
@@ -1487,11 +1520,13 @@ class RealtimeApi::Impl {
         session->screen_ctx.width, session->screen_ctx.height,
         session->audio_output, session->computer_async_tools,
         session->computer_skill_profile,
-        session->computer_compact_action_tags);
+        session->computer_compact_action_tags,
+        session->computer_single_token_action);
   }
 
   std::string sky_tools_json(const RealtimeSession* session) const {
-    if (session->computer_compact_action_tags) {
+    if (session->computer_compact_action_tags ||
+        session->computer_single_token_action) {
       return std::string("");
     }
     const bool fast_profile =
@@ -1506,6 +1541,9 @@ class RealtimeApi::Impl {
   }
 
   int effective_visual_budget_tokens(const RealtimeSession* session) const {
+    if (session->computer_single_token_action) {
+      return std::max(512, session->visual_budget_tokens);
+    }
     const bool compact_prompt =
         session->computer_compact_action_tags ||
         (session->computer_async_tools &&
@@ -1516,6 +1554,25 @@ class RealtimeApi::Impl {
     return std::max(floor_tokens, session->visual_budget_tokens);
   }
 
+  int num_vlm_lanes() const {
+    if (unified_ == nullptr) return 1;
+    return std::clamp(unified_->vlm_lane_count(), 1,
+                      RealtimeSession::kMaxVlmLanes);
+  }
+
+  LiveVisualCtrlClient* ctrl_for_lane(int lane) {
+    if (lane == 1 && live_visual_ctrl_secondary_.enabled()) {
+      return &live_visual_ctrl_secondary_;
+    }
+    if (lane == 2 && live_visual_ctrl_tertiary_.enabled()) {
+      return &live_visual_ctrl_tertiary_;
+    }
+    if (lane == 0 && live_visual_ctrl_.enabled()) {
+      return &live_visual_ctrl_;
+    }
+    return nullptr;
+  }
+
   bool interleaved_dual_active(const RealtimeSession* session) const {
     return session != nullptr && session->computer_use &&
            session->computer_interleaved_dual_engine &&
@@ -1524,21 +1581,28 @@ class RealtimeApi::Impl {
   }
 
   bool any_dual_lane_active(const RealtimeSession* session) const {
-    return session != nullptr &&
-           (session->dual_lanes[0].active() || session->dual_lanes[1].active());
+    if (session == nullptr) return false;
+    const int nlanes = num_vlm_lanes();
+    for (int li = 0; li < nlanes; ++li) {
+      if (session->dual_lanes[li].active()) return true;
+    }
+    return false;
   }
 
   int pick_free_dual_lane(const RealtimeSession* session) const {
     if (session == nullptr) return -1;
-    const int pref = (session->next_vlm_lane == 1) ? 1 : 0;
-    if (!session->dual_lanes[pref].active()) return pref;
-    if (!session->dual_lanes[1 - pref].active()) return 1 - pref;
+    const int nlanes = num_vlm_lanes();
+    const int pref = ((session->next_vlm_lane % nlanes) + nlanes) % nlanes;
+    for (int off = 0; off < nlanes; ++off) {
+      const int cand = (pref + off) % nlanes;
+      if (!session->dual_lanes[cand].active()) return cand;
+    }
     return -1;
   }
 
   void cancel_dual_lanes(RealtimeSession* session, const char* reason) {
     if (session == nullptr) return;
-    for (int li = 0; li < 2; ++li) {
+    for (int li = 0; li < RealtimeSession::kMaxVlmLanes; ++li) {
       auto& lane = session->dual_lanes[li];
       if (!lane.active()) continue;
       const std::string id = std::move(lane.request_id);
@@ -1555,7 +1619,7 @@ class RealtimeApi::Impl {
   bool barge_in_dual_lanes(lws* wsi, RealtimeSession* session) {
     if (session == nullptr) return false;
     bool cancelled_any = false;
-    for (int li = 0; li < 2; ++li) {
+    for (int li = 0; li < RealtimeSession::kMaxVlmLanes; ++li) {
       auto& lane = session->dual_lanes[li];
       if (!lane.active()) continue;
       cancelled_any = true;
@@ -1681,6 +1745,12 @@ class RealtimeApi::Impl {
       live_visual_ctrl_secondary_.drop_session(session->unified_session);
       live_visual_ctrl_secondary_.drop_session(session->unified_session +
                                                ":lane1");
+    }
+    if (live_visual_ctrl_tertiary_.enabled() &&
+        !session->unified_session.empty()) {
+      live_visual_ctrl_tertiary_.drop_session(session->unified_session);
+      live_visual_ctrl_tertiary_.drop_session(session->unified_session +
+                                              ":lane2");
     }
     session->visual_memory_active = false;
     sessions_.erase(wsi);
@@ -2467,8 +2537,10 @@ class RealtimeApi::Impl {
     bool computer_async_tools = session->computer_async_tools;
     bool computer_fuse_frame_query = session->computer_fuse_frame_query;
     bool computer_compact_action_tags = session->computer_compact_action_tags;
+    bool computer_single_token_action = session->computer_single_token_action;
     bool computer_interleaved_dual_engine =
         session->computer_interleaved_dual_engine;
+    int computer_max_thinking_tokens = session->computer_max_thinking_tokens;
     std::string computer_skill_profile = session->computer_skill_profile;
     int visual_budget_tokens = session->visual_budget_tokens;
     int max_computer_steps = session->max_computer_steps;
@@ -2561,6 +2633,23 @@ class RealtimeApi::Impl {
           computer_compact_action_tags =
               cu["compact_action_tags"].get<bool>();
         }
+        if (cu.contains("single_token_action")) {
+          if (!cu["single_token_action"].is_boolean()) {
+            throw ProtocolError(
+                "computer_use.single_token_action must be a boolean");
+          }
+          computer_single_token_action =
+              cu["single_token_action"].get<bool>();
+        }
+        if (cu.contains("max_thinking_tokens")) {
+          if (!cu["max_thinking_tokens"].is_number_integer()) {
+            throw ProtocolError(
+                "computer_use.max_thinking_tokens must be an integer");
+          }
+          computer_max_thinking_tokens = std::clamp(
+              static_cast<int>(cu["max_thinking_tokens"].get<int64_t>()), 0,
+              8192);
+        }
         if (cu.contains("interleaved_dual_engine")) {
           if (!cu["interleaved_dual_engine"].is_boolean()) {
             throw ProtocolError(
@@ -2602,6 +2691,10 @@ class RealtimeApi::Impl {
         computer_use && computer_fuse_frame_query;
     session->computer_compact_action_tags =
         computer_use && computer_compact_action_tags;
+    session->computer_single_token_action =
+        computer_use && computer_single_token_action;
+    session->computer_max_thinking_tokens =
+        computer_use ? computer_max_thinking_tokens : 0;
     session->computer_interleaved_dual_engine =
         computer_use && computer_interleaved_dual_engine &&
         unified_ != nullptr && unified_->has_dual_vlm();
@@ -3058,7 +3151,7 @@ class RealtimeApi::Impl {
           (!session->request_id.empty() || active_response)) {
         lws_validity_confirmed(wsi);
       }
-      for (int li = 0; li < 2; ++li) {
+      for (int li = 0; li < RealtimeSession::kMaxVlmLanes; ++li) {
         auto& lane = session->dual_lanes[li];
         if (lane.active() && !lane.generation_complete &&
             now >= lane.deadline) {
@@ -3364,6 +3457,13 @@ class RealtimeApi::Impl {
           coal += coal2;
           ing += ing2;
         }
+        if (live_visual_ctrl_tertiary_.enabled()) {
+          uint64_t rx3 = 0, coal3 = 0, ing3 = 0;
+          live_visual_ctrl_tertiary_.copy_stats(rx3, coal3, ing3);
+          rx += rx3;
+          coal += coal3;
+          ing += ing3;
+        }
         rep["frames_received"] = rx;
         rep["coalesced_frames"] = coal;
         rep["frames_ingested"] = ing;
@@ -3477,11 +3577,7 @@ class RealtimeApi::Impl {
         // so both KV caches stay fresh without stalling the busy lane!
         const int idle_lane = pick_free_dual_lane(session);
         LiveVisualCtrlClient* ctrl =
-            (idle_lane == 1 && live_visual_ctrl_secondary_.enabled())
-                ? &live_visual_ctrl_secondary_
-                : (idle_lane == 0 && live_visual_ctrl_.enabled()
-                       ? &live_visual_ctrl_
-                       : nullptr);
+            (idle_lane >= 0) ? ctrl_for_lane(idle_lane) : nullptr;
         if (ctrl != nullptr) {
           LiveVisualCtrlClient::FrameJob job;
           job.session_id =
@@ -4041,11 +4137,17 @@ class RealtimeApi::Impl {
       if (!infl.summary.empty()) ij["summary"] = infl.summary;
       in_flight_arr.push_back(std::move(ij));
     }
+    const bool ultra_fast_reflex =
+        session->computer_single_token_action ||
+        (session->computer_compact_action_tags &&
+         (session->computer_skill_profile == "board" ||
+          session->computer_skill_profile == "reflex"));
     const bool lean_async_obs =
-        session->computer_async_tools && failed_cmds == 0 &&
-        !completed_async_has_error &&
+        (session->computer_async_tools || ultra_fast_reflex) &&
+        failed_cmds == 0 && !completed_async_has_error &&
         session->sky.pending_live_utterances.empty() &&
-        !(has_visual_diff && ran_desktop_mutating && !screen_changed) &&
+        (ultra_fast_reflex ||
+         !(has_visual_diff && ran_desktop_mutating && !screen_changed)) &&
         primary_tool != "zoom_region";
     json obs = {
         {"batch_id", batch_id},
@@ -4103,7 +4205,8 @@ class RealtimeApi::Impl {
     if (!session->sky.last_draw_region_summary.empty() && drag_cmds > 0) {
       obs["canvas_drawn"] = session->sky.last_draw_region_summary;
     }
-    if (has_visual_diff && ran_desktop_mutating && !screen_changed) {
+    if (has_visual_diff && ran_desktop_mutating && !screen_changed &&
+        !ultra_fast_reflex) {
       std::string vw =
           "WARNING: ZERO visible screen pixels changed after your desktop action! "
           "The click/drag/key did NOT take effect (unfocused window/canvas, wrong "
@@ -4139,6 +4242,8 @@ class RealtimeApi::Impl {
          session->sky.consecutive_short_cycle_streak >= 6) &&
         !session->sky.last_batch_is_scroll;
     const bool need_temp_explore =
+        (ultra_fast_reflex && has_visual_diff && ran_desktop_mutating &&
+         !screen_changed) ||
         (session->sky.consecutive_repeat_batches >= 2 &&
          !session->sky.last_batch_is_scroll && !progressing_reflex) ||
         animation_masked_repeat ||
@@ -4284,11 +4389,14 @@ class RealtimeApi::Impl {
                 "tool(s) immediately to advance the goal, or call finish_task(summary) "
                 "only when the goal is visibly complete.";
     }
-    if (lean_async_obs && advisory_hint.empty() && !obs.contains("active_goal") &&
-        (session->computer_fuse_frame_query ||
-         session->computer_compact_action_tags)) {
+    if ((lean_async_obs && advisory_hint.empty() && !obs.contains("active_goal") &&
+         (session->computer_fuse_frame_query ||
+          session->computer_compact_action_tags ||
+          session->computer_single_token_action)) ||
+        (ultra_fast_reflex && lean_async_obs)) {
       json ultra = {{"s", session->computer_step_count},
                     {"chg", screen_changed ? 1 : 0}};
+      if (!screen_changed) ultra["blk"] = 1;
       if (is_async_running) ultra["st"] = "run";
       if (obs.contains("in_flight_tools")) {
         ultra["infl"] = std::move(obs["in_flight_tools"]);
@@ -4301,9 +4409,12 @@ class RealtimeApi::Impl {
       }
       obs = std::move(ultra);
     }
+    const double eff_temp =
+        need_temp_explore ? (session->computer_single_token_action ? 0.55 : 0.35)
+                          : 0.0;
     start_response(wsi, session, json_dump_safe(obs), /*role_override=*/"tool",
                    primary_tool,
-                   /*temperature_override=*/need_temp_explore ? 0.35 : 0.0);
+                   /*temperature_override=*/eff_temp);
   }
 
   // Shared helper for Wave 152 async wakeups (`computer.async.result`,
@@ -4328,7 +4439,8 @@ class RealtimeApi::Impl {
     session->sky.last_async_had_error = completed_async_has_error;
     const bool ultra_lean_tick =
         (session->computer_fuse_frame_query ||
-         session->computer_compact_action_tags) &&
+         session->computer_compact_action_tags ||
+         session->computer_single_token_action) &&
         !completed_async_has_error &&
         session->sky.pending_live_utterances.empty();
     json obs = ultra_lean_tick
@@ -4601,8 +4713,9 @@ class RealtimeApi::Impl {
           session->sky.task_active = true;
         }
         if (dual_interleaved) {
-          session->dual_lane_seeded[0] = false;
-          session->dual_lane_seeded[1] = false;
+          for (int li = 0; li < RealtimeSession::kMaxVlmLanes; ++li) {
+            session->dual_lane_seeded[li] = false;
+          }
           session->dual_lane_seeded[chosen_lane] = true;
         }
         if (is_cont) {
@@ -4657,8 +4770,9 @@ class RealtimeApi::Impl {
             ? (session->unified_session + ":lane" + std::to_string(chosen_lane))
             : session->unified_session;
     LiveVisualCtrlClient* lane_ctrl =
-        (dual_interleaved && chosen_lane == 1) ? &live_visual_ctrl_secondary_
-                                               : &live_visual_ctrl_;
+        dual_interleaved ? ctrl_for_lane(chosen_lane) : &live_visual_ctrl_;
+    const bool lane_ctrl_enabled =
+        lane_ctrl != nullptr && lane_ctrl->enabled();
     const bool lane_needs_frame =
         dual_interleaved && !session->latest_screen_image_url.empty() &&
         session->screen_ctx.frame_seq >
@@ -4668,7 +4782,7 @@ class RealtimeApi::Impl {
                          !session->latest_screen_image_url.empty();
     bool already_live_ingested = false;
     if (!session->computer_fuse_frame_query) {
-      if (attach_screen && lane_ctrl->enabled()) {
+      if (attach_screen && lane_ctrl_enabled) {
         attach_screen = lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
         if (!attach_screen) {
@@ -4680,7 +4794,7 @@ class RealtimeApi::Impl {
           already_live_ingested = true;
         }
       } else if (!attach_screen && session->computer_use &&
-                 lane_ctrl->enabled() && session->screen_ctx.frame_seq > 0) {
+                 lane_ctrl_enabled && session->screen_ctx.frame_seq > 0) {
         already_live_ingested = !lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
       }
@@ -4694,7 +4808,7 @@ class RealtimeApi::Impl {
          session->sky_turns_since_attached_img >= 2) &&
         (session->last_query_attached_frame_seq != session->screen_ctx.frame_seq ||
          session->sky_turns_since_attached_img >= 1)) {
-      if (!session->computer_fuse_frame_query && lane_ctrl->enabled()) {
+      if (!session->computer_fuse_frame_query && lane_ctrl_enabled) {
         (void)lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
       }
@@ -4720,7 +4834,7 @@ class RealtimeApi::Impl {
         session->dual_lane_last_frame_seq[chosen_lane] =
             session->screen_ctx.frame_seq;
       }
-      if (!session->computer_fuse_frame_query && lane_ctrl->enabled() &&
+      if (!session->computer_fuse_frame_query && lane_ctrl_enabled &&
           session->screen_ctx.frame_seq > 0) {
         lane_ctrl->mark_ingested(visual_sid, session->screen_ctx.frame_seq);
       }
@@ -4766,8 +4880,12 @@ class RealtimeApi::Impl {
     // "none" keeps routine actions instant (7 ms TTFT, 600 tok/s); complex
     // drawing/recovery turns automatically get a compact 192-token thinking
     // scratchpad (~0.35s) for crisp multi-part geometry & self-correction.
-    const bool adaptive_think = sky_needs_compact_thinking(session, tool_name);
-    if (adaptive_think) {
+    const bool adaptive_think = !session->computer_single_token_action &&
+                                sky_needs_compact_thinking(session, tool_name);
+    if (session->computer_single_token_action) {
+      payload.request.params["max_new_tokens"] = Value(int64_t{1});
+      payload.request.params["reasoning_effort"] = Value("none");
+    } else if (adaptive_think) {
       const int64_t think_budget = session->computer_async_tools ? 64 : 192;
       payload.request.params["reasoning_effort"] = Value("minimal");
       payload.request.params["max_thinking_tokens"] = Value(think_budget);
@@ -4779,9 +4897,17 @@ class RealtimeApi::Impl {
       payload.request.params["reasoning_effort"] =
           Value(session->reasoning_effort);
     }
-    if (session->computer_use && !adaptive_think &&
-        serve_detail::lower_ascii(session->reasoning_effort) == "low") {
-      payload.request.params["max_thinking_tokens"] = Value(int64_t{512});
+    if (session->computer_use && !session->computer_single_token_action &&
+        !adaptive_think) {
+      if (session->computer_max_thinking_tokens > 0) {
+        const int64_t mt =
+            static_cast<int64_t>(session->computer_max_thinking_tokens);
+        payload.request.params["max_thinking_tokens"] = Value(mt);
+        payload.request.params["max_new_tokens"] =
+            Value(std::max<int64_t>(session->max_tokens, mt + 128));
+      } else if (serve_detail::lower_ascii(session->reasoning_effort) == "low") {
+        payload.request.params["max_thinking_tokens"] = Value(int64_t{512});
+      }
     }
     if (session->computer_use) {
       payload.request.params["visual_session_op"] = Value("query");
@@ -4793,8 +4919,10 @@ class RealtimeApi::Impl {
       }
       payload.request.params["visual_budget_tokens"] =
           Value(static_cast<int64_t>(effective_visual_budget_tokens(session)));
-      payload.request.params["visual_frame_meta"] =
-          Value(format_screen_meta(session->screen_ctx));
+      payload.request.params["visual_frame_meta"] = Value(
+          session->computer_single_token_action
+              ? ("#" + std::to_string(session->screen_ctx.frame_seq))
+              : format_screen_meta(session->screen_ctx));
       payload.request.params["visual_system_prompt"] =
           Value(sky_system_prompt(session));
       payload.request.params["visual_tools_json"] =
@@ -4813,7 +4941,8 @@ class RealtimeApi::Impl {
             Value(static_cast<int64_t>(iseq));
         payload.request.params["shared_kv_epoch"] =
             Value(static_cast<int64_t>(session->shared_kv_epoch));
-        session->next_vlm_lane = 1 - chosen_lane;
+        const int nlanes = num_vlm_lanes();
+        session->next_vlm_lane = (chosen_lane + 1) % nlanes;
         session->dual_lanes[chosen_lane].interleave_seq = iseq;
         session->dual_lanes[chosen_lane].frame_seq =
             session->screen_ctx.frame_seq;
@@ -5001,10 +5130,10 @@ class RealtimeApi::Impl {
           }
           break;
         }
-        // Wave 154: Dual-Engine Shared-KV Interleaved Async Pool event handler.
+        // Wave 154/155: N-Way Shared-KV Interleaved Async Pool event handler.
         int matched_lane = -1;
         if (session != nullptr) {
-          for (int li = 0; li < 2; ++li) {
+          for (int li = 0; li < RealtimeSession::kMaxVlmLanes; ++li) {
             if (session->dual_lanes[li].active() &&
                 session->dual_lanes[li].request_id == event.request_id) {
               matched_lane = li;
@@ -5124,6 +5253,17 @@ class RealtimeApi::Impl {
               }
               auto cmds = lane.sky_filter.commands();
               auto perrs = lane.sky_filter.parse_errors();
+              if (cmds.empty() && session->computer_single_token_action) {
+                serve_detail::SkyCommand reflex_cmd;
+                const std::string& raw_reflex =
+                    !lane.response_text.empty() ? lane.response_text
+                                                : event.text;
+                if (serve_detail::parse_single_token_reflex_command(
+                        raw_reflex, reflex_cmd)) {
+                  cmds.push_back(std::move(reflex_cmd));
+                  perrs.clear();
+                }
+              }
               serve_detail::resolve_sky_command_element_ids(
                   cmds, session->screen_ctx.ax_id_coords, &perrs);
               const bool superseded =
@@ -5580,6 +5720,17 @@ class RealtimeApi::Impl {
               if (session->computer_use) {
                 auto cmds = session->sky_filter.commands();
                 auto perrs = session->sky_filter.parse_errors();
+                if (cmds.empty() && session->computer_single_token_action) {
+                  serve_detail::SkyCommand reflex_cmd;
+                  const std::string& raw_reflex =
+                      !session->response_text.empty() ? session->response_text
+                                                      : event.text;
+                  if (serve_detail::parse_single_token_reflex_command(
+                          raw_reflex, reflex_cmd)) {
+                    cmds.push_back(std::move(reflex_cmd));
+                    perrs.clear();
+                  }
+                }
                 serve_detail::resolve_sky_command_element_ids(
                     cmds, session->screen_ctx.ax_id_coords, &perrs);
                 std::string prev = session->response_text;
@@ -5972,6 +6123,7 @@ class RealtimeApi::Impl {
   std::deque<serve_detail::AtdStepResult> atd_queue_;
   LiveVisualCtrlClient live_visual_ctrl_;
   LiveVisualCtrlClient live_visual_ctrl_secondary_;
+  LiveVisualCtrlClient live_visual_ctrl_tertiary_;
   std::mutex live_vis_reply_mu_;
   std::deque<std::pair<std::string, json>> live_vis_replies_;
   int bound_port_ = -1;

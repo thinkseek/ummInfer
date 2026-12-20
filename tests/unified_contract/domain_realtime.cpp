@@ -1808,6 +1808,7 @@ void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
 
 
 void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4);
+void run_w155_tri_lane_reflex_subtest();
 
 void test_realtime_spoken_audio_format_and_leg_error() {
   run_w130_speaker_verifier_unit_subtest();
@@ -4890,6 +4891,179 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                  "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS "
                  "w154_fused_dual_interleaved=PASS\n";
   }
+}
+
+void run_w155_tri_lane_reflex_subtest() {
+    // W155: 1-Token Atomic Reflex (`single_token_action=true`, `max_new_tokens=1`,
+    // zero blocked-move bloat `chg=0, blk=1`) + 3-Lane Shared-KV Interleaved Pool
+    // (`vlm` + `vlm2` + `vlm3`) + `max_thinking_tokens` forwarding!
+    {
+      auto h_tri_ptr = std::make_unique<Harness>("w155-tri-lane-reflex", false, true);
+      auto& h_tri = *h_tri_ptr;
+      UnifiedConfig ucfg;
+      ucfg.vlm_stage = "vlm";
+      ucfg.vlm_secondary_stage = "vlm2";
+      ucfg.vlm_extra_stages = {"vlm3"};
+      auto engine_ptr = std::make_unique<UnifiedEngine>(h_tri.coordinator, ucfg);
+      auto& engine = *engine_ptr;
+      check(engine.has_dual_vlm() && engine.vlm_lane_count() == 3,
+            "W155 UnifiedEngine::vlm_lane_count() must be 3");
+      ApiConfig acfg;
+      acfg.host = "127.0.0.1";
+      acfg.port = 0;
+      acfg.model = "inkling2-native";
+      acfg.entry_stage = "asr";
+      acfg.request_timeout_s = 10.0;
+      auto rt_ptr = std::make_unique<RealtimeApi>(h_tri.coordinator, acfg);
+      auto& rt = *rt_ptr;
+      rt.attach_unified(engine);
+      engine.on_event = [&](const UnifiedEvent& event) {
+        rt.forward_event(event);
+      };
+      rt.install_stream_sink();
+      check(rt.bind(), "W155 3-lane realtime server did not bind");
+      h_tri.start_pump();
+      std::thread rt_thread([&] { rt.listen(); });
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"single_token_action", true},
+                {"interleaved_dual_engine", true},
+                {"skill_profile", "board"},
+                {"screen_width", 160},
+                {"screen_height", 160},
+                {"visual_budget_tokens", 2048},
+                {"max_steps", 20000}}}}}});
+        const auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("single_token_action", false) &&
+                  upd->at("session").at("computer_use").value("interleaved_dual_engine", false),
+              "W155 session.update did not echo single_token_action=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "2048 L/D/R/U"}});
+        auto q0 = h_tri.next_submit(h_tri.vlm_recv);
+        check(q0.has_value(), "W155 turn 1 did not route to lane 0");
+        if (q0) {
+          const StagePayload sp0 = StagePayload::from_value(q0->data);
+          check(sp0.request.params.at("max_new_tokens").as_int() == 1 &&
+                    sp0.request.params.at("vlm_lane").as_int() == 0 &&
+                    sp0.request.params.at("visual_tools_json").as_str().empty(),
+                "W155 single_token_action must force max_new_tokens=1 and empty tools_json");
+        }
+        // Concurrently saturate Lane 1 AND Lane 2 while Lane 0 is still in flight!
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 2},
+                         {"trigger_turn", true}});
+        auto q1 = h_tri.next_submit(h_tri.vlm2_recv);
+        check(q1.has_value(), "W155 overlapping frame 2 did not dispatch to lane 1");
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 3},
+                         {"trigger_turn", true}});
+        auto q2 = h_tri.next_submit(*h_tri.vlm3_recv);
+        check(q2.has_value(), "W155 overlapping frame 3 did not dispatch to lane 2 (vlm3)");
+        if (q2) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          check(sp2.request.params.at("vlm_lane").as_int() == 2 &&
+                    sp2.request.params.at("visual_session_id").as_str().find(":lane2") !=
+                        std::string::npos,
+                "W155 lane 2 metadata mismatch");
+          // Complete Lane 2 with single raw token "L" -> parses as `press left`!
+          h_tri.complete(q2->request_id, "vlm3", true, text_result("L"));
+        }
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value() && cmd2->value("lane", -1) == 2 &&
+                  cmd2->at("commands").size() == 1 &&
+                  cmd2->at("commands")[0].value("kind", "") == "press" &&
+                  cmd2->at("commands")[0].value("key", "") == "left",
+              "W155 1-token reflex 'L' did not parse to press left on lane 2");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 lane 2 missing response.completed");
+        // Drain lanes 0 and 1 as superseded.
+        if (q0) h_tri.complete(q0->request_id, "vlm", true, text_result("D"));
+        if (q1) h_tri.complete(q1->request_id, "vlm2", true, text_result("R"));
+        check(client.wait_for("response.completed").has_value(),
+              "W155 stale lane 0 missing response.completed");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 stale lane 1 missing response.completed");
+
+        // Blocked move (screen_changed=false) MUST emit ultra-lean {"s":1,"chg":0,"blk":1}
+        // with ZERO verbose visual_warning bloat!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd2 ? cmd2->value("batch_id", "t1") : "t1"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", false},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAD"},
+            {"width", 160},
+            {"height", 160},
+            {"frame_seq", 4},
+            {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+        });
+        auto q_blk = h_tri.next_submit(h_tri.vlm_recv);
+        check(q_blk.has_value(), "W155 blocked move did not route back to free lane 0");
+        if (q_blk) {
+          const StagePayload spb = StagePayload::from_value(q_blk->data);
+          const auto& content =
+              spb.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string txt;
+          if (content.is_array()) {
+            for (const auto& p : content.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+            }
+          }
+          check(txt.find("\"chg\":0") != std::string::npos &&
+                    txt.find("\"blk\":1") != std::string::npos &&
+                    txt.find("WARNING:") == std::string::npos,
+                "W155 blocked move bloated instead of ultra-lean chg=0/blk=1");
+          h_tri.complete(q_blk->request_id, "vlm", true, text_result("D"));
+        }
+        auto cmd_blk = client.wait_for("computer.commands");
+        check(cmd_blk.has_value() &&
+                  cmd_blk->at("commands")[0].value("key", "") == "down",
+              "W155 blocked recovery 'D' did not parse to press down");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 blocked recovery missing response.completed");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd_blk ? cmd_blk->value("batch_id", "t2") : "t2"},
+            {"aborted", false},
+            {"has_done", true},
+            {"screen_changed", true},
+            {"results", json::array({{{"kind", "done"}, {"ok", true}}})},
+        });
+      }
+      rt.stop();
+      rt_thread.join();
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W155 3-lane engine left requests in flight");
+      rt_ptr.reset();
+      engine_ptr.reset();
+      h_tri_ptr.reset();
+    }
+    std::cout << "W155_TRI_LANE_1TOK_REFLEX=PASS\n";
 }
 
 

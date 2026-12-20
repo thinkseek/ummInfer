@@ -1,0 +1,126 @@
+{
+  "benchmark": "2048_time_to_solve",
+  "version": "1.0",
+  "model": "deepseek-v41-native",
+  "target_tile": 128,
+  "base_seed": 2048,
+  "reasoning_effort": "none",
+  "visual_budget_tokens": 2048,
+  "board_px": 160,
+  "fuse_frame_query": true,
+  "compact_action_tags": false,
+  "interleaved_dual_engine": false,
+  "video_fps": 30.0,
+  "attempts_run": 1,
+  "solved_target": false,
+  "time_to_target_wall_s": null,
+  "time_to_target_decision_s": null,
+  "total_wall_s": 12.547,
+  "total_decision_s": 12.409,
+  "best_max_tile": 64,
+  "best_score": 480,
+  "best_attempt_decision_ms_p50": 127.9,
+  "best_attempt_valid_interval_ms_p50": 129.3,
+  "best_attempt_valid_rate_pct": 86.6,
+  "fastest_milestones": {
+    "32": {
+      "wall_s": 3.911,
+      "decision_s": 3.873,
+      "cum_wall_s": 3.927,
+      "cum_decision_s": 3.873,
+      "moves": 28,
+      "valid_moves": 27,
+      "score": 188,
+      "attempt": 1
+    },
+    "64": {
+      "wall_s": 10.197,
+      "decision_s": 10.104,
+      "cum_wall_s": 10.213,
+      "cum_decision_s": 10.104,
+      "moves": 66,
+      "valid_moves": 57,
+      "score": 412,
+      "attempt": 1
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "seed": 2048,
+      "outcome": "GAME_OVER",
+      "solved_target": false,
+      "target_tile": 128,
+      "final_max_tile": 64,
+      "final_score": 480,
+      "moves": 82,
+      "valid_moves": 71,
+      "valid_move_rate_pct": 86.6,
+      "total_wall_s": 12.528,
+      "decision_time_s": 12.409,
+      "harness_overhead_pct": 0.95,
+      "render_ms_mean": 1.31,
+      "first_turn_ms": 258.3,
+      "decision_ms_p50": 127.9,
+      "decision_ms_p90": 297.9,
+      "decision_ms_mean": 150.0,
+      "effective_valid_action_interval_ms_p50": 129.3,
+      "effective_valid_action_interval_ms_mean": 176.5,
+      "valid_moves_per_sec": 5.67,
+      "dual_interleaved_active": false,
+      "lane_counts": {
+        "0": 0,
+        "1": 0
+      },
+      "superseded_count": 0,
+      "video_frames_streamed": 353,
+      "milestones": {
+        "32": {
+          "wall_s": 3.911,
+          "decision_s": 3.873,
+          "cum_wall_s": 3.927,
+          "cum_decision_s": 3.873,
+          "moves": 28,
+          "valid_moves": 27,
+          "score": 188
+        },
+        "64": {
+          "wall_s": 10.197,
+          "decision_s": 10.104,
+          "cum_wall_s": 10.213,
+          "cum_decision_s": 10.104,
+          "moves": 66,
+          "valid_moves": 57,
+          "score": 412
+        }
+      },
+      "final_grid": [
+        [
+          4,
+          2,
+          4,
+          2
+        ],
+        [
+          2,
+          4,
+          8,
+          4
+        ],
+        [
+          16,
+          8,
+          2,
+          8
+        ],
+        [
+          64,
+          2,
+          8,
+          16
+        ]
+      ],
+      "trace_len": 82
+    }
+  ]
+}

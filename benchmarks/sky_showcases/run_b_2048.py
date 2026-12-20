@@ -111,8 +111,29 @@ async def read_board_metrics(page) -> dict:
     }""")
 
 
-async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, async_tools: bool = True):
+async def open_realtime(
+    ws_url: str,
+    vlm_w: int,
+    vlm_h: int,
+    max_steps: int,
+    async_tools: bool = True,
+    single_token_action: bool = False,
+    interleaved_dual_engine: bool = False,
+):
     ws = await websockets.connect(ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None)
+    cu = {
+        "enabled": True,
+        "async_tools": async_tools,
+        "fuse_frame_query": True,
+        "compact_action_tags": not single_token_action,
+        "single_token_action": single_token_action,
+        "interleaved_dual_engine": interleaved_dual_engine,
+        "skill_profile": "board",
+        "screen_width": vlm_w,
+        "screen_height": vlm_h,
+        "visual_budget_tokens": 2048 if single_token_action else 8192,
+        "max_steps": max_steps,
+    }
     await ws.send(json.dumps({
         "type": "session.update",
         "session": {
@@ -120,15 +141,8 @@ async def open_realtime(ws_url: str, vlm_w: int, vlm_h: int, max_steps: int, asy
             "turn_detection": None,
             "audio_output": None,
             "reasoning_effort": "none",
-            "max_new_tokens": 32,
-            "computer_use": {
-                "enabled": True,
-                "async_tools": async_tools,
-                "screen_width": vlm_w,
-                "screen_height": vlm_h,
-                "visual_budget_tokens": 16384,
-                "max_steps": max_steps,
-            },
+            "max_new_tokens": 1 if single_token_action else 24,
+            "computer_use": cu,
         },
     }))
     while True:
@@ -254,7 +268,15 @@ async def run_session(args):
             return encode_jpeg_url(raw, args.vlm_w, args.vlm_h, quality=74)
 
         t_session_start = time.monotonic()
-        ws = await open_realtime(args.ws_url, args.vlm_w, args.vlm_h, args.max_turns + 40, async_tools=args.async_tools)
+        ws = await open_realtime(
+            args.ws_url,
+            args.vlm_w,
+            args.vlm_h,
+            args.max_turns + 40,
+            async_tools=args.async_tools,
+            single_token_action=args.single_token_action,
+            interleaved_dual_engine=args.interleaved_dual_engine,
+        )
         ws_send_lock = asyncio.Lock()
         async def ws_send(payload: dict):
             async with ws_send_lock:
@@ -306,7 +328,15 @@ async def run_session(args):
             "who": "you",
             "text": "Play 2048 live — lock the largest tile in the bottom-left and push as high as you can.",
         })
-        await ws_send({"type": "input_text", "text": PROMPT})
+        prompt_to_send = (
+            "2048 from pixels: keep max tile bottom-left, merge pairs, never repeat blocked move. Reply ONLY 1 letter: L, D, R, or U."
+            if args.single_token_action
+            else (
+                "Play 2048 from pixels to reach tile 2048. Output ONLY <sky_cmd>press left</sky_cmd> (or down/right/up).\n"
+                "Keep largest tile in bottom-left, bottom row descending left->right, row above descending right->left. Never repeat a blocked direction."
+            )
+        )
+        await ws_send({"type": "input_text", "text": prompt_to_send})
 
         seq = 1
         sent_mid = False
@@ -386,51 +416,20 @@ async def run_session(args):
 
                 img_next = await fast_board_jpeg()
                 seq += 1
-                if args.async_tools:
-                    await ws_send({
-                        "type": "input_screen_frame",
-                        "image": img_next,
-                        "width": args.vlm_w,
-                        "height": args.vlm_h,
-                        "front_app": "Chrome",
-                        "window_title": "2048" if moved else "2048 (blocked — try another arrow)",
-                        "ax_elements": "",
-                        "frame_seq": seq,
-                        "passive": True,
-                    })
-                    await asyncio.sleep(0.115)
-                    res_msg = {
-                        "type": "computer.command.results",
-                        "batch_id": batch_id,
-                        "aborted": False,
-                        "has_done": False,
-                        "screen_changed": moved,
-                        "frame_seq": seq,
-                        "results": [{"index": 0, "kind": "press", "ok": True}],
-                    }
-                    if key:
-                        res_msg["status"] = "running"
-                        res_msg["summary"] = f"moved {LABEL_MAP.get(key, '')}"
-                        res_msg["results"][0]["status"] = "running"
-                    await ws_send(res_msg)
-                else:
-                    await ws_send({
-                        "type": "computer.command.results",
-                        "batch_id": batch_id,
-                        "aborted": False,
-                        "has_done": False,
-                        "screen_changed": moved,
-                        "changed_cells": 64 if moved else 0,
-                        "pixel_diff_mad": 10.0 if moved else 0.0,
-                        "image": img_next,
-                        "width": args.vlm_w,
-                        "height": args.vlm_h,
-                        "front_app": "Chrome",
-                        "window_title": "2048" if moved else "2048 (blocked — try another arrow)",
-                        "ax_elements": "",
-                        "frame_seq": seq,
-                        "results": [{"index": 0, "kind": "press", "ok": True}],
-                    })
+                await ws_send({
+                    "type": "computer.command.results",
+                    "batch_id": batch_id,
+                    "aborted": False,
+                    "has_done": False,
+                    "screen_changed": moved,
+                    "image": img_next,
+                    "width": args.vlm_w,
+                    "height": args.vlm_h,
+                    "front_app": "Chrome",
+                    "window_title": "2048" if moved else "2048 (blocked)",
+                    "frame_seq": seq,
+                    "results": [{"index": 0, "kind": "press", "ok": moved}],
+                })
 
                 if not sent_mid and turn >= args.mid_turn:
                     sent_mid = True
@@ -504,6 +503,8 @@ def main():
     ap.add_argument("--min-turns", type=int, default=180)
     ap.add_argument("--mid-turn", type=int, default=80)
     ap.add_argument("--auto-restart", action="store_true")
+    ap.add_argument("--single-token-action", action="store_true")
+    ap.add_argument("--interleaved-dual-engine", action="store_true")
     ap.add_argument("--sync", dest="async_tools", action="store_false", default=True)
     ap.add_argument("--game-dir", default=str(DEFAULT_2048_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_ROOT / "deepseek_v41"))

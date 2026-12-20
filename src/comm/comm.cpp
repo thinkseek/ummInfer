@@ -23,7 +23,12 @@ std::mutex ControlPlaneContext::mu_;
 
 void* ControlPlaneContext::get() {
   std::lock_guard<std::mutex> lock(mu_);
-  if (ctx_ == nullptr) ctx_ = zmq_ctx_new();
+  if (ctx_ == nullptr) {
+    ctx_ = zmq_ctx_new();
+    if (ctx_ != nullptr) {
+      zmq_ctx_set(ctx_, ZMQ_MAX_SOCKETS, 4096);
+    }
+  }
   return ctx_;
 }
 
@@ -118,7 +123,7 @@ void PushSocket::on_disconnect(std::function<void()> callback) {
   monitor_thread_ = std::thread([this] {
     while (monitor_running_) {
       zmq_pollitem_t item{monitor_, 0, ZMQ_POLLIN, 0};
-      const int ready = zmq_poll(&item, 1, 50);
+      const int ready = zmq_poll(&item, 1, 10);
       if (ready <= 0) continue;
       zmq_msg_t msg;
       zmq_msg_init(&msg);
@@ -169,16 +174,11 @@ void PushSocket::send_dontwait(const Message& msg) {
 
 void PushSocket::close() {
   monitor_running_ = false;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (socket_ != nullptr && monitor_ != nullptr) {
-      // Detaching emits ZMQ_EVENT_MONITOR_STOPPED so the monitor thread wakes
-      // immediately instead of sleeping out its poll interval.
-      (void)zmq_socket_monitor(socket_, nullptr, 0);
-    }
-  }
   if (monitor_thread_.joinable()) monitor_thread_.join();
   std::lock_guard<std::mutex> lock(mu_);
+  if (socket_ != nullptr && monitor_ != nullptr) {
+    (void)zmq_socket_monitor(socket_, nullptr, 0);
+  }
   if (monitor_ != nullptr) {
     zmq_close(monitor_);
     monitor_ = nullptr;

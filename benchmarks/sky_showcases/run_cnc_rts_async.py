@@ -412,6 +412,7 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new
             "computer_use": {
                 "enabled": True,
                 "async_tools": True,
+                "fuse_frame_query": True,
                 "skill_profile": "rts",
                 "screen_width": CANVAS_W,
                 "screen_height": CANVAS_H,
@@ -1043,10 +1044,13 @@ async def run_session(args):
                         break
 
                     # Let Chrome finish executing the atomic mouse action (~180ms) FIRST,
-                    # then capture & stream the FRESH post-action live frame so the VLM
-                    # sees the real visual consequence immediately on the next turn!
-                    await asyncio.sleep(0.215)
-                    seq_after = await push_live_frame(trigger_turn=False)
+                    # then capture the FRESH post-action live frame and fuse it inline
+                    # into computer.command.results (True Single-Pass Fused Frame+Query!).
+                    await asyncio.sleep(0.185)
+                    img_after = await grab_canvas_jpeg()
+                    frame_seq += 1
+                    live_frames_sent += 1
+                    seq_after = frame_seq
                     st_after = await read_forensics()
 
                     is_running = batch_id in active_jobs
@@ -1056,6 +1060,11 @@ async def run_session(args):
                         "aborted": False,
                         "has_done": False,
                         "screen_changed": True,
+                        "image": img_after,
+                        "width": CANVAS_W,
+                        "height": CANVAS_H,
+                        "front_app": "Chrome",
+                        "window_title": "Command & Conquer: Tiberian Dawn (1x Live RTS)",
                         "frame_seq": seq_after,
                         "results": [{"index": 0, "kind": (cmds[0].get("kind", "wait") if cmds else "wait"), "ok": True}],
                     }

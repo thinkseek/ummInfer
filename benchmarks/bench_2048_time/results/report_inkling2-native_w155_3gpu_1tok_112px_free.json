@@ -1,0 +1,108 @@
+{
+  "benchmark": "2048_time_to_solve",
+  "version": "1.0",
+  "model": "inkling2-native",
+  "target_tile": 256,
+  "base_seed": 2048,
+  "reasoning_effort": "none",
+  "visual_budget_tokens": 2048,
+  "board_px": 112,
+  "fuse_frame_query": true,
+  "compact_action_tags": false,
+  "interleaved_dual_engine": true,
+  "video_fps": 30.0,
+  "attempts_run": 1,
+  "solved_target": false,
+  "time_to_target_wall_s": null,
+  "time_to_target_decision_s": null,
+  "total_wall_s": 4.076,
+  "total_decision_s": 2.95,
+  "best_max_tile": 32,
+  "best_score": 376,
+  "best_attempt_decision_ms_p50": 18.4,
+  "best_attempt_valid_interval_ms_p50": 39.0,
+  "best_attempt_valid_rate_pct": 77.4,
+  "fastest_milestones": {
+    "32": {
+      "wall_s": 2.497,
+      "decision_s": 2.055,
+      "cum_wall_s": 2.512,
+      "cum_decision_s": 2.055,
+      "moves": 58,
+      "valid_moves": 46,
+      "score": 260,
+      "attempt": 1
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "seed": 2048,
+      "outcome": "GAME_OVER",
+      "solved_target": false,
+      "target_tile": 256,
+      "final_max_tile": 32,
+      "final_score": 376,
+      "moves": 84,
+      "valid_moves": 65,
+      "valid_move_rate_pct": 77.4,
+      "total_wall_s": 4.058,
+      "decision_time_s": 2.95,
+      "harness_overhead_pct": 27.31,
+      "render_ms_mean": 1.24,
+      "first_turn_ms": 223.3,
+      "decision_ms_p50": 18.4,
+      "decision_ms_p90": 63.9,
+      "decision_ms_mean": 32.8,
+      "effective_valid_action_interval_ms_p50": 39.0,
+      "effective_valid_action_interval_ms_mean": 62.4,
+      "valid_moves_per_sec": 16.02,
+      "dual_interleaved_active": true,
+      "lane_counts": {
+        "0": 34,
+        "1": 27,
+        "2": 23
+      },
+      "superseded_count": 17,
+      "video_frames_streamed": 114,
+      "milestones": {
+        "32": {
+          "wall_s": 2.497,
+          "decision_s": 2.055,
+          "cum_wall_s": 2.512,
+          "cum_decision_s": 2.055,
+          "moves": 58,
+          "valid_moves": 46,
+          "score": 260
+        }
+      },
+      "final_grid": [
+        [
+          2,
+          16,
+          4,
+          2
+        ],
+        [
+          4,
+          2,
+          16,
+          4
+        ],
+        [
+          8,
+          16,
+          32,
+          16
+        ],
+        [
+          2,
+          4,
+          16,
+          2
+        ]
+      ],
+      "trace_len": 84
+    }
+  ]
+}

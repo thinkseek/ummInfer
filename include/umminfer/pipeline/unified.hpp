@@ -166,9 +166,10 @@ struct UnifiedConfig {
   // Coordinator stage names the two deployed stages registered under.
   std::string asr_stage = "asr";
   std::string vlm_stage = "vlm";
-  // Wave 154: Optional secondary VLM stage for physical Dual-Engine Shared-KV
-  // Interleaved Async execution (`vlm_lane=1`). Empty preserves single-engine.
+  // Wave 154/155: Optional secondary/extra physical VLM stages for N-Way
+  // Shared-KV Interleaved Async execution (`vlm_lane=0,1,2...`).
   std::string vlm_secondary_stage;
+  std::vector<std::string> vlm_extra_stages;
   // Optional output stages. Empty means the stage is not registered and a
   // request asking for that modality is rejected at the HTTP boundary. They
   // never enter the /ready gate: a zero-optional-worker deployment stays a
@@ -292,7 +293,15 @@ class UnifiedEngine {
   bool video_output_enabled() const { return !config_.video_stage.empty(); }
   // Whether the engine was constructed with session history enabled.
   bool history_enabled() const { return config_.session_history.enabled; }
-  bool has_dual_vlm() const { return !config_.vlm_secondary_stage.empty(); }
+  int vlm_lane_count() const {
+    int n = 1;
+    if (!config_.vlm_secondary_stage.empty()) ++n;
+    for (const auto& s : config_.vlm_extra_stages) {
+      if (!s.empty()) ++n;
+    }
+    return n;
+  }
+  bool has_dual_vlm() const { return vlm_lane_count() >= 2; }
   // Whether an optional output stage is registered in this process. The HTTP
   // boundary turns a false into a 400 before any submit.
   bool image_enabled() const { return !config_.image_stage.empty(); }
