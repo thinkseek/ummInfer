@@ -168,7 +168,11 @@ enum SkyRealtimeWire {
         silenceMs: Int = 450,
         audioOutputVoice: String? = nil,
         history: [[String: String]] = [],
-        reasoningEffort: String = "none"
+        reasoningEffort: String = "none",
+        fuseFrameQuery: Bool = true,
+        asyncTools: Bool = true,
+        skillProfile: String = "workspace",
+        interleavedDualEngine: Bool = false
     ) throws -> String {
         let audioOutput: Any
         if let voice = audioOutputVoice, !voice.isEmpty {
@@ -179,6 +183,8 @@ enum SkyRealtimeWire {
         } else {
             audioOutput = NSNull()
         }
+        let validProfiles: Set<String> = ["general", "workspace", "rts", "reflex", "board"]
+        let resolvedProfile = validProfiles.contains(skillProfile) ? skillProfile : "workspace"
         var cu: [String: Any] = [
             "enabled": true,
             "visual_budget_tokens": visualBudgetTokens,
@@ -186,7 +192,13 @@ enum SkyRealtimeWire {
             "screen_width": screenWidth,
             "screen_height": screenHeight,
             "reasoning_effort": reasoningEffort,
+            "fuse_frame_query": fuseFrameQuery,
+            "async_tools": asyncTools,
+            "skill_profile": resolvedProfile,
         ]
+        if interleavedDualEngine {
+            cu["interleaved_dual_engine"] = true
+        }
         if !history.isEmpty {
             cu["history"] = history
         }
@@ -202,6 +214,58 @@ enum SkyRealtimeWire {
                 "max_new_tokens": 1024,
                 "computer_use": cu,
             ],
+        ])
+    }
+
+    static func encodeAsyncToolResult(
+        batchID: String,
+        kind: String,
+        ok: Bool,
+        summary: String = "",
+        output: String = "",
+        error: String = "",
+        triggerTurn: Bool = true,
+        frame: SkyScreenFrame? = nil
+    ) throws -> String {
+        var obj: [String: Any] = [
+            "type": "computer.async.result",
+            "batch_id": batchID,
+            "kind": kind,
+            "ok": ok,
+            "trigger_turn": triggerTurn,
+        ]
+        if !summary.isEmpty { obj["summary"] = summary }
+        if !output.isEmpty { obj["output"] = String(output.prefix(1400)) }
+        if !ok && !error.isEmpty { obj["error"] = error }
+        if let f = frame {
+            let safeJPEG = shrinkJPEGIfNeeded(f.jpegData)
+            obj["image"] = "data:image/jpeg;base64," + safeJPEG.base64EncodedString()
+            obj["width"] = f.modelWidth
+            obj["height"] = f.modelHeight
+            obj["logical_width"] = f.logicalWidth
+            obj["logical_height"] = f.logicalHeight
+            obj["cursor_x"] = f.cursorX
+            obj["cursor_y"] = f.cursorY
+            obj["front_app"] = f.frontApp
+            obj["window_title"] = f.windowTitle
+            obj["focused_role"] = f.focusedRole
+            if !f.axElements.isEmpty { obj["ax_elements"] = f.axElements }
+            obj["secure_input"] = f.secureInput
+            obj["frame_seq"] = f.frameSeq
+        }
+        return try encodeJSON(obj)
+    }
+
+    static func encodeAsyncToolCancel(
+        batchID: String,
+        reason: String = "user_cancelled",
+        triggerTurn: Bool = false
+    ) throws -> String {
+        return try encodeJSON([
+            "type": "computer.async.cancel",
+            "batch_id": batchID,
+            "reason": reason,
+            "trigger_turn": triggerTurn,
         ])
     }
 
@@ -302,6 +366,16 @@ final class SkyLiveController: ObservableObject {
     /// Default `"none"` gives ultra-fast (~0.2-0.5s) desktop control with zero
     /// mid-thought thinking-cap truncation; switchable in toolbar to `"low"` / `"medium"`.
     @Published var reasoningEffort: String
+    /// Single-pass fused frame+query execution (default ON — eliminates redundant visual ingest prefills).
+    @Published var fuseFrameQuery: Bool
+    /// Full-duplex non-blocking background tool execution (`computer.async.result` / `cancel`).
+    @Published var asyncToolsEnabled: Bool
+    /// Active domain skill profile (`workspace` | `general` | `reflex` | `rts` | `board`).
+    @Published var skillProfile: String
+    /// Opt-in multi-GPU shared-KV interleaving (safely ignored by single-GPU servers).
+    @Published var interleavedDualEngine: Bool
+    /// Number of background async tools currently in flight.
+    @Published var inFlightAsyncCount: Int = 0
 
     struct PersistedTurn: Codable, Equatable {
         let role: String
@@ -327,6 +401,7 @@ final class SkyLiveController: ObservableObject {
     private var connectGeneration: UInt64 = 0
     private var connectTask: Task<Void, Never>?
     private var activeBatchTask: Task<Void, Never>?
+    private var inFlightAsyncTasks: [String: Task<Void, Never>] = [:]
     private var autoResumeTask: Task<Void, Never>?
     private var hearingDecayTask: Task<Void, Never>?
     private var noticeClearTask: Task<Void, Never>?
@@ -337,6 +412,7 @@ final class SkyLiveController: ObservableObject {
 
     var isBusy: Bool {
         isExecutingActions ||
+        inFlightAsyncCount > 0 ||
         isThinking ||
         status == "Thinking…" ||
         status.hasPrefix("Executing") ||
@@ -385,6 +461,16 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
+    var skillProfileShortLabel: String {
+        switch skillProfile {
+        case "workspace": return "办公"
+        case "reflex": return "极速"
+        case "rts": return "策略"
+        case "board": return "棋盘"
+        default: return "通用"
+        }
+    }
+
     private static let historyStorageURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -409,6 +495,14 @@ final class SkyLiveController: ObservableObject {
         }
         let savedEffort = userDefaults.string(forKey: "sky.reasoningEffort") ?? ""
         self.reasoningEffort = ["none", "low", "medium"].contains(savedEffort) ? savedEffort : "none"
+        self.fuseFrameQuery = userDefaults.object(forKey: "sky.fuseFrameQuery") == nil
+            ? true : userDefaults.bool(forKey: "sky.fuseFrameQuery")
+        self.asyncToolsEnabled = userDefaults.object(forKey: "sky.asyncToolsEnabled") == nil
+            ? true : userDefaults.bool(forKey: "sky.asyncToolsEnabled")
+        let savedProfile = userDefaults.string(forKey: "sky.skillProfile") ?? ""
+        self.skillProfile = ["general", "workspace", "rts", "reflex", "board"].contains(savedProfile)
+            ? savedProfile : "workspace"
+        self.interleavedDualEngine = userDefaults.bool(forKey: "sky.interleavedDualEngine")
 
         guard persistenceEnabled else { return }
         loadPersistedHistory()
@@ -446,12 +540,79 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
-    private func cancelInFlightTurnTasks() {
+    private func cancelInFlightTurnTasks(notifyServerAsyncCancel: Bool = true) {
         turnGeneration &+= 1
         autoResumeTask?.cancel()
         autoResumeTask = nil
         activeBatchTask?.cancel()
         activeBatchTask = nil
+        let cancelledBatches = Array(inFlightAsyncTasks.keys)
+        for (_, task) in inFlightAsyncTasks {
+            task.cancel()
+        }
+        inFlightAsyncTasks.removeAll()
+        inFlightAsyncCount = 0
+        if notifyServerAsyncCancel && isActive && !cancelledBatches.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                for bid in cancelledBatches {
+                    if let msg = try? SkyRealtimeWire.encodeAsyncToolCancel(
+                        batchID: bid,
+                        reason: "user_cancelled",
+                        triggerTurn: false
+                    ) {
+                        try? await self.sendText(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendCurrentSessionUpdate(includeHistory: Bool = false) async throws {
+        let histWire = includeHistory ? self.persistedHistoryWirePayload() : []
+        let msg = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: self.activeScreenW,
+            screenHeight: self.activeScreenH,
+            maxSteps: self.maxStepsLimit,
+            audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
+            history: histWire,
+            reasoningEffort: self.reasoningEffort,
+            fuseFrameQuery: self.fuseFrameQuery,
+            asyncTools: self.asyncToolsEnabled,
+            skillProfile: self.skillProfile,
+            interleavedDualEngine: self.interleavedDualEngine
+        )
+        try await self.sendText(msg)
+    }
+
+    func setSkillProfile(_ profile: String) {
+        let clean = ["general", "workspace", "rts", "reflex", "board"].contains(profile) ? profile : "workspace"
+        skillProfile = clean
+        userDefaults.set(clean, forKey: "sky.skillProfile")
+        showNotice("场景模式：\(skillProfileShortLabel)")
+        guard isActive else { return }
+        Task { [weak self] in
+            try? await self?.sendCurrentSessionUpdate()
+        }
+    }
+
+    func setFuseAndAsyncEnabled(fuse: Bool? = nil, asyncTools: Bool? = nil, interleaved: Bool? = nil) {
+        if let f = fuse {
+            fuseFrameQuery = f
+            userDefaults.set(f, forKey: "sky.fuseFrameQuery")
+        }
+        if let a = asyncTools {
+            asyncToolsEnabled = a
+            userDefaults.set(a, forKey: "sky.asyncToolsEnabled")
+        }
+        if let i = interleaved {
+            interleavedDualEngine = i
+            userDefaults.set(i, forKey: "sky.interleavedDualEngine")
+        }
+        guard isActive else { return }
+        Task { [weak self] in
+            try? await self?.sendCurrentSessionUpdate()
+        }
     }
 
     private func finishActiveThinking(responseID: String = "") {
@@ -498,16 +659,7 @@ final class SkyLiveController: ObservableObject {
         showNotice("思考模式：\(label)")
         guard isActive else { return }
         Task { [weak self] in
-            guard let self else { return }
-            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
-                screenWidth: self.activeScreenW,
-                screenHeight: self.activeScreenH,
-                maxSteps: self.maxStepsLimit,
-                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
-                reasoningEffort: self.reasoningEffort
-            ) {
-                try? await self.sendText(msg)
-            }
+            try? await self?.sendCurrentSessionUpdate()
         }
     }
 
@@ -596,16 +748,7 @@ final class SkyLiveController: ObservableObject {
         showNotice("单轮上限：\(clamped) 步")
         guard isActive else { return }
         Task { [weak self] in
-            guard let self else { return }
-            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
-                screenWidth: self.activeScreenW,
-                screenHeight: self.activeScreenH,
-                maxSteps: self.maxStepsLimit,
-                audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
-                reasoningEffort: self.reasoningEffort
-            ) {
-                try? await self.sendText(msg)
-            }
+            try? await self?.sendCurrentSessionUpdate()
         }
     }
 
@@ -847,16 +990,7 @@ final class SkyLiveController: ObservableObject {
             }
 
             do {
-                let histWire = self.persistedHistoryWirePayload()
-                let msg = try SkyRealtimeWire.encodeSessionUpdate(
-                    screenWidth: self.activeScreenW,
-                    screenHeight: self.activeScreenH,
-                    maxSteps: self.maxStepsLimit,
-                    audioOutputVoice: self.isVoiceReplyEnabled ? self.voiceName : nil,
-                    history: histWire,
-                    reasoningEffort: self.reasoningEffort
-                )
-                try await self.sendText(msg)
+                try await self.sendCurrentSessionUpdate(includeHistory: true)
                 guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
                 self.status = "Watching screen · Ready"
                 self.startScreenWatcher()
@@ -933,16 +1067,7 @@ final class SkyLiveController: ObservableObject {
         }
         guard isActive else { return }
         Task { [weak self] in
-            guard let self else { return }
-            if let msg = try? SkyRealtimeWire.encodeSessionUpdate(
-                screenWidth: self.activeScreenW,
-                screenHeight: self.activeScreenH,
-                maxSteps: self.maxStepsLimit,
-                audioOutputVoice: enabled ? self.voiceName : nil,
-                reasoningEffort: self.reasoningEffort
-            ) {
-                try? await self.sendText(msg)
-            }
+            try? await self?.sendCurrentSessionUpdate()
         }
     }
 
@@ -1637,7 +1762,11 @@ final class SkyLiveController: ObservableObject {
         case "computer.status":
             let phase = (root["phase"] as? String) ?? ""
             let detail = (root["detail"] as? String) ?? ""
-            if phase == "retrying_error" || phase == "nudging_parse_error" || phase == "nudging_stall" {
+            if phase == "async_tool_completed" || phase == "async_tool_cancelled" {
+                if let srvInFlight = (root["in_flight_count"] as? NSNumber)?.intValue {
+                    inFlightAsyncCount = max(srvInFlight, inFlightAsyncTasks.count)
+                }
+            } else if phase == "retrying_error" || phase == "nudging_parse_error" || phase == "nudging_stall" {
                 status = "自动重试中…"
                 if !detail.isEmpty { showNotice(detail) }
             } else if phase == "no_pixel_change" {
@@ -1686,6 +1815,81 @@ final class SkyLiveController: ObservableObject {
         syncOverlay()
 
         let gen = self.turnGeneration
+        let asyncInfoKinds: Set<String> = ["web_search", "fetch_url", "shell"]
+        let isPureAsyncIO = asyncToolsEnabled
+            && !batchID.isEmpty
+            && !commands.isEmpty
+            && commands.allSatisfy { asyncInfoKinds.contains($0.kind) }
+
+        if isPureAsyncIO {
+            // True non-blocking full-duplex background execution: ack `status: "running"`
+            // immediately so visual streaming, voice steering, and desktop actions stay
+            // completely unblocked while the I/O tool finishes in parallel.
+            let primaryKind = commands[0].kind
+            let runningPayload: [String: Any] = [
+                "type": "computer.command.results",
+                "batch_id": batchID,
+                "status": "running",
+                "aborted": false,
+                "has_done": false,
+                "results": commands.enumerated().map { idx, c -> [String: Any] in
+                    ["index": idx, "kind": c.kind, "ok": true, "status": "running"]
+                },
+            ]
+            self.isExecutingActions = false
+            self.humanGuard.setAgentExecuting(false)
+            let bgTask = Task { [weak self] in
+                guard let self else { return }
+                if let ackJSON = try? SkyRealtimeWire.encodeJSON(runningPayload) {
+                    try? await self.sendText(ackJSON)
+                }
+                let outcome = await self.executor.executeBatch(commands, overlay: self.overlay)
+                self.inFlightAsyncTasks.removeValue(forKey: batchID)
+                self.inFlightAsyncCount = self.inFlightAsyncTasks.count
+                guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
+
+                let allOK = outcome.results.allSatisfy { $0.ok } && !outcome.aborted
+                let combinedOut = outcome.results
+                    .compactMap { $0.output }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                let combinedErr = outcome.results
+                    .compactMap { $0.error }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "; ")
+                for r in outcome.results {
+                    if let err = r.error, !err.isEmpty {
+                        self.appendLog(.action, "[\(r.kind) ✗] \(err)")
+                    } else if let out = r.output, !out.isEmpty {
+                        self.appendLog(.action, "[\(r.kind) ✓] \(String(out.prefix(240)))")
+                    }
+                }
+                let freshFrame: SkyScreenFrame? = self.hasScreenPermission
+                    ? (try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false))
+                    : nil
+                guard !Task.isCancelled, self.turnGeneration == gen, self.isActive else { return }
+                if let asyncMsg = try? SkyRealtimeWire.encodeAsyncToolResult(
+                    batchID: batchID,
+                    kind: primaryKind,
+                    ok: allOK,
+                    summary: "\(primaryKind) finished",
+                    output: combinedOut,
+                    error: combinedErr,
+                    triggerTurn: true,
+                    frame: freshFrame
+                ) {
+                    try? await self.sendText(asyncMsg)
+                    self.lastTurnDispatchedAt = Date()
+                    self.status = "Live · Observing result…"
+                    self.syncOverlay()
+                }
+            }
+            inFlightAsyncTasks[batchID] = bgTask
+            inFlightAsyncCount = inFlightAsyncTasks.count
+            syncOverlay()
+            return
+        }
+
         activeBatchTask = Task { [weak self] in
             guard let self else { return }
             let zoomCmd = commands.last { $0.kind == "zoom_region" }
@@ -3270,6 +3474,55 @@ private struct SkySettingsPopoverView: View {
 
             // Section 3: Autonomy & Display
             VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("场景模式")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { sky.skillProfile },
+                        set: { sky.setSkillProfile($0) }
+                    )) {
+                        Text("办公").tag("workspace")
+                        Text("通用").tag("general")
+                        Text("极速").tag("reflex")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                    .controlSize(.small)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { sky.fuseFrameQuery && sky.asyncToolsEnabled },
+                    set: { sky.setFuseAndAsyncEnabled(fuse: $0, asyncTools: $0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("单次融合极速 + 全双工异步工具")
+                            .font(.system(size: 11.5))
+                        Text("看图与决策单次前向，搜索/命令后台并行不阻塞")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Toggle(isOn: Binding(
+                    get: { sky.interleavedDualEngine },
+                    set: { sky.setFuseAndAsyncEnabled(interleaved: $0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("多卡共享 KV 交错加速")
+                            .font(.system(size: 11.5))
+                        Text("连接 2–3 卡 VLM 池时启用；单卡自动忽略")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
                 HStack {
                     Text("单轮最大步数")
                         .font(.system(size: 11.5))

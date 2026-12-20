@@ -655,7 +655,25 @@
     width: 1280,
     height: 720,
     pendingCheckId: '',
+    inFlightTools: new Map(),
   };
+
+  function cancelAllInFlightSkyTools(reason) {
+    if (!skyState.inFlightTools || skyState.inFlightTools.size === 0) return;
+    const entries = Array.from(skyState.inFlightTools.entries());
+    skyState.inFlightTools.clear();
+    for (const [bid, ac] of entries) {
+      try { ac.abort(); } catch (_) {}
+      if (session.started && session.ws && session.ws.readyState === WebSocket.OPEN) {
+        session.ws.send(JSON.stringify({
+          type: 'computer.async.cancel',
+          batch_id: bid,
+          reason: reason || 'user_cancelled',
+          trigger_turn: false,
+        }));
+      }
+    }
+  }
 
   // Perceptual 64x36 grayscale MAD prevents static HUD clock/counter pixels
   // from flooding PR #1 visual_shared KV with redundant identical frames.
@@ -740,9 +758,12 @@
         computer_use: skyState.active ? {
           enabled: true,
           visual_budget_tokens: 16384,
-          max_steps: 8,
+          max_steps: 1000,
           screen_width: skyState.width || 1280,
           screen_height: skyState.height || 720,
+          fuse_frame_query: true,
+          async_tools: true,
+          skill_profile: 'workspace',
         } : false,
       },
     }));
@@ -806,7 +827,93 @@
     return { head, out };
   }
 
+  function captureCurrentSkyFrameFields() {
+    if (!(skyState.active && dom.skyVideo && dom.skyVideo.readyState >= 2)) return null;
+    const c = skyState.captureCanvas;
+    const ctx = c.getContext('2d');
+    if (!(ctx && c.width > 0 && c.height > 0)) return null;
+    ctx.drawImage(dom.skyVideo, 0, 0, c.width, c.height);
+    return {
+      image: c.toDataURL('image/jpeg', 0.72),
+      width: c.width,
+      height: c.height,
+      front_app: skyState.sourceKind === 'camera' ? 'WebCamera' : 'WebScreenShare',
+    };
+  }
+
   async function executeSkyCommandBatch(batchId, commands) {
+    const toolKinds = ['web_search', 'fetch_url', 'open_url', 'open_app', 'shell'];
+    const isPureAsyncTools = Boolean(batchId) && commands.length > 0 &&
+      commands.every((c) => toolKinds.includes(c.kind));
+    if (isPureAsyncTools && session.started && session.ws && session.ws.readyState === WebSocket.OPEN) {
+      // Non-blocking full-duplex async tool execution: immediately ack `status: 'running'`
+      // so screen streaming and voice steering stay live, then push `computer.async.result`.
+      const ac = new AbortController();
+      skyState.inFlightTools.set(batchId, ac);
+      session.ws.send(JSON.stringify({
+        type: 'computer.command.results',
+        batch_id: batchId,
+        status: 'running',
+        aborted: false,
+        has_done: false,
+        results: commands.map((c, idx) => ({ index: idx, kind: c.kind, ok: true, status: 'running' })),
+      }));
+      const outputs = [];
+      const errors = [];
+      let allOk = true;
+      for (let idx = 0; idx < commands.length; idx += 1) {
+        const cmd = commands[idx];
+        const card = addToolCard(cmd);
+        try {
+          const resp = await fetch('/api/local_tool', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(cmd),
+            signal: ac.signal,
+          });
+          const data = await resp.json();
+          const ok = Boolean(data && data.ok);
+          const text = (data && data.output) ? String(data.output) : '';
+          const err = (data && data.error) ? String(data.error) : '';
+          card.head.textContent = `${ok ? '✓' : '✗'} ${cmd.raw || cmd.kind}`;
+          card.out.textContent = ok ? (text || 'Done') : (err || 'Tool failed');
+          dom.transcript.scrollTop = dom.transcript.scrollHeight;
+          if (!ok) { allOk = false; if (err) errors.push(err); }
+          if (text) outputs.push(text);
+        } catch (err) {
+          if (ac.signal.aborted) {
+            card.head.textContent = `⊘ ${cmd.raw || cmd.kind}`;
+            card.out.textContent = 'Cancelled';
+            skyState.inFlightTools.delete(batchId);
+            return;
+          }
+          const msg = err && err.message ? err.message : String(err);
+          card.head.textContent = `✗ ${cmd.raw || cmd.kind}`;
+          card.out.textContent = msg;
+          allOk = false;
+          errors.push(msg);
+        }
+      }
+      skyState.inFlightTools.delete(batchId);
+      if (session.started && session.ws && session.ws.readyState === WebSocket.OPEN) {
+        const asyncPayload = {
+          type: 'computer.async.result',
+          batch_id: batchId,
+          kind: commands[0].kind || 'tool',
+          ok: allOk,
+          summary: `${commands[0].kind || 'tool'} finished`,
+          output: outputs.join('\n').slice(0, 1400),
+          error: errors.join('; '),
+          trigger_turn: true,
+        };
+        const frameFields = captureCurrentSkyFrameFields();
+        if (frameFields) Object.assign(asyncPayload, frameFields);
+        session.ws.send(JSON.stringify(asyncPayload));
+        setOrb('thinking');
+      }
+      return;
+    }
+
     const results = [];
     let hasDone = false;
     for (let idx = 0; idx < commands.length; idx += 1) {
@@ -816,7 +923,7 @@
         results.push({ index: idx, kind: 'done', ok: true, output: cmd.summary || '' });
         break;
       }
-      const isTool = ['web_search', 'fetch_url', 'open_url', 'open_app', 'shell'].includes(cmd.kind);
+      const isTool = toolKinds.includes(cmd.kind);
       if (isTool) {
         const card = addToolCard(cmd);
         try {
@@ -857,23 +964,15 @@
         has_done: hasDone,
         results,
       };
-      if (skyState.active && dom.skyVideo && dom.skyVideo.readyState >= 2) {
-        const c = skyState.captureCanvas;
-        const ctx = c.getContext('2d');
-        if (ctx && c.width > 0 && c.height > 0) {
-          ctx.drawImage(dom.skyVideo, 0, 0, c.width, c.height);
-          payload.image = c.toDataURL('image/jpeg', 0.72);
-          payload.width = c.width;
-          payload.height = c.height;
-          payload.front_app = skyState.sourceKind === 'camera' ? 'WebCamera' : 'WebScreenShare';
-        }
-      }
+      const frameFields = captureCurrentSkyFrameFields();
+      if (frameFields) Object.assign(payload, frameFields);
       session.ws.send(JSON.stringify(payload));
       if (!hasDone) setOrb('thinking');
     }
   }
 
   function stopSkyVisual() {
+    cancelAllInFlightSkyTools('visual_stopped');
     if (skyState.timerId) {
       window.clearInterval(skyState.timerId);
       skyState.timerId = 0;
@@ -919,8 +1018,8 @@
         sendSkySessionUpdate();
       }
       window.setTimeout(() => captureAndSendSkyFrame(true), 300);
-      skyState.timerId = window.setInterval(() => captureAndSendSkyFrame(false), 1000);
-      addMessage('system', `Skydive ${kind === 'camera' ? 'camera' : 'screen'} streaming active (PR #1 visual_shared KV)`);
+      skyState.timerId = window.setInterval(() => captureAndSendSkyFrame(false), 500);
+      addMessage('system', `Live ${kind === 'camera' ? 'camera' : 'screen'} streaming active (fused single-pass + async tools)`);
     } catch (err) {
       showError(`Visual stream error: ${err && err.message ? err.message : String(err)}`);
     }
@@ -1149,9 +1248,12 @@
       sess.computer_use = {
         enabled: true,
         visual_budget_tokens: 16384,
-        max_steps: 8,
+        max_steps: 1000,
         screen_width: skyState.width || 1280,
         screen_height: skyState.height || 720,
+        fuse_frame_query: true,
+        async_tools: true,
+        skill_profile: 'workspace',
       };
     }
     return {
@@ -2247,10 +2349,20 @@
         break;
       }
       case 'computer.interrupted': {
+        cancelAllInFlightSkyTools(event.reason || 'interrupted');
         clearSkyOverlay();
         skyState.pendingCheckId = '';
         if (dom.skyGuardianCard) dom.skyGuardianCard.hidden = true;
-        addMessage('system', `Skydive interrupted (${event.reason || 'user'})`);
+        addMessage('system', `Live control interrupted (${event.reason || 'user'})`);
+        break;
+      }
+      case 'computer.status': {
+        if (event.phase === 'async_tool_completed' || event.phase === 'async_tool_cancelled') {
+          break;
+        }
+        if (event.detail) {
+          addMessage('system', String(event.detail));
+        }
         break;
       }
       default:
@@ -2701,6 +2813,7 @@
   }
   if (dom.skyInterruptBtn) {
     dom.skyInterruptBtn.addEventListener('click', () => {
+      cancelAllInFlightSkyTools('user_stop_button');
       if (!session.started || !session.ws || session.ws.readyState !== WebSocket.OPEN) return;
       session.ws.send(JSON.stringify({ type: 'computer.interrupt', reason: 'user_stop_button' }));
       player.cancel(session.activeResponseId || '');

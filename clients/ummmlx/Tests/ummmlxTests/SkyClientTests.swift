@@ -1050,4 +1050,64 @@ struct SkyLiveTests {
         #expect((root["logical_width"] as? Int) == 2560)
         #expect((root["logical_height"] as? Int) == 1440)
     }
+
+    @Test("Session update enables fused single-pass + async_tools + workspace profile by default")
+    func encodeSessionUpdateFusedAsyncDefaults() throws {
+        let raw = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: 1280,
+            screenHeight: 720
+        )
+        let obj = try #require(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        let sess = try #require(obj["session"] as? [String: Any])
+        let cu = try #require(sess["computer_use"] as? [String: Any])
+        #expect(cu["fuse_frame_query"] as? Bool == true)
+        #expect(cu["async_tools"] as? Bool == true)
+        #expect(cu["skill_profile"] as? String == "workspace")
+        #expect(cu["interleaved_dual_engine"] == nil)
+
+        let rawOpt = try SkyRealtimeWire.encodeSessionUpdate(
+            screenWidth: 1280,
+            screenHeight: 720,
+            skillProfile: "rts",
+            interleavedDualEngine: true
+        )
+        let objOpt = try #require(
+            JSONSerialization.jsonObject(with: Data(rawOpt.utf8)) as? [String: Any]
+        )
+        let cuOpt = try #require((objOpt["session"] as? [String: Any])?["computer_use"] as? [String: Any])
+        #expect(cuOpt["skill_profile"] as? String == "rts")
+        #expect(cuOpt["interleaved_dual_engine"] as? Bool == true)
+    }
+
+    @Test("Async tool result & cancel wire encoders match realtime_api.cpp schema")
+    func encodeAsyncToolResultAndCancel() throws {
+        let resRaw = try SkyRealtimeWire.encodeAsyncToolResult(
+            batchID: "sky-42",
+            kind: "web_search",
+            ok: true,
+            summary: "web_search finished",
+            output: "Found 3 vendor quotes",
+            triggerTurn: true
+        )
+        let res = try #require(JSONSerialization.jsonObject(with: Data(resRaw.utf8)) as? [String: Any])
+        #expect(res["type"] as? String == "computer.async.result")
+        #expect(res["batch_id"] as? String == "sky-42")
+        #expect(res["kind"] as? String == "web_search")
+        #expect(res["ok"] as? Bool == true)
+        #expect(res["output"] as? String == "Found 3 vendor quotes")
+        #expect(res["trigger_turn"] as? Bool == true)
+
+        let cancelRaw = try SkyRealtimeWire.encodeAsyncToolCancel(
+            batchID: "sky-42",
+            reason: "user_cancelled",
+            triggerTurn: false
+        )
+        let cancel = try #require(JSONSerialization.jsonObject(with: Data(cancelRaw.utf8)) as? [String: Any])
+        #expect(cancel["type"] as? String == "computer.async.cancel")
+        #expect(cancel["batch_id"] as? String == "sky-42")
+        #expect(cancel["reason"] as? String == "user_cancelled")
+        #expect(cancel["trigger_turn"] as? Bool == false)
+    }
 }

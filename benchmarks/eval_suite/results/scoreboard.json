@@ -1,13 +1,15 @@
 {
-  "suite": "ummInfer Unified 5-Axis Hard Benchmark Suite",
-  "version": "1.0",
-  "generated_utc": "2026-12-20T11:07:02Z",
+  "suite": "ummInfer Unified 6-Axis Hard Benchmark Suite",
+  "version": "1.1",
+  "generated_utc": "2026-12-20T11:32:16Z",
   "headline": {
     "peak_decision_ms_p50": 18.4,
     "peak_speedup_vs_live_baseline": 94.8,
     "peak_speedup_vs_localhost_baseline": 73.2,
     "2048_pure_vision_solved": true,
-    "2048_exact_pixel_ocr_pct": 100.0
+    "2048_exact_pixel_ocr_pct": 100.0,
+    "office_workflows_passed": "3/3",
+    "office_checks_passed": "22/22"
   },
   "axes": {
     "axis1_speed_30fps": [
@@ -378,7 +380,17 @@
         }
       }
     },
-    "axis3_rts_live": {
+    "axis3_office_workflows": {
+      "benchmark": "3 High-Frequency Office Workflows (Finance Audit + Mid-Task Steer, Multi-Vendor PO + Safety Stop, Live Code Bugfix)",
+      "model": "deepseek-v41-native",
+      "passed_workflows": 3,
+      "total_workflows": 3,
+      "checks_passed": 22,
+      "checks_total": 22,
+      "total_turns": 26,
+      "latency_ms_p50": 665.0
+    },
+    "axis4_rts_live": {
       "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused)",
       "model": "deepseek-v41-native",
       "turns": 140,
@@ -393,7 +405,7 @@
       "peak_gdi_units": 3,
       "nod_eliminated": 1
     },
-    "axis4_code_debug_play": {
+    "axis5_code_debug_play": {
       "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play",
       "model": "deepseek-v41-native",
       "v1_lines": 350,
@@ -417,7 +429,7 @@
         "paddleX": 835.9140833451522
       }
     },
-    "axis5_long_horizon_1_79m": {
+    "axis6_long_horizon_1_79m": {
       "benchmark": "10-Act Desktop Marathon (1.79M Logical Tokens)",
       "acts_passed": "10/10",
       "total_steps": 926,

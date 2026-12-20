@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Unified 5-Axis Hard Real-Time Vision & Action Evaluation Suite.
+"""Unified 6-Axis Hard Real-Time Vision & Action Evaluation Suite.
 
-Aggregates and (optionally) executes all five hard evaluation axes under one
+Aggregates and (optionally) executes all six hard evaluation axes under one
 reproducible CLI and produces:
   - benchmarks/eval_suite/results/scoreboard.json
   - benchmarks/eval_suite/README.md (auto-generated summary table)
 
-Five Evaluation Axes:
+Six Evaluation Axes:
   1. Eval-Speed       — Ultra-low-latency action cadence under continuous 30 FPS video
                         (baseline vs fused single-pass vs 1-token reflex vs 3-GPU interleaved)
   2. Eval-2048        — Pure-vision 2048 Time-to-Solve & endurance (zero hidden state,
                         zero cheats): Tier 1 (pure neural direct vision) + Tier 2
                         (pure-vision autonomous agent: model-authored solver + live pixel OCR)
-  3. Eval-RTS         — Live 1.0x real-time strategy (Command & Conquer HTML5, zero pause,
+  3. Eval-Workspace   — High-frequency real-world office productivity workflows
+                        (financial audit + live mid-task steer, multi-vendor procurement + safety stop,
+                        visual bug triage + live code fix + verification)
+  4. Eval-RTS         — Live 1.0x real-time strategy (Command & Conquer HTML5, zero pause,
                         asynchronous multi-step command queue + combat micro)
-  4. Eval-CodeDebug   — Autonomous code authoring -> live visual inspection -> real diff
+  5. Eval-CodeDebug   — Autonomous code authoring -> live visual inspection -> real diff
                         upgrade -> live real-time play (zero hand-written game code)
-  5. Eval-LongHorizon — 1,000-step / 1.79M-logical-token marathon with sub-1px coordinate
+  6. Eval-LongHorizon — 1,000-step / 1.79M-logical-token marathon with sub-1px coordinate
                         precision and cross-million-token visual recall
 """
 import argparse
@@ -141,7 +144,20 @@ def build_scoreboard() -> dict:
         } if ds_vision_agent else None,
     }
 
-    # Axis 3: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x)
+    # Axis 3: High-Frequency Office & Productivity Workflows (Eval-Workspace)
+    wf_rep = _load("benchmarks/sky_office_workflows/results/office_workflows_report.json")
+    eval_office = {
+        "benchmark": "3 High-Frequency Office Workflows (Finance Audit + Mid-Task Steer, Multi-Vendor PO + Safety Stop, Live Code Bugfix)",
+        "model": (wf_rep or {}).get("model", "deepseek-v41-native"),
+        "passed_workflows": (wf_rep or {}).get("passed_workflows", 0),
+        "total_workflows": (wf_rep or {}).get("total_workflows", 3),
+        "checks_passed": (wf_rep or {}).get("total_checks_passed", 0),
+        "checks_total": (wf_rep or {}).get("total_checks", 0),
+        "total_turns": (wf_rep or {}).get("total_turns", 0),
+        "latency_ms_p50": (wf_rep or {}).get("overall_latency_ms_p50", 0.0),
+    } if wf_rep else None
+
+    # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x)
     rts_rep = _load("benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json")
     eval_rts = {
         "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused)",
@@ -190,8 +206,8 @@ def build_scoreboard() -> dict:
     } if lh_rep else None
 
     return {
-        "suite": "ummInfer Unified 5-Axis Hard Benchmark Suite",
-        "version": "1.0",
+        "suite": "ummInfer Unified 6-Axis Hard Benchmark Suite",
+        "version": "1.1",
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "headline": {
             "peak_decision_ms_p50": fastest_ms,
@@ -199,13 +215,16 @@ def build_scoreboard() -> dict:
             "peak_speedup_vs_localhost_baseline": round(base_ink_ms / max(0.1, fastest_ms), 1),
             "2048_pure_vision_solved": bool((ds_vision_agent or {}).get("solved_target", False)),
             "2048_exact_pixel_ocr_pct": (ds_vision_agent or {}).get("exact_board_ocr_pct", 0.0),
+            "office_workflows_passed": f"{(eval_office or {}).get('passed_workflows', 0)}/{(eval_office or {}).get('total_workflows', 3)}",
+            "office_checks_passed": f"{(eval_office or {}).get('checks_passed', 0)}/{(eval_office or {}).get('checks_total', 0)}",
         },
         "axes": {
             "axis1_speed_30fps": speed_rows,
             "axis2_2048_pure_vision": eval_2048,
-            "axis3_rts_live": eval_rts,
-            "axis4_code_debug_play": eval_code,
-            "axis5_long_horizon_1_79m": eval_lh,
+            "axis3_office_workflows": eval_office,
+            "axis4_rts_live": eval_rts,
+            "axis5_code_debug_play": eval_code,
+            "axis6_long_horizon_1_79m": eval_lh,
         },
     }
 
@@ -213,11 +232,11 @@ def build_scoreboard() -> dict:
 def render_markdown(sb: dict) -> str:
     h = sb["headline"]
     lines = [
-        "# ummInfer 5-Axis Real-Time Vision & Action Benchmark Suite",
+        "# ummInfer 6-Axis Real-Time Vision & Action Benchmark Suite",
         "",
-        "One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.",
+        "One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.",
         "",
-        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 board OCR from raw pixels).",
+        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 OCR) · Office Workflows: **`{h['office_workflows_passed']}` PASSED (`{h['office_checks_passed']}` checks)**.",
         "",
         "## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video",
         "",
@@ -269,28 +288,35 @@ def render_markdown(sb: dict) -> str:
             f"{t2['valid_rate_pct']:.1f}% | **{t2['exact_board_ocr_pct']:.2f}%** | **{mstr}** |"
         )
 
-    lines += ["", "## Axis 3, 4 & 5 — Live RTS, Autonomous Code-Debug-Play & Million-Token Precision", "", "| Axis | Benchmark | Key Measured Outcome | Latency / Scale |", "| :--- | :--- | :--- | :--- |"]
-    a3 = sb["axes"]["axis3_rts_live"]
-    if a3:
+    lines += ["", "## Axis 3, 4, 5 & 6 — Office Workflows, Live RTS, Autonomous Code-Debug-Play & Million-Token Precision", "", "| Axis | Benchmark | Key Measured Outcome | Latency / Scale |", "| :--- | :--- | :--- | :--- |"]
+    a3_off = sb["axes"]["axis3_office_workflows"]
+    if a3_off:
         lines.append(
-            f"| **Axis 3 · Real-Time Strategy** | {a3['game']} | "
-            f"`{a3['turns']}` live turns, `{a3['async_completed']}` async actions (`{a3['overlapping_async_turns']}` overlapping, `{a3['async_errors_recovered']}` recoveries), peak `{a3['peak_gdi_buildings']}B/{a3['peak_gdi_units']}U`, `{a3['nod_eliminated']}` enemy kills | "
-            f"**`{a3['latency_ms_steady_p50']:.1f} ms`** steady / `{a3['latency_ms_p50']:.1f} ms` p50, max `{a3['max_concurrent_inflight']}` in-flight |"
+            f"| **Axis 3 · Office Workflows** | {a3_off['benchmark']} | "
+            f"**`{a3_off['passed_workflows']}/{a3_off['total_workflows']}` workflows PASSED** (`{a3_off['checks_passed']}/{a3_off['checks_total']}` ground-truth checks: live mid-task steer + payment safety stop + real JS bugfix) | "
+            f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 across `{a3_off['total_turns']}` dense 1280×720 turns |"
         )
-    a4 = sb["axes"]["axis4_code_debug_play"]
-    if a4:
-        fs = a4.get("final_stats", {})
+    a4_rts = sb["axes"]["axis4_rts_live"]
+    if a4_rts:
         lines.append(
-            f"| **Axis 4 · Code-Debug-Play** | {a4['task']} | "
-            f"V1 `{a4['v1_lines']}` lines (`{a4['v1_seconds']:.1f}s`) → V2 `+{a4['v2_changed_lines']}` diff lines (`{a4['v2_seconds']:.1f}s`), `{a4['console_errors']}` console errors, live play score `{fs.get('score', 0)}` (`{fs.get('bricksCleared', 0)}` bricks, `{fs.get('misses', 0)}` misses) | "
-            f"**`{a4['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a4['play_turns']}` turns) |"
+            f"| **Axis 4 · Real-Time Strategy** | {a4_rts['game']} | "
+            f"`{a4_rts['turns']}` live turns, `{a4_rts['async_completed']}` async actions (`{a4_rts['overlapping_async_turns']}` overlapping, `{a4_rts['async_errors_recovered']}` recoveries), peak `{a4_rts['peak_gdi_buildings']}B/{a4_rts['peak_gdi_units']}U`, `{a4_rts['nod_eliminated']}` enemy kills | "
+            f"**`{a4_rts['latency_ms_steady_p50']:.1f} ms`** steady / `{a4_rts['latency_ms_p50']:.1f} ms` p50, max `{a4_rts['max_concurrent_inflight']}` in-flight |"
         )
-    a5 = sb["axes"]["axis5_long_horizon_1_79m"]
-    if a5:
+    a5_code = sb["axes"]["axis5_code_debug_play"]
+    if a5_code:
+        fs = a5_code.get("final_stats", {})
         lines.append(
-            f"| **Axis 5 · Long-Horizon Memory** | {a5['benchmark']} | "
-            f"**`{a5['acts_passed']}` acts passed**, `{a5['total_steps']}` steps, `{a5['total_commands']:,}` commands, `{a5['over_budget_violations']}` KV budget violations | "
-            f"**`{a5['cumulative_logical_tokens']:,}` logical tokens**, `{a5['kv_compactions']:,}` rolling compactions |"
+            f"| **Axis 5 · Code-Debug-Play** | {a5_code['task']} | "
+            f"V1 `{a5_code['v1_lines']}` lines (`{a5_code['v1_seconds']:.1f}s`) → V2 `+{a5_code['v2_changed_lines']}` diff lines (`{a5_code['v2_seconds']:.1f}s`), `{a5_code['console_errors']}` console errors, live play score `{fs.get('score', 0)}` (`{fs.get('bricksCleared', 0)}` bricks, `{fs.get('misses', 0)}` misses) | "
+            f"**`{a5_code['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a5_code['play_turns']}` turns) |"
+        )
+    a6_lh = sb["axes"]["axis6_long_horizon_1_79m"]
+    if a6_lh:
+        lines.append(
+            f"| **Axis 6 · Long-Horizon Memory** | {a6_lh['benchmark']} | "
+            f"**`{a6_lh['acts_passed']}` acts passed**, `{a6_lh['total_steps']}` steps, `{a6_lh['total_commands']:,}` commands, `{a6_lh['over_budget_violations']}` KV budget violations | "
+            f"**`{a6_lh['cumulative_logical_tokens']:,}` logical tokens**, `{a6_lh['kv_compactions']:,}` rolling compactions |"
         )
 
     lines += [
