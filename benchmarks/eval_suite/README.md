@@ -1,8 +1,8 @@
-# ummInfer 5-Axis Real-Time Vision & Action Benchmark Suite
+# ummInfer 6-Axis Real-Time Vision & Action Benchmark Suite
 
-One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.
+One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.
 
-> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 board OCR from raw pixels).
+> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Office Workflows: **`3/3` PASSED (`22/22` checks)**.
 
 ## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video
 
@@ -32,13 +32,14 @@ We report two strictly separated, zero-cheat tiers:
 | Tier 1 · DeepSeek-V4.1 (Pure Vision Uncapped <think>, 448px) | No | `256` / `3,264` | 1396.5 ms | 100.0% | — | 290.1s / — / — / — |
 | **Tier 2 · DeepSeek-V4.1 (Model-Authored C99 Planner + Live Pixel Perception, Zero Hidden State)** | **YES (SOLVED 2048)** | **`2048` / `20,328`** | 218.6 ms VLM + 0.27 ms tool | 100.0% | **100.00%** | **29.3s / 60.4s / 106.4s / 210.3s** |
 
-## Axis 3, 4 & 5 — Live RTS, Autonomous Code-Debug-Play & Million-Token Precision
+## Axis 3, 4, 5 & 6 — Office Workflows, Live RTS, Autonomous Code-Debug-Play & Million-Token Precision
 
 | Axis | Benchmark | Key Measured Outcome | Latency / Scale |
 | :--- | :--- | :--- | :--- |
-| **Axis 3 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused) | `140` live turns, `140` async actions (`62` overlapping, `36` recoveries), peak `3B/3U`, `1` enemy kills | **`312.5 ms`** steady / `356.8 ms` p50, max `2` in-flight |
-| **Axis 4 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play | V1 `350` lines (`29.4s`) → V2 `+261` diff lines (`48.0s`), `0` console errors, live play score `145` (`8` bricks, `0` misses) | **`297.2 ms`** p50 live steering (`85` turns) |
-| **Axis 5 · Long-Horizon Memory** | 10-Act Desktop Marathon (1.79M Logical Tokens) | **`10/10` acts passed**, `926` steps, `2,201` commands, `0` KV budget violations | **`1,786,722` logical tokens**, `2,041` rolling compactions |
+| **Axis 3 · Office Workflows** | 3 High-Frequency Office Workflows (Finance Audit + Mid-Task Steer, Multi-Vendor PO + Safety Stop, Live Code Bugfix) | **`3/3` workflows PASSED** (`22/22` ground-truth checks: live mid-task steer + payment safety stop + real JS bugfix) | **`665.0 ms`** p50 across `26` dense 1280×720 turns |
+| **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused) | `140` live turns, `140` async actions (`62` overlapping, `36` recoveries), peak `3B/3U`, `1` enemy kills | **`312.5 ms`** steady / `356.8 ms` p50, max `2` in-flight |
+| **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play | V1 `350` lines (`29.4s`) → V2 `+261` diff lines (`48.0s`), `0` console errors, live play score `145` (`8` bricks, `0` misses) | **`297.2 ms`** p50 live steering (`85` turns) |
+| **Axis 6 · Long-Horizon Memory** | 10-Act Desktop Marathon (1.79M Logical Tokens) | **`10/10` acts passed**, `926` steps, `2,201` commands, `0` KV budget violations | **`1,786,722` logical tokens**, `2,041` rolling compactions |
 
 ## Reproducing the Scoreboard
 

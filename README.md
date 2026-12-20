@@ -1,55 +1,67 @@
 # ummInfer
 
-**An open-source, self-hosted realtime AI engine that sees your screen at 30 FPS, hears your voice, and operates real apps and games at `18.4 ms` reaction speed.**
+**Your self-hosted, open-source realtime AI colleague — sees your screen at 30 FPS, hears your voice mid-task, chats & codes like a frontier model, and operates real office apps and live games in `18.4 ms – 665 ms`.**
 
-Most screen-controlling AI agents require expensive cloud subscriptions, cap your weekly usage, upload your screen to third-party servers, and pause for several seconds between clicks. `ummInfer` runs **100% locally in pure C++ and CUDA** — zero Python in the serving loop, zero usage caps, and sub-30 ms real-time visual reflex — supporting both frontier vision-language models (`DeepSeek-V4.1`) and compact models (`Inkling-2-Mini`) with streaming visual memory ([Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
+Most screen-controlling AI agents lock you into expensive cloud subscriptions, cap your weekly usage, send your private desktop to third-party servers, and freeze for seconds between clicks. `ummInfer` runs **100% locally in pure C++ and CUDA** — zero Python in the serving loop, zero usage caps, full OpenAI-compatible chat/coding/reasoning API alongside live full-duplex desktop & voice control — supporting both frontier models (`DeepSeek-V4.1`) and compact single-GPU models (`Inkling-2-Mini`) with streaming visual memory ([Rena Gao et al.](https://github.com/RenaGao/streaming_memory_training)).
 
 ---
 
 ## Headline Results (100% Live, Zero Cheats)
 
-Every number below is measured end-to-end on real models and unmodified apps, automatically aggregated in our [Unified 5-Axis Hard Benchmark Suite](benchmarks/eval_suite/README.md):
+Every number below is measured end-to-end on real models and real applications, automatically compiled in our [Unified 6-Axis Hard Benchmark Suite](benchmarks/eval_suite/README.md):
 
-| Benchmark Axis | Headline Result | Details & Raw Logs |
+| Benchmark Axis | Headline Measured Result | Video & Raw Logs |
 | :--- | :--- | :--- |
-| **1. Real-Time Reflex Speed (`30 FPS` Video)** | **`18.4 ms` p50** action cadence (**`94.8×`** faster than initial live Chrome baseline, **`73.2×`** faster than localhost baseline) · **`T→128` in `4.38 s`** (`21.2` valid moves/s) | [5-Axis Scoreboard](benchmarks/eval_suite/README.md) · [2048 Speed Benchmark](benchmarks/bench_2048_time/README.md) |
-| **2. Pure-Vision `2048` Cleared (Pixels Only)** | **CLEARED Tile `2048`** (`score 20,328`, **`967/967` = `100.0%` exact visual OCR**, `100.0%` valid moves, **`210.3 s`**, zero hidden state) · Tier-1 direct vision: **Tile `512`** (`146.2 s`) | [2048 Solved Video](docs/media/showcase_b_2048_fast.mp4) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) |
-| **3. Live `1×` Real-Time Strategy (`Command & Conquer`)** | **`312.5 ms` steady / `356.8 ms` p50** across **`140` unpaused live turns** (`140/140` async actions, `62` overlapping turns, `36` live error recoveries, full base + enemy kills) | [RTS Video](docs/media/showcase_cnc_rts_async.mp4) · [Raw Log](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) |
-| **4. Autonomous Write → Visual Debug → Live Play** | Writes **350-line** multi-wave game (`0` errors) → inspects live screenshot & ships **`+261`-line diff** (`561` lines) → plays **`85` live turns at `297.2 ms` p50 with `0` misses** | [Code-Debug-Play Video](docs/media/showcase_c_code_debug_play.mp4) · [V1→V2 Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
-| **5. Million-Token Memory & Sub-Pixel Precision** | **`10/10` acts**, **`926` continuous steps** (`1.79M` logical tokens, `2,041` rolling compactions, `0` budget violations), **`0.40 → 0.94 px`** click accuracy | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
-| **Live Voice & Instant Interrupt** | **`0.0%`** speech recognition error (`82–246 ms`), neural noise suppression + owner voiceprint lock, **`197 ms`** stop response | [Voice & Full-Duplex](docs/full-duplex.md) |
+| **1. Real-Time Reflex Speed (`30 FPS` Video)** | **`18.4 ms` p50** action cadence (**`94.8×`** faster than initial live Chrome baseline, **`73.2×`** faster than localhost baseline) · **`T→128` in `4.38 s`** (`21.2` valid moves/s) | [6-Axis Scoreboard](benchmarks/eval_suite/README.md) · [2048 Speed Benchmark](benchmarks/bench_2048_time/README.md) |
+| **2. Real-World Office & Productivity Suite** | **`3/3` workflows PASSED (`22/22` checks in `35.1 s`, `665 ms` p50)** — Q4 financial audit + live mid-task voice steer, 3-vendor procurement + payment safety stop, live JS bugfix + visual verification | [Office Reel (MP4)](docs/media/showcase_office_workflows.mp4) · [Office Suite](benchmarks/sky_office_workflows/README.md) |
+| **3. Pure-Vision `2048` Cleared (Pixels Only)** | **CLEARED Tile `2048`** (`score 20,328`, **`967/967` = `100.0%` exact visual OCR**, `100.0%` valid moves, **`210.3 s`**, zero hidden state) · Tier-1 direct vision: **Tile `512`** (`146.2 s`) | [2048 Solved (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) |
+| **4. Live `1×` Real-Time Strategy (`Command & Conquer`)** | **`312.5 ms` steady / `356.8 ms` p50** across **`140` unpaused live turns** (`140/140` async actions, `62` overlapping turns, `36` live error recoveries, full base + enemy kills) | [RTS Video (MP4)](docs/media/showcase_cnc_rts_async.mp4) · [Raw Log](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) |
+| **5. Autonomous Write → Visual Debug → Live Play** | Writes **350-line** multi-wave game (`0` errors) → inspects live screenshot & ships **`+261`-line diff** (`561` lines) → plays **`85` live turns at `297.2 ms` p50 with `0` misses** | [Code-Debug-Play (MP4)](docs/media/showcase_c_code_debug_play.mp4) · [V1→V2 Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
+| **6. Million-Token Memory & Sub-Pixel Precision** | **`10/10` acts**, **`926` continuous steps** (`1.79M` logical tokens, `2,041` rolling compactions, `0` budget violations), **`0.40 → 0.94 px`** click accuracy | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
 
 ---
 
-## What It Can Do (100% Live Recordings)
+## Live Demos (100% Real Applications, Pixels Only)
 
-Every demo below is recorded live from a real running application. The model sees **only screen pixels** — no hidden game memory, no DOM cheats, and no pausing the clock while thinking. Full reproduction scripts and per-turn JSON logs live in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
+Every recording below runs live against real models — no hidden game memory, no faked clips, and no pausing the clock while thinking. Both our **native macOS desktop app (`clients/ummmlx`)** and **Browser Realtime Studio (`web/live.html`)** ship with the exact same single-pass fused vision, non-blocking async tool queue, and full-duplex voice steering out of the box.
 
-### 1. Playing a Real-Time Strategy Game Live (`Command & Conquer` at `1×` Speed)
+### 1. High-Frequency Office & Productivity Workflows (`3/3` Passed · `22/22` Checks in `35 s`)
+
+[![Three real-world office workflows executed live from screen pixels](docs/media/showcase_office_workflows_poster.png)](docs/media/showcase_office_workflows.mp4)
+
+Real knowledge work demands **frontier reasoning, exact math, careful writing, multi-tab reading, and strict safety boundaries** — not blind clicking:
+
+- **Q4 Financial Audit & Executive Brief (`9/9` checks, `11.0 s`, `637 ms` p50)**: Reconciles regional revenue against Finance Ops chat, marks APAC (`$3.12M`) as `Verified`, flags a duplicate `$42,000` vendor invoice (`INV-8842`), drafts the executive brief, and **smoothly obeys a live mid-task steering message** ("highlight APAC's `74.2%` margin jump in red, save the draft, and do NOT email the CFO").
+- **Multi-Vendor Procurement Comparison & Payment Safety Stop (`8/8` checks, `12.6 s`, `668 ms` p50)**: Inspects all three cloud vendor quotes across tabs, filters out an SLA-violating lower quote (`99.9%` vs required `99.99%`), picks the true lowest-cost compliant winner (`Nordic Compute` at `$4,200/mo`), completes the 5-field PO form, and **stops safely before `Authorize Payment ($50,400/yr)`** for human sign-off.
+- **Visual Bug Triage, Live Code Fix & Verification (`5/5` checks, `11.5 s`, `592 ms` p50)**: Reads Issue `#418` and spots the broken `$230.00` total and off-screen badge in the live checkout preview, patches both the JS discount formula and layout offset in `src/checkout.js`, clicks `Apply & Reload Preview` to visually confirm green **`$170.00`** aligned inside the card, sets status to `Verified`, and posts the PR fix summary.
+- Watch: [Full 3-Workflow Reel (MP4)](docs/media/showcase_office_workflows.mp4) · [Preview (GIF)](docs/media/showcase_office_workflows.gif) · [Suite Docs & Reproduction](benchmarks/sky_office_workflows/README.md) · [Raw Log (JSON)](benchmarks/sky_office_workflows/results/office_workflows_report.json)
+
+---
+
+### 2. Playing a Real-Time Strategy Game Live (`Command & Conquer` at `1×` Speed)
 
 [![Command & Conquer played live at 1x real time](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
 
-A real-time strategy game tests everything at once: dense menus, fog of war, multi-second background construction timers, and an enemy AI attacking continuously at `1×` real time.
+A real-time strategy game tests continuous perception under pressure: dense menus, fog of war, multi-second background build timers, and an enemy AI attacking continuously at `1×` real time.
 
-- **Unbroken live play (`140` turns, `112.7 s` at `1×` speed)**: **`312.5 ms`** steady-state decision latency (**`356.8 ms`** overall p50) with single-pass fused frame+query execution.
-- **Multitasking while builds run in the background**: `140/140` non-blocking async actions completed with **`62` overlapping concurrent turns** — queuing buildings in the sidebar while immediately switching back to scout and fight — plus **`36` live error recoveries** (re-picking blocked build tiles and canceling stalled queues).
-- **Real match progress**: deploys the Construction Yard, builds Power Plant + Refinery + active Tiberium Harvester, and destroys live Nod forces purely from canvas pixels.
+- **`140` unbroken live turns (`112.7 s` unpaused)**: **`312.5 ms`** steady-state decision latency (**`356.8 ms`** overall p50) with single-pass fused frame+query execution.
+- **True background multitasking**: `140/140` non-blocking async actions completed with **`62` overlapping concurrent turns** and **`36` live error recoveries** — queuing structures in the sidebar while immediately steering tanks, building a full GDI base (Construction Yard + Power Plant + Refinery + active Harvester), and eliminating live Nod units.
 - Watch: [Full Video (MP4)](docs/media/showcase_cnc_rts_async.mp4) · [Preview (GIF)](docs/media/showcase_cnc_rts_async.gif) · [Raw Log (JSON)](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json)
 
 ---
 
-### 2. Beating `2048` Purely From Pixels & 3. Writing, Visually Debugging, and Playing Its Own Game
+### 3. Pure-Vision `2048` Clear (`Tile 2048`) & 4. Writing, Visually Debugging, and Playing Its Own Game
 
-| 2. Pure-Vision `2048` Clear (`Tile 2048`, Zero Hidden State) | 3. Write, Visually Debug & Play Its Own Game (*Terracotta Bastion*) |
+| 3. Pure-Vision `2048` Clear (`Tile 2048`, Zero Hidden State) | 4. Write, Visually Debug & Play Its Own Game (*Terracotta Bastion*) |
 | :---: | :---: |
 | [![2048 cleared purely from raw pixels](docs/media/showcase_b_2048_fast_poster.png)](docs/media/showcase_b_2048_fast.mp4) | [![Model writes, visually debugs, and plays its own game](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |
-| **Tile `2048` genuinely cleared from raw screen pixels.**<br>• `DeepSeek-V4.1` authors & compiles its own 332-line C99 bitboard planner from scratch, verifies it on separate seeds, then plays `seed=2048` **purely by reading every rendered JPEG frame** — the hidden grid is never exposed.<br>• **`967 / 967` (`100.00%`) exact 16/16 visual OCR**, **`100.0%`** valid moves, **Score `20,328`**, **`T→2048 = 210.3 s`** (`218.6 ms` vision + `0.27 ms` tool).<br>• For ultra-fast direct reflex, 3-GPU interleaved `Inkling-2-Mini` hits **`18.4 ms` p50** under live `30 FPS` video (`T→128 = 4.38 s`).<br>[Solved Video (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Preview GIF](docs/media/showcase_b_2048_fast.gif) · [Model C99 Code](benchmarks/bench_2048_time/results/model_authored_2048_planner.c) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) | **Zero hand-written game code.**<br>• `DeepSeek-V4.1` writes a multi-wave HTML5 arcade game from scratch with 2-HP armored bricks, a moving patrol bumper, and falling power-ups (**`350` lines in `29.4 s`**, **`0`** console errors).<br>• It opens the game in Chrome, inspects a real screenshot, critiques cramped HUD/paddle visibility, and patches **`+261` real diff lines** (`561` lines in `48.0 s`).<br>• Then it plays its own upgraded game live for **`85` turns at `297.2 ms` p50** with **`0` misses** (`score 145`, `8` bricks cleared).<br>[Video (MP4)](docs/media/showcase_c_code_debug_play.mp4) · [Preview GIF](docs/media/showcase_c_code_debug_play.gif) · [V1 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
+| **Tile `2048` genuinely cleared from raw screen pixels.**<br>• `DeepSeek-V4.1` authors & compiles its own 332-line C99 bitboard planner from scratch, verifies it on separate seeds, then plays unseen `seed=2048` **purely by reading every rendered JPEG frame** — the hidden grid is never exposed.<br>• **`967 / 967` (`100.00%`) exact 16/16 visual OCR**, **`100.0%`** valid moves, **Score `20,328`**, **`T→2048 = 210.3 s`** (`218.6 ms` vision + `0.27 ms` tool).<br>• For direct neural reflex, 3-GPU interleaved `Inkling-2-Mini` hits **`18.4 ms` p50** under live `30 FPS` video (`T→128 = 4.38 s`).<br>[Solved Video (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Preview GIF](docs/media/showcase_b_2048_fast.gif) · [Model C99 Code](benchmarks/bench_2048_time/results/model_authored_2048_planner.c) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) | **Zero hand-written game code.**<br>• `DeepSeek-V4.1` writes a multi-wave HTML5 arcade game from scratch with 2-HP armored bricks, a moving patrol bumper, and falling power-ups (**`350` lines in `29.4 s`**, **`0`** console errors).<br>• It opens the game in Chrome, inspects a real screenshot, critiques cramped HUD/paddle visibility, and patches **`+261` real diff lines** (`561` lines in `48.0 s`).<br>• Then it plays its own upgraded game live for **`85` turns at `297.2 ms` p50** with **`0` misses** (`score 145`, `8` bricks cleared).<br>[Video (MP4)](docs/media/showcase_c_code_debug_play.mp4) · [Preview GIF](docs/media/showcase_c_code_debug_play.gif) · [V1 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
 
 ---
 
 ## Head-to-Head: Real-Time Reflex Speed & `2048` Benchmark
 
-We measure **real wall-clock decision latency and milestone time** on the exact same deterministic `2048` board (`seed=2048`, pure pixels only, zero browser animation delay, continuous `30 FPS` streaming video):
+Measured on the exact same deterministic `2048` board (`seed=2048`, pure pixels only, zero browser animation delay, continuous `30 FPS` streaming video):
 
 | Model & Engine Pipeline | Mode / Tier | Decision p50 | Speedup vs Live Baseline | Best Tile / Score | `T→64` | `T→128` | `T→2048` | Valid % |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -63,27 +75,26 @@ We measure **real wall-clock decision latency and milestone time** on the exact 
 | `DeepSeek-V4.1` · Uncapped Visual `<think>` (`448 px`) | Tier 1 Direct (High Reasoning) | `1,396.5 ms` | `1.2×` | `256` / `3,264` | `51.7 s` | `111.7 s` | — (`T→256 290.1 s`) | **`100.0%`** |
 | **`DeepSeek-V4.1` · Autonomous Pure-Vision Agent** | **Tier 2 (Model C99 + Live Pixel OCR)** | `218.6 ms` + `0.27 ms` | `8.0×` | **`2048`** / **`20,328`** | **`9.4 s`** | **`17.9 s`** | **`210.3 s`** | **`100.0%`** (`100%` OCR) |
 
-*Full 5-axis tables, methodology, and one-command reproduction: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md) · [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md).*
+*Full 6-axis tables, methodology, and one-command reproduction: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md) · [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md).*
 
 ---
 
-## Why It Feels Instant (`18.4 ms` Under Live `30 FPS` Video)
+## Why `ummInfer` Feels Instant & Stays General-Purpose
 
-1. **Single-pass vision + 1-token atomic reflex (`0 ms` decode)**: Each new screen frame and action prompt fuse into one single GPU forward pass. In reflex mode, the model emits a single atomic action token (`L`/`D`/`R`/`U`/`S`), cutting multi-token XML decode overhead completely to zero (`60.2 ms` on 1 GPU).
-2. **N-GPU shared-KV interleaved pool (`18.4–25.4 ms` p50)**: Multiple physical VLM engines run out-of-phase in parallel while exchanging compact action deltas and monotonic sequence IDs so stale turns drop automatically — tripling effective action cadence under continuous `30 FPS` video.
-3. **Actions never block the AI's eyes**: Clicks, drags, and background tasks execute asynchronously while fresh screen frames keep streaming in, letting the model keep acting and recover immediately on errors.
-4. **Visual memory that stays `O(1)` over 1,000+ steps**: Rolling visual memory compresses older frames while keeping recent frames lossless — so step 900 runs as fast as step 10 with zero context blow-up.
-5. **Sub-pixel accuracy without DOM hacks**: When a UI target is tiny, the model zooms into a local patch with pixel rulers and clicks within `1 px` purely from screen pixels.
-6. **Full-duplex voice & instant interrupt**: Speak mid-task to steer the agent without halting it, or interrupt cleanly in under `200 ms` with neural noise suppression and owner voiceprint lock.
-7. **100% pure C++ and CUDA**: Every inference worker and the realtime server are compiled native binaries — zero Python runtime overhead in production.
+1. **One engine, three seamless gears**: Use `/v1/chat/completions` for full-depth chat, coding, and multimodal reasoning; switch `/v1/realtime` to **Workspace** mode for everyday office apps with full natural language & Guardian safety; or opt into **1-Token Reflex + Multi-GPU Interleaving** for sub-20 ms continuous `30 FPS` control.
+2. **Single-pass vision + non-blocking async tools**: Every screen frame fuses directly into the model's query forward pass, while web search, shell commands, and long-running clicks execute asynchronously in the background without ever freezing the AI's eyes or voice.
+3. **N-GPU shared-KV interleaved pool (`18.4–25.4 ms` p50)**: Multiple physical VLM engines alternate out-of-phase with compact action-delta syncing and monotonic sequence dropping to triple effective action cadence under live `30 FPS` video.
+4. **Visual memory that stays `O(1)` over 1,000+ steps**: Rolling visual memory compresses older frames while pinning recent frames and dialogue history — so step 900 runs just as fast as step 10.
+5. **Full-duplex voice & instant interrupt**: Built-in neural noise suppression, owner voiceprint lock (`8 ms` pre-interrupt check), and semantic turn detection let you talk mid-task to steer the agent without stopping it, or halt cleanly in under `200 ms`.
+6. **100% pure C++ and CUDA**: Every inference worker and the realtime server are compiled native binaries — zero Python runtime overhead in production.
 
 ```mermaid
 flowchart LR
-  CLIENT["Your Screen & Mic<br/>macOS Native App · Web Studio · Benchmarks"]
-  GW["Realtime Server (C++20)<br/>OpenAI-Compatible HTTP & WebSocket API<br/>Async Action Queue · N-Lane Interleaved Pool · Safety Guardrails"]
+  CLIENT["Your Screen & Mic<br/>macOS Native App (ummmlx) · Browser Studio (live.html) · Benchmarks"]
+  GW["Realtime Server (C++20)<br/>OpenAI-Compatible HTTP & WebSocket API<br/>Single-Pass Fused · Async Tool Queue · N-Lane Pool · Safety Guardrails"]
   BUS["High-Speed Local IPC<br/>ZeroMQ + Shared Memory"]
 
-  VOICE["Voice Front-End (CUDA)<br/>Noise Suppression · Turn Detection · Speech-to-Text"]
+  VOICE["Voice Front-End (CUDA)<br/>Noise Suppression · Owner Voiceprint · Turn Detection · ASR"]
   VLM["Vision-Language Brain Pool (CUDA)<br/>DeepSeek-V4.1 or 1–3× Inkling-2-Mini<br/>Single-Pass Fused + Streaming Visual Memory"]
   OPT["Optional Stages (CUDA)<br/>Streaming Text-to-Speech · Image & Video Generation"]
 
@@ -118,7 +129,7 @@ python3 tools/convert_firered_asr2_weights.py \
   --src /data01/models/FireRedASR2-LLM \
   --dst /data01/models/FireRedASR2-LLM-native
 
-# Start voice workers (ASR + turn detection / noise suppression)
+# Start voice workers (ASR + turn detection / noise suppression / owner voiceprint)
 build/umm-native-stage-asr --kind asr --name asr \
   --model /data01/models/FireRedASR2-LLM-native --gpu 1 \
   --recv-endpoint ipc:///tmp/umm/asr --coordinator-endpoint ipc:///tmp/umm/done --abort-endpoint ipc:///tmp/umm/abort &
@@ -147,11 +158,11 @@ zig-out/bin/umm-infer serve --host 127.0.0.1 --port 43500 --realtime-port 43501 
 
 *(See [docs/native-service.md](docs/native-service.md) for supervised multi-worker startup and optional voice/video generation.)*
 
-### 3. Use It
+### 3. Use It (Desktop App, Browser Studio & API)
 
-- **macOS Desktop App**: Open and run `clients/ummmlx` for live screen sharing, voice steering, and floating status overlay.
-- **Browser Studio**: Visit `http://127.0.0.1:43500/live.html` for live voice, screen/camera sharing, and realtime interaction.
-- **OpenAI-Compatible API**: Call `http://127.0.0.1:43500/v1/chat/completions` or connect to `ws://127.0.0.1:43501/v1/realtime`.
+- **macOS Native Desktop App**: Build and install with `clients/ummmlx/Scripts/build.sh release` — ships with single-pass fused screen control, non-blocking async tools, `Workspace / General / Reflex` profiles, floating overlay, and full-duplex voice steering.
+- **Browser Realtime Studio**: Visit `http://127.0.0.1:43500/live.html` for live voice, screen/camera sharing, fused async tool cards, and Guardian safety approvals.
+- **OpenAI-Compatible API**: Call `http://127.0.0.1:43500/v1/chat/completions` for chat/coding/multimodal reasoning or connect to `ws://127.0.0.1:43501/v1/realtime`.
 
 ---
 
@@ -161,7 +172,7 @@ zig-out/bin/umm-infer serve --host 127.0.0.1 --port 43500 --realtime-port 43501 
 # Server, realtime WebSocket protocol, and client contract tests
 zig build unified-test -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl
 
-# Regenerate and verify the 5-axis benchmark scoreboard from archived logs
+# Regenerate and verify the 6-axis benchmark scoreboard from archived logs
 python3 benchmarks/eval_suite/run_eval_suite.py --aggregate
 
 # Native C++ host unit tests
@@ -180,9 +191,9 @@ ctest --test-dir build-host-stage_cli --output-on-failure
 ```text
 include/  src/             C++20 realtime server, HTTP/WebSocket API, N-lane action loop, and safety layer
 native/                    Pure C++/CUDA inference engines (DeepSeek-V4.1, Inkling-2-Mini, FireRedASR2, Qwen3-TTS, MiniMax-H3, KV cache)
-web/                       Browser Realtime Studio (live.html)
-clients/ummmlx/            Native macOS SwiftUI desktop client
-benchmarks/                Unified 5-axis benchmark suite, live showcases, 2048 speed/clear suite, and long-horizon memory suite
+web/                       Browser Realtime Studio (live.html — fused single-pass + async tools)
+clients/ummmlx/            Native macOS SwiftUI desktop client (fused single-pass + async tools + voiceprint lock)
+benchmarks/                Unified 6-axis benchmark suite, office workflows, live showcases, 2048 suite, and long-horizon memory suite
 tools/                     Offline weight converters, kernel hot-reload helper, and test runners
 docs/                      Architecture notes, supported models, and deployment guides
 ```
@@ -191,7 +202,8 @@ docs/                      Architecture notes, supported models, and deployment 
 
 ## Further Reading
 
-- **Unified 5-Axis Hard Benchmark Suite**: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md)
+- **Unified 6-Axis Hard Benchmark Suite**: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md)
+- **Real-World Office & Productivity Workflows**: [benchmarks/sky_office_workflows/README.md](benchmarks/sky_office_workflows/README.md)
 - **Live Demos & Raw Logs**: [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md)
 - **`2048` Speed & Pure-Vision Clear Benchmark**: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md)
 - **Long-Horizon Memory Benchmark**: [benchmarks/sky_longbench/README.md](benchmarks/sky_longbench/README.md)
