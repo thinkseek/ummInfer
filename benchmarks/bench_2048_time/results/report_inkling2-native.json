@@ -1,0 +1,131 @@
+{
+  "benchmark": "2048_time_to_solve",
+  "version": "1.0",
+  "model": "inkling2-native",
+  "target_tile": 2048,
+  "base_seed": 2048,
+  "reasoning_effort": "none",
+  "visual_budget_tokens": 8192,
+  "board_px": 448,
+  "attempts_run": 1,
+  "solved_target": false,
+  "time_to_target_wall_s": null,
+  "time_to_target_decision_s": null,
+  "total_wall_s": 210.813,
+  "total_decision_s": 210.4,
+  "best_max_tile": 128,
+  "best_score": 1052,
+  "best_attempt_decision_ms_p50": 1347.8,
+  "best_attempt_valid_rate_pct": 87.6,
+  "fastest_milestones": {
+    "32": {
+      "wall_s": 45.72,
+      "decision_s": 45.643,
+      "cum_wall_s": 45.736,
+      "cum_decision_s": 45.643,
+      "moves": 28,
+      "valid_moves": 25,
+      "score": 152,
+      "attempt": 1
+    },
+    "64": {
+      "wall_s": 132.072,
+      "decision_s": 131.857,
+      "cum_wall_s": 132.088,
+      "cum_decision_s": 131.857,
+      "moves": 73,
+      "valid_moves": 62,
+      "score": 452,
+      "attempt": 1
+    },
+    "128": {
+      "wall_s": 188.952,
+      "decision_s": 188.614,
+      "cum_wall_s": 188.968,
+      "cum_decision_s": 188.614,
+      "moves": 113,
+      "valid_moves": 99,
+      "score": 972,
+      "attempt": 1
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "seed": 2048,
+      "outcome": "TIME_LIMIT",
+      "solved_target": false,
+      "target_tile": 2048,
+      "final_max_tile": 128,
+      "final_score": 1052,
+      "moves": 129,
+      "valid_moves": 113,
+      "valid_move_rate_pct": 87.6,
+      "total_wall_s": 210.789,
+      "decision_time_s": 210.4,
+      "harness_overhead_pct": 0.18,
+      "render_ms_mean": 2.53,
+      "first_turn_ms": 6149.6,
+      "decision_ms_p50": 1347.8,
+      "decision_ms_p90": 2213.0,
+      "decision_ms_mean": 1513.0,
+      "valid_moves_per_sec": 0.54,
+      "milestones": {
+        "32": {
+          "wall_s": 45.72,
+          "decision_s": 45.643,
+          "cum_wall_s": 45.736,
+          "cum_decision_s": 45.643,
+          "moves": 28,
+          "valid_moves": 25,
+          "score": 152
+        },
+        "64": {
+          "wall_s": 132.072,
+          "decision_s": 131.857,
+          "cum_wall_s": 132.088,
+          "cum_decision_s": 131.857,
+          "moves": 73,
+          "valid_moves": 62,
+          "score": 452
+        },
+        "128": {
+          "wall_s": 188.952,
+          "decision_s": 188.614,
+          "cum_wall_s": 188.968,
+          "cum_decision_s": 188.614,
+          "moves": 113,
+          "valid_moves": 99,
+          "score": 972
+        }
+      },
+      "final_grid": [
+        [
+          2,
+          4,
+          2,
+          2
+        ],
+        [
+          16,
+          8,
+          4,
+          0
+        ],
+        [
+          32,
+          16,
+          8,
+          2
+        ],
+        [
+          4,
+          128,
+          16,
+          4
+        ]
+      ],
+      "trace_len": 136
+    }
+  ]
+}

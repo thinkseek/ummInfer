@@ -1,0 +1,285 @@
+{
+  "benchmark": "2048_time_to_solve",
+  "version": "1.0",
+  "model": "deepseek-v41-native",
+  "target_tile": 2048,
+  "base_seed": 2048,
+  "reasoning_effort": "none",
+  "visual_budget_tokens": 8192,
+  "board_px": 448,
+  "attempts_run": 3,
+  "solved_target": false,
+  "time_to_target_wall_s": null,
+  "time_to_target_decision_s": null,
+  "total_wall_s": 210.386,
+  "total_decision_s": 208.868,
+  "best_max_tile": 128,
+  "best_score": 1548,
+  "best_attempt_decision_ms_p50": 275.0,
+  "best_attempt_valid_rate_pct": 90.1,
+  "fastest_milestones": {
+    "32": {
+      "wall_s": 12.188,
+      "decision_s": 12.139,
+      "cum_wall_s": 184.106,
+      "cum_decision_s": 182.896,
+      "moves": 22,
+      "valid_moves": 21,
+      "score": 136,
+      "attempt": 3
+    },
+    "64": {
+      "wall_s": 18.155,
+      "decision_s": 18.053,
+      "cum_wall_s": 95.959,
+      "cum_decision_s": 95.281,
+      "moves": 40,
+      "valid_moves": 37,
+      "score": 328,
+      "attempt": 2
+    },
+    "128": {
+      "wall_s": 36.805,
+      "decision_s": 36.602,
+      "cum_wall_s": 208.723,
+      "cum_decision_s": 207.359,
+      "moves": 82,
+      "valid_moves": 77,
+      "score": 800,
+      "attempt": 3
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "seed": 2048,
+      "outcome": "GAME_OVER",
+      "solved_target": false,
+      "target_tile": 2048,
+      "final_max_tile": 128,
+      "final_score": 1548,
+      "moves": 181,
+      "valid_moves": 163,
+      "valid_move_rate_pct": 90.1,
+      "total_wall_s": 77.779,
+      "decision_time_s": 77.228,
+      "harness_overhead_pct": 0.71,
+      "render_ms_mean": 2.76,
+      "first_turn_ms": 2939.4,
+      "decision_ms_p50": 275.0,
+      "decision_ms_p90": 923.9,
+      "decision_ms_mean": 412.7,
+      "valid_moves_per_sec": 2.1,
+      "milestones": {
+        "32": {
+          "wall_s": 14.312,
+          "decision_s": 14.257,
+          "cum_wall_s": 14.328,
+          "cum_decision_s": 14.257,
+          "moves": 21,
+          "valid_moves": 21,
+          "score": 144
+        },
+        "64": {
+          "wall_s": 23.98,
+          "decision_s": 23.844,
+          "cum_wall_s": 23.996,
+          "cum_decision_s": 23.844,
+          "moves": 51,
+          "valid_moves": 51,
+          "score": 392
+        },
+        "128": {
+          "wall_s": 40.656,
+          "decision_s": 40.392,
+          "cum_wall_s": 40.672,
+          "cum_decision_s": 40.392,
+          "moves": 93,
+          "valid_moves": 88,
+          "score": 860
+        }
+      },
+      "final_grid": [
+        [
+          2,
+          8,
+          4,
+          2
+        ],
+        [
+          32,
+          128,
+          16,
+          8
+        ],
+        [
+          4,
+          64,
+          8,
+          32
+        ],
+        [
+          8,
+          2,
+          32,
+          4
+        ]
+      ],
+      "trace_len": 181
+    },
+    {
+      "attempt": 2,
+      "seed": 2049,
+      "outcome": "STALLED_25_INVALID",
+      "solved_target": false,
+      "target_tile": 2048,
+      "final_max_tile": 128,
+      "final_score": 1496,
+      "moves": 169,
+      "valid_moves": 149,
+      "valid_move_rate_pct": 88.2,
+      "total_wall_s": 94.105,
+      "decision_time_s": 93.529,
+      "harness_overhead_pct": 0.61,
+      "render_ms_mean": 2.71,
+      "first_turn_ms": 2912.6,
+      "decision_ms_p50": 274.4,
+      "decision_ms_p90": 995.0,
+      "decision_ms_mean": 474.4,
+      "valid_moves_per_sec": 1.58,
+      "milestones": {
+        "32": {
+          "wall_s": 12.344,
+          "decision_s": 12.29,
+          "cum_wall_s": 90.149,
+          "cum_decision_s": 89.518,
+          "moves": 22,
+          "valid_moves": 20,
+          "score": 136
+        },
+        "64": {
+          "wall_s": 18.155,
+          "decision_s": 18.053,
+          "cum_wall_s": 95.959,
+          "cum_decision_s": 95.281,
+          "moves": 40,
+          "valid_moves": 37,
+          "score": 328
+        },
+        "128": {
+          "wall_s": 47.775,
+          "decision_s": 47.448,
+          "cum_wall_s": 125.579,
+          "cum_decision_s": 124.676,
+          "moves": 114,
+          "valid_moves": 103,
+          "score": 1120
+        }
+      },
+      "final_grid": [
+        [
+          2,
+          4,
+          2,
+          4
+        ],
+        [
+          128,
+          2,
+          8,
+          64
+        ],
+        [
+          2,
+          4,
+          16,
+          4
+        ],
+        [
+          2,
+          16,
+          64,
+          8
+        ]
+      ],
+      "trace_len": 192
+    },
+    {
+      "attempt": 3,
+      "seed": 2050,
+      "outcome": "TIME_LIMIT",
+      "solved_target": false,
+      "target_tile": 2048,
+      "final_max_tile": 128,
+      "final_score": 812,
+      "moves": 86,
+      "valid_moves": 80,
+      "valid_move_rate_pct": 93.0,
+      "total_wall_s": 38.46,
+      "decision_time_s": 38.111,
+      "harness_overhead_pct": 0.91,
+      "render_ms_mean": 2.21,
+      "first_turn_ms": 2923.1,
+      "decision_ms_p50": 274.0,
+      "decision_ms_p90": 919.5,
+      "decision_ms_mean": 414.0,
+      "valid_moves_per_sec": 2.08,
+      "milestones": {
+        "32": {
+          "wall_s": 12.188,
+          "decision_s": 12.139,
+          "cum_wall_s": 184.106,
+          "cum_decision_s": 182.896,
+          "moves": 22,
+          "valid_moves": 21,
+          "score": 136
+        },
+        "64": {
+          "wall_s": 25.718,
+          "decision_s": 25.591,
+          "cum_wall_s": 197.636,
+          "cum_decision_s": 196.348,
+          "moves": 53,
+          "valid_moves": 50,
+          "score": 396
+        },
+        "128": {
+          "wall_s": 36.805,
+          "decision_s": 36.602,
+          "cum_wall_s": 208.723,
+          "cum_decision_s": 207.359,
+          "moves": 82,
+          "valid_moves": 77,
+          "score": 800
+        }
+      },
+      "final_grid": [
+        [
+          0,
+          2,
+          0,
+          0
+        ],
+        [
+          2,
+          8,
+          2,
+          0
+        ],
+        [
+          8,
+          128,
+          4,
+          0
+        ],
+        [
+          2,
+          4,
+          2,
+          8
+        ]
+      ],
+      "trace_len": 86
+    }
+  ]
+}
