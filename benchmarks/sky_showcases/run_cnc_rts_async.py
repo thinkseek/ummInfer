@@ -56,24 +56,29 @@ CANVAS_W, CANVAS_H = 640, 535
 VIEW_W, VIEW_H = 1920, 993
 
 RTS_PROMPT = (
-    "You are commanding GDI forces LIVE in Command & Conquer: Tiberian Dawn at 1.0x real time "
-    "(640x535 exact 1:1 mouse pixels, 100% mouse-controlled — NO keyboard hotkeys!).\n"
+    "You are commanding GDI forces LIVE in Command & Conquer: Tiberian Dawn (1v1 Skirmish, 1.0x real time, 640x535 exact 1:1 mouse pixels, 100% mouse-controlled — NO keyboard hotkeys!).\n"
+    "CRITICAL C&C CONTROLS:\n"
+    "- NEVER use `right_click` to move or attack! In classic C&C, `right_click` DESELECTS ALL UNITS and cancels building placement!\n"
+    "- ALWAYS use `drag(x1,y1,x2,y2)` to box-select your yellow GDI tanks, then **LEFT-CLICK (`click x,y`)** on open ground to move OR directly on a red Nod tank/turret/building to ATTACK!\n"
+    "- LIVE RADAR MINIMAP (top-right sidebar box x=496..620, y=48..172): shows revealed grass (green), black fog of war, emerald Tiberium, your yellow GDI base/tanks, visible red Nod enemies, and your white camera box! **LEFT-CLICK the Radar Minimap**: if NO tanks selected, jumps camera there; if your yellow tanks ARE selected (`drag`), sends your ENTIRE selected tank army marching/attacking straight to that exact map sector AND jumps camera there!\n"
+    "- PLACEMENT MODE: Whenever a building is READY and clicked, valid open grass tiles glow bright GREEN on the battlefield — emit ONE `click(x,y)` centered inside a bright GREEN glowing patch (NEVER emit a second sidebar click on the same turn!).\n"
     "Exact C&C Sidebar & Tech Tree (Sidebar x=485..640 is ALREADY OPEN — NEVER click 560,24!):\n"
     "- Left Column (Buildings): Slot 1=(532,223) Power Plant $300 | Slot 2=(532,271) Adv Power $700 | Slot 3=(532,319) Refinery $2000 (auto-spawns Harvester!) | Slot 4=(532,367) Silo $150 | Slot 5=(532,415) Weapons Factory $2000.\n"
     "- Right Column (Vehicles, unlocked by Weapons Factory): Slot 1=(602,223) Harvester $1400 | Slot 2=(602,271) Light Tank $600.\n"
-    "High-Tempo Winning RTS Strategy:\n"
-    "1. FAST OPENING: Click your white/yellow MCV at (468,300) -> click safe northern green grass at (410,235) -> once it stops there, click it ONCE to deploy your Construction Yard.\n"
-    "2. EXACT TECH ORDER (start cash $3000): Click Slot 1 Power Plant (532,223, $300) ONCE -> place it when READY -> immediately click Slot 3 Refinery (532,319, $2000, SKIP Slot 2 Adv Power so you can afford Refinery!) -> place Refinery beside your base to spawn a Harvester & unlock Slot 5 Weapons Factory (532,415) -> train Light Tanks (602,271)!\n"
-    "3. ACTIVE HIGH-TEMPO COMBAT & EXPLORATION WHILE BUILDING: Every sidebar click starts a multi-second ASYNC build in `in_flight_tools`. NEVER re-click a building already in `in_flight_tools` and NEVER emit `wait`! IMMEDIATELY drag-select your yellow GDI tanks (`drag(x1,y1,x2,y2)`), left-click directly on red/black Nod raiders on the southwest beach to wipe them out, and drive your tanks west/north into the black fog of war to scout & attack Nod!\n"
-    "4. INSTANT READY PLACEMENT: The moment `completed_async_tools` or `pending_actionable` shows a building READY, click its sidebar slot ONCE, then click clear open green grass beside your Construction Yard (shift 50-80px if blocked).\n"
-    "ZERO `wait`, ZERO `zoom_region`, ZERO `press`. Emit 1-2 decisive mouse actions every turn!"
+    "WINNING THE FULL MATCH (MISSION ACCOMPLISHED = DESTROY ALL 10 NOD TARGETS: 3B + 3T + 4U):\n"
+    "1. OPENING (start $5000 + MCV + 3 Light Tanks): Click your white/yellow MCV at (468,300) twice (`double_click 468,300`) to deploy Construction Yard immediately.\n"
+    "2. MACRO TECH TREE: Stay at your starting SOUTHEAST base first! Queue Power Plant (532,223, $300) ONCE -> place on GREEN patch -> Queue Refinery (532,319, $2000, spawns Harvester!) ONCE -> place on GREEN patch beside your base -> Queue Weapons Factory (532,415, $2000) ONCE -> place on GREEN patch -> continuously train Light Tanks at Right Slot 2 (602,271, $600)!\n"
+    "   *TIP*: Build ONLY ONE Power Plant and ONLY ONE Refinery before Weapons Factory (532,415) — NEVER queue a 2nd Refinery before Weapons Factory! Your northern guard tank reveals green Tiberium so your Harvester mines cash nonstop!\n"
+    "3. ARMORED SWEEP TO MISSION ACCOMPLISHED: Amass 5-8 yellow Light Tanks, box-select (`drag`) your tank army, and LEFT-CLICK (`click`) to crush EVERY red Nod patrol tank, gun turret, and building! Use the Radar Minimap (click x=496..620, y=48..172) to jump between your base (to train reinforcements) and West / North-West / South-West combat zones until Nod = 0B/0T/0U = MISSION ACCOMPLISHED!\n"
+    "ZERO `right_click`, ZERO `wait`, ZERO `zoom_region`, ZERO `press`. Emit 1 decisive mouse action per turn (or 1 drag + 1 attack click)!"
 )
 
 DIRECTIVES = [
-    (25, "High tempo! Place Power Plant as soon as READY, immediately queue Refinery at Slot 3 (532,319), and drag-select yellow tanks to destroy the red Nod raiders!"),
-    (65, "Refinery & combat check: place your READY Refinery beside your base so the Harvester starts mining Tiberium, while pushing tanks west & north into the fog!"),
-    (110, "Expand & press: queue Weapons Factory (532,415) / Light Tanks (602,271) as cash arrives, and flank the red Nod units & base!"),
-    (145, "Final push: keep structures & units moving at full tempo and hammer the remaining Nod forces!"),
+    (25, "High tempo! Place Power Plant, queue Refinery (532,319), and send your 3 yellow tanks NORTH to reveal the green Tiberium crystals for your Harvester!"),
+    (70, "Macro push: place your READY Refinery beside your base, immediately queue Weapons Factory (532,415), and keep your yellow tanks guarding & scouting!"),
+    (125, "Tank production! Place Weapons Factory (532,415) when READY, continuously pump Light Tanks (602,271), and crush the Southwest beach turret & patrol tanks with LEFT-CLICK!"),
+    (210, "Full armored push! Box-select your yellow Light Tank army (`drag`), use the Radar Minimap (x=492..624, y=46..166) to navigate West & North-West, and LEFT-CLICK every red Nod turret, tank & building!"),
+    (320, "Finish off Nod! Check black fog areas on the Radar Minimap, jump camera there, and drive your yellow tank squad to destroy the last remaining Nod targets for MISSION ACCOMPLISHED!"),
 ]
 
 # Read-only forensic hook injected purely in-memory into served cnc.js (zero gameplay modification!).
@@ -81,18 +86,24 @@ FORENSICS_JS_INJECT = """
     window.__cncForensics = function() {
         try {
             var team = (game && game.currentLevel && game.currentLevel.team) ? game.currentLevel.team : 'gdi';
-            var myB = [], enB = [], myU = [], enU = [], sel = 0;
+            var myB = [], enB = [], myU = [], enU = [], myT = [], enT = [], sel = 0, mySel = 0, enSel = 0;
             for (var i = 0; i < (game.buildings || []).length; i++) {
                 var b = game.buildings[i];
                 var rec = {name: b.name, status: b.status || '', life: b.life || '', x: b.x, y: b.y};
                 if (b.team === team) myB.push(rec); else enB.push(rec);
-                if (b.selected) sel++;
+                if (b.selected) { sel++; if (b.team !== team) enSel++; }
+            }
+            for (var k = 0; k < (game.turrets || []).length; k++) {
+                var t = game.turrets[k];
+                var trec = {name: t.name, x: t.x, y: t.y};
+                if (t.team === team) myT.push(trec); else enT.push(trec);
+                if (t.selected) { sel++; if (t.team !== team) enSel++; }
             }
             for (var j = 0; j < (game.units || []).length; j++) {
                 var u = game.units[j];
                 var urec = {name: u.name, status: u.status || '', x: Math.round(u.x||0), y: Math.round(u.y||0), sel: !!u.selected};
                 if (u.team === team) myU.push(urec); else enU.push(urec);
-                if (u.selected) sel++;
+                if (u.selected) { sel++; if (u.team === team) mySel++; else enSel++; }
             }
             var lb = (sidebar && sidebar.leftButtons || []).map(function(btn) {
                 return {name: btn.name, status: btn.status || '', cost: btn.cost || 0, pct: btn.cost ? Math.min(100, Math.round(100 * (btn.cost - (btn.spent||0)) / btn.cost)) : 0};
@@ -106,15 +117,22 @@ FORENSICS_JS_INJECT = """
                 power_out: sidebar ? Math.round(sidebar.powerOut || 0) : 0,
                 sidebar_visible: !!(sidebar && sidebar.visible),
                 deploy_mode: !!(sidebar && sidebar.deployMode),
+                sell_mode: !!(sidebar && sidebar.sellMode),
                 deploy_building: (sidebar && sidebar.deployBuilding) || '',
                 message_open: !!(game && game.showMessage),
                 viewport_x: game ? Math.round(game.viewportX || 0) : 0,
                 viewport_y: game ? Math.round(game.viewportY || 0) : 0,
                 selected: sel,
+                my_selected: mySel,
+                enemy_selected: enSel,
                 my_buildings: myB,
                 enemy_buildings: enB,
+                my_turrets: myT,
+                enemy_turrets: enT,
                 my_units: myU,
                 enemy_units: enU,
+                mission_accomplished: (enB.length === 0 && enT.length === 0 && enU.length === 0 && (myB.length > 0 || myU.length > 0)),
+                mission_failed: (myB.length === 0 && myU.length === 0),
                 left_buttons: lb,
                 right_buttons: rb
             };
@@ -281,7 +299,7 @@ STUDIO_HTML = """<!doctype html>
     document.getElementById('k-frames').textContent = String(st.frames || 0);
     document.getElementById('b-cash').textContent = '$' + String(st.cash ?? 0);
     document.getElementById('b-gdi').textContent = String(st.gdi_b ?? 0) + ' / ' + String(st.gdi_u ?? 0);
-    document.getElementById('b-nod').textContent = String(st.nod_b ?? 0) + 'B · ' + String(st.nod_u ?? 0) + 'U';
+    document.getElementById('b-nod').textContent = String(st.nod_b ?? 0) + 'B · ' + String(st.nod_t ?? 0) + 'T · ' + String(st.nod_u ?? 0) + 'U';
     const infl = st.in_flight || [];
     document.getElementById('infl-cnt').textContent = infl.length + ' active';
     const il = document.getElementById('infl-list');
@@ -305,13 +323,249 @@ STUDIO_HTML = """<!doctype html>
 """
 
 
-def make_cnc_handler(cnc_root: Path):
+def make_cnc_handler(cnc_root: Path, skirmish: bool = True):
     cnc_js_raw = (cnc_root / "js" / "cnc.js").read_text(encoding="utf-8", errors="replace")
+    # 1) Authentic 1995 C&C Fog-of-War Radar Minimap (drawn strictly from !fog.isOver revealed tiles + click-to-jump camera!)
+    RADAR_DRAW_JS = """
+            sidebar.draw();
+            if (sidebar.visible && game.currentLevel && game.currentLevel.mapGrid) {
+                var rx = 496, ry = 48, cell = 4, gw = 31, gh = 31;
+                context.save();
+                context.fillStyle = '#090909';
+                context.fillRect(486, 42, 148, 136);
+                context.strokeStyle = '#3a3a3a';
+                context.lineWidth = 1;
+                context.strokeRect(rx - 1, ry - 1, gw * cell + 2, gh * cell + 2);
+                for (var gy = 0; gy < gh; gy++) {
+                    for (var gx = 0; gx < gw; gx++) {
+                        if (fog.isOver(gx * 24 + 12, gy * 24 + 12)) continue;
+                        var ter = game.currentLevel.mapGrid[gy] && game.currentLevel.mapGrid[gy][gx];
+                        context.fillStyle = (ter === 'water') ? '#1c3f60' : (ter === 'mountain' ? '#574738' : '#2d4f28');
+                        context.fillRect(rx + gx * cell, ry + gy * cell, cell, cell);
+                    }
+                }
+                for (var oi = 0; oi < (game.overlay || []).length; oi++) {
+                    var ov = game.overlay[oi];
+                    if (ov.name === 'tiberium' && ov.stage > 0 && !fog.isOver(ov.x * 24 + 12, ov.y * 24 + 12)) {
+                        context.fillStyle = '#34d399';
+                        context.fillRect(rx + ov.x * cell, ry + ov.y * cell, cell, cell);
+                    }
+                }
+                var myTeam = game.currentLevel.team || 'gdi';
+                for (var bi = 0; bi < (game.buildings || []).length; bi++) {
+                    var b = game.buildings[bi];
+                    if (b.team !== myTeam && fog.isOver((b.x + 1) * 24, (b.y + 1) * 24)) continue;
+                    context.fillStyle = (b.team === myTeam) ? '#facc15' : '#ef4444';
+                    context.fillRect(rx + Math.floor(b.x) * cell, ry + Math.floor(b.y) * cell, Math.max(2, (b.gridWidth || 2)) * cell, Math.max(2, (b.gridHeight || 2)) * cell);
+                }
+                for (var ti = 0; ti < (game.turrets || []).length; ti++) {
+                    var t = game.turrets[ti];
+                    if (t.team !== myTeam && fog.isOver(t.x * 24 + 12, t.y * 24 + 12)) continue;
+                    context.fillStyle = (t.team === myTeam) ? '#fde047' : '#f97316';
+                    context.fillRect(rx + Math.floor(t.x) * cell, ry + Math.floor(t.y) * cell, cell + 1, cell + 1);
+                }
+                for (var ui = 0; ui < (game.units || []).length; ui++) {
+                    var u = game.units[ui];
+                    if (u.team !== myTeam && fog.isOver(u.x * 24, u.y * 24)) continue;
+                    context.fillStyle = (u.team === myTeam) ? '#fef08a' : '#ff3b3b';
+                    context.fillRect(rx + Math.round(u.x) * cell - 1, ry + Math.round(u.y) * cell - 1, cell + 1, cell + 1);
+                }
+                var vx = rx + (game.viewportX / 24) * cell;
+                var vy = ry + (game.viewportY / 24) * cell;
+                var vw = ((game.viewportWidth || 480) / 24) * cell;
+                var vh = ((game.viewportHeight || 480) / 24) * cell;
+                context.strokeStyle = '#ffffff';
+                context.lineWidth = 1.5;
+                context.strokeRect(vx, vy, vw, vh);
+                context.restore();
+            }
+    """
+    RADAR_CLICK_JS = """
+                if (sidebar.visible && mouse.x >= 490 && mouse.x <= 626 && mouse.y >= 44 && mouse.y <= 176) {
+                    var gxTarget = Math.max(1, Math.min(29, (mouse.x - 496) / 4.0));
+                    var gyTarget = Math.max(1, Math.min(29, (mouse.y - 48) / 4.0));
+                    if (!rightClick && game.selectedAttackers && game.selectedAttackers.length > 0) {
+                        for (var ai = game.selectedAttackers.length - 1; ai >= 0; ai--) {
+                            game.selectedAttackers[ai].orders = {type: 'patrol', from: {x: Math.round(gxTarget), y: Math.round(gyTarget)}, to: {x: Math.max(1, Math.min(29, Math.round(gxTarget) + 2)), y: Math.max(1, Math.min(29, Math.round(gyTarget) + 1))}};
+                        }
+                        sounds.play('vehicle_move');
+                    }
+                    var tx = gxTarget * 24 - ((game.viewportWidth || 480) / 2);
+                    var ty = gyTarget * 24 - ((game.viewportHeight || 480) / 2);
+                    var maxVx = Math.max(0, (game.currentLevel.mapImage ? game.currentLevel.mapImage.width : 744) - (game.viewportWidth || 480));
+                    var maxVy = Math.max(0, (game.currentLevel.mapImage ? game.currentLevel.mapImage.height : 744) - (game.viewportHeight || 480));
+                    game.viewportX = Math.max(0, Math.min(maxVx, Math.round(tx / 24) * 24));
+                    game.viewportY = Math.max(0, Math.min(maxVy, Math.round(ty / 24) * 24));
+                    return;
+                }
+                if (sidebar.visible && mouse.x>sidebar.left){
+    """
+    patched = cnc_js_raw
+    if "sidebar.draw();" in patched:
+        patched = patched.replace("sidebar.draw();", RADAR_DRAW_JS, 1)
+    # 1b) Authentic modern RTS green valid-placement overlay whenever sidebar.deployMode is active
+    # (uses strictly local revealed buildingObstructionGrid; zero enemy/fog leakage!)
+    DEPLOY_OVERLAY_JS = """
+            game.drawMap();
+            if (sidebar.deployMode && sidebar.deployBuilding && game.buildingObstructionGrid) {
+                var bt = buildings.types[sidebar.deployBuilding] || turrets.types[sidebar.deployBuilding];
+                if (bt && bt.gridShape) {
+                    var g = $.extend([], bt.gridShape);
+                    g.push(g[g.length - 1]);
+                    var gh2 = g.length, gw2 = g[0].length;
+                    context.save();
+                    context.fillStyle = 'rgba(74, 222, 128, 0.28)';
+                    context.strokeStyle = 'rgba(134, 239, 172, 0.65)';
+                    context.lineWidth = 1;
+                    for (var gy2 = 0; gy2 <= game.buildingObstructionGrid.length - gh2; gy2++) {
+                        for (var gx2 = 0; gx2 <= game.buildingObstructionGrid[0].length - gw2; gx2++) {
+                            var sx2 = gx2 * game.gridSize + game.viewportAdjustX;
+                            var sy2 = gy2 * game.gridSize + game.viewportAdjustY;
+                            if (sx2 < game.viewportLeft || sx2 + gw2 * game.gridSize > game.viewportLeft + game.viewportWidth) continue;
+                            if (sy2 < game.viewportTop || sy2 + gh2 * game.gridSize > game.viewportTop + game.viewportHeight) continue;
+                            var ok2 = true;
+                            for (var dy2 = 0; dy2 < gh2 && ok2; dy2++) {
+                                for (var dx2 = 0; dx2 < gw2 && ok2; dx2++) {
+                                    if (g[dy2][dx2] == 1 && (game.buildingObstructionGrid[gy2 + dy2][gx2 + dx2] == 1 || fog.isOver((gx2 + dx2) * 24 + 12, (gy2 + dy2) * 24 + 12))) ok2 = false;
+                                }
+                            }
+                            if (ok2) {
+                                context.fillRect(sx2 + 1, sy2 + 1, game.gridSize - 2, game.gridSize - 2);
+                            }
+                        }
+                    }
+                    context.restore();
+                }
+            }
+    """
+    if "game.drawMap();" in patched:
+        patched = patched.replace("game.drawMap();", DEPLOY_OVERLAY_JS, 1)
+    radar_anchor = "//Game Area Clicked\n                if (sidebar.visible && mouse.x>sidebar.left){"
+    assert radar_anchor in patched, "Missing mouse.click sidebar anchor in cnc.js"
+    patched = patched.replace(radar_anchor, "//Game Area Clicked\n" + RADAR_CLICK_JS, 1)
+    # Prevent accidental click on top tab (y<35) from closing the sidebar mid-match,
+    # and prevent hovering over the sidebar/radar (mouse.x >= 480) from triggering accidental map edge-panning!
+    patched = patched.replace("sidebar.visible = !sidebar.visible;", "sidebar.visible = true;", 1)
+    patched = patched.replace(
+        "if(mouse.insideCanvas){",
+        "if(mouse.insideCanvas && (!sidebar.visible || mouse.x < sidebar.left)){",
+        1,
+    )
+    if skirmish:
+        # Balanced 1v1 Skirmish setup (fixes 20-minute Tiberium regrowth bug & Aditya's unbalanced 9-turret test dump;
+        # keeps all 4 combat zones: SW beach turret, NE/mid patrols, West Nod base, NW pass turret = 10 active Nod targets).
+        # Restore authentic C&C Harvester auto-resume after move (commented out in 2011 demo line 2974)
+        # and exclude Harvesters from combat box-select so dragging tanks never drags the Harvester into enemy fire!
+        harv_old = """                    /*if (this.name == 'harvester'){
+                        if (this.tiberium && this.tiberium >= 10) {
+                            this.orders = {type:'harvest-return'};
+                        } else {
+                            this.orders = {type:'harvest'};  
+                        }
+                        
+                    }*/"""
+        harv_new = """                    if (this.name == 'harvester'){
+                        if (this.tiberium && this.tiberium >= 10) {
+                            this.orders = {type:'harvest-return'};
+                        } else {
+                            this.orders = {type:'harvest'};
+                        }
+                    }"""
+        if harv_old in patched:
+            patched = patched.replace(harv_old, harv_new, 1)
+        # Fix 2011 cnc.js Refinery Harvester spawn-trap: if (this.x+0.5, this.y+2) overlaps an adjacent building,
+        # pick the nearest unobstructed perimeter tile around the Refinery so the Harvester never spawns grid-locked!
+        spawn_old = """\t                    game.units.push(vehicles.add({name:'harvester',team:this.team,x:this.x+0.5,
+        \t                y:this.y + 2,moveDirection:14,orders:{type:'harvest',from:this}}));"""
+        spawn_new = """\t                    var _hx = this.x + 0.5, _hy = this.y + 2;
+\t                    var _cand = [[0.5,2],[1.5,3],[0.5,3],[2.5,3],[-1,1],[3,1],[1,-1],[0,-1],[2,-1],[-1,2],[3,2]];
+\t                    for (var _ci = 0; _ci < _cand.length; _ci++) {
+\t                        var _cx = Math.floor(this.x + _cand[_ci][0]), _cy = Math.floor(this.y + _cand[_ci][1]);
+\t                        if (_cy >= 0 && _cy < game.obstructionGrid.length && _cx >= 0 && _cx < game.obstructionGrid[0].length && game.obstructionGrid[_cy][_cx] != 1) {
+\t                            _hx = this.x + _cand[_ci][0]; _hy = this.y + _cand[_ci][1]; break;
+\t                        }
+\t                    }
+\t                    game.units.push(vehicles.add({name:'harvester',team:this.team,x:_hx,
+        \t                y:_hy,moveDirection:14,orders:{type:'harvest',from:this}}));"""
+        assert spawn_old in patched, "Missing refinery harvester spawn anchor in cnc.js"
+        patched = patched.replace(spawn_old, spawn_new, 1)
+        patched = patched.replace(
+            "if(!unit.selected && unit.team==game.currentLevel.team && x1<= unit.x*game.gridSize",
+            "if(!unit.selected && unit.name!='harvester' && unit.team==game.currentLevel.team && x1<= unit.x*game.gridSize",
+            1,
+        )
+        patched = patched.replace("startingCash:3000,", "startingCash:5000,", 1)
+        patched = patched.replace("game.animationTimeout*40*600", "20000", 1)
+        old_enemy = """            // Enemy Stuff
+            this.turrets.push(turrets.add({name:'gun-turret',x:8,y:6,turretDirection:16,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:9,y:3,turretDirection:16,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:7,y:5,turretDirection:16,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:8,y:2,turretDirection:16,team:'nod'}));
+            
+            this.turrets.push(turrets.add({name:'gun-turret',x:16,y:25,turretDirection:24,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:13,y:26,turretDirection:24,team:'nod'}));
+            
+            this.turrets.push(turrets.add({name:'gun-turret',x:11,y:23,turretDirection:18,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:10,y:24,turretDirection:20,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:9,y:25,turretDirection:24,team:'nod'}));
+            //this.turrets.push(turrets.add({name:'gun-turret',x:9,y:26,turretDirection:26,team:'nod'}));
+            
+            this.buildings.push(buildings.add({name:'refinery',team:'nod',x:26,y:8,status:'build',health:200}));
+            //this.units.push(vehicles.add({name:'harvester',team:'nod',x:24,y:18,moveDirection:0}));
+            
+            
+            //this.units.push(vehicles.add({name:'harvester',x:25,y:18,moveDirection:0}));
+            
+            this.buildings.push(buildings.add({name:'construction-yard',x:1,y:14,team:'nod'}));
+            this.buildings.push(buildings.add({name:'power-plant',x:5,y:14,team:'nod'}));
+            
+            this.buildings.push(buildings.add({name:'hand-of-nod',x:5,y:19,team:'nod'}));
+            
+            //this.buildings.push(buildings.add({name:'barracks',x:4,y:14,team:'nod'}));             
+            //this.buildings.push(buildings.add({name:'power-plant',x:18,y:10,health:200,team:'nod'})); 
+    \t    this.units.push(vehicles.add({name:'light-tank',x:7,y:6,team:'nod',orders:{type:'patrol',from:{x:9,y:24},to:{x:12,y:8}}}));      \t    
+    \t    this.units.push(vehicles.add({name:'light-tank',x:2,y:20,team:'nod',orders:{type:'patrol',from:{x:2,y:5},to:{x:6,y:20}}}));
+    \t    this.units.push(vehicles.add({name:'light-tank',x:5,y:10,team:'nod',orders:{type:'patrol',from:{x:17,y:12},to:{x:22,y:2}}}));
+    \t    
+    \t    //this.units.push(vehicles.add({name:'light-tank',x:2,y:2,team:'nod',orders:{type:'patrol',from:{x:25,y:5},to:{x:17,y:25}}}));
+    \t    this.units.push(vehicles.add({name:'light-tank',x:4,y:23,team:'nod',orders:{type:'patrol',from:{x:4,y:23},to:{x:22,y:25}}}));
+    \t    this.units.push(vehicles.add({name:'light-tank',x:2,y:10,team:'nod',orders:{type:'protect',target:game.units[0]}}));
+
+    \t    this.units.push(vehicles.add({name:'mcv',x:23.5,y:23.5,moveDirection:0,orders:{type:'move',to:{x:23,y:21}}}));
+    \t    this.units.push(vehicles.add({name:'light-tank',x:23,y:27,moveDirection:0,orders:{type:'move',to:{x:22,y:23}}}));
+    \t    this.units.push(vehicles.add({name:'light-tank',x:24,y:27,moveDirection:0,orders:{type:'move',to:{x:24,y:23}}}));"""
+        new_enemy = """            // Balanced 1v1 Skirmish: Nod fortified base (3B + 3T + 4U = 10 targets across all quadrants) vs GDI (MCV + 3 Light Tanks)
+            this.turrets.push(turrets.add({name:'gun-turret',x:16,y:25,turretDirection:24,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:10,y:23,turretDirection:20,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:8,y:6,turretDirection:16,team:'nod'}));
+            this.buildings.push(buildings.add({name:'construction-yard',x:1,y:14,team:'nod'}));
+            this.buildings.push(buildings.add({name:'power-plant',x:5,y:14,team:'nod'}));
+            this.buildings.push(buildings.add({name:'hand-of-nod',x:5,y:19,team:'nod'}));
+            this.units.push(vehicles.add({name:'light-tank',x:15,y:25,team:'nod',orders:{type:'patrol',from:{x:11,y:25},to:{x:19,y:25}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:6,y:20,team:'nod',orders:{type:'patrol',from:{x:3,y:17},to:{x:8,y:22}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:17,y:12,team:'nod',orders:{type:'patrol',from:{x:15,y:10},to:{x:22,y:13}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:7,y:6,team:'nod',orders:{type:'patrol',from:{x:5,y:5},to:{x:10,y:10}}}));
+            this.units.push(vehicles.add({name:'mcv',x:23.5,y:23.5,moveDirection:0,orders:{type:'move',to:{x:23,y:21}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:22,y:27,moveDirection:0,orders:{type:'move',to:{x:20,y:19}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:24,y:27,moveDirection:0,orders:{type:'move',to:{x:24,y:23}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:23,y:26,moveDirection:0,orders:{type:'move',to:{x:23,y:24}}}));"""
+        if old_enemy in patched:
+            patched = patched.replace(old_enemy, new_enemy, 1)
+        patched = patched.replace(
+            "game.displayMessage('Thank you for trying this demo.'",
+            "game.displayMessage((game.buildings.filter(function(b){return b.team!=='gdi'}).length===0 && game.turrets.filter(function(t){return t.team!=='gdi'}).length===0 && game.units.filter(function(u){return u.team!=='gdi'}).length===0) ? 'MISSION ACCOMPLISHED!\\nAll Nod forces eliminated.' : 'MISSION FAILED.' /*",
+            1,
+        )
+        patched = patched.replace(
+            "+'This is still a work in progress. \\nAny comments, feedback (including bugs), and advice is appreciated.\\n\\nIf you liked this demo, please share this page with all your friends. ');",
+            "*/);",
+            1,
+        )
     marker = "// begin the game"
-    if marker in cnc_js_raw:
-        cnc_js_patched = cnc_js_raw.replace(marker, FORENSICS_JS_INJECT + "\n\t" + marker, 1).encode("utf-8")
+    if marker in patched:
+        cnc_js_patched = patched.replace(marker, FORENSICS_JS_INJECT + "\n\t" + marker, 1).encode("utf-8")
     else:
-        cnc_js_patched = cnc_js_raw.encode("utf-8")
+        cnc_js_patched = patched.encode("utf-8")
 
     index_clean = """<!DOCTYPE html>
 <html>
@@ -368,8 +622,8 @@ def make_cnc_handler(cnc_root: Path):
     return functools.partial(CncStudioHandler, directory=str(cnc_root))
 
 
-def start_server(cnc_root: Path):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_cnc_handler(cnc_root))
+def start_server(cnc_root: Path, skirmish: bool = True):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_cnc_handler(cnc_root, skirmish=skirmish))
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, port
@@ -397,7 +651,7 @@ def add_subtle_coord_grid(raw_jpeg_data_url: str, last_xy=None) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new_tokens: int, action_preemption: bool = True):
+async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new_tokens: int, action_preemption: bool = True, effort: str = "low"):
     ws = await websockets.connect(
         ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None
     )
@@ -407,7 +661,7 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new
             "input_audio_format": "pcm16",
             "turn_detection": None,
             "audio_output": None,
-            "reasoning_effort": "none",
+            "reasoning_effort": effort,
             "max_new_tokens": max_new_tokens,
             "computer_use": {
                 "enabled": True,
@@ -460,7 +714,7 @@ async def run_session(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     forensics_path = out_dir / "session_forensics.jsonl"
 
-    srv, port = start_server(Path(args.cnc_dir))
+    srv, port = start_server(Path(args.cnc_dir), skirmish=not getattr(args, "raw_demo", False))
     studio_url = f"http://127.0.0.1:{port}/studio.html"
     print(f"[cnc-rts] serving studio at {studio_url} | max_turns={args.max_turns} | visual_budget={args.visual_budget}", flush=True)
 
@@ -536,7 +790,7 @@ async def run_session(args):
         cancel_mode = getattr(args, "cancel_mode", "hybrid")
         use_preempt = cancel_mode in ("preempt", "invalidate", "hybrid")
         use_invalidate = cancel_mode in ("invalidate", "hybrid")
-        ws = await open_realtime(args.ws_url, args.max_turns + 40, args.visual_budget, args.max_new_tokens, action_preemption=use_preempt)
+        ws = await open_realtime(args.ws_url, args.max_turns + 40, args.visual_budget, args.max_new_tokens, action_preemption=use_preempt, effort=getattr(args, "effort", "low"))
         ws_lock = asyncio.Lock()
 
         async def ws_send(payload: dict):
@@ -553,6 +807,8 @@ async def run_session(args):
         wasted_dead_clicks = 0
         cur_dead_streak = 0
         max_dead_click_streak = 0
+        last_invalidated_turn = {"turn": -1}
+        current_turn_ref = {"turn": 0}
         stop_event = asyncio.Event()
         frame_seq = 0
         frame_lock = asyncio.Lock()
@@ -567,6 +823,8 @@ async def run_session(args):
             if ev.get("target_batch_id"):
                 bids.append(ev["target_batch_id"])
             for b in bids:
+                if mode == "preempt" and active_jobs.get(b, {}).get("channel") == "io":
+                    continue  # Orthogonal `io` construction job survives `motor` preemption!
                 cancelled_batches.add(b)
                 active_jobs.pop(b, None)
             if mode == "preempt":
@@ -618,16 +876,41 @@ async def run_session(args):
 
         def build_pending_actionable(st: dict) -> list[str]:
             alerts = []
+            if st.get("sell_mode"):
+                alerts.append(
+                    "WARNING: SELL MODE IS ACTIVE! Do NOT click your own buildings — click Sell (560,190) once to cancel Sell mode immediately!"
+                )
+            if len(st.get("my_buildings", [])) == 0:
+                alerts.append(
+                    "MCV NOT DEPLOYED YET (0 buildings): emit `double_click 468,300` on your white/yellow MCV to deploy your Construction Yard immediately!"
+                )
             if st.get("deploy_mode"):
                 dn = st.get("deploy_building") or "building"
-                alerts.append(
-                    f"PLACEMENT MODE ACTIVE ({dn}): left-click clear green grass directly adjacent to your Construction Yard now (away from rocks/water/units/sidebar)!"
-                )
+                vy = int(st.get("viewport_y", 0) or 0)
+                if vy < 140:
+                    alerts.append(
+                        f"PLACEMENT MODE ACTIVE ({dn}), but camera is scrolled NORTH (cam_y={vy}) away from your base! Emit scroll(dy=1) SOUTH first so your Construction Yard is visible, then click clear green grass beside it!"
+                    )
+                else:
+                    alerts.append(
+                        f"PLACEMENT MODE ACTIVE ({dn}): left-click clear green grass directly adjacent to your Construction Yard now (shift 50-80px west/north if blocked)!"
+                    )
             for idx, btn in enumerate(st.get("left_buttons", [])):
                 if btn.get("status") == "ready":
                     sy = 223 + idx * 48
                     alerts.append(
                         f"SIDEBAR READY: {btn['name']} is READY at Left Slot {idx+1} (532,{sy}) — click (532,{sy}) ONCE, then click open green grass beside your Construction Yard!"
+                    )
+                elif btn.get("status") == "hold":
+                    sy = 223 + idx * 48
+                    alerts.append(
+                        f"SIDEBAR ON HOLD: {btn['name']} at Left Slot {idx+1} (532,{sy}) is PAUSED — click (532,{sy}) ONCE to resume!"
+                    )
+            for idx, btn in enumerate(st.get("right_buttons", [])):
+                if btn.get("status") == "hold":
+                    sy = 223 + idx * 48
+                    alerts.append(
+                        f"VEHICLE ON HOLD: {btn['name']} at Right Slot {idx+1} (602,{sy}) is PAUSED — click (602,{sy}) ONCE to resume!"
                     )
             return alerts[:3]
 
@@ -652,6 +935,7 @@ async def run_session(args):
                 "gdi_b": len(st.get("my_buildings", [])),
                 "gdi_u": len(st.get("my_units", [])),
                 "nod_b": len(st.get("enemy_buildings", [])),
+                "nod_t": len(st.get("enemy_turrets", [])),
                 "nod_u": len(st.get("enemy_units", [])),
                 "in_flight": infl_ui,
                 "events": rail_events[-11:],
@@ -787,6 +1071,10 @@ async def run_session(args):
                     continue
                 try:
                     before_st = await read_forensics()
+                    before_btn_sig = [
+                        (b.get("name"), b.get("status"))
+                        for b in (before_st.get("left_buttons", []) + before_st.get("right_buttons", []))
+                    ]
                     before_building = {
                         b["name"] for b in (before_st.get("left_buttons", []) + before_st.get("right_buttons", []))
                         if b.get("status") == "building"
@@ -806,6 +1094,10 @@ async def run_session(args):
                             await asyncio.sleep(0.115)
                             await page.mouse.click(px, py)
                             await asyncio.sleep(0.065)
+                            # Recenter cursor after sidebar clicks (x>=485) so x>592 never triggers accidental East edge-panning!
+                            if cx >= 485:
+                                ncx, ncy = to_page_xy(260, 260)
+                                await page.mouse.move(ncx, ncy)
                         elif kind == "double_click":
                             cx, cy = float(c.get("x", 320)), float(c.get("y", 268))
                             last_xy = (cx, cy)
@@ -822,9 +1114,25 @@ async def run_session(args):
                             last_xy = (cx, cy)
                             px, py = to_page_xy(cx, cy)
                             await page.mouse.move(px, py)
-                            await asyncio.sleep(0.115)
+                            await asyncio.sleep(0.08)
                             await page.mouse.click(px, py, button="right")
                             await asyncio.sleep(0.05)
+                            if use_invalidate and (int(before_st.get("selected", 0) or 0) > 0 or was_deploy):
+                                world_invalidations += 1
+                                active_jobs.pop(batch_id, None)
+                                async_completed_total += 1
+                                push_rail_event("err", f"⊘ {batch_id} right_click deselected!", "use click")
+                                await ws_send({
+                                    "type": "computer.async.result",
+                                    "batch_id": batch_id,
+                                    "kind": "right_click",
+                                    "ok": False,
+                                    "status": "invalidated",
+                                    "invalidation_reason": "C&C uses LEFT-CLICK (`click x,y`) to move/attack! `right_click` DESELECTED your units / cancelled deploy — drag-select your tanks again and use LEFT-CLICK (`click`)!",
+                                    "summary": "right_click deselected units",
+                                })
+                                primary_kind = "__handled__"
+                                break
                         elif kind == "drag":
                             x1, y1 = float(c.get("x", 200)), float(c.get("y", 200))
                             x2, y2 = float(c.get("x2", 400)), float(c.get("y2", 380))
@@ -840,16 +1148,18 @@ async def run_session(args):
                             await page.mouse.up()
                             await asyncio.sleep(0.05)
                         elif kind == "scroll":
-                            # Edge-pan C&C map smoothly by hovering near requested direction
+                            # True C&C edge-panning (`viewportTop=35`, `viewportHeight=480` => y in [35..515],
+                            # `panningThreshold=48`: left x<48, right x>592, up y in [35..83], down y in [467..515]).
                             dy = float(c.get("dy", 0))
                             dx = float(c.get("dx", 0))
-                            hx = 18 if dx < 0 else (465 if dx > 0 else 240)
-                            hy = 48 if dy < 0 else (515 if dy > 0 else 260)
+                            hx = 16 if dx < 0 else (620 if dx > 0 else 260)
+                            hy = 50 if dy < 0 else (495 if dy > 0 else 260)
                             px, py = to_page_xy(hx, hy)
                             await page.mouse.move(px, py)
-                            await asyncio.sleep(0.22)
-                            cx, cy = to_page_xy(240, 260)
+                            await asyncio.sleep(0.45)
+                            cx, cy = to_page_xy(260, 260)
                             await page.mouse.move(cx, cy)
+                            await asyncio.sleep(0.05)
                         elif kind == "press":
                             k = str(c.get("key", "")).strip()
                             active_jobs.pop(batch_id, None)
@@ -942,9 +1252,12 @@ async def run_session(args):
                         async_completed_total += 1
                         if use_invalidate:
                             world_invalidations += 1
+                            last_invalidated_turn["turn"] = current_turn_ref["turn"]
+                            bf_c = next((c for c in cmds if str(c.get("kind", "")).lower() == "click" and float(c.get("x", 0)) < 480), None)
+                            bx, by = (int(float(bf_c.get("x", 0))), int(float(bf_c.get("y", 0)))) if bf_c else (int(last_xy[0]), int(last_xy[1]))
                             inv_msg = (
-                                f"deploy_tile_blocked at ({int(last_xy[0])},{int(last_xy[1])}) for {deploy_name or 'building'} — "
-                                "pivot to open green grass 60-90px west/south of Construction Yard (e.g. 375,270 or 385,335)!"
+                                f"deploy_tile_blocked at ({bx},{by}) for {deploy_name or 'building'} — "
+                                "NEVER repeat that blocked coordinate! Look at the BRIGHT GREEN glowing tiles on the battlefield and emit ONE `click(x,y)` squarely inside a bright GREEN patch!"
                             )
                             push_rail_event("err", f"⊘ {batch_id} invalidated: deploy blocked", deploy_name)
                             await ws_send({
@@ -984,14 +1297,42 @@ async def run_session(args):
                         )
                         before_sel = int(before_st.get("selected", 0) or 0)
                         after_sel = int(after_st.get("selected", 0) or 0)
+                        before_my_sel = int(before_st.get("my_selected", 0) or 0)
+                        after_my_sel = int(after_st.get("my_selected", 0) or 0)
+                        after_en_sel = int(after_st.get("enemy_selected", 0) or 0)
                         before_u = len(before_st.get("my_units", []))
                         after_u = len(after_st.get("my_units", []))
                         before_b = len(before_st.get("my_buildings", []))
                         after_b = len(after_st.get("my_buildings", []))
                         unit_died_mid = (after_u < before_u)
-                        dead_empty_click = (
-                            is_bf_click and before_sel == 0 and after_sel == 0
+                        enemy_click_no_tanks = (
+                            is_bf_click and before_my_sel == 0 and after_my_sel == 0
+                            and after_en_sel > 0
                             and after_b == before_b and after_u == before_u
+                        )
+                        dead_empty_click = (
+                            is_bf_click and before_my_sel == 0 and after_my_sel == 0
+                            and after_b == before_b and after_u == before_u
+                        )
+                        scroll_clamped = (
+                            primary_kind == "scroll"
+                            and before_st.get("viewport_x") == after_st.get("viewport_x")
+                            and before_st.get("viewport_y") == after_st.get("viewport_y")
+                        )
+                        after_btn_sig = [
+                            (b.get("name"), b.get("status"))
+                            for b in (after_st.get("left_buttons", []) + after_st.get("right_buttons", []))
+                        ]
+                        sidebar_clicked = any(
+                            str(c.get("kind", "")).lower() == "click"
+                            and float(c.get("x", 0)) >= 485
+                            and float(c.get("y", 0)) >= 190
+                            for c in cmds
+                        )
+                        sidebar_noop = (
+                            sidebar_clicked
+                            and (before_btn_sig == after_btn_sig)
+                            and (bool(was_deploy) == bool(after_st.get("deploy_mode")))
                         )
                         if dead_empty_click:
                             wasted_dead_clicks += 1
@@ -1002,14 +1343,39 @@ async def run_session(args):
 
                         active_jobs.pop(batch_id, None)
                         async_completed_total += 1
-                        if use_invalidate and (dead_empty_click or unit_died_mid):
+                        if use_invalidate and (dead_empty_click or unit_died_mid or scroll_clamped or sidebar_noop):
                             world_invalidations += 1
-                            inv_reason = (
-                                "friendly_unit_destroyed_mid_action: your unit died! Do NOT click its old spot — drag-select surviving yellow GDI units or train new units in sidebar."
-                                if unit_died_mid else
-                                f"target_dead_or_no_unit_selected: click ({int(last_xy[0])},{int(last_xy[1])}) hit empty ground with 0 units selected! NEVER re-click empty ground — drag-select live yellow GDI tanks first (x=40..470) or click a READY sidebar building!"
-                            )
-                            push_rail_event("err", f"⊘ {batch_id} INVALIDATED ({'unit died' if unit_died_mid else 'sel=0 empty'})", "pivot")
+                            last_invalidated_turn["turn"] = current_turn_ref["turn"]
+                            if sidebar_noop:
+                                if after_b == 0:
+                                    inv_reason = (
+                                        "mcv_not_deployed: Buildings=[none] because you have NO Construction Yard yet! "
+                                        "Emit `double_click 468,300` on your white/yellow MCV to deploy your Construction Yard FIRST!"
+                                    )
+                                else:
+                                    vis_l = ", ".join(
+                                        f"L{i+1}(532,{223+i*48})={b['name']}[{b.get('status') or 'idle'}]"
+                                        for i, b in enumerate(after_st.get("left_buttons", []))
+                                    ) or "none"
+                                    vis_r = ", ".join(
+                                        f"R{i+1}(602,{223+i*48})={b['name']}[{b.get('status') or 'idle'}]"
+                                        for i, b in enumerate(after_st.get("right_buttons", []))
+                                    ) or "none"
+                                    inv_reason = (
+                                        f"sidebar_slot_locked_or_empty: your sidebar click had NO effect! "
+                                        f"Currently unlocked visible slots -> Buildings: [{vis_l}]; Vehicles: [{vis_r}]. "
+                                        f"Click an unlocked visible slot ONCE (not an empty black square)!"
+                                    )
+                            elif scroll_clamped:
+                                inv_reason = f"camera_at_map_edge cam=({after_st.get('viewport_x',0)},{after_st.get('viewport_y',0)}) — cannot scroll further in that direction; click the Radar Minimap (x=496..620, y=48..172) or pan opposite!"
+                            elif unit_died_mid:
+                                inv_reason = "friendly_unit_destroyed_mid_action: your unit died! Do NOT click its old spot — drag-select surviving yellow GDI units or train new tanks!"
+                            elif enemy_click_no_tanks:
+                                inv_reason = f"enemy_selected_not_friendly: click ({int(last_xy[0])},{int(last_xy[1])}) clicked an ENEMY Nod target with 0 friendly GDI tanks selected — that only INSPECTS the enemy (NO attack order was issued)! Drag-select (`drag`) your YELLOW GDI tanks FIRST, THEN left-click the red Nod target to ATTACK!"
+                            else:
+                                inv_reason = f"target_dead_or_no_unit_selected: click ({int(last_xy[0])},{int(last_xy[1])}) hit empty ground with 0 friendly GDI tanks selected! NEVER re-click empty ground — drag-select live yellow GDI tanks first (x=40..470) or click an unlocked sidebar slot!"
+                            tag_lbl = "sidebar empty" if sidebar_noop else ("map edge" if scroll_clamped else ("unit died" if unit_died_mid else ("enemy sel=0" if enemy_click_no_tanks else "sel=0 empty")))
+                            push_rail_event("err", f"⊘ {batch_id} INVALIDATED ({tag_lbl})", "pivot")
                             await ws_send({
                                 "type": "computer.async.result",
                                 "batch_id": batch_id,
@@ -1063,14 +1429,16 @@ async def run_session(args):
         sent_dirs = set()
         t_play_start = time.monotonic()
         init_st = await read_forensics()
-        init_nod_total = len(init_st.get("enemy_units", [])) + len(init_st.get("enemy_buildings", []))
+        init_nod_total = len(init_st.get("enemy_units", [])) + len(init_st.get("enemy_buildings", [])) + len(init_st.get("enemy_turrets", []))
         peak_gdi_buildings = len(init_st.get("my_buildings", []))
         peak_gdi_units = len(init_st.get("my_units", []))
         min_nod_total = init_nod_total
+        mission_outcome = "TIME_LIMIT"
 
         try:
             with open(forensics_path, "w") as jf:
                 for turn in range(1, args.max_turns + 1):
+                    current_turn_ref["turn"] = turn
                     try:
                         cmd_ev, text, thinking, ms = await next_commands(ws, timeout=22.0, on_cancel=handle_action_cancel)
                     except asyncio.TimeoutError:
@@ -1116,10 +1484,11 @@ async def run_session(args):
                     gdi_b = len(st.get("my_buildings", []))
                     gdi_u = len(st.get("my_units", []))
                     nod_b = len(st.get("enemy_buildings", []))
+                    nod_t = len(st.get("enemy_turrets", []))
                     nod_u = len(st.get("enemy_units", []))
                     peak_gdi_buildings = max(peak_gdi_buildings, gdi_b)
                     peak_gdi_units = max(peak_gdi_units, gdi_u)
-                    min_nod_total = min(min_nod_total, nod_b + nod_u)
+                    min_nod_total = min(min_nod_total, nod_b + nod_t + nod_u)
 
                     rec = {
                         "turn": turn,
@@ -1134,10 +1503,12 @@ async def run_session(args):
                         "cash": st.get("cash", 0),
                         "sidebar_visible": st.get("sidebar_visible", False),
                         "deploy_mode": st.get("deploy_mode", False),
+                        "viewport": [st.get("viewport_x", 0), st.get("viewport_y", 0)],
                         "gdi_buildings": [b["name"] for b in st.get("my_buildings", [])],
                         "gdi_units": len(st.get("my_units", [])),
-                        "nod_buildings": len(st.get("enemy_buildings", [])),
-                        "nod_units": len(st.get("enemy_units", [])),
+                        "nod_buildings": nod_b,
+                        "nod_turrets": nod_t,
+                        "nod_units": nod_u,
                         "text": text[:100],
                     }
                     turns.append(rec)
@@ -1149,11 +1520,34 @@ async def run_session(args):
                     if turn <= 12 or turn % 15 == 0 or infl_now >= 2:
                         print(
                             f"  [RTS t={turn:03d} ({t_video:5.1f}s)] {ms:5.0f}ms infl={infl_now} done={async_completed_total:3d} "
-                            f"cash=${st.get('cash',0):4d} GDI={gdi_b}B/{gdi_u}U Nod={nod_b}B/{nod_u}U | {cmd_summary}",
+                            f"cash=${st.get('cash',0):4d} GDI={gdi_b}B/{gdi_u}U Nod={nod_b}B/{nod_t}T/{nod_u}U cam=({st.get('viewport_x',0)},{st.get('viewport_y',0)}) | {cmd_summary}",
                             flush=True,
                         )
 
-                    if any(str(c.get("kind", "")).lower() == "done" for c in cmds) or (nod_b + nod_u == 0 and turn > 20):
+                    if init_nod_total > 0 and (gdi_b + gdi_u > 0) and (st.get("mission_accomplished") or (nod_b + nod_t + nod_u == 0 and turn > 10)):
+                        mission_outcome = "MISSION_ACCOMPLISHED"
+                        push_rail_event("ok", "★ MISSION ACCOMPLISHED — ALL NOD ELIMINATED!", f"t={t_video:.1f}s")
+                        await update_studio_rail(turn, st)
+                        print(f"\n  ★★★ [MISSION ACCOMPLISHED at turn {turn} ({t_video:.1f}s)!] GDI={gdi_b}B/{gdi_u}U Nod=0B/0T/0U ★★★", flush=True)
+                        await ws_send({
+                            "type": "computer.command.results",
+                            "batch_id": batch_id,
+                            "aborted": False,
+                            "has_done": True,
+                            "results": [{"index": 0, "kind": "done", "ok": True}],
+                        })
+                        await asyncio.sleep(2.2)
+                        break
+
+                    if st.get("mission_failed"):
+                        mission_outcome = "MISSION_FAILED"
+                        push_rail_event("err", "✕ MISSION FAILED — ALL GDI LOST", f"t={t_video:.1f}s")
+                        await update_studio_rail(turn, st)
+                        print(f"\n  ✕✕✕ [MISSION FAILED at turn {turn} ({t_video:.1f}s)] ✕✕✕", flush=True)
+                        await asyncio.sleep(1.5)
+                        break
+
+                    if any(str(c.get("kind", "")).lower() == "done" for c in cmds):
                         await ws_send({
                             "type": "computer.command.results",
                             "batch_id": batch_id,
@@ -1179,17 +1573,22 @@ async def run_session(args):
                     st_after = await read_forensics()
 
                     is_running = batch_id in active_jobs
+                    hud_title = (
+                        f"C&C Live 1x | cam=({st_after.get('viewport_x',0)},{st_after.get('viewport_y',0)})/744 | "
+                        f"cash=${st_after.get('cash',0)} | GDI={len(st_after.get('my_buildings',[]))}B/{len(st_after.get('my_units',[]))}U (sel={st_after.get('selected',0)}) | "
+                        f"Nod remaining={len(st_after.get('enemy_buildings',[]))}B/{len(st_after.get('enemy_turrets',[]))}T/{len(st_after.get('enemy_units',[]))}U"
+                    )
                     res_msg = {
                         "type": "computer.command.results",
                         "batch_id": batch_id,
                         "aborted": False,
                         "has_done": False,
-                        "screen_changed": True,
+                        "screen_changed": (last_invalidated_turn["turn"] != turn),
                         "image": img_after,
                         "width": CANVAS_W,
                         "height": CANVAS_H,
                         "front_app": "Chrome",
-                        "window_title": "Command & Conquer: Tiberian Dawn (1x Live RTS)",
+                        "window_title": hud_title,
                         "frame_seq": seq_after,
                         "results": [{"index": 0, "kind": (cmds[0].get("kind", "wait") if cmds else "wait"), "ok": True}],
                     }
@@ -1236,6 +1635,8 @@ async def run_session(args):
     report = {
         "showcase": "cnc_rts_async",
         "model": args.model,
+        "victory": (mission_outcome == "MISSION_ACCOMPLISHED"),
+        "mission_outcome": mission_outcome,
         "cancel_mode": cancel_mode,
         "video_fps": float(getattr(args, "video_fps", 30.0)),
         "async_tools": True,
@@ -1279,11 +1680,13 @@ def main():
     ap.add_argument("--model", default="deepseek-v41-native")
     ap.add_argument("--cnc-dir", default=str(DEFAULT_CNC_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
-    ap.add_argument("--max-turns", type=int, default=180)
+    ap.add_argument("--max-turns", type=int, default=550)
     ap.add_argument("--visual-budget", type=int, default=8192)
-    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--max-new-tokens", type=int, default=320)
+    ap.add_argument("--effort", default="low", choices=["none", "minimal", "low", "medium"])
     ap.add_argument("--video-fps", type=float, default=30.0)
     ap.add_argument("--cancel-mode", default="hybrid", choices=["none", "preempt", "invalidate", "hybrid"])
+    ap.add_argument("--raw-demo", action="store_true", help="Use unmodified 2011 demo test dump instead of balanced 1v1 skirmish")
     args = ap.parse_args()
     asyncio.run(run_session(args))
 

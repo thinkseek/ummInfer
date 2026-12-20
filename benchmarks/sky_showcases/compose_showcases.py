@@ -302,19 +302,36 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
         inv = rep.get("world_invalidations", 0)
         pre = rep.get("natural_preemptions", 0)
         fr = rep.get("live_frames_sent", 0)
+        won = bool(rep.get("victory", False))
+        init_nod = rep.get("init_nod_total", rep.get("nod_destroyed", 0))
+        title = "Command & Conquer · MISSION ACCOMPLISHED" if won else "Command & Conquer · Live 1× RTS (30 FPS)"
+        kill_str = (
+            f"{rep['nod_destroyed']}/{init_nod} Nod Destroyed (0B/0T/0U)"
+            if won
+            else f"{rep['nod_destroyed']} Nod destroyed"
+        )
         lines = [
-            (SERIF_BIG, "Command & Conquer · Live 1× RTS (30 FPS)"),
-            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {fr} frames @ 30 FPS  ·  {rep['nod_destroyed']} Nod destroyed"),
-            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {pre} preemptions  ·  {inv} invalidations  ·  {rep['overlapping_async_turns']} overlapping turns"),
+            (SERIF_BIG, title),
+            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {fr:,} frames @ 30 FPS  ·  {kill_str}"),
+            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {pre} preemptions  ·  {inv} invalidations  ·  peak {rep.get('peak_gdi_buildings', 0)}B/{rep.get('peak_gdi_units', 0)}U"),
             (SANS, f"ummInfer  ·  {rep['model']}  ·  full-duplex async + cancel  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})
+        cleared = bool(rep.get("stage_cleared", False))
+        title = "Code -> Debug -> Play · STAGE CLEARED" if cleared else "Code -> Inspect -> Upgrade -> Play"
+        bt = int(fs.get("bricksTotal", 21) or 21)
+        bc = bt if (cleared and int(fs.get("wave", 1) or 1) >= 2) else int(fs.get("bricksCleared", 0) or 0)
+        clear_str = (
+            f"Wave 1 Cleared ({bc}/{bt} bricks -> Wave {fs.get('wave', 2)})  ·  score {fs.get('score', 0)}"
+            if cleared
+            else f"score {fs.get('score', 0)}  ·  bricks {fs.get('bricksCleared', 0)}"
+        )
         lines = [
-            (SERIF_BIG, "Code -> Inspect -> Upgrade -> Play"),
-            (SERIF_MID, f"Authored {rep['v1_lines']}L in {rep['v1_codegen_seconds']:.1f}s  ·  visually patched +{rep['v2_changed_lines']}L  ·  {rep['play_turns']} live play turns"),
-            (SERIF_MID, f"Live play median {rep['play_latency_ms_p50']:.0f} ms  ·  score {fs.get('score', 0)}  ·  bricks {fs.get('bricksCleared', 0)}"),
-            (SANS, "ummInfer  ·  100% model-authored & played live by DeepSeek-V4.1  ·  github.com/thinkseek/ummInfer"),
+            (SERIF_BIG, title),
+            (SERIF_MID, f"Authored {rep['v1_lines']}L in {rep['v1_codegen_seconds']:.1f}s  ·  visually patched +{rep['v2_changed_lines']}L  ·  {rep['play_turns']} live turns @ 30 FPS"),
+            (SERIF_MID, f"Live play median {rep['play_latency_ms_p50']:.0f} ms  ·  {clear_str}"),
+            (SANS, "ummInfer  ·  100% model-authored, upgraded & cleared live by DeepSeek-V4.1  ·  github.com/thinkseek/ummInfer"),
         ]
 
     y = 355

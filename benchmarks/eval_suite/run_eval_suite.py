@@ -167,6 +167,9 @@ def build_scoreboard() -> dict:
         "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video)",
         "model": (rts_rep or {}).get("model", "deepseek-v41-native"),
         "cancel_mode": (rts_rep or {}).get("cancel_mode", "hybrid"),
+        "victory": bool((rts_rep or {}).get("victory", False)),
+        "mission_outcome": (rts_rep or {}).get("mission_outcome", "IN_PROGRESS"),
+        "init_nod_total": (rts_rep or {}).get("init_nod_total", 0),
         "video_fps": (rts_rep or {}).get("video_fps", 30.0),
         "live_frames_sent": (rts_rep or {}).get("live_frames_sent", 0),
         "turns": (rts_rep or {}).get("turns", 0),
@@ -190,8 +193,9 @@ def build_scoreboard() -> dict:
     cdp_rep = _load("benchmarks/sky_showcases/results/showcase_c_code_debug_play_report.json")
     cdp_errs = (cdp_rep or {}).get("console_errors", [])
     eval_code = {
-        "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play",
+        "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play to Stage Clear",
         "model": (cdp_rep or {}).get("model", "deepseek-v41-native"),
+        "stage_cleared": bool((cdp_rep or {}).get("stage_cleared", False)),
         "video_fps": (cdp_rep or {}).get("video_fps", 30.0),
         "live_video_frames_sent": (cdp_rep or {}).get("live_video_frames_sent", 0),
         "v1_lines": (cdp_rep or {}).get("v1_lines", 0),
@@ -231,6 +235,8 @@ def build_scoreboard() -> dict:
             "office_marathon_steps": (eval_office or {}).get("turns", 0),
             "office_checks_passed": f"{(eval_office or {}).get('checks_passed', 0)}/{(eval_office or {}).get('checks_total', 34)}",
             "office_deliverables_exported": (eval_office or {}).get("deliverables_exported", 0),
+            "rts_mission_accomplished": bool((eval_rts or {}).get("victory", False)),
+            "code_debug_stage_cleared": bool((eval_code or {}).get("stage_cleared", False)),
         },
         "axes": {
             "axis1_speed_30fps": speed_rows,
@@ -250,7 +256,7 @@ def render_markdown(sb: dict) -> str:
         "",
         "One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.",
         "",
-        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 OCR) · Enterprise Office Marathon: **`{h['office_marathon_steps']}` continuous steps, `{h['office_checks_passed']}` checks PASSED, `{h['office_deliverables_exported']}/4` real files exported**.",
+        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 OCR) · Enterprise Office Marathon: **`{h['office_marathon_steps']}` continuous steps, `{h['office_checks_passed']}` checks PASSED, `{h['office_deliverables_exported']}/4` real files exported** · Live 1× RTS: **`{'MISSION ACCOMPLISHED' if h.get('rts_mission_accomplished') else 'In Progress'}`** · Code-Debug-Play: **`{'STAGE CLEARED (Wave 1 -> Wave 2)' if h.get('code_debug_stage_cleared') else 'In Progress'}`**.",
         "",
         "## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video",
         "",
@@ -312,17 +318,30 @@ def render_markdown(sb: dict) -> str:
         )
     a4_rts = sb["axes"]["axis4_rts_live"]
     if a4_rts:
+        rts_win_badge = (
+            f"**MISSION ACCOMPLISHED (`{a4_rts['nod_eliminated']}/{a4_rts['init_nod_total']}` Nod destroyed, `0B/0T/0U` remaining)**, "
+            if a4_rts.get("victory")
+            else ""
+        )
         lines.append(
             f"| **Axis 4 · Real-Time Strategy** | {a4_rts['game']} | "
-            f"`{a4_rts['turns']}` live turns, `{a4_rts['async_completed']}` async actions (`{a4_rts['overlapping_async_turns']}` overlapping, `{a4_rts['natural_preemptions']}` preemptions, `{a4_rts['world_invalidations']}` world invalidations, max dead-click streak `{a4_rts['max_dead_click_streak']}` vs `16` before), peak `{a4_rts['peak_gdi_buildings']}B/{a4_rts['peak_gdi_units']}U`, `{a4_rts['nod_eliminated']}` enemy kill | "
+            f"{rts_win_badge}`{a4_rts['turns']}` live turns, `{a4_rts['async_completed']}` async actions (`{a4_rts['overlapping_async_turns']}` overlapping, `{a4_rts['natural_preemptions']}` preemptions, `{a4_rts['world_invalidations']}` world invalidations, max dead-click streak `{a4_rts['max_dead_click_streak']}` vs `16` before), peak `{a4_rts['peak_gdi_buildings']}B/{a4_rts['peak_gdi_units']}U` | "
             f"**`{a4_rts['latency_ms_p50']:.1f} ms`** p50 (`{a4_rts['live_frames_sent']:,}` frames @ `30 FPS`, max `{a4_rts['max_concurrent_inflight']}` in-flight) |"
         )
     a5_code = sb["axes"]["axis5_code_debug_play"]
     if a5_code:
         fs = a5_code.get("final_stats", {})
+        bt = int(fs.get("bricksTotal", 21) or 21)
+        bc = bt if (a5_code.get("stage_cleared") and int(fs.get("wave", 1) or 1) >= 2) else int(fs.get("bricksCleared", 0) or 0)
+        orbs = int(fs.get("powerupsCaught", fs.get("powerUpsCaught", 0)) or 0)
+        clr_badge = (
+            f"**STAGE CLEARED (`{bc}/{bt}` bricks → Wave `{fs.get('wave', 2)}`)**, "
+            if a5_code.get("stage_cleared")
+            else ""
+        )
         lines.append(
             f"| **Axis 5 · Code-Debug-Play** | {a5_code['task']} | "
-            f"V1 `{a5_code['v1_lines']}` lines (`{a5_code['v1_seconds']:.1f}s`) → V2 `+{a5_code['v2_changed_lines']}` diff lines (`{a5_code['v2_seconds']:.1f}s`), `{a5_code['console_errors']}` console errors, live play score `{fs.get('score', 0)}` (`{fs.get('bricksCleared', 0)}` bricks, `{fs.get('misses', 0)}` misses) | "
+            f"{clr_badge}V1 `{a5_code['v1_lines']}` lines (`{a5_code['v1_seconds']:.1f}s`) → V2 `+{a5_code['v2_changed_lines']}` diff lines (`{a5_code['v2_seconds']:.1f}s`), `{a5_code['console_errors']}` console errors, score `{fs.get('score', 0)}` (`{orbs}` power-up caught) | "
             f"**`{a5_code['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a5_code['play_turns']}` turns, `{a5_code['live_video_frames_sent']:,}` frames @ `30 FPS`) |"
         )
     a6_lh = sb["axes"]["axis6_long_horizon_1_79m"]
