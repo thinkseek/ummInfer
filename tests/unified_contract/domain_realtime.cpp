@@ -4501,6 +4501,104 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                            {"aborted", false},
                            {"has_done", true},
                            {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
+
+          // W153: Core + Domain Skill Profile (`skill_profile="rts"`), pending_actionable
+          // pass-through, 64-token fast async recovery cap, and 3-step short-cycle detection.
+          client.send(json{
+              {"type", "session.update"},
+              {"session",
+               {
+                   {"turn_detection", nullptr},
+                   {"audio_output", nullptr},
+                   {"reasoning_effort", "none"},
+                   {"computer_use",
+                    {{"enabled", true},
+                     {"async_tools", true},
+                     {"skill_profile", "rts"},
+                     {"screen_width", 640},
+                     {"screen_height", 535},
+                     {"visual_budget_tokens", 8192},
+                     {"max_steps", 40}}},
+               }},
+          });
+          check(client.wait_for("transcription_session.updated").has_value(),
+                "W153 skill_profile=rts session.update failed");
+          client.send(json{{"type", "input_text"}, {"text", "Command GDI RTS battle"}});
+          bool w153_skill_ok = false;
+          bool w153_pending_ok = false;
+          bool w153_cycle_64_ok = false;
+          const char* cycle_cmds[3] = {
+              "<sky_cmd>\nclick 270 250\n</sky_cmd>",
+              "<sky_cmd>\nclick 310 370\n</sky_cmd>",
+              "<sky_cmd>\nclick 450 245\n</sky_cmd>",
+          };
+          for (int k = 0; k < 10; ++k) {
+            if (auto qk = h4.next_submit(h4.vlm_recv)) {
+              const StagePayload spk = StagePayload::from_value(qk->data);
+              if (k == 0) {
+                const std::string sysp =
+                    spk.request.params.at("visual_system_prompt").as_str();
+                w153_skill_ok =
+                    sysp.find("OVP RULE") != std::string::npos &&
+                    sysp.find("skill_profile=rts") != std::string::npos &&
+                    sysp.find("MACRO-MICRO INTERLEAVING") != std::string::npos;
+              }
+              if (k == 1) {
+                const auto& m1 =
+                    spk.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+                std::string t1;
+                if (m1.is_str()) t1 = m1.as_str();
+                else if (m1.is_array()) {
+                  for (const auto& p : m1.as_array()) {
+                    if (p.is_map() && p.as_map().count("text")) t1 += p.as_map().at("text").as_str();
+                  }
+                }
+                const json o1 = json::parse(t1);
+                w153_pending_ok =
+                    o1.contains("pending_actionable") &&
+                    o1["pending_actionable"].is_array() &&
+                    !o1["pending_actionable"].empty() &&
+                    o1["pending_actionable"][0].get<std::string>().find("refinery READY") !=
+                        std::string::npos;
+              }
+              if (k == 9) {
+                auto re9 = spk.request.params.find("reasoning_effort");
+                auto mt9 = spk.request.params.find("max_thinking_tokens");
+                w153_cycle_64_ok =
+                    re9 != spk.request.params.end() && re9->second.is_str() &&
+                    re9->second.as_str() == "minimal" &&
+                    mt9 != spk.request.params.end() && mt9->second.is_int() &&
+                    mt9->second.as_int() == 64;
+              }
+              h4.complete(qk->request_id, "vlm", true,
+                          text_result(k < 9 ? cycle_cmds[k % 3]
+                                            : "<sky_cmd>\ndone w153 verified\n</sky_cmd>"));
+            }
+            auto ck = client.wait_for("computer.commands");
+            check(ck.has_value(), "W153 step missing commands");
+            check(client.wait_for("response.completed").has_value(),
+                  "W153 step missing completed");
+            json res = {
+                {"type", "computer.command.results"},
+                {"batch_id", ck ? ck->value("batch_id", "w153") : "w153"},
+                {"aborted", false},
+                {"has_done", k == 9},
+                {"screen_changed", true},
+                {"frame_seq", 980 + k},
+                {"results", json::array({{{"kind", k < 9 ? "click" : "done"}, {"ok", true}}})},
+            };
+            if (k == 0) {
+              res["pending_actionable"] = json::array(
+                  {"refinery READY — click (532,319) then green grass beside base"});
+            }
+            client.send(res);
+          }
+          check(w153_skill_ok,
+                "W153 skill_profile=rts did not inject Core OVP + RTS Domain Skill");
+          check(w153_pending_ok,
+                "W153 pending_actionable was not forwarded to VLM observation");
+          check(w153_cycle_64_ok,
+                "W153 3-step short-cycle loop did not trigger 64-token fast recovery");
         }
       }
     }

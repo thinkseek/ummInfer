@@ -12,14 +12,15 @@
 >
 > All showcases below are **100% live-recorded** with raw JSON logs and verifiable artifacts in [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md).
 
-### Flagship Hardcore Showcase: `Command & Conquer: Tiberian Dawn` · Live `1.0×` RTS (Wave 152 Full-Duplex Async)
+### Flagship Hardcore Showcase: `Command & Conquer: Tiberian Dawn` · Live `1.0×` RTS (Wave 153 Full-Duplex Async + Core/RTS Skill)
 
-[![Command & Conquer Live 1x RTS over Wave 152 Full-Duplex Async](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
+[![Command & Conquer Live 1x RTS over Wave 153 Full-Duplex Async](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
 
-**Dense real-time strategy UI, multi-minute span, sub-second reaction — 100% unmodified open-source HTML5 [`command-and-conquer`](https://github.com/adityaravishankar/command-and-conquer) at true `1.0×` real time (zero clock pause, zero DOM/unit-position hints, real Nod AI attacking):**
-- **180 continuous turns across `150.3s` (`2m30s`)** of unbroken live combat & base building from raw `640×535` pixels (`0.00 px` static jitter), with **`261.3 ms` median e2e latency** (`403.1 ms` early → **`206.9 ms` last 40 turns** — flat/accelerating across 180 live frames!).
-- **Complete Wave 152 Full-Duplex Async Tool Pipeline in action**: **`180` continuous live frames** (`visual_live_append`), **`162` async tool completions**, **`35` overlapping concurrent multi-tool turns** (`Power Plant` & `$2,000` `Refinery` ticking inside `in_flight_tools` with live `elapsed_ms` while simultaneously microing tanks & base commands), **`14` async error recoveries** (`ok: false` handled cleanly), and **4 non-blocking mid-battle user directives** — deploying Construction Yard, building & placing Power Plant, completing Refinery (`READY`), and destroying a Nod raider.
-- Watch: [Full 150s `1.0×` MP4](docs/media/showcase_cnc_rts_async.mp4) · [Preview GIF](docs/media/showcase_cnc_rts_async.gif) · [Forensic Report](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) · [Runner](benchmarks/sky_showcases/run_cnc_rts_async.py)
+**Dense real-time strategy UI, multi-minute span, high-tempo exploration & combat — 100% unmodified open-source HTML5 [`command-and-conquer`](https://github.com/adityaravishankar/command-and-conquer) at true `1.0×` real time (zero clock pause, zero DOM/unit-position hints, real Nod AI attacking):**
+- **180 continuous turns across `148.1s` (`2m28s`)** of unbroken live base-building, full-map fog-of-war scouting, and armored combat from raw `640×535` pixels (`0.00 px` static jitter), with **`96` unique actions** (`13` multi-unit drag-boxes, `7` tactical right-clicks, **`0` `wait` stalls**), **`384.1 ms` median e2e latency** (`367.4 ms` early; `>1.5s` pauses cut **90.4%** from `47.8s → 4.6s`, max `1.55s`!).
+- **Complete Wave 153 Full-Duplex Async + Core/RTS Skill Pipeline in action**: **`180/180` async tool completions**, **`80` overlapping concurrent multi-tool turns** (`in_flight_tools` ticking multi-second builds while microing tanks & scouting), **`41` async error recoveries** (placement-blocked self-correction + `$0` insufficient-funds right-click cancel/refund + sidebar-busy instant pivot to battlefield!), **`180` live post-action frames**, and **4 non-blocking mid-battle user directives**.
+- **Real RTS progression**: Deploys MCV → Construction Yard → builds & places **Refinery** (spawning GDI **Harvester** & unlocking **Weapons Factory** tech tree!) + **3× Power Plants** (**peak `5` GDI buildings**) → uncovers the entire map north-to-south & east-to-west → destroys **4 enemy Nod forces** (**`1` Nod structure + `3` Nod units**).
+- Watch: [Full 152s `1.0×` MP4](docs/media/showcase_cnc_rts_async.mp4) · [Preview GIF](docs/media/showcase_cnc_rts_async.gif) · [Forensic Report](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) · [Runner](benchmarks/sky_showcases/run_cnc_rts_async.py)
 
 | Official Google Chrome `Dino Run` · Live `1.0×` | Classic `2048` Pure-Vision Dual-Model Speedrun | 100% Model-Authored Code → Visual Debug → Live Play |
 | :---: | :---: | :---: |

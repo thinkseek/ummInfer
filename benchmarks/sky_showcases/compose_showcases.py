@@ -272,7 +272,7 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
             d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(196 * a),))
             d.text((82, H - 190), "Command & Conquer · Live 1× RTS", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
-            d.text((86, H - 106), f"{rep['model']}  ·  Wave 152 full-duplex async tools  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
+            d.text((86, H - 106), f"{rep['model']}  ·  Wave 153 full-duplex async & RTS skill  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
 
     draw_danmaku(d, t_out, items)
     return ov
@@ -301,9 +301,9 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
     elif kind == "cnc_rts_async":
         lines = [
             (SERIF_BIG, "Command & Conquer · Live 1× RTS"),
-            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {rep['async_results_completed']} async results  ·  {rep['overlapping_async_turns']} overlapping turns"),
-            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e (last 40: {rep['latency_ms_last40_p50']:.0f} ms)  ·  {rep['live_frames_sent']} live frames  ·  {rep['async_errors_recovered']} error recoveries"),
-            (SANS, f"ummInfer  ·  {rep['model']}  ·  Wave 152 full-duplex async  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
+            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  peak {rep['peak_gdi_buildings']} GDI buildings  ·  {rep['nod_destroyed']} Nod destroyed"),
+            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {rep['async_results_completed']} async results  ·  {rep['overlapping_async_turns']} overlapping turns  ·  {rep['async_errors_recovered']} recoveries"),
+            (SANS, f"ummInfer  ·  {rep['model']}  ·  Wave 153 full-duplex async + Core/RTS skill  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})
@@ -457,7 +457,7 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
         return cached_im
 
     poster_saved = False
-    poster_t = 74.0 if (kind == "cnc_rts_async" and body_dur > 80.0) else min(body_dur * 0.72, max(4.0, body_dur - 4.0))
+    poster_t = 82.0 if (kind == "cnc_rts_async" and body_dur > 85.0) else min(body_dur * 0.72, max(4.0, body_dur - 4.0))
     for fi in range(total_frames):
         t_out = fi / FPS
         t_src = out_to_src(min(kept_dur, t_out * eff_speed))
@@ -480,7 +480,7 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
 
     # Generate lightweight GIF preview (first 12s after t=3s, 640px wide, 10fps)
     if out_gif:
-        gif_start = 10.0 if (kind == "cnc_rts_async" and body_dur > 24.0) else min(3.0, max(0.0, body_dur * 0.2))
+        gif_start = 110.0 if (kind == "cnc_rts_async" and body_dur > 125.0) else min(3.0, max(0.0, body_dur * 0.2))
         gif_dur = min(12.0 if kind == "cnc_rts_async" else 10.0, max(3.0, body_dur - gif_start))
         subprocess.run([
             "ffmpeg", "-y", "-ss", f"{gif_start:.2f}", "-t", f"{gif_dur:.2f}", "-i", str(out_mp4),
