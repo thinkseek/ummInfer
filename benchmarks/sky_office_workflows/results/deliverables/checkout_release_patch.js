@@ -1,0 +1,1 @@
+function computeOrder(subtotal, discountRate, isTaxExempt) {   const discounted = subtotal * (1 - discountRate);   const tax = isTaxExempt ? 0 : discounted * 0.08;   const badgeOffsetPx = 0;   return { total: discounted + tax, tax, badgeOffsetPx }; }

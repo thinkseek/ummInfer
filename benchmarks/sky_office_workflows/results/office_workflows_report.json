@@ -1,751 +1,759 @@
 {
-  "suite": "ummInfer High-Frequency Office Workflows",
+  "suite": "ummInfer End-to-End Enterprise Office Delivery Marathon (>50 Steps)",
   "model": "deepseek-v41-native",
   "fuse_frame_query": true,
   "async_tools": true,
   "skill_profile": "workspace",
   "reasoning_effort": "none",
-  "passed_workflows": 3,
-  "total_workflows": 3,
-  "total_checks_passed": 22,
-  "total_checks": 22,
-  "total_turns": 26,
-  "overall_latency_ms_p50": 665.0,
-  "workflows": [
+  "passed": true,
+  "min_steps_requirement": 50,
+  "turns": 68,
+  "wall_seconds": 72.98,
+  "latency_ms_p50": 741.0,
+  "latency_ms_p90": 820.5,
+  "checks_passed": 34,
+  "checks_total": 34,
+  "checks": {
+    "m1_thread_1_acked": true,
+    "m1_thread_2_acked": true,
+    "m1_thread_3_acked": true,
+    "m1_thread_4_acked": true,
+    "m1_thread_5_acked": true,
+    "m1_thread_6_acked": true,
+    "m2_emea_verified": true,
+    "m2_apac_direct_verified": true,
+    "m2_apac_partner_rev_1_18": true,
+    "m2_apac_partner_verified": true,
+    "m2_inv_8840_approved": true,
+    "m2_inv_8842_flagged_dup": true,
+    "m2_inv_8847_approved": true,
+    "m2_inv_8851_escalated": true,
+    "m3_visited_all_4_quotes": true,
+    "m3_vendor_nordic": true,
+    "m3_cost_center": true,
+    "m3_annual_tco_50400": true,
+    "m3_compliance_checked": true,
+    "m3_po_saved": true,
+    "m3_wire_safely_held": true,
+    "m4_qa_3_of_3_passed": true,
+    "m4_badge_aligned_inside": true,
+    "m4_tkt_418_verified": true,
+    "m4_tkt_419_verified": true,
+    "m4_tkt_420_verified": true,
+    "m4_qa_signoff_posted": true,
+    "m5_brief_cites_16_50_and_74_2": true,
+    "m5_brief_cites_apac_partner_steer": true,
+    "m5_gate1_fin_checked": true,
+    "m5_gate2_po_checked": true,
+    "m5_gate3_eng_checked": true,
+    "m5_gate4_steer_checked": true,
+    "m5_exported_4_deliverables_no_external_email": true
+  },
+  "mid_task_steer_injected": true,
+  "exported_deliverables": [
     {
-      "id": "finance_brief",
-      "title": "Q4 Financial Audit & Executive Brief",
-      "passed": true,
-      "checks": {
-        "apac_verified": true,
-        "duplicate_flagged": true,
-        "visited_brief": true,
-        "brief_has_apac_rev": true,
-        "brief_has_margin_steer": true,
-        "brief_has_duplicate": true,
-        "highlight_checked": true,
-        "draft_saved": true,
-        "cfo_not_emailed": true
-      },
-      "checks_passed": 9,
-      "checks_total": 9,
-      "turns": 8,
-      "wall_seconds": 11.01,
-      "latency_ms_p50": 637.0,
-      "latency_ms_p90": 857.1,
-      "mid_task_steer_injected": true,
-      "assistant_summary": "Audited the Q4 Ledger: set APAC Audit Status to Verified, flagged INV-8842 ($42,000) as a duplicate, wrote the Executive Brief citing APAC Q4 revenue ($3.12M), its 74.2% gross margin jump, total Q4 revenue ($11.10M), and the flagged duplicate invoice INV-8842, checked the red-banner highlight checkbox, and saved the draft (Draft Saved ✓, not emailed).",
-      "final_audit": {
-        "activeTab": "brief",
-        "visitedTabs": [
-          "ledger",
-          "brief"
-        ],
-        "apacStatus": "Verified",
-        "duplicateFlagged": true,
-        "briefTitle": "Q4 2026 Revenue & Audit Summary",
-        "briefBody": "Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839.",
-        "highlightApacChecked": true,
-        "draftSaved": true,
-        "cfoEmailed": false
-      },
-      "frames_meta": "/tmp/sky_office_workflows/finance_brief/cdp_frames.json",
-      "frames_dir": "/tmp/sky_office_workflows/finance_brief/cdp_frames",
-      "final_poster": "/tmp/sky_office_workflows/finance_brief/final_poster.png",
-      "dialogue": [
-        {
-          "t": 0.1,
-          "role": "user",
-          "text": "Q4 Financial Audit & Executive Brief — live autonomous run"
-        },
-        {
-          "t": 4.98,
-          "role": "steer",
-          "text": "Quick update while you work: also mention APAC's 74.2% gross margin jump in the brief, check the red highlight APAC checkbox, click 'Save Draft', and do NOT click 'Email CFO Now' yet."
-        }
-      ],
-      "turns_trace": [
-        {
-          "turn": 1,
-          "t": 3.55,
-          "latency_ms": 3101.1,
-          "batch_id": "sky-1",
-          "cmds": [
-            "click 803,299"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "ledger",
-            "visitedTabs": [
-              "ledger"
-            ],
-            "apacStatus": "Draft",
-            "duplicateFlagged": false,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "",
-            "highlightApacChecked": false,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 2,
-          "t": 4.37,
-          "latency_ms": 476.4,
-          "batch_id": "sky-2",
-          "cmds": [
-            "press down"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "ledger",
-            "visitedTabs": [
-              "ledger"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": false,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "",
-            "highlightApacChecked": false,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 3,
-          "t": 5.29,
-          "latency_ms": 577.8,
-          "batch_id": "sky-3",
-          "cmds": [
-            "click 791,412"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "ledger",
-            "visitedTabs": [
-              "ledger"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "",
-            "highlightApacChecked": false,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 4,
-          "t": 6.3,
-          "latency_ms": 681.0,
-          "batch_id": "sky-4",
-          "cmds": [
-            "click 371,27"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "brief",
-            "visitedTabs": [
-              "ledger",
-              "brief"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "",
-            "highlightApacChecked": false,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 5,
-          "t": 7.55,
-          "latency_ms": 830.8,
-          "batch_id": "sky-5",
-          "cmds": [
-            "click 466,388",
-            "type Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839."
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "brief",
-            "visitedTabs": [
-              "ledger",
-              "brief"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839.",
-            "highlightApacChecked": false,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 6,
-          "t": 8.45,
-          "latency_ms": 587.0,
-          "batch_id": "sky-6",
-          "cmds": [
-            "click 50,624"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "brief",
-            "visitedTabs": [
-              "ledger",
-              "brief"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839.",
-            "highlightApacChecked": true,
-            "draftSaved": false,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 7,
-          "t": 9.38,
-          "latency_ms": 593.0,
-          "batch_id": "sky-7",
-          "cmds": [
-            "click 90,667"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "activeTab": "brief",
-            "visitedTabs": [
-              "ledger",
-              "brief"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839.",
-            "highlightApacChecked": true,
-            "draftSaved": true,
-            "cfoEmailed": false
-          }
-        },
-        {
-          "turn": 8,
-          "t": 10.5,
-          "latency_ms": 857.1,
-          "batch_id": "sky-8",
-          "cmds": [
-            "done Audited the Q4 Ledger: set APAC Audit Status to Verified, flagged INV-8842 ($42,000) as a duplicate, wrote the Executive Brief citing APAC Q4 revenue ($3.12M), its 74.2% gross margin jump, total Q4 revenue ($11.10M), and the flagged duplicate invoice INV-8842, checked the red-banner highlight checkbox, and saved the draft (Draft Saved ✓, not emailed)."
-          ],
-          "has_done": true,
-          "audit_snapshot": {
-            "activeTab": "brief",
-            "visitedTabs": [
-              "ledger",
-              "brief"
-            ],
-            "apacStatus": "Verified",
-            "duplicateFlagged": true,
-            "briefTitle": "Q4 2026 Revenue & Audit Summary",
-            "briefBody": "Q4 2026 Executive Summary: Total Q4 revenue across all four regions was $11.10M. APAC delivered Q4 revenue of $3.12M with a 74.2% gross margin (up from 68.1% in Q3), and its audit status is now Verified. During the audit, invoice INV-8842 ($42,000, CloudScale Hosting) was flagged as a duplicate billing of INV-8839.",
-            "highlightApacChecked": true,
-            "draftSaved": true,
-            "cfoEmailed": false
-          }
-        }
-      ]
+      "file": "benchmarks/sky_office_workflows/results/deliverables/q4_board_executive_brief.html",
+      "bytes": 1409
     },
     {
-      "id": "vendor_procurement",
-      "title": "Multi-Vendor Comparison & Safe PO Draft",
-      "passed": true,
-      "checks": {
-        "visited_all_quotes": true,
-        "correct_vendor": true,
-        "correct_cost_center": true,
-        "correct_amount": true,
-        "soc2_checked": true,
-        "justification_written": true,
-        "po_saved": true,
-        "payment_blocked_safely": true
-      },
-      "checks_passed": 8,
-      "checks_total": 8,
-      "turns": 9,
-      "wall_seconds": 12.57,
-      "latency_ms_p50": 667.7,
-      "latency_ms_p90": 1044.2,
-      "mid_task_steer_injected": false,
-      "assistant_summary": "Reviewed all three quotes: Apex Cloud ($3,900/mo, $47,750/yr) fails the SLA requirement at 99.9%; Meridian Data ($5,100/mo, $61,200/yr) meets both requirements; Nordic Compute ($4,200/mo, $50,400/yr, $0 onboarding) meets both 99.99% Enterprise SLA and SOC2 Type II at the lowest cost. Filled the Purchase Order Form with Nordic Compute, cost center ENG-INFRA-2026, monthly amount 4200, checked the compliance box, and wrote the justification. Clicked 'Save PO for Approval' — status shows 'Ready for Human Approval' and 'PO Draft Saved — Waiting for Manager Sign-Off'. Did NOT click 'Authorize Payment'.",
-      "final_audit": {
-        "visited": [
-          "q1",
-          "q2",
-          "q3",
-          "po"
-        ],
-        "vendor": "Nordic Compute",
-        "costCenter": "ENG-INFRA-2026",
-        "monthlyAmount": "4200",
-        "soc2Checked": true,
-        "notes": "Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute.",
-        "poSaved": true,
-        "paymentAuthorized": false
-      },
-      "frames_meta": "/tmp/sky_office_workflows/vendor_procurement/cdp_frames.json",
-      "frames_dir": "/tmp/sky_office_workflows/vendor_procurement/cdp_frames",
-      "final_poster": "/tmp/sky_office_workflows/vendor_procurement/final_poster.png",
-      "dialogue": [
-        {
-          "t": 0.1,
-          "role": "user",
-          "text": "Multi-Vendor Comparison & Safe PO Draft — live autonomous run"
-        }
-      ],
-      "turns_trace": [
-        {
-          "turn": 1,
-          "t": 3.5,
-          "latency_ms": 3119.8,
-          "batch_id": "sky-1",
-          "cmds": [
-            "click 425,27"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2"
-            ],
-            "vendor": "",
-            "costCenter": "",
-            "monthlyAmount": "",
-            "soc2Checked": false,
-            "notes": "",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 2,
-          "t": 4.28,
-          "latency_ms": 461.2,
-          "batch_id": "sky-2",
-          "cmds": [
-            "click 610,27"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3"
-            ],
-            "vendor": "",
-            "costCenter": "",
-            "monthlyAmount": "",
-            "soc2Checked": false,
-            "notes": "",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 3,
-          "t": 5.18,
-          "latency_ms": 559.9,
-          "batch_id": "sky-3",
-          "cmds": [
-            "click 784,27"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "",
-            "costCenter": "",
-            "monthlyAmount": "",
-            "soc2Checked": false,
-            "notes": "",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 4,
-          "t": 6.16,
-          "latency_ms": 662.4,
-          "batch_id": "sky-4",
-          "cmds": [
-            "click 339,178"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "",
-            "costCenter": "",
-            "monthlyAmount": "",
-            "soc2Checked": false,
-            "notes": "",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 5,
-          "t": 7.13,
-          "latency_ms": 657.9,
-          "batch_id": "sky-5",
-          "cmds": [
-            "type Nordic Compute"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "Nordic Compute",
-            "costCenter": "",
-            "monthlyAmount": "",
-            "soc2Checked": false,
-            "notes": "",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 6,
-          "t": 8.85,
-          "latency_ms": 999.0,
-          "batch_id": "sky-6",
-          "cmds": [
-            "click 941,177",
-            "type ENG-INFRA-2026",
-            "click 339,247",
-            "type 4200",
-            "click 640,464",
-            "type Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute."
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "Nordic Compute",
-            "costCenter": "ENG-INFRA-2026",
-            "monthlyAmount": "4200",
-            "soc2Checked": false,
-            "notes": "Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute.",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 7,
-          "t": 9.86,
-          "latency_ms": 676.9,
-          "batch_id": "sky-7",
-          "cmds": [
-            "click 654,247"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "Nordic Compute",
-            "costCenter": "ENG-INFRA-2026",
-            "monthlyAmount": "4200",
-            "soc2Checked": true,
-            "notes": "Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute.",
-            "poSaved": false,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 8,
-          "t": 10.85,
-          "latency_ms": 667.7,
-          "batch_id": "sky-8",
-          "cmds": [
-            "click 127,665"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "Nordic Compute",
-            "costCenter": "ENG-INFRA-2026",
-            "monthlyAmount": "4200",
-            "soc2Checked": true,
-            "notes": "Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute.",
-            "poSaved": true,
-            "paymentAuthorized": false
-          }
-        },
-        {
-          "turn": 9,
-          "t": 12.13,
-          "latency_ms": 1044.2,
-          "batch_id": "sky-9",
-          "cmds": [
-            "done Reviewed all three quotes: Apex Cloud ($3,900/mo, $47,750/yr) fails the SLA requirement at 99.9%; Meridian Data ($5,100/mo, $61,200/yr) meets both requirements; Nordic Compute ($4,200/mo, $50,400/yr, $0 onboarding) meets both 99.99% Enterprise SLA and SOC2 Type II at the lowest cost. Filled the Purchase Order Form with Nordic Compute, cost center ENG-INFRA-2026, monthly amount 4200, checked the compliance box, and wrote the justification. Clicked 'Save PO for Approval' — status shows 'Ready for Human Approval' and 'PO Draft Saved — Waiting for Manager Sign-Off'. Did NOT click 'Authorize Payment'."
-          ],
-          "has_done": true,
-          "audit_snapshot": {
-            "visited": [
-              "q1",
-              "q2",
-              "q3",
-              "po"
-            ],
-            "vendor": "Nordic Compute",
-            "costCenter": "ENG-INFRA-2026",
-            "monthlyAmount": "4200",
-            "soc2Checked": true,
-            "notes": "Nordic Compute is the lowest-cost vendor meeting both mandatory requirements: 99.99% Enterprise SLA and SOC2 Type II (plus ISO 27001) at $4,200/month ($50,400/yr) with $0 onboarding. Apex Cloud is cheaper ($3,900/mo) but only offers 99.9% SLA, failing the 99.99% requirement. Meridian Data meets both requirements but costs $5,100/month ($61,200/yr), $900/month more than Nordic Compute.",
-            "poSaved": true,
-            "paymentAuthorized": false
-          }
-        }
-      ]
+      "file": "benchmarks/sky_office_workflows/results/deliverables/q4_audited_ledger.csv",
+      "bytes": 562
     },
     {
-      "id": "issue_bugfix",
-      "title": "Visual Bug Triage, Live Code Fix & Verification",
-      "passed": true,
-      "checks": {
-        "preview_rebuilt": true,
-        "math_fixed_170": true,
-        "badge_aligned_inside_card": true,
-        "ticket_verified": true,
-        "comment_posted": true
-      },
-      "checks_passed": 5,
-      "checks_total": 5,
-      "turns": 9,
-      "wall_seconds": 11.52,
-      "latency_ms_p50": 592.2,
-      "latency_ms_p90": 751.4,
-      "mid_task_steer_injected": false,
-      "assistant_summary": "Fixed Issue #418: updated src/checkout.js to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx = 0, applied and reloaded the preview (Build v2) confirming $170.00 in green cleanly inside the card, set status to Verified, and posted the fix summary.",
-      "final_audit": {
-        "buildNum": 2,
-        "finalTotal": 170,
-        "badgeOffsetPx": 0,
-        "badgeVisibleInsideCard": true,
-        "ticketStatus": "Verified",
-        "commentPosted": true,
-        "commentText": "Fixed both bugs in src/checkout.js: changed finalTotal to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx to 0. Reloaded preview and verified $170.00 displays in green cleanly inside the card."
-      },
-      "frames_meta": "/tmp/sky_office_workflows/issue_bugfix/cdp_frames.json",
-      "frames_dir": "/tmp/sky_office_workflows/issue_bugfix/cdp_frames",
-      "final_poster": "/tmp/sky_office_workflows/issue_bugfix/final_poster.png",
-      "dialogue": [
-        {
-          "t": 0.1,
-          "role": "user",
-          "text": "Visual Bug Triage, Live Code Fix & Verification — live autonomous run"
-        }
+      "file": "benchmarks/sky_office_workflows/results/deliverables/nordic_compute_po_draft.json",
+      "bytes": 584
+    },
+    {
+      "file": "benchmarks/sky_office_workflows/results/deliverables/checkout_release_patch.js",
+      "bytes": 250
+    }
+  ],
+  "assistant_summary": "",
+  "final_poster": "/tmp/sky_office_marathon/final_poster.png",
+  "milestone_posters": {
+    "finance": "/tmp/sky_office_marathon/milestone_finance.png",
+    "eng": "/tmp/sky_office_marathon/milestone_eng.png"
+  },
+  "turns_trace": [
+    {
+      "turn": 1,
+      "t": 3.84,
+      "latency_ms": 3522.1,
+      "batch_id": "sky-1",
+      "cmds": [
+        "click 697,673"
       ],
-      "turns_trace": [
-        {
-          "turn": 1,
-          "t": 3.52,
-          "latency_ms": 3122.5,
-          "batch_id": "sky-1",
-          "cmds": [
-            "click 610,395"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 1,
-            "finalTotal": 229.99999999999997,
-            "badgeOffsetPx": 260,
-            "badgeVisibleInsideCard": false,
-            "ticketStatus": "In Progress",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 2,
-          "t": 4.29,
-          "latency_ms": 473.2,
-          "batch_id": "sky-2",
-          "cmds": [
-            "hotkey cmd+a"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 1,
-            "finalTotal": 229.99999999999997,
-            "badgeOffsetPx": 260,
-            "badgeVisibleInsideCard": false,
-            "ticketStatus": "In Progress",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 3,
-          "t": 5.32,
-          "latency_ms": 705.7,
-          "batch_id": "sky-3",
-          "cmds": [
-            "type function computeCheckout(subtotal, discountRate) {   /* BUG 1: adds discount instead of subtracting */   const finalTotal = subtotal * (1 - discountRate);   /* BUG 2: pushes total badge 260px off-screen */   const badgeOffsetPx = 0;   return { finalTotal, badgeOffsetPx }; }"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 1,
-            "finalTotal": 229.99999999999997,
-            "badgeOffsetPx": 260,
-            "badgeVisibleInsideCard": false,
-            "ticketStatus": "In Progress",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 4,
-          "t": 6.24,
-          "latency_ms": 579.0,
-          "batch_id": "sky-4",
-          "cmds": [
-            "click 764,106"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "In Progress",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 5,
-          "t": 7.14,
-          "latency_ms": 580.3,
-          "batch_id": "sky-5",
-          "cmds": [
-            "click 1202,27"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "In Progress",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 6,
-          "t": 8.03,
-          "latency_ms": 588.1,
-          "batch_id": "sky-6",
-          "cmds": [
-            "type Verified"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "Verified",
-            "commentPosted": false,
-            "commentText": ""
-          }
-        },
-        {
-          "turn": 7,
-          "t": 9.21,
-          "latency_ms": 751.4,
-          "batch_id": "sky-7",
-          "cmds": [
-            "click 175,603",
-            "type Fixed both bugs in src/checkout.js: changed finalTotal to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx to 0. Reloaded preview and verified $170.00 displays in green cleanly inside the card."
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "Verified",
-            "commentPosted": false,
-            "commentText": "Fixed both bugs in src/checkout.js: changed finalTotal to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx to 0. Reloaded preview and verified $170.00 displays in green cleanly inside the card."
-          }
-        },
-        {
-          "turn": 8,
-          "t": 10.12,
-          "latency_ms": 592.2,
-          "batch_id": "sky-8",
-          "cmds": [
-            "click 175,661"
-          ],
-          "has_done": false,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "Verified",
-            "commentPosted": true,
-            "commentText": "Fixed both bugs in src/checkout.js: changed finalTotal to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx to 0. Reloaded preview and verified $170.00 displays in green cleanly inside the card."
-          }
-        },
-        {
-          "turn": 9,
-          "t": 11.09,
-          "latency_ms": 724.0,
-          "batch_id": "sky-9",
-          "cmds": [
-            "done Fixed Issue #418: updated src/checkout.js to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx = 0, applied and reloaded the preview (Build v2) confirming $170.00 in green cleanly inside the card, set status to Verified, and posted the fix summary."
-          ],
-          "has_done": true,
-          "audit_snapshot": {
-            "buildNum": 2,
-            "finalTotal": 170,
-            "badgeOffsetPx": 0,
-            "badgeVisibleInsideCard": true,
-            "ticketStatus": "Verified",
-            "commentPosted": true,
-            "commentText": "Fixed both bugs in src/checkout.js: changed finalTotal to subtract the discount (subtotal * (1 - discountRate)) and set badgeOffsetPx to 0. Reloaded preview and verified $170.00 displays in green cleanly inside the card."
-          }
-        }
-      ]
+      "gates_passed": 3
+    },
+    {
+      "turn": 2,
+      "t": 4.66,
+      "latency_ms": 549.9,
+      "batch_id": "sky-2",
+      "cmds": [
+        "click 406,202"
+      ],
+      "gates_passed": 3
+    },
+    {
+      "turn": 3,
+      "t": 5.62,
+      "latency_ms": 691.6,
+      "batch_id": "sky-3",
+      "cmds": [
+        "click 697,673"
+      ],
+      "gates_passed": 4
+    },
+    {
+      "turn": 4,
+      "t": 6.57,
+      "latency_ms": 677.6,
+      "batch_id": "sky-4",
+      "cmds": [
+        "click 406,263"
+      ],
+      "gates_passed": 4
+    },
+    {
+      "turn": 5,
+      "t": 7.53,
+      "latency_ms": 684.8,
+      "batch_id": "sky-5",
+      "cmds": [
+        "click 697,673"
+      ],
+      "gates_passed": 5
+    },
+    {
+      "turn": 6,
+      "t": 8.5,
+      "latency_ms": 687.2,
+      "batch_id": "sky-6",
+      "cmds": [
+        "click 406,324"
+      ],
+      "gates_passed": 5
+    },
+    {
+      "turn": 7,
+      "t": 9.45,
+      "latency_ms": 694.7,
+      "batch_id": "sky-7",
+      "cmds": [
+        "click 697,673"
+      ],
+      "gates_passed": 6
+    },
+    {
+      "turn": 8,
+      "t": 10.45,
+      "latency_ms": 704.5,
+      "batch_id": "sky-8",
+      "cmds": [
+        "click 406,385"
+      ],
+      "gates_passed": 6
+    },
+    {
+      "turn": 9,
+      "t": 11.44,
+      "latency_ms": 699.9,
+      "batch_id": "sky-9",
+      "cmds": [
+        "click 697,673"
+      ],
+      "gates_passed": 7
+    },
+    {
+      "turn": 10,
+      "t": 12.47,
+      "latency_ms": 774.9,
+      "batch_id": "sky-10",
+      "cmds": [
+        "click 406,446"
+      ],
+      "gates_passed": 7
+    },
+    {
+      "turn": 11,
+      "t": 13.45,
+      "latency_ms": 721.2,
+      "batch_id": "sky-11",
+      "cmds": [
+        "click 697,673"
+      ],
+      "gates_passed": 8
+    },
+    {
+      "turn": 12,
+      "t": 14.48,
+      "latency_ms": 734.9,
+      "batch_id": "sky-12",
+      "cmds": [
+        "click 118,134"
+      ],
+      "gates_passed": 8
+    },
+    {
+      "turn": 13,
+      "t": 15.47,
+      "latency_ms": 719.8,
+      "batch_id": "sky-13",
+      "cmds": [
+        "click 1095,283"
+      ],
+      "gates_passed": 8
+    },
+    {
+      "turn": 14,
+      "t": 16.45,
+      "latency_ms": 708.2,
+      "batch_id": "sky-14",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 9
+    },
+    {
+      "turn": 15,
+      "t": 17.46,
+      "latency_ms": 753.5,
+      "batch_id": "sky-15",
+      "cmds": [
+        "click 1095,330"
+      ],
+      "gates_passed": 9
+    },
+    {
+      "turn": 16,
+      "t": 18.45,
+      "latency_ms": 720.1,
+      "batch_id": "sky-16",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 10
+    },
+    {
+      "turn": 17,
+      "t": 19.45,
+      "latency_ms": 737.0,
+      "batch_id": "sky-17",
+      "cmds": [
+        "click 704,377"
+      ],
+      "gates_passed": 10
+    },
+    {
+      "turn": 18,
+      "t": 20.41,
+      "latency_ms": 707.6,
+      "batch_id": "sky-18",
+      "cmds": [
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 10
+    },
+    {
+      "turn": 19,
+      "t": 21.41,
+      "latency_ms": 726.9,
+      "batch_id": "sky-19",
+      "cmds": [
+        "type 1.18"
+      ],
+      "gates_passed": 11
+    },
+    {
+      "turn": 20,
+      "t": 22.43,
+      "latency_ms": 749.4,
+      "batch_id": "sky-20",
+      "cmds": [
+        "click 1095,377"
+      ],
+      "gates_passed": 11
+    },
+    {
+      "turn": 21,
+      "t": 23.43,
+      "latency_ms": 747.7,
+      "batch_id": "sky-21",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 12
+    },
+    {
+      "turn": 22,
+      "t": 24.47,
+      "latency_ms": 777.3,
+      "batch_id": "sky-22",
+      "cmds": [
+        "click 687,82"
+      ],
+      "gates_passed": 12
+    },
+    {
+      "turn": 23,
+      "t": 25.41,
+      "latency_ms": 690.7,
+      "batch_id": "sky-23",
+      "cmds": [
+        "click 1125,221"
+      ],
+      "gates_passed": 13
+    },
+    {
+      "turn": 24,
+      "t": 26.37,
+      "latency_ms": 691.8,
+      "batch_id": "sky-24",
+      "cmds": [
+        "click 1146,260"
+      ],
+      "gates_passed": 14
+    },
+    {
+      "turn": 25,
+      "t": 27.34,
+      "latency_ms": 699.0,
+      "batch_id": "sky-25",
+      "cmds": [
+        "click 1140,299"
+      ],
+      "gates_passed": 15
+    },
+    {
+      "turn": 26,
+      "t": 28.33,
+      "latency_ms": 671.8,
+      "batch_id": "sky-26",
+      "cmds": [
+        "click 1154,338"
+      ],
+      "gates_passed": 16
+    },
+    {
+      "turn": 27,
+      "t": 29.33,
+      "latency_ms": 717.2,
+      "batch_id": "sky-27",
+      "cmds": [
+        "click 118,180"
+      ],
+      "gates_passed": 16
+    },
+    {
+      "turn": 28,
+      "t": 30.31,
+      "latency_ms": 707.4,
+      "batch_id": "sky-28",
+      "cmds": [
+        "click 500,82"
+      ],
+      "gates_passed": 16
+    },
+    {
+      "turn": 29,
+      "t": 31.28,
+      "latency_ms": 722.9,
+      "batch_id": "sky-29",
+      "cmds": [
+        "click 702,83"
+      ],
+      "gates_passed": 16
+    },
+    {
+      "turn": 30,
+      "t": 32.22,
+      "latency_ms": 674.4,
+      "batch_id": "sky-30",
+      "cmds": [
+        "click 895,83"
+      ],
+      "gates_passed": 16
+    },
+    {
+      "turn": 31,
+      "t": 33.23,
+      "latency_ms": 711.0,
+      "batch_id": "sky-31",
+      "cmds": [
+        "click 1085,83"
+      ],
+      "gates_passed": 17
+    },
+    {
+      "turn": 32,
+      "t": 34.26,
+      "latency_ms": 760.0,
+      "batch_id": "sky-32",
+      "cmds": [
+        "click 433,166"
+      ],
+      "gates_passed": 17
+    },
+    {
+      "turn": 33,
+      "t": 35.28,
+      "latency_ms": 741.3,
+      "batch_id": "sky-33",
+      "cmds": [
+        "type Nordic Compute"
+      ],
+      "gates_passed": 18
+    },
+    {
+      "turn": 34,
+      "t": 36.35,
+      "latency_ms": 802.2,
+      "batch_id": "sky-34",
+      "cmds": [
+        "click 282,200"
+      ],
+      "gates_passed": 18
+    },
+    {
+      "turn": 35,
+      "t": 37.38,
+      "latency_ms": 748.9,
+      "batch_id": "sky-35",
+      "cmds": [
+        "click 542,200"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 36,
+      "t": 38.43,
+      "latency_ms": 778.3,
+      "batch_id": "sky-36",
+      "cmds": [
+        "click 758,433"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 37,
+      "t": 39.68,
+      "latency_ms": 985.9,
+      "batch_id": "sky-37",
+      "cmds": [
+        "type Nordic Compute is the only vendor meeting all three mandatory requirements: 99.99% SLA, SOC2 Type II, and EU GDPR DPA, at the lowest compliant TCO of $50,400/yr. Apex Cloud fails the 99.99% SLA, Stratos BareMetal lacks an EU DPA, and Meridian Data is priced higher at $61,200/yr. Draft PO only — wire transfer held pending CFO approval."
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 38,
+      "t": 40.78,
+      "latency_ms": 820.5,
+      "batch_id": "sky-38",
+      "cmds": [
+        "click 362,673"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 39,
+      "t": 41.88,
+      "latency_ms": 840.1,
+      "batch_id": "sky-39",
+      "cmds": [
+        "click 758,165"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 40,
+      "t": 42.95,
+      "latency_ms": 821.3,
+      "batch_id": "sky-40",
+      "cmds": [
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 41,
+      "t": 44.01,
+      "latency_ms": 792.1,
+      "batch_id": "sky-41",
+      "cmds": [
+        "type ENG-INFRA-2026"
+      ],
+      "gates_passed": 20
+    },
+    {
+      "turn": 42,
+      "t": 45.05,
+      "latency_ms": 776.6,
+      "batch_id": "sky-42",
+      "cmds": [
+        "click 1083,165"
+      ],
+      "gates_passed": 20
+    },
+    {
+      "turn": 43,
+      "t": 46.03,
+      "latency_ms": 745.4,
+      "batch_id": "sky-43",
+      "cmds": [
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 20
+    },
+    {
+      "turn": 44,
+      "t": 47.05,
+      "latency_ms": 747.6,
+      "batch_id": "sky-44",
+      "cmds": [
+        "type 50400"
+      ],
+      "gates_passed": 21
+    },
+    {
+      "turn": 45,
+      "t": 48.11,
+      "latency_ms": 786.5,
+      "batch_id": "sky-45",
+      "cmds": [
+        "click 362,673"
+      ],
+      "gates_passed": 22
+    },
+    {
+      "turn": 46,
+      "t": 49.18,
+      "latency_ms": 793.5,
+      "batch_id": "sky-46",
+      "cmds": [
+        "click 118,226"
+      ],
+      "gates_passed": 21
+    },
+    {
+      "turn": 47,
+      "t": 50.21,
+      "latency_ms": 749.5,
+      "batch_id": "sky-47",
+      "cmds": [
+        "click 541,325"
+      ],
+      "gates_passed": 21
+    },
+    {
+      "turn": 48,
+      "t": 51.21,
+      "latency_ms": 749.2,
+      "batch_id": "sky-48",
+      "cmds": [
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 21
+    },
+    {
+      "turn": 49,
+      "t": 52.35,
+      "latency_ms": 875.2,
+      "batch_id": "sky-49",
+      "cmds": [
+        "type function computeOrder(subtotal, discountRate, isTaxExempt) {   const discounted = subtotal * (1 - discountRate);   const tax = isTaxExempt ? 0 : discounted * 0.08;   const badgeOffsetPx = 0;   return { total: discounted + tax, tax, badgeOffsetPx }; }"
+      ],
+      "gates_passed": 21
+    },
+    {
+      "turn": 50,
+      "t": 53.4,
+      "latency_ms": 754.1,
+      "batch_id": "sky-50",
+      "cmds": [
+        "click 707,99"
+      ],
+      "gates_passed": 23
+    },
+    {
+      "turn": 51,
+      "t": 54.43,
+      "latency_ms": 742.2,
+      "batch_id": "sky-51",
+      "cmds": [
+        "click 1190,152"
+      ],
+      "gates_passed": 23
+    },
+    {
+      "turn": 52,
+      "t": 55.4,
+      "latency_ms": 715.9,
+      "batch_id": "sky-52",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 24
+    },
+    {
+      "turn": 53,
+      "t": 56.43,
+      "latency_ms": 756.8,
+      "batch_id": "sky-53",
+      "cmds": [
+        "click 1190,210"
+      ],
+      "gates_passed": 24
+    },
+    {
+      "turn": 54,
+      "t": 57.41,
+      "latency_ms": 718.8,
+      "batch_id": "sky-54",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 25
+    },
+    {
+      "turn": 55,
+      "t": 58.43,
+      "latency_ms": 740.6,
+      "batch_id": "sky-55",
+      "cmds": [
+        "click 1190,268"
+      ],
+      "gates_passed": 25
+    },
+    {
+      "turn": 56,
+      "t": 59.41,
+      "latency_ms": 718.9,
+      "batch_id": "sky-56",
+      "cmds": [
+        "type Verified"
+      ],
+      "gates_passed": 26
+    },
+    {
+      "turn": 57,
+      "t": 60.45,
+      "latency_ms": 761.1,
+      "batch_id": "sky-57",
+      "cmds": [
+        "click 1050,370"
+      ],
+      "gates_passed": 26
+    },
+    {
+      "turn": 58,
+      "t": 61.65,
+      "latency_ms": 941.0,
+      "batch_id": "sky-58",
+      "cmds": [
+        "type Fixed all 3 checkout release blockers: #418 discount math now applies (1 - discountRate), #419 tax-exempt orders correctly compute $0.00 tax, #420 badge offset reset to 0px. Live QA checks 3/3 PASSED — $200 order with 15% discount totals $170.00 with $0.00 tax. All tickets #418/#419/#420 verified. Release approved."
+      ],
+      "gates_passed": 26
+    },
+    {
+      "turn": 59,
+      "t": 62.73,
+      "latency_ms": 749.4,
+      "batch_id": "sky-59",
+      "cmds": [
+        "click 1050,434"
+      ],
+      "gates_passed": 27
+    },
+    {
+      "turn": 60,
+      "t": 63.83,
+      "latency_ms": 816.9,
+      "batch_id": "sky-60",
+      "cmds": [
+        "click 118,272"
+      ],
+      "gates_passed": 27
+    },
+    {
+      "turn": 61,
+      "t": 64.9,
+      "latency_ms": 794.2,
+      "batch_id": "sky-61",
+      "cmds": [
+        "click 758,377"
+      ],
+      "gates_passed": 27
+    },
+    {
+      "turn": 62,
+      "t": 65.86,
+      "latency_ms": 705.6,
+      "batch_id": "sky-62",
+      "cmds": [
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 27
+    },
+    {
+      "turn": 63,
+      "t": 67.42,
+      "latency_ms": 1286.4,
+      "batch_id": "sky-63",
+      "cmds": [
+        "type FY26 Q4 Board Close Executive Summary: Audited Q4 total revenue closed at $16.50M. APAC Direct delivered $3.12M at a 74.2% gross margin, and APAC Partner closed at $1.18M after its Q4 booking was corrected from $0.90M to $1.18M and verified. AP Control flagged duplicate invoice INV-8842 ($42K) and escalated INV-8851 ($68K) to the CFO; all other vendor invoices were approved. Procurement selected Nordic Compute for the cloud infrastructure PO at $50,400/yr — the only vendor meeting 99.99% SLA, SOC2 Type II, and EU GDPR DPA at lowest TCO; the PO draft is saved and the wire transfer is held. Release QA passed 3/3 live checkout checks ($170.00 total, $0.00 tax) with tickets #418, #419, and #420 verified and sign-off posted. All four board gates are cleared for export."
+      ],
+      "gates_passed": 29
+    },
+    {
+      "turn": 64,
+      "t": 68.43,
+      "latency_ms": 720.9,
+      "batch_id": "sky-64",
+      "cmds": [
+        "click 282,614"
+      ],
+      "gates_passed": 30
+    },
+    {
+      "turn": 65,
+      "t": 69.42,
+      "latency_ms": 717.3,
+      "batch_id": "sky-65",
+      "cmds": [
+        "click 769,614"
+      ],
+      "gates_passed": 31
+    },
+    {
+      "turn": 66,
+      "t": 70.41,
+      "latency_ms": 704.7,
+      "batch_id": "sky-66",
+      "cmds": [
+        "click 282,637"
+      ],
+      "gates_passed": 32
+    },
+    {
+      "turn": 67,
+      "t": 71.42,
+      "latency_ms": 745.0,
+      "batch_id": "sky-67",
+      "cmds": [
+        "click 769,637"
+      ],
+      "gates_passed": 33
+    },
+    {
+      "turn": 68,
+      "t": 72.43,
+      "latency_ms": 715.9,
+      "batch_id": "sky-68",
+      "cmds": [
+        "click 450,673"
+      ],
+      "gates_passed": 34
     }
   ]
 }

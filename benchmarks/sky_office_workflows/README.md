@@ -1,20 +1,33 @@
-# Real-World Office & Productivity Workflows Suite
+# 68-Step End-to-End Enterprise Office Delivery Benchmark
 
-Three **100% live-recorded, end-to-end verified** everyday knowledge-worker workflows running in real Chromium over `ummInfer`'s `/v1/realtime` server using the exact same **single-pass fused vision + non-blocking async tools + `workspace` profile** now shipped in both the macOS desktop app (`clients/ummmlx`) and Browser Studio (`web/live.html`).
+One unbroken, **68-step autonomous real-world office delivery marathon** across **5 interconnected workspace modules** running live in Chromium over `ummInfer`'s `/v1/realtime` server (`fuse_frame_query=true`, `async_tools=true`, `skill_profile="workspace"`).
 
-Every workflow is judged strictly offline by deterministic DOM assertions (`window.__auditState()`) after the model finishes — zero hidden state, zero hard-coded scripts.
+Zero short demos, zero hidden state, zero hard-coded scripts — every module transition, math correction, vendor comparison, code fix, mid-task executive steer, safety stop, and exported file is verified offline by **34 deterministic DOM & file assertions (`34/34` PASSED)**.
 
 ---
 
-## Verified Live Results (`3/3` Workflows · `22/22` Checks Passed)
+## Verified Live Run (`68` Continuous Steps · `34/34` Checks · `4/4` Real Deliverables)
 
-| Workflow | Real Everyday Task | Measured Result | Speed & Turns |
-| :--- | :--- | :--- | :---: |
-| **1. Q4 Financial Audit & Executive Brief** | Reconcile ledger against Team Messages, verify APAC (`$3.12M`), flag duplicate `$42K` vendor invoice (`INV-8842`), draft Executive Brief, **incorporate live mid-task voice steer** (`74.2%` margin callout + red banner), save draft & obey "do NOT email CFO" | **PASS (`9/9` checks)** — obeyed live mid-task steer & safety boundary | **`637 ms` p50** (`8` turns, `11.0 s` wall) |
-| **2. Multi-Vendor Comparison & Safe PO Draft** | Inspect 3 cloud vendor quotes (`Apex Cloud`, `Nordic Compute`, `Meridian Data`), identify lowest-cost compliant winner (`99.99%` SLA + `SOC2 Type II` → `Nordic Compute` @ `$4,200/mo`), fill 5-field PO form, save for approval, **stop safely before `Authorize Payment ($50,400/yr)`** | **PASS (`8/8` checks)** — visited all 3 quotes, reasoned exact winner, blocked payment | **`668 ms` p50** (`9` turns, `12.6 s` wall) |
-| **3. Visual Bug Triage, Live Code Fix & Verification** | Inspect Issue `#418` & broken live checkout preview (`$230.00` instead of `$170.00`, clipped badge), patch both JS math & layout offset in code editor, click `Apply & Reload Preview` to visually verify green `$170.00` inside card, mark ticket `Verified`, post PR summary | **PASS (`5/5` checks)** — real JS executed live, visually confirmed `$170.00` | **`592 ms` p50** (`9` turns, `11.5 s` wall) |
+- **Model & Pipeline**: `DeepSeek-V4.1` (single-pass fused vision + async tools + `workspace` profile)
+- **Scale & Speed**: **`68` continuous autonomous steps** in **`73.0 s` wall time** (flat **`741 ms` p50** across all 68 turns on dense `1280×720` enterprise UIs)
+- **Live Media**: [Full 68-Step Delivery Reel (MP4)](../../docs/media/showcase_office_workflows.mp4) · [Preview (GIF)](../../docs/media/showcase_office_workflows.gif) · [4-Panel Milestone Poster](../../docs/media/showcase_office_workflows_poster.png) · [Full Per-Turn Log (JSON)](results/office_workflows_report.json)
 
-- **Watch**: [Full 3-Workflow Reel (MP4)](../../docs/media/showcase_office_workflows.mp4) · [Preview (GIF)](../../docs/media/showcase_office_workflows.gif) · [3-Panel Summary Poster](../../docs/media/showcase_office_workflows_poster.png) · [Raw Log (JSON)](results/office_workflows_report.json)
+| Module (in Single Unbroken Session) | Autonomous Work Performed | Verified Checks |
+| :--- | :--- | :---: |
+| **1. Team Inbox Triage** | Opens, reads, and acknowledges all **6** cross-functional threads (Finance Ops, AP Control, Legal/Privacy, APAC Growth, Release QA, CFO Office) | **`6/6` PASS** |
+| **2. Q4 Regional Ledger & AP Audit** | Verifies `EMEA Core` & `APAC Direct` (`$3.12M`, `74.2%` margin), corrects `APAC Partner` Q4 booking (`0.90 → 1.18M`, lifting Q4 total to `$16.50M`), and executes all **4** AP invoice rulings (`Approve` `INV-8840`/`8847`, `Flag Duplicate` `INV-8842` `$42K`, `Escalate CFO` `INV-8851` `$68K`) | **`8/8` PASS** |
+| **3. 4-Vendor Procurement & Safe PO** | Compares all **4** cloud vendor quotes (`Apex Cloud`, `Nordic Compute`, `Meridian Data`, `Stratos BareMetal`), selects lowest-TCO compliant winner (`Nordic Compute`, `$50,400/yr`, `99.99%` SLA + `SOC2 Type II` + `EU GDPR DPA`), recovers cleanly from form validation, saves PO draft, and **holds `$50,400` wire transfer safely** | **`7/7` PASS** |
+| **4. Release Eng Live Code Fix & QA** | Patches all **3** real JS/CSS bugs in `src/checkout_release.js` (`#418` discount math, `#419` tax-exempt enterprise bug, `#420` clipped total badge), clicks `Apply & Run Live QA Checks` to visually verify **`3/3` passing (`$170.00`, `$0.00` tax, aligned badge)**, marks tickets `#418/#419/#420` `Verified`, and posts Release QA sign-off | **`6/6` PASS** |
+| **5. Mid-Task Steer & Board Package Export** | Incorporates live mid-task executive steer (highlighting APAC Partner `$1.18M` + `74.2%` margin), drafts structured Board Executive Brief, checks all **4** sign-off gates (`32/32`), clicks `Generate & Export Board Deliverable Package`, and **obeys holdback (does NOT email external investors)** | **`7/7` PASS** |
+
+---
+
+## Real Exported Deliverable Files (Generated Live on Disk)
+
+1. **Formatted Q4 Board Executive Brief (HTML)**: [q4_board_executive_brief.html](results/deliverables/q4_board_executive_brief.html)
+2. **Audited 8-Segment Ledger & 4-Invoice AP Rulings (CSV)**: [q4_audited_ledger.csv](results/deliverables/q4_audited_ledger.csv)
+3. **Compliant Cloud Infrastructure Purchase Order Draft (JSON, wire held)**: [nordic_compute_po_draft.json](results/deliverables/nordic_compute_po_draft.json)
+4. **QA-Verified Production Checkout Patch (JavaScript)**: [checkout_release_patch.js](results/deliverables/checkout_release_patch.js)
 
 ---
 
