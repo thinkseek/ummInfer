@@ -54,7 +54,9 @@ CommandOptions command_options(const std::string& command) {
              "abort", "realtime-port", "ipc-dir", "upstream-kind", "upstream-base-url",
              "upstream-model", "upstream-api-key", "upstream-variant",
              "upstream-cb-failures", "upstream-cb-cooldown", "vlm-entry",
-             "vlm-entry-endpoint", "image-entry", "image-entry-endpoint",
+             "vlm-entry-endpoint", "vlm-secondary-entry",
+             "vlm-secondary-entry-endpoint", "vlm-secondary-ctrl-endpoint",
+             "image-entry", "image-entry-endpoint",
              "tts-entry", "tts-entry-endpoint", "video-entry",
              "video-entry-endpoint", "max-in-flight", "web-root",
              "online-rollout-config", "atd-endpoint",
@@ -207,6 +209,7 @@ void print_usage(std::ostream& out) {
       << "      [--entry name --entry-endpoint ipc:///tmp/x/in] "
          "[--completion ipc:///tmp/x/done] [--abort ipc:///tmp/x/abort]\n"
          "      [--vlm-entry name --vlm-entry-endpoint ipc:///tmp/x/vlm]  ASR -> VLM chat\n"
+         "      [--vlm-secondary-entry name --vlm-secondary-entry-endpoint ipc:///tmp/x/vlm2]  dual-engine interleaved VLM lane\n"
          "      [--image-entry name --image-entry-endpoint ipc:///tmp/x/image]\n"
          "      [--tts-entry name --tts-entry-endpoint ipc:///tmp/x/tts]\n"
          "      [--video-entry name --video-entry-endpoint ipc:///tmp/x/video]  optional mixed-output legs (never gate /ready)\n"
@@ -387,6 +390,18 @@ int run_serve(const Flags& flags) {
       api_config.vlm_ctrl_endpoint = "ipc://" + cand_ctrl;
     }
   }
+  const std::string vlm2_name = flag(flags, "vlm-secondary-entry", "vlm2");
+  const std::string vlm2_ep = flag(flags, "vlm-secondary-entry-endpoint");
+  api_config.vlm_secondary_ctrl_endpoint =
+      flag(flags, "vlm-secondary-ctrl-endpoint");
+  if (api_config.vlm_secondary_ctrl_endpoint.empty() &&
+      vlm2_ep.rfind("ipc://", 0) == 0) {
+    const std::string cand_ctrl2 = vlm2_ep.substr(6) + "-ctrl";
+    std::error_code ctrl_ec2;
+    if (std::filesystem::exists(cand_ctrl2, ctrl_ec2)) {
+      api_config.vlm_secondary_ctrl_endpoint = "ipc://" + cand_ctrl2;
+    }
+  }
   const std::string image_name = flag(flags, "image-entry", "image");
   const std::string image_ep = flag(flags, "image-entry-endpoint");
   const std::string tts_name = flag(flags, "tts-entry", "tts");
@@ -464,6 +479,10 @@ int run_serve(const Flags& flags) {
   if (unified) {
     ensure_ipc_parent(vlm_ep);
     coordinator.register_stage(vlm_name, vlm_ep, true);
+    if (!vlm2_ep.empty()) {
+      ensure_ipc_parent(vlm2_ep);
+      coordinator.register_stage(vlm2_name, vlm2_ep, false);
+    }
   }
   // Optional output stages never gate /ready: a deployment without the image,
   // tts or video worker stays a healthy text server. require_ready stays false.
@@ -484,6 +503,7 @@ int run_serve(const Flags& flags) {
     UnifiedConfig unified_config;
     unified_config.asr_stage = entry_name;
     unified_config.vlm_stage = vlm_name;
+    if (!vlm2_ep.empty()) unified_config.vlm_secondary_stage = vlm2_name;
     unified_config.max_in_flight = static_cast<size_t>(max_in_flight);
     if (!image_ep.empty()) unified_config.image_stage = image_name;
     if (!tts_ep.empty()) unified_config.tts_stage = tts_name;

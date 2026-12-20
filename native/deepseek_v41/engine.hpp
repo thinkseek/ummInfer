@@ -435,7 +435,8 @@ class Engine {
                                 AbortCallback abort_cb = nullptr,
                                 bool commit_to_stream = false,
                                 LiveFrameCallback on_live_frame = nullptr,
-                                const SamplingOptions& sampling = {});
+                                const SamplingOptions& sampling = {},
+                                const ImageInput* attached_image = nullptr);
 
   StreamVisualMemoryStats stream_visual_stats(
       const std::string& session_id) const;

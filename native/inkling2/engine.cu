@@ -514,6 +514,7 @@ struct Engine::Impl {
     PrefixEntry snapshot;
     int live_len = 0;
     bool track_mtp = false;
+    std::vector<int> pending_closing_ids;
   };
   std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
   std::string live_visual_session_id_;
@@ -5144,7 +5145,16 @@ struct Engine::Impl {
     moe_grouped_prefill_ = true;
 
     const std::vector<ImageInput> imgs{frame_image};
-    const PreparedVision pv = prepare_vision_inputs(frame_token_ids, imgs);
+    std::vector<int> eff_frame_ids;
+    const std::vector<int>* frame_ids_ptr = &frame_token_ids;
+    if (!sess.pending_closing_ids.empty()) {
+      eff_frame_ids = sess.pending_closing_ids;
+      eff_frame_ids.insert(eff_frame_ids.end(), frame_token_ids.begin(),
+                           frame_token_ids.end());
+      sess.pending_closing_ids.clear();
+      frame_ids_ptr = &eff_frame_ids;
+    }
+    const PreparedVision pv = prepare_vision_inputs(*frame_ids_ptr, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
     if (m <= 0) {
       throw std::invalid_argument("empty frame_token_ids");
@@ -5357,7 +5367,9 @@ struct Engine::Impl {
                                 int& max_new_tokens, bool use_mtp,
                                 GenResult& res, int& first_tok_out,
                                 const AbortCallback& abort_cb,
-                                bool commit_to_stream = false) {
+                                bool commit_to_stream = false,
+                                const ImageInput* attached_image = nullptr,
+                                std::vector<int>* expanded_q_out = nullptr) {
     auto it = visual_sessions_.find(session_id);
     if (it == visual_sessions_.end()) {
       throw std::runtime_error("stream_visual_query: unknown session " +
@@ -5371,7 +5383,9 @@ struct Engine::Impl {
     }
     clear_pending_live_frame(session_id);
     StreamVisualSession& sess = it->second;
-    moe_grouped_prefill_ = env_flag("UMM_INKLING2_GROUPED_TEXT", true);
+    moe_grouped_prefill_ =
+        (attached_image != nullptr) ? true
+                                    : env_flag("UMM_INKLING2_GROUPED_TEXT", true);
     const bool run_mtp =
         use_mtp && enable_mtp_ && mw_.loaded && sess.track_mtp;
 
@@ -5387,8 +5401,29 @@ struct Engine::Impl {
       live_visual_session_id_.clear();
     }
 
+    std::vector<int> eff_in;
+    const std::vector<int>* in_ptr = &query_token_ids;
+    if (!sess.pending_closing_ids.empty()) {
+      eff_in = sess.pending_closing_ids;
+      eff_in.insert(eff_in.end(), query_token_ids.begin(),
+                    query_token_ids.end());
+      if (commit_to_stream) sess.pending_closing_ids.clear();
+      in_ptr = &eff_in;
+    }
+
+    PreparedVision pv;
+    const std::vector<int>* prefill_ids = in_ptr;
+    if (attached_image != nullptr) {
+      const std::vector<ImageInput> imgs{*attached_image};
+      pv = prepare_vision_inputs(*in_ptr, imgs);
+      prefill_ids = &pv.expanded_ids;
+    }
+    if (expanded_q_out != nullptr) {
+      *expanded_q_out = *prefill_ids;
+    }
+
     const int base_len = cur_pos_;
-    const int q_len = static_cast<int>(query_token_ids.size());
+    const int q_len = static_cast<int>(prefill_ids->size());
     if (base_len + q_len + max_new_tokens + kMtpBlockSize > max_seq_) {
       const int avail =
           std::max(1, max_seq_ - base_len - q_len - kMtpBlockSize);
@@ -5402,9 +5437,34 @@ struct Engine::Impl {
     res.load_ms = load_ms_;
 
     const auto t_pre = std::chrono::steady_clock::now();
-    first_tok_out =
-        prefill_slice(query_token_ids.data(), base_len, q_len, run_mtp);
-    res.prefill_ms = ms_since(t_pre);
+    if (attached_image != nullptr) {
+      std::vector<int> pos_h(q_len);
+      for (int i = 0; i < q_len; ++i) pos_h[i] = base_len + i;
+      INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, prefill_ids->data(),
+                                     q_len * sizeof(int),
+                                     cudaMemcpyHostToDevice, stream_));
+      INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(),
+                                     q_len * sizeof(int),
+                                     cudaMemcpyHostToDevice, stream_));
+      forward_body(q_len, base_len, /*d_pos_scalar=*/nullptr,
+                   /*keep_all_logits=*/false, /*capture_taps=*/run_mtp,
+                   /*save_snaps=*/false, /*write_logits=*/false,
+                   vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
+      if (run_mtp) mtp_inject_ctx(base_len, q_len);
+      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+                                     cudaMemcpyDeviceToHost, stream_));
+      INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      cur_pos_ = base_len + q_len;
+      first_tok_out = *h_pinned_argmax_;
+      res.prefill_ms = ms_since(t_pre);
+      sess.stats.frames_ingested += 1;
+      sess.stats.last_vision_ms = pv.vision_ms;
+      sess.stats.last_prefill_ms = res.prefill_ms;
+    } else {
+      first_tok_out =
+          prefill_slice(prefill_ids->data(), base_len, q_len, run_mtp);
+      res.prefill_ms = ms_since(t_pre);
+    }
     return run_mtp;
   }
 
@@ -5524,7 +5584,8 @@ struct Engine::Impl {
   void commit_visual_turn_end(const std::string& session_id,
                               const std::vector<int>& query_token_ids,
                               const std::vector<int>& gen_ids,
-                              bool run_mtp, bool update_ctrl) {
+                              bool run_mtp, bool update_ctrl,
+                              bool had_attached_image = false) {
     auto it = visual_sessions_.find(session_id);
     if (it == visual_sessions_.end()) return;
     StreamVisualSession& sess = it->second;
@@ -5583,26 +5644,49 @@ struct Engine::Impl {
         closing.push_back(kKvEndMessageId);
       }
     }
-    if (!closing.empty() && cur_pos_ + static_cast<int>(closing.size()) + 16 < max_seq_) {
-      ensure_workspace(std::max(static_cast<int>(closing.size()), kMtpBlockSize));
-      (void)prefill_slice(closing.data(), cur_pos_,
-                          static_cast<int>(closing.size()), run_mtp);
-    }
+    // Wave 154.2: Defer the 1-token turn closure (`kEosId` / `kKvEndMessageId`)
+    // into `sess.pending_closing_ids` so it folds into the VERY NEXT turn's
+    // single prefill pass for 0.0 ms instead of burning an entire 3rd forward
+    // pass (~55 ms) just for 1 closing token!
+    sess.pending_closing_ids = std::move(closing);
     if (update_ctrl && sess.ctrl) {
       const int added = cur_pos_ - base_len;
       if (added > 0) {
-        std::vector<int> committed_ids;
-        committed_ids.reserve(static_cast<size_t>(added));
-        for (int i = 0; i < q_len && static_cast<int>(committed_ids.size()) < added; ++i) {
-          committed_ids.push_back(query_token_ids[static_cast<size_t>(i)]);
+        if (had_attached_image) {
+          const int q_take = std::min(q_len, added);
+          std::vector<int> q_part(query_token_ids.begin(),
+                                  query_token_ids.begin() + q_take);
+          if (!q_part.empty()) {
+            (void)sess.ctrl->begin_chunk(q_part, /*pin=*/false);
+          }
+          const int rem = added - q_take;
+          if (rem > 0) {
+            std::vector<int> g_part;
+            g_part.reserve(static_cast<size_t>(rem));
+            for (size_t i = 0;
+                 i < gen_ids.size() && static_cast<int>(g_part.size()) < rem;
+                 ++i) {
+              g_part.push_back(gen_ids[i]);
+            }
+            while (static_cast<int>(g_part.size()) < rem) {
+              g_part.push_back(kKvEndMessageId);
+            }
+            (void)sess.ctrl->begin_chunk(g_part, /*pin=*/true);
+          }
+        } else {
+          std::vector<int> committed_ids;
+          committed_ids.reserve(static_cast<size_t>(added));
+          for (int i = 0; i < q_len && static_cast<int>(committed_ids.size()) < added; ++i) {
+            committed_ids.push_back(query_token_ids[static_cast<size_t>(i)]);
+          }
+          for (size_t i = 0; i < gen_ids.size() && static_cast<int>(committed_ids.size()) < added; ++i) {
+            committed_ids.push_back(gen_ids[i]);
+          }
+          while (static_cast<int>(committed_ids.size()) < added) {
+            committed_ids.push_back(kKvEndMessageId);
+          }
+          (void)sess.ctrl->begin_chunk(committed_ids, /*pin=*/true);
         }
-        for (size_t i = 0; i < gen_ids.size() && static_cast<int>(committed_ids.size()) < added; ++i) {
-          committed_ids.push_back(gen_ids[i]);
-        }
-        while (static_cast<int>(committed_ids.size()) < added) {
-          committed_ids.push_back(kKvEndMessageId);
-        }
-        (void)sess.ctrl->begin_chunk(committed_ids, /*pin=*/true);
         const auto plans = sess.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];
@@ -5630,12 +5714,14 @@ struct Engine::Impl {
                                 const TokenCallback& on_token,
                                 const AbortCallback& abort_cb,
                                 bool commit_to_stream = false,
-                                const Engine::LiveFrameCallback& on_live_frame = nullptr) {
+                                const Engine::LiveFrameCallback& on_live_frame = nullptr,
+                                const ImageInput* attached_image = nullptr) {
     GenResult res;
     int first_tok = 0;
+    std::vector<int> expanded_q;
     const bool run_mtp = prefill_for_visual_query(
         session_id, query_token_ids, max_new_tokens, use_mtp, res, first_tok,
-        abort_cb, commit_to_stream);
+        abort_cb, commit_to_stream, attached_image, &expanded_q);
     bool callback_stopped = false;
     bool external_aborted = false;
     try {
@@ -5654,15 +5740,17 @@ struct Engine::Impl {
         // Wave 140: Full-duplex barge-in preserves exact partial output prefix
         // in live KV instead of throwing it away!
         if (!res.ids.empty() && !is_degenerate_repetition(res.ids)) {
-          commit_visual_turn_end(session_id, query_token_ids, res.ids, run_mtp,
-                                 /*update_ctrl=*/true);
+          commit_visual_turn_end(session_id, expanded_q, res.ids, run_mtp,
+                                 /*update_ctrl=*/true,
+                                 attached_image != nullptr);
         } else {
           rollback_visual_turn_to_live_len(session_id, run_mtp);
         }
         throw GenerationAborted("barge-in committed partial visual stream");
       }
-      commit_visual_turn_end(session_id, query_token_ids, res.ids, run_mtp,
-                             /*update_ctrl=*/true);
+      commit_visual_turn_end(session_id, expanded_q, res.ids, run_mtp,
+                             /*update_ctrl=*/true,
+                             attached_image != nullptr);
       if (callback_stopped) return res;
     } else if (external_aborted || callback_stopped) {
       throw GenerationAborted("aborted by stream callback");
@@ -6740,7 +6828,8 @@ struct Engine::FullTpCluster {
                                 const TokenCallback& on_token,
                                 const AbortCallback& abort_cb,
                                 bool commit_to_stream = false,
-                                const Engine::LiveFrameCallback& on_live_frame = nullptr) {
+                                const Engine::LiveFrameCallback& on_live_frame = nullptr,
+                                const ImageInput* attached_image = nullptr) {
     if (!ranks[0]->use_cuda_graph_) {
       const bool need_sync = (on_token != nullptr || abort_cb != nullptr);
       bind_abort_sync(need_sync);
@@ -6751,7 +6840,8 @@ struct Engine::FullTpCluster {
               session_id, query_token_ids, max_new_tokens, use_mtp,
               (r == 0) ? on_token : TokenCallback{},
               (r == 0) ? abort_cb : AbortCallback{}, commit_to_stream,
-              (r == 0) ? on_live_frame : Engine::LiveFrameCallback{});
+              (r == 0) ? on_live_frame : Engine::LiveFrameCallback{},
+              attached_image);
           if (r == 0) r0 = std::move(rr);
         });
       } catch (...) {
@@ -6769,18 +6859,21 @@ struct Engine::FullTpCluster {
     int first_tok = 0;
     bool run_mtp = false;
     int clamped_max_new = max_new_tokens;
+    std::vector<int> expanded_q0;
     run_parallel([&](int r) {
       GenResult rr;
       int tok = 0;
       int lim = max_new_tokens;
+      std::vector<int> exp_q;
       const bool rm = ranks[r]->prefill_for_visual_query(
           session_id, query_token_ids, lim, use_mtp, rr, tok, AbortCallback{},
-          commit_to_stream);
+          commit_to_stream, attached_image, (r == 0) ? &exp_q : nullptr);
       if (r == 0) {
         r0 = std::move(rr);
         first_tok = tok;
         run_mtp = rm;
         clamped_max_new = lim;
+        expanded_q0 = std::move(exp_q);
       }
     });
     bool callback_stopped = false;
@@ -7027,16 +7120,19 @@ GenResult Engine::stream_visual_query(const std::string& session_id,
                                       TokenCallback on_token,
                                       AbortCallback abort_cb,
                                       bool commit_to_stream,
-                                      LiveFrameCallback on_live_frame) {
+                                      LiveFrameCallback on_live_frame,
+                                      const ImageInput* attached_image) {
   if (full_tp_) {
     return full_tp_->stream_visual_query(session_id, query_token_ids,
                                          max_new_tokens, use_mtp, on_token,
                                          abort_cb, commit_to_stream,
-                                         std::move(on_live_frame));
+                                         std::move(on_live_frame),
+                                         attached_image);
   }
   return impl_->stream_visual_query(session_id, query_token_ids, max_new_tokens,
                                     use_mtp, on_token, abort_cb,
-                                    commit_to_stream, std::move(on_live_frame));
+                                    commit_to_stream, std::move(on_live_frame),
+                                    attached_image);
 }
 
 Engine::StreamVisualMemoryStats Engine::stream_visual_stats(

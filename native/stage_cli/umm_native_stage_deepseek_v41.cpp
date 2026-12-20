@@ -1302,36 +1302,36 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               last_body.find("[CURRENT SCREEN") == std::string::npos;
 
           std::vector<int> q_ids;
+          const dsv::ImageInput* fused_img = nullptr;
           if (has_attached) {
-            // Merge multimodal tool/user turn into ONE canonical 1214 turn
-            // with exact single EOS boundary (never two back-to-back <|User|>
-            // turns and never leaving an unclosed <tool_result> on abort).
-            std::vector<int> frame_ids;
-            if (prepend_eos) frame_ids.push_back(dsv::kEosTokenId);
+            // Wave 154.2 True Single-Pass CUDA Fused Frame+Query: merge
+            // [obs + <image> + <|Assistant|> + </think>] into ONE single
+            // 40-layer prefill pass instead of two separate weight-read passes!
+            if (prepend_eos) q_ids.push_back(dsv::kEosTokenId);
             if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
-              append_aborted_tool_closure(frame_ids);
+              append_aborted_tool_closure(q_ids);
             }
             for (size_t i = start_idx; i + 1 < turns.size(); ++i) {
-              append_history_turn(frame_ids, turns[i].first, turns[i].second);
+              append_history_turn(q_ids, turns[i].first, turns[i].second);
             }
             if (last_is_tool) {
-              frame_ids.push_back(dsv::kUserTokenId);
-              append_encoded(frame_ids, *tokenizer, "<tool_result>", true);
+              q_ids.push_back(dsv::kUserTokenId);
+              append_encoded(q_ids, *tokenizer, "<tool_result>", true);
               std::string tb = last_body;
               if (need_meta) tb += "\n" + vs_meta;
-              append_encoded(frame_ids, *tokenizer, tb + "\n\n", false);
-              frame_ids.push_back(dsv::kImageTokenId);
-              append_encoded(frame_ids, *tokenizer, "</tool_result>", true);
+              append_encoded(q_ids, *tokenizer, tb + "\n\n", false);
+              q_ids.push_back(dsv::kImageTokenId);
+              append_encoded(q_ids, *tokenizer, "</tool_result>", true);
             } else {
-              frame_ids.push_back(dsv::kUserTokenId);
+              q_ids.push_back(dsv::kUserTokenId);
               std::string ub = last_body;
               if (has_native_tools && need_meta) {
                 ub = vs_meta + "\n" + ub;
               }
-              append_encoded(frame_ids, *tokenizer, ub + "\n", false);
-              frame_ids.push_back(dsv::kImageTokenId);
+              append_encoded(q_ids, *tokenizer, ub + "\n", false);
+              q_ids.push_back(dsv::kImageTokenId);
             }
-            engine->stream_visual_append_frame(sid, frame_ids, attached_img);
+            fused_img = &attached_img;
           } else {
             if (prepend_eos) q_ids.push_back(dsv::kEosTokenId);
             if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
@@ -1419,7 +1419,7 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
               gen = engine->stream_visual_query(sid, q_ids, gen_max, use_dspark,
                                                 emit_token, abort_cb,
                                                 stream_commit, on_live_frame,
-                                                run_sampling);
+                                                run_sampling, fused_img);
               break;
             } catch (const dsv::GenerationAborted&) {
               if (tracker()) {

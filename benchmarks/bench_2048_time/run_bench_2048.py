@@ -256,10 +256,35 @@ def extract_direction(cmd_ev, text: str):
     return None
 
 
-async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, reasoning_effort: str, max_new_tokens: int):
+async def open_realtime(
+    ws_url: str,
+    max_steps: int,
+    visual_budget: int,
+    reasoning_effort: str,
+    max_new_tokens: int,
+    board_px: int = BOARD_SIZE,
+    fuse_frame_query: bool = False,
+    compact_action_tags: bool = False,
+    interleaved_dual_engine: bool = False,
+):
     ws = await websockets.connect(
         ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None
     )
+    cu = {
+        "enabled": True,
+        "async_tools": True,
+        "skill_profile": "board",
+        "screen_width": board_px,
+        "screen_height": board_px,
+        "visual_budget_tokens": visual_budget,
+        "max_steps": max_steps,
+    }
+    if fuse_frame_query:
+        cu["fuse_frame_query"] = True
+    if compact_action_tags:
+        cu["compact_action_tags"] = True
+    if interleaved_dual_engine:
+        cu["interleaved_dual_engine"] = True
     await ws.send(json.dumps({
         "type": "session.update",
         "session": {
@@ -268,28 +293,20 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, reasoni
             "audio_output": None,
             "reasoning_effort": reasoning_effort,
             "max_new_tokens": max_new_tokens,
-            "computer_use": {
-                "enabled": True,
-                "async_tools": True,
-                "skill_profile": "board",
-                "screen_width": BOARD_SIZE,
-                "screen_height": BOARD_SIZE,
-                "visual_budget_tokens": visual_budget,
-                "max_steps": max_steps,
-            },
+            "computer_use": cu,
         },
     }))
     while True:
         ev = json.loads(await asyncio.wait_for(ws.recv(), 20))
         if ev.get("type") == "transcription_session.updated":
-            return ws
+            return ws, ev.get("session", {}).get("computer_use", {})
         if ev.get("type") == "error":
             raise RuntimeError(ev)
 
 
 async def next_commands(ws, timeout: float = 35.0):
     t0 = time.monotonic()
-    cmd, text = None, []
+    cmd, text, meta = None, [], {}
     while time.monotonic() - t0 < timeout:
         ev = json.loads(await asyncio.wait_for(ws.recv(), max(1.0, timeout - (time.monotonic() - t0))))
         et = ev.get("type", "")
@@ -298,46 +315,118 @@ async def next_commands(ws, timeout: float = 35.0):
         elif et == "response.text.delta":
             text.append(ev.get("text", "") or ev.get("delta", ""))
         elif et == "response.completed":
+            meta = ev
+            break
+        elif et == "response.failed":
+            meta = ev
             break
         elif et == "error":
             raise RuntimeError(ev)
-    return cmd, "".join(text).strip(), (time.monotonic() - t0) * 1000.0
+    return cmd, "".join(text).strip(), (time.monotonic() - t0) * 1000.0, meta
 
 
 async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global_start: float, prev_decision_s: float):
     game = Game2048(seed=seed)
-    ws = await open_realtime(
+    ws, effective_cu = await open_realtime(
         args.ws_url,
-        max_steps=args.max_moves + 50,
+        max_steps=args.max_moves + 100,
         visual_budget=args.visual_budget,
         reasoning_effort=args.reasoning_effort,
         max_new_tokens=args.max_new_tokens,
+        board_px=args.board_px,
+        fuse_frame_query=args.fuse_frame_query,
+        compact_action_tags=args.compact_action_tags,
+        interleaved_dual_engine=args.interleaved_dual_engine,
+    )
+    dual_active = bool(effective_cu.get("interleaved_dual_engine", False))
+    prompt_text = (
+        "Play 2048 from pixels to reach the 2048 tile. Output ONLY <sky_cmd>press left</sky_cmd> (or down/right/up).\n"
+        "Grandmaster 2048 Snake Strategy:\n"
+        "1. Anchor the largest tile in BOTTOM-LEFT (r3,c0) with bottom row r3 strictly descending left->right (r3: c0>=c1>=c2>=c3), and build row r2 in REVERSE snake right->left (c3>=c2>=c1>=c0) so equal tiles align vertically above r3[3] and cascade down->left (16->32->64->128->256->512->1024->2048).\n"
+        "2. NEVER let r2 mirror r3 left->right (avoid parallel deadlock like r3=[128,64,32,16] under r2=[64,32,16,8]!). When r3 is 100% FULL (4 non-zero tiles, no horizontal merges inside r3), pressing right is SAFE and helps build the right->left snake on r2!\n"
+        "3. ACTIVE MERGE PRIORITY: Before choosing, visually scan all 4 rows and 4 columns for adjacent equal pairs (prioritizing the largest mergeable pair and keeping empty cells >= 4). NEVER press up unless left, down, and right are ALL blocked! If chg=0/blocked, immediately pick a different valid direction."
+        if args.compact_action_tags else BENCH_PROMPT
     )
 
     t_attempt_start = time.monotonic()
     render_ms_list = []
     decision_ms_list = []
+    valid_action_intervals_ms = []
+    last_valid_ts = None
+    lane_counts = {0: 0, 1: 0}
+    superseded_count = 0
     milestones_reached = {}
     trace = []
     outcome = "CAP_REACHED"
+    video_frames_sent = 0
+    stop_video = asyncio.Event()
+    seq_box = [1]
+
+    async def video_streamer():
+        nonlocal video_frames_sent
+        if args.video_fps <= 0:
+            return
+        period = 1.0 / args.video_fps
+        while not stop_video.is_set():
+            await asyncio.sleep(period)
+            if stop_video.is_set():
+                break
+            seq_box[0] += 1
+            try:
+                await ws.send(json.dumps({
+                    "type": "input_screen_frame",
+                    "image": encode_board_jpeg(game, size=args.board_px),
+                    "width": args.board_px,
+                    "height": args.board_px,
+                    "front_app": "Bench2048",
+                    "window_title": "2048",
+                    "ax_elements": "",
+                    "frame_seq": seq_box[0],
+                    "passive": True,
+                }))
+                video_frames_sent += 1
+            except Exception:
+                break
+
+    vid_task = asyncio.create_task(video_streamer()) if args.video_fps > 0 else None
 
     try:
         t_r0 = time.monotonic()
-        img0 = encode_board_jpeg(game)
+        img0 = encode_board_jpeg(game, size=args.board_px)
         render_ms_list.append((time.monotonic() - t_r0) * 1000.0)
-        seq = 1
         await ws.send(json.dumps({
             "type": "input_screen_frame",
             "image": img0,
-            "width": BOARD_SIZE,
-            "height": BOARD_SIZE,
+            "width": args.board_px,
+            "height": args.board_px,
             "front_app": "Bench2048",
             "window_title": "2048",
             "ax_elements": "",
-            "frame_seq": seq,
+            "frame_seq": seq_box[0],
             "passive": True,
         }))
-        await ws.send(json.dumps({"type": "input_text", "text": BENCH_PROMPT}))
+        await ws.send(json.dumps({"type": "input_text", "text": prompt_text}))
+
+        last_dispatch_ts = time.monotonic()
+        # In Dual-Engine Interleaved mode, stagger Lane 1 at ~50% phase right
+        # after Lane 0 starts so BOTH physical engines run continuously in
+        # parallel, halving the effective inter-action period!
+        if dual_active:
+            stagger_s = max(0.015, args.stagger_ms / 1000.0)
+            await asyncio.sleep(stagger_s)
+            seq_box[0] += 1
+            await ws.send(json.dumps({
+                "type": "input_screen_frame",
+                "image": encode_board_jpeg(game, size=args.board_px),
+                "width": args.board_px,
+                "height": args.board_px,
+                "front_app": "Bench2048",
+                "window_title": "2048",
+                "ax_elements": "",
+                "frame_seq": seq_box[0],
+                "trigger_turn": True,
+            }))
+            last_dispatch_ts = time.monotonic()
 
         consec_invalid = 0
         for turn in range(1, args.max_moves + 1):
@@ -345,7 +434,26 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
                 outcome = "TIME_LIMIT"
                 break
 
-            cmd_ev, text, dec_ms = await next_commands(ws, timeout=35.0)
+            cmd_ev, text, dec_ms, meta = await next_commands(ws, timeout=35.0)
+            if meta.get("superseded", False):
+                superseded_count += 1
+                if dual_active:
+                    seq_box[0] += 1
+                    await ws.send(json.dumps({
+                        "type": "input_screen_frame",
+                        "image": encode_board_jpeg(game, size=args.board_px),
+                        "width": args.board_px,
+                        "height": args.board_px,
+                        "front_app": "Bench2048",
+                        "window_title": "2048",
+                        "ax_elements": "",
+                        "frame_seq": seq_box[0],
+                        "trigger_turn": True,
+                    }))
+                continue
+            lane = (cmd_ev or meta or {}).get("lane", -1)
+            if lane in lane_counts:
+                lane_counts[lane] += 1
             decision_ms_list.append(dec_ms)
             batch_id = (cmd_ev or {}).get("batch_id", f"b2048-{attempt_idx}-{turn}")
             direction = extract_direction(cmd_ev, text)
@@ -353,10 +461,15 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
             changed = False
             if direction is not None:
                 changed = game.step(direction)
+            now_act = time.monotonic()
+            if changed:
+                if last_valid_ts is not None:
+                    valid_action_intervals_ms.append((now_act - last_valid_ts) * 1000.0)
+                last_valid_ts = now_act
             consec_invalid = 0 if changed else (consec_invalid + 1)
 
-            wall_elapsed = time.monotonic() - t_attempt_start
-            cum_wall = time.monotonic() - t_global_start
+            wall_elapsed = now_act - t_attempt_start
+            cum_wall = now_act - t_global_start
             dec_elapsed = sum(decision_ms_list) / 1000.0
             cum_dec = prev_decision_s + dec_elapsed
 
@@ -383,6 +496,7 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
                 "turn": turn,
                 "wall_s": round(wall_elapsed, 3),
                 "decision_ms": round(dec_ms, 1),
+                "lane": lane,
                 "dir": direction or "none",
                 "valid": changed,
                 "score": game.score,
@@ -392,9 +506,10 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
 
             if turn <= 5 or turn % 50 == 0:
                 p50_now = statistics.median(decision_ms_list[1:] if len(decision_ms_list) > 1 else decision_ms_list)
+                dt_now = statistics.median(valid_action_intervals_ms) if valid_action_intervals_ms else p50_now
                 print(
                     f"  [{args.model} A{attempt_idx} t={turn:04d}] wall={wall_elapsed:6.1f}s "
-                    f"dec={dec_ms:6.1f}ms (p50={p50_now:5.1f}ms) dir={direction or '-':5s} "
+                    f"dec={dec_ms:6.1f}ms (p50={p50_now:5.1f}ms Δt_valid={dt_now:5.1f}ms) lane={lane} dir={direction or '-':5s} "
                     f"ok={int(changed)} tile={mt:4d} score={game.score:5d} empty={game.empty_count}",
                     flush=True,
                 )
@@ -420,44 +535,83 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
                 break
 
             t_r = time.monotonic()
-            img_next = encode_board_jpeg(game)
+            img_next = encode_board_jpeg(game, size=args.board_px)
             render_ms_list.append((time.monotonic() - t_r) * 1000.0)
-            seq += 1
-            await ws.send(json.dumps({
-                "type": "input_screen_frame",
-                "image": img_next,
-                "width": BOARD_SIZE,
-                "height": BOARD_SIZE,
-                "front_app": "Bench2048",
-                "window_title": "2048",
-                "ax_elements": "",
-                "frame_seq": seq,
-                "passive": True,
-            }))
-            await ws.send(json.dumps({
-                "type": "computer.async.result",
-                "batch_id": batch_id,
-                "kind": "press",
-                "ok": changed,
-                "summary": f"press({direction})" if changed else f"press({direction}) BLOCKED",
-                "error": "" if changed else f"Direction '{direction}' is BLOCKED (board unchanged) — pick a different arrow key immediately!",
-            }))
-            await ws.send(json.dumps({
-                "type": "computer.command.results",
-                "batch_id": batch_id,
-                "aborted": False,
-                "has_done": False,
-                "screen_changed": changed,
-                "frame_seq": seq,
-                "results": [{"index": 0, "kind": "press", "ok": changed}],
-            }))
+            seq_box[0] += 1
+            if args.fuse_frame_query:
+                if dual_active and args.stagger_ms > 0:
+                    # 180-degree phase-locked stagger: keep Lane 0 and Lane 1
+                    # smoothly half a period apart so effective action interval
+                    # stays uniformly ~T/2 instead of bunching into [10ms, T]!
+                    min_gap = (args.stagger_ms * 0.85) / 1000.0
+                    since_disp = time.monotonic() - last_dispatch_ts
+                    if since_disp < min_gap:
+                        await asyncio.sleep(min_gap - since_disp)
+                # Wave 154 Fused Single-Prefill: send ONE WS frame with image inline!
+                res_msg = {
+                    "type": "computer.command.results",
+                    "batch_id": batch_id,
+                    "aborted": False,
+                    "has_done": False,
+                    "screen_changed": changed,
+                    "image": img_next,
+                    "width": args.board_px,
+                    "height": args.board_px,
+                    "front_app": "Bench2048",
+                    "window_title": "2048",
+                    "frame_seq": seq_box[0],
+                    "results": [{
+                        "index": 0,
+                        "kind": "press",
+                        "ok": changed,
+                        **({} if changed else {"error": f"'{direction}' blocked, pick another direction"}),
+                    }],
+                }
+                await ws.send(json.dumps(res_msg))
+                last_dispatch_ts = time.monotonic()
+            else:
+                await ws.send(json.dumps({
+                    "type": "input_screen_frame",
+                    "image": img_next,
+                    "width": args.board_px,
+                    "height": args.board_px,
+                    "front_app": "Bench2048",
+                    "window_title": "2048",
+                    "ax_elements": "",
+                    "frame_seq": seq_box[0],
+                    "passive": True,
+                }))
+                await ws.send(json.dumps({
+                    "type": "computer.async.result",
+                    "batch_id": batch_id,
+                    "kind": "press",
+                    "ok": changed,
+                    "summary": f"press({direction})" if changed else f"press({direction}) BLOCKED",
+                    "error": "" if changed else f"Direction '{direction}' is BLOCKED (board unchanged) — pick a different arrow key immediately!",
+                }))
+                await ws.send(json.dumps({
+                    "type": "computer.command.results",
+                    "batch_id": batch_id,
+                    "aborted": False,
+                    "has_done": False,
+                    "screen_changed": changed,
+                    "frame_seq": seq_box[0],
+                    "results": [{"index": 0, "kind": "press", "ok": changed}],
+                }))
     finally:
+        stop_video.set()
+        if vid_task is not None:
+            vid_task.cancel()
+            try:
+                await vid_task
+            except BaseException:
+                pass
         await ws.close()
 
     total_wall_s = time.monotonic() - t_attempt_start
     decision_time_s = sum(decision_ms_list) / 1000.0
     steady_ms = decision_ms_list[1:] if len(decision_ms_list) > 1 else decision_ms_list
-    render_board_image(game).save(out_dir / f"{args.model}_attempt{attempt_idx}_final.png")
+    render_board_image(game, size=args.board_px).save(out_dir / f"{args.model}_attempt{attempt_idx}_final.png")
 
     return {
         "attempt": attempt_idx,
@@ -478,7 +632,13 @@ async def run_attempt(args, attempt_idx: int, seed: int, out_dir: Path, t_global
         "decision_ms_p50": round(statistics.median(steady_ms), 1) if steady_ms else 0.0,
         "decision_ms_p90": round(sorted(steady_ms)[int(0.9 * len(steady_ms))], 1) if steady_ms else 0.0,
         "decision_ms_mean": round(statistics.mean(steady_ms), 1) if steady_ms else 0.0,
+        "effective_valid_action_interval_ms_p50": round(statistics.median(valid_action_intervals_ms), 1) if valid_action_intervals_ms else 0.0,
+        "effective_valid_action_interval_ms_mean": round(total_wall_s * 1000.0 / max(1, game.valid_moves), 1),
         "valid_moves_per_sec": round(game.valid_moves / max(0.001, total_wall_s), 2),
+        "dual_interleaved_active": dual_active,
+        "lane_counts": lane_counts,
+        "superseded_count": superseded_count,
+        "video_frames_streamed": video_frames_sent,
         "milestones": milestones_reached,
         "final_grid": game.grid,
         "trace_len": len(trace),
@@ -523,7 +683,11 @@ async def run_benchmark(args):
         "base_seed": args.seed,
         "reasoning_effort": args.reasoning_effort,
         "visual_budget_tokens": args.visual_budget,
-        "board_px": BOARD_SIZE,
+        "board_px": args.board_px,
+        "fuse_frame_query": args.fuse_frame_query,
+        "compact_action_tags": args.compact_action_tags,
+        "interleaved_dual_engine": args.interleaved_dual_engine,
+        "video_fps": args.video_fps,
         "attempts_run": len(attempts),
         "solved_target": solved,
         "time_to_target_wall_s": round(total_wall_s, 3) if solved else None,
@@ -533,11 +697,13 @@ async def run_benchmark(args):
         "best_max_tile": best_attempt.get("final_max_tile", 0),
         "best_score": best_attempt.get("final_score", 0),
         "best_attempt_decision_ms_p50": best_attempt.get("decision_ms_p50", 0.0),
+        "best_attempt_valid_interval_ms_p50": best_attempt.get("effective_valid_action_interval_ms_p50", 0.0),
         "best_attempt_valid_rate_pct": best_attempt.get("valid_move_rate_pct", 0.0),
         "fastest_milestones": best_milestones,
         "attempts": attempts,
     }
-    out_path = out_dir / f"report_{args.model}.json"
+    suffix = f"_{args.report_suffix}" if args.report_suffix else ""
+    out_path = out_dir / f"report_{args.model}{suffix}.json"
     out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
     print("\n=== 2048 TIME-TO-SOLVE BENCHMARK SUMMARY ===", flush=True)
     print(json.dumps({k: v for k, v in summary.items() if k != "attempts"}, indent=2, ensure_ascii=False), flush=True)
@@ -574,6 +740,13 @@ def main():
     ap.add_argument("--max-attempts", type=int, default=1)
     ap.add_argument("--time-limit-s", type=float, default=360.0)
     ap.add_argument("--visual-budget", type=int, default=8192)
+    ap.add_argument("--board-px", type=int, default=BOARD_SIZE)
+    ap.add_argument("--fuse-frame-query", action="store_true")
+    ap.add_argument("--compact-action-tags", action="store_true")
+    ap.add_argument("--interleaved-dual-engine", action="store_true")
+    ap.add_argument("--stagger-ms", type=float, default=60.0)
+    ap.add_argument("--video-fps", type=float, default=0.0)
+    ap.add_argument("--report-suffix", default="")
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--out-dir", default="/tmp/bench_2048_time")

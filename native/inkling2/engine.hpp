@@ -277,7 +277,8 @@ class Engine {
                                 TokenCallback on_token = nullptr,
                                 AbortCallback abort_cb = nullptr,
                                 bool commit_to_stream = false,
-                                LiveFrameCallback on_live_frame = nullptr);
+                                LiveFrameCallback on_live_frame = nullptr,
+                                const ImageInput* attached_image = nullptr);
 
   StreamVisualMemoryStats stream_visual_stats(
       const std::string& session_id) const;

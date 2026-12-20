@@ -4599,8 +4599,287 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 "W153 pending_actionable was not forwarded to VLM observation");
           check(w153_cycle_64_ok,
                 "W153 3-step short-cycle loop did not trigger 64-token fast recovery");
+
+          // W154.1: Fused Single-Prefill + Compact Prompt/Action Tags + Ultra-Lean Obs
+          // + 10,000+ step cap + O(1) infinite video latest-wins coalescing.
+          client.send(json{
+              {"type", "session.update"},
+              {"session",
+               {
+                   {"turn_detection", nullptr},
+                   {"audio_output", nullptr},
+                   {"reasoning_effort", "none"},
+                   {"computer_use",
+                    {{"enabled", true},
+                     {"async_tools", true},
+                     {"fuse_frame_query", true},
+                     {"compact_action_tags", true},
+                     {"skill_profile", "board"},
+                     {"screen_width", 448},
+                     {"screen_height", 448},
+                     {"visual_budget_tokens", 2048},
+                     {"max_steps", 10000}}},
+               }},
+          });
+          const auto upd_w154 = client.wait_for("transcription_session.updated");
+          check(upd_w154.has_value() &&
+                    upd_w154->at("session").at("computer_use").value("fuse_frame_query", false) &&
+                    upd_w154->at("session").at("computer_use").value("compact_action_tags", false) &&
+                    upd_w154->at("session").at("computer_use").value("max_steps", 0) == 10000,
+                "W154.1 session.update did not echo fuse_frame_query / compact_action_tags / max_steps=10000");
+
+          // Stream 2 rapid passive frames: with fuse_frame_query=true, ZERO separate
+          // append_frame RPCs should fire (O(1) latest-wins coalescing)!
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                           {"width", 448},
+                           {"height", 448},
+                           {"frame_seq", 1001},
+                           {"passive", true}});
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                           {"width", 448},
+                           {"height", 448},
+                           {"frame_seq", 1002},
+                           {"passive", true}});
+          check(h4.no_submit(h4.vlm_recv),
+                "W154.1 fuse_frame_query=true unexpectedly sent separate append_frame prefill");
+
+          client.send(json{{"type", "input_text"}, {"text", "Play 2048 to 2048"}});
+          if (auto q154_1 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp = StagePayload::from_value(q154_1->data);
+            const std::string sysp = sp.request.params.at("visual_system_prompt").as_str();
+            const std::string tjson = sp.request.params.at("visual_tools_json").as_str();
+            const auto& content =
+                sp.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            bool has_inline_img = false;
+            if (content.is_array()) {
+              for (const auto& p : content.as_array()) {
+                if (p.is_map() && p.as_map().count("type") &&
+                    p.as_map().at("type").as_str() == "image_url") {
+                  has_inline_img = true;
+                }
+              }
+            }
+            check(sp.request.params.at("visual_session_op").as_str() == "query" &&
+                      sysp.size() < 1600 && tjson.empty() && has_inline_img,
+                  "W154.1 fused compact query missing compact prompt, empty tools_json, or inline image");
+            h4.complete(q154_1->request_id, "vlm", true,
+                        text_result("<sky_cmd>press left</sky_cmd>"));
+          } else {
+            check(false, "W154.1 fused query did not arrive");
+          }
+          auto c154_1 = client.wait_for("computer.commands");
+          check(c154_1.has_value() &&
+                    c154_1->at("commands")[0].value("kind", "") == "press" &&
+                    c154_1->at("commands")[0].value("key", "") == "left",
+                "W154.1 compact <sky_cmd>press left</sky_cmd> did not parse");
+          check(client.wait_for("response.completed").has_value(),
+                "W154.1 turn 1 missing response.completed");
+
+          // Step 2: send result + fresh frame inline -> must produce ultra-lean JSON
+          // `{"s":...,"chg":1}` + inline image in a SINGLE fused query!
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", c154_1 ? c154_1->value("batch_id", "f1") : "f1"},
+              {"aborted", false},
+              {"has_done", false},
+              {"screen_changed", true},
+              {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+              {"width", 448},
+              {"height", 448},
+              {"frame_seq", 1003},
+              {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+          });
+          if (auto q154_2 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp = StagePayload::from_value(q154_2->data);
+            const auto& content =
+                sp.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            bool has_img = false;
+            std::string txt;
+            if (content.is_array()) {
+              for (const auto& p : content.as_array()) {
+                if (!p.is_map()) continue;
+                if (p.as_map().count("type") && p.as_map().at("type").as_str() == "image_url") {
+                  has_img = true;
+                }
+                if (p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+              }
+            }
+            const json uo = json::parse(txt);
+            check(has_img && uo.contains("s") && uo.value("chg", -1) == 1 &&
+                      !uo.contains("screen") && !uo.contains("batch_id"),
+                  "W154.1 step 2 did not produce ultra-lean obs + fused inline image");
+            h4.complete(q154_2->request_id, "vlm", true,
+                        text_result("<sky_cmd>done fused ok</sky_cmd>"));
+          }
+          check(client.wait_for("computer.commands").has_value(),
+                "W154.1 turn 2 done commands missing");
+          check(client.wait_for("response.completed").has_value(),
+                "W154.1 turn 2 completed missing");
         }
       }
+    }
+
+    // W154.2: Dual-Engine Shared-KV Interleaved Async Pool (`vlm` + `vlm2`):
+    // proves BOTH physical engines run concurrently in flight simultaneously,
+    // monotonic interleave_seq commit + stale out-of-order drop, and Shared-KV
+    // `[kv e=N prev=...]` action-delta synchronization across engines!
+    {
+      Harness h_dual("w154-dual-engine");
+      UnifiedConfig ucfg;
+      ucfg.vlm_stage = "vlm";
+      ucfg.vlm_secondary_stage = "vlm2";
+      UnifiedEngine engine(h_dual.coordinator, ucfg);
+      check(engine.has_dual_vlm(), "W154.2 UnifiedEngine::has_dual_vlm() must be true");
+      ApiConfig acfg;
+      acfg.host = "127.0.0.1";
+      acfg.port = 0;
+      acfg.model = "deepseek-v41-native";
+      acfg.entry_stage = "asr";
+      acfg.request_timeout_s = 10.0;
+      RealtimeApi rt(h_dual.coordinator, acfg);
+      rt.attach_unified(engine);
+      engine.on_event = [&](const UnifiedEvent& event) {
+        rt.forward_event(event);
+      };
+      rt.install_stream_sink();
+      check(rt.bind(), "W154.2 dual-engine realtime server did not bind");
+      h_dual.start_pump();
+      std::thread rt_thread([&] { rt.listen(); });
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=deepseek-v41-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"compact_action_tags", true},
+                {"interleaved_dual_engine", true},
+                {"skill_profile", "board"},
+                {"screen_width", 448},
+                {"screen_height", 448},
+                {"visual_budget_tokens", 2048},
+                {"max_steps", 10000}}}}}});
+        const auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("interleaved_dual_engine", false),
+              "W154.2 session.update did not enable interleaved_dual_engine=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 448},
+                         {"height", 448},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "Play 2048 dual"}});
+        auto q_lane0 = h_dual.next_submit(h_dual.vlm_recv);
+        check(q_lane0.has_value(), "W154.2 turn 1 did not route to primary vlm (lane 0)");
+        if (q_lane0) {
+          const StagePayload sp0 = StagePayload::from_value(q_lane0->data);
+          check(sp0.request.params.at("vlm_lane").as_int() == 0 &&
+                    sp0.request.params.at("interleave_seq").as_int() == 1 &&
+                    sp0.request.params.at("visual_session_id").as_str().find(":lane0") !=
+                        std::string::npos,
+                "W154.2 lane 0 metadata mismatch");
+        }
+
+        // WHILE Lane 0 is STILL RUNNING (uncompleted!), push Frame #2 with trigger_turn=true!
+        // Lane 1 (`vlm2`) MUST start executing CONCURRENTLY without cancelling Lane 0!
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                         {"width", 448},
+                         {"height", 448},
+                         {"frame_seq", 2},
+                         {"trigger_turn", true}});
+        auto q_lane1 = h_dual.next_submit(h_dual.vlm2_recv);
+        check(q_lane1.has_value(),
+              "W154.2 overlapping frame did not concurrently dispatch to secondary vlm2 (lane 1)");
+        if (q_lane1) {
+          const StagePayload sp1 = StagePayload::from_value(q_lane1->data);
+          check(sp1.request.params.at("vlm_lane").as_int() == 1 &&
+                    sp1.request.params.at("interleave_seq").as_int() == 2 &&
+                    sp1.request.params.at("visual_session_id").as_str().find(":lane1") !=
+                        std::string::npos,
+                "W154.2 lane 1 metadata mismatch");
+        }
+
+        // Out-of-order completion: Lane 1 (seq=2) finishes BEFORE Lane 0 (seq=1)!
+        if (q_lane1) {
+          h_dual.complete(q_lane1->request_id, "vlm2", true,
+                          text_result("<sky_cmd>press down</sky_cmd>"));
+        }
+        auto cmd_l1 = client.wait_for("computer.commands");
+        check(cmd_l1.has_value() && cmd_l1->value("lane", -1) == 1 &&
+                  cmd_l1->value("interleave_seq", 0) == 2 &&
+                  cmd_l1->value("shared_kv_epoch", 0) == 1,
+              "W154.2 lane 1 commit missing lane=1 / interleave_seq=2 / shared_kv_epoch=1");
+        auto done_l1 = client.wait_for("response.completed");
+        check(done_l1.has_value() && !done_l1->value("superseded", true),
+              "W154.2 lane 1 response.completed should not be superseded");
+
+        // Now stale Lane 0 (seq=1) finishes AFTER Lane 1 committed seq=2 ->
+        // MUST be dropped as superseded=true with NO stale commands emitted!
+        if (q_lane0) {
+          h_dual.complete(q_lane0->request_id, "vlm", true,
+                          text_result("<sky_cmd>press left</sky_cmd>"));
+        }
+        auto done_l0 = client.wait_for("response.completed");
+        check(done_l0.has_value() && done_l0->value("lane", -1) == 0 &&
+                  done_l0->value("interleave_seq", 0) == 1 &&
+                  done_l0->value("superseded", false),
+              "W154.2 stale lane 0 completion was not marked superseded=true");
+
+        // Next tool result routes back to now-free Lane 0 and carries Shared-KV sync delta!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd_l1 ? cmd_l1->value("batch_id", "d1") : "d1"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+            {"width", 448},
+            {"height", 448},
+            {"frame_seq", 3},
+            {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+        });
+        auto q_lane0_sync = h_dual.next_submit(h_dual.vlm_recv);
+        check(q_lane0_sync.has_value(),
+              "W154.2 post-commit turn did not dispatch back to free lane 0");
+        if (q_lane0_sync) {
+          const StagePayload sps = StagePayload::from_value(q_lane0_sync->data);
+          const auto& content =
+              sps.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string txt;
+          if (content.is_array()) {
+            for (const auto& p : content.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+            }
+          }
+          check(sps.request.params.at("shared_kv_epoch").as_int() == 1 &&
+                    txt.find("[kv e=1 prev=press down]") != std::string::npos,
+                "W154.2 shared-KV action delta [kv e=1 prev=press down] missing on peer lane");
+          h_dual.complete(q_lane0_sync->request_id, "vlm", true,
+                          text_result("<sky_cmd>done dual verified</sky_cmd>"));
+        }
+        auto cmd_done = client.wait_for("computer.commands");
+        check(cmd_done.has_value() && cmd_done->value("lane", -1) == 0 &&
+                  cmd_done->value("shared_kv_epoch", 0) == 2 &&
+                  cmd_done->value("has_done", false),
+              "W154.2 final dual lane done command mismatch");
+        check(client.wait_for("response.completed").has_value(),
+              "W154.2 final dual lane response.completed missing");
+      }
+      rt.stop();
+      rt_thread.join();
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W154.2 dual engine left requests in flight");
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
@@ -4608,7 +4887,8 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
                  "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
                  "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS "
-                 "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS\n";
+                 "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS "
+                 "w154_fused_dual_interleaved=PASS\n";
   }
 }
 
