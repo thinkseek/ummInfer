@@ -4314,6 +4314,193 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
           }
           check(!alt_triggered_think,
                 "W151.1 alternating valid moves (left/down) falsely triggered compact thinking");
+
+          // W152: Complete full-duplex async tool lifecycle:
+          //   1) Async contract prompt injected when async_tools=true
+          //   2) Supplementary overlapping tool dispatch (in_flight_tools.size() == 2 with elapsed_ms)
+          //   3) Out-of-order async completion while 2nd job remains in flight
+          //   4) Async failure + trigger_turn=true wakes loop with async_error_notice + compact_thinking
+          //   5) computer.async.cancel + video-driven trigger_turn=true delivers cancellation cleanly
+          client.send(json{{"type", "input_text"}, {"text", "Run RTS build and flank simultaneously"}});
+          if (auto q152_1 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp1 = StagePayload::from_value(q152_1->data);
+            const std::string sysp = sp1.request.params.at("visual_system_prompt").as_str();
+            check(sysp.find("Full-Duplex Async Tool Queue") != std::string::npos,
+                  "W152 async_tools=true did not inject async contract into visual_system_prompt");
+            h4.complete(q152_1->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nclick 540 210\n</sky_cmd>"));
+          }
+          auto c152_1 = client.wait_for("computer.commands");
+          check(c152_1.has_value(), "W152 batch 1 missing commands");
+          check(client.wait_for("response.completed").has_value(), "W152 batch 1 missing completed");
+          const std::string b152_1 = c152_1 ? c152_1->value("batch_id", "b1") : "b1";
+
+          // Batch 1 starts executing asynchronously (e.g. building Power Plant)
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", b152_1},
+                           {"status", "running"},
+                           {"summary", "building power plant"},
+                           {"frame_seq", 970},
+                           {"results", json::array({{{"kind", "click"}, {"ok", true}, {"status", "running"}}})}});
+          // Model immediately supplements Batch 2 (drag-selecting tanks) while Batch 1 is still running!
+          if (auto q152_2 = h4.next_submit(h4.vlm_recv)) {
+            h4.complete(q152_2->request_id, "vlm", true,
+                        text_result("<sky_cmd>\ndrag 200 300 380 420\n</sky_cmd>"));
+          }
+          auto c152_2 = client.wait_for("computer.commands");
+          check(c152_2.has_value(), "W152 supplementary batch 2 missing commands");
+          check(client.wait_for("response.completed").has_value(), "W152 batch 2 missing completed");
+          const std::string b152_2 = c152_2 ? c152_2->value("batch_id", "b2") : "b2";
+
+          // Batch 2 also starts executing asynchronously -> BOTH batches now in flight simultaneously!
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", b152_2},
+                           {"status", "running"},
+                           {"summary", "flanking tank squad"},
+                           {"frame_seq", 971},
+                           {"results", json::array({{{"kind", "drag"}, {"ok", true}, {"status", "running"}}})}});
+          if (auto q152_3 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp3 = StagePayload::from_value(q152_3->data);
+            const auto& m3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string t3;
+            if (m3.is_str()) t3 = m3.as_str();
+            else if (m3.is_array()) {
+              for (const auto& p : m3.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) t3 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o3 = json::parse(t3);
+            check(o3.contains("in_flight_tools") &&
+                      o3["in_flight_tools"].size() == 2 &&
+                      o3["in_flight_tools"][0].contains("elapsed_ms") &&
+                      o3["in_flight_tools"][1].contains("elapsed_ms"),
+                  "W152 overlapping supplementary dispatch did not expose both in_flight_tools with elapsed_ms");
+            h4.complete(q152_3->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nclick 580 120\n</sky_cmd>"));
+          }
+          auto c152_3 = client.wait_for("computer.commands");
+          check(c152_3.has_value(), "W152 batch 3 missing commands");
+          check(client.wait_for("response.completed").has_value(), "W152 batch 3 missing completed");
+          const std::string b152_3 = c152_3 ? c152_3->value("batch_id", "b3") : "b3";
+
+          // Batch 1 finishes OK while Batch 2 is still running; Batch 3 enters running!
+          client.send(json{{"type", "computer.async.result"},
+                           {"batch_id", b152_1},
+                           {"kind", "click"},
+                           {"ok", true},
+                           {"summary", "power plant ready to place"},
+                           {"output", "Construction complete"}});
+          check(client.wait_for("computer.status").has_value(), "W152 b1 async completion status missing");
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", b152_3},
+                           {"status", "running"},
+                           {"summary", "radar scan"},
+                           {"frame_seq", 972},
+                           {"results", json::array({{{"kind", "click"}, {"ok", true}, {"status", "running"}}})}});
+          if (auto q152_4 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp4 = StagePayload::from_value(q152_4->data);
+            const auto& m4 = sp4.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string t4;
+            if (m4.is_str()) t4 = m4.as_str();
+            else if (m4.is_array()) {
+              for (const auto& p : m4.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) t4 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o4 = json::parse(t4);
+            check(o4.contains("completed_async_tools") &&
+                      o4["completed_async_tools"].size() == 1 &&
+                      o4["completed_async_tools"][0].value("batch_id", "") == b152_1 &&
+                      o4.contains("in_flight_tools") &&
+                      o4["in_flight_tools"].size() == 2,
+                  "W152 out-of-order completion did not keep b2+b3 in flight while draining b1");
+            h4.complete(q152_4->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nwait 100\n</sky_cmd>"));
+          }
+          auto c152_4 = client.wait_for("computer.commands");
+          check(c152_4.has_value(), "W152 batch 4 missing commands");
+          check(client.wait_for("response.completed").has_value(), "W152 batch 4 missing completed");
+
+          // Batch 2 FAILS asynchronously with trigger_turn=true -> wakes immediately with async_error_notice + compact_thinking!
+          client.send(json{{"type", "computer.async.result"},
+                           {"batch_id", b152_2},
+                           {"kind", "drag"},
+                           {"ok", false},
+                           {"error", "placement blocked by fog of war"},
+                           {"trigger_turn", true}});
+          check(client.wait_for("computer.status").has_value(), "W152 b2 error status missing");
+          if (auto q152_5 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp5 = StagePayload::from_value(q152_5->data);
+            auto re5 = sp5.request.params.find("reasoning_effort");
+            const auto& m5 = sp5.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string t5;
+            if (m5.is_str()) t5 = m5.as_str();
+            else if (m5.is_array()) {
+              for (const auto& p : m5.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) t5 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o5 = json::parse(t5);
+            check(o5.contains("async_error_notice") &&
+                      o5.contains("completed_async_tools") &&
+                      !o5["completed_async_tools"][0].value("ok", true) &&
+                      re5 != sp5.request.params.end() &&
+                      re5->second.is_str() && re5->second.as_str() == "minimal",
+                  "W152 async tool failure did not wake with async_error_notice + compact_thinking");
+            h4.complete(q152_5->request_id, "vlm", true,
+                        text_result("<sky_cmd>\nclick 310 260\n</sky_cmd>"));
+          }
+          check(client.wait_for("computer.commands").has_value(), "W152 recovery commands missing");
+          check(client.wait_for("response.completed").has_value(), "W152 recovery completed missing");
+
+          // Cancel remaining in-flight Batch 3 + trigger supplementary turn via video frame tick!
+          client.send(json{{"type", "computer.async.cancel"},
+                           {"batch_id", b152_3},
+                           {"reason", "enemy flank spotted"}});
+          const auto st_cancel = client.wait_for("computer.status");
+          check(st_cancel.has_value() &&
+                    st_cancel->value("phase", "") == "async_tool_cancelled" &&
+                    st_cancel->value("cancelled", false) &&
+                    st_cancel->value("in_flight_count", -1) == 0,
+                "W152 computer.async.cancel did not cancel b3 cleanly");
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                           {"width", 1280},
+                           {"height", 720},
+                           {"frame_seq", 973},
+                           {"passive", true},
+                           {"trigger_turn", true}});
+          // First submit is append_frame, second is the video-triggered query carrying the cancel record!
+          if (auto q152_ing = h4.next_submit(h4.vlm_recv)) {
+            h4.complete(q152_ing->request_id, "vlm", true, text_result("{\"status\":\"ok\"}"));
+          }
+          check(client.wait_for("screen.memory.updated").has_value(), "W152 trigger frame ingest missing");
+          if (auto q152_6 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp6 = StagePayload::from_value(q152_6->data);
+            const auto& m6 = sp6.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            std::string t6;
+            if (m6.is_str()) t6 = m6.as_str();
+            else if (m6.is_array()) {
+              for (const auto& p : m6.as_array()) {
+                if (p.is_map() && p.as_map().count("text")) t6 += p.as_map().at("text").as_str();
+              }
+            }
+            const json o6 = json::parse(t6);
+            check(o6.contains("completed_async_tools") &&
+                      o6["completed_async_tools"][0].value("batch_id", "") == b152_3 &&
+                      o6["completed_async_tools"][0].value("error", "").find("enemy flank spotted") != std::string::npos,
+                  "W152 video-triggered turn did not deliver cancelled batch record");
+            h4.complete(q152_6->request_id, "vlm", true,
+                        text_result("<sky_cmd>\ndone full duplex async verified\n</sky_cmd>"));
+          }
+          auto c152_done = client.wait_for("computer.commands");
+          check(c152_done.has_value(), "W152 final done command missing");
+          check(client.wait_for("response.completed").has_value(), "W152 final done completed missing");
+          client.send(json{{"type", "computer.command.results"},
+                           {"batch_id", c152_done ? c152_done->value("batch_id", "bd") : "bd"},
+                           {"aborted", false},
+                           {"has_done", true},
+                           {"results", json::array({{{"kind", "done"}, {"ok", true}}})}});
         }
       }
     }

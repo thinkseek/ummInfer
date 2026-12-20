@@ -139,6 +139,9 @@ def build_items_and_meta(rep: dict):
             if acts:
                 txt = " · ".join(acts) + f"   {tr['latency_ms']:.0f} ms"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": txt, "life": 2.4})
+    elif kind == "cnc_rts_async":
+        # Live Wave 152 telemetry rail is already rendered natively inside the 1920x993 studio frame.
+        items = []
 
     items.sort(key=lambda x: x["t"])
     return items
@@ -185,6 +188,15 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
             add(ts, tick(0.05, 560, 46, 0.09))
+    elif kind == "cnc_rts_async":
+        prev_done = 0
+        for tr in rep.get("turns_trace", []):
+            ts = float(tr["t_video"]) / speed
+            if tr.get("cmds", "wait") != "wait":
+                add(ts, tick(0.045, 520, 52, 0.08))
+            if tr.get("async_done_total", 0) > prev_done:
+                add(ts + 0.015, tick(0.08, 780, 32, 0.07))
+                prev_done = tr.get("async_done_total", 0)
 
     for d in rep.get("dialogue", []):
         who = d.get("who") or ("you" if d.get("role") == "user" else "model")
@@ -255,6 +267,12 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
             d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(188 * a),))
             d.text((82, H - 190), "Code -> Visually Debug -> Play", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
             d.text((86, H - 106), "100% authored, inspected, upgraded & played live by DeepSeek-V4.1", font=SERIF_MID, fill=BRASS + (int(245 * a),))
+    elif kind == "cnc_rts_async":
+        if t_out < 3.6:
+            a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
+            d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(196 * a),))
+            d.text((82, H - 190), "Command & Conquer · Live 1× RTS", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
+            d.text((86, H - 106), f"{rep['model']}  ·  Wave 152 full-duplex async tools  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
 
     draw_danmaku(d, t_out, items)
     return ov
@@ -279,6 +297,13 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_MID, f"{cleared} consecutive cacti cleared  ·  score {rep['best_score']}  ·  100% pure pixels"),
             (SERIF_MID, f"median {rep['total_ms_p50']:.0f} ms e2e (~{max(120.0, rep['total_ms_p50'] - 45.0):.0f} ms on server)  ·  zero DOM access"),
             (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
+        ]
+    elif kind == "cnc_rts_async":
+        lines = [
+            (SERIF_BIG, "Command & Conquer · Live 1× RTS"),
+            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {rep['async_results_completed']} async results  ·  {rep['overlapping_async_turns']} overlapping turns"),
+            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e (last 40: {rep['latency_ms_last40_p50']:.0f} ms)  ·  {rep['live_frames_sent']} live frames  ·  {rep['async_errors_recovered']} error recoveries"),
+            (SANS, f"ummInfer  ·  {rep['model']}  ·  Wave 152 full-duplex async  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})
@@ -432,7 +457,7 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
         return cached_im
 
     poster_saved = False
-    poster_t = min(body_dur * 0.72, max(4.0, body_dur - 4.0))
+    poster_t = 74.0 if (kind == "cnc_rts_async" and body_dur > 80.0) else min(body_dur * 0.72, max(4.0, body_dur - 4.0))
     for fi in range(total_frames):
         t_out = fi / FPS
         t_src = out_to_src(min(kept_dur, t_out * eff_speed))
@@ -455,8 +480,8 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
 
     # Generate lightweight GIF preview (first 12s after t=3s, 640px wide, 10fps)
     if out_gif:
-        gif_start = min(3.0, max(0.0, body_dur * 0.2))
-        gif_dur = min(10.0, max(3.0, body_dur - gif_start))
+        gif_start = 10.0 if (kind == "cnc_rts_async" and body_dur > 24.0) else min(3.0, max(0.0, body_dur * 0.2))
+        gif_dur = min(12.0 if kind == "cnc_rts_async" else 10.0, max(3.0, body_dur - gif_start))
         subprocess.run([
             "ffmpeg", "-y", "-ss", f"{gif_start:.2f}", "-t", f"{gif_dur:.2f}", "-i", str(out_mp4),
             "-vf", "fps=10,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=96[p];[s1][p]paletteuse=dither=bayer",
