@@ -422,6 +422,7 @@ struct Harness {
   IpcDir dir;
   PullSocket asr_recv;
   PullSocket vlm_recv;
+  PullSocket vlm2_recv;
   PullSocket image_recv;
   PullSocket tts_recv;
   PullSocket video_recv;
@@ -438,6 +439,7 @@ struct Harness {
       : dir(IpcDir::create(tag)),
         asr_recv(dir.endpoint("asr"), true),
         vlm_recv(dir.endpoint("vlm"), true),
+        vlm2_recv(dir.endpoint("vlm2"), true),
         image_recv(dir.endpoint("image"), true),
         tts_recv(dir.endpoint("tts"), true),
         video_recv(dir.endpoint("video"), true),
@@ -445,12 +447,14 @@ struct Harness {
         coordinator(dir.endpoint("done"), dir.endpoint("abort")) {
     asr_recv.start();
     vlm_recv.start();
+    vlm2_recv.start();
     image_recv.start();
     tts_recv.start();
     video_recv.start();
     coordinator.register_stage("asr", dir.endpoint("asr"));
     coordinator.register_stage("vlm", dir.endpoint("vlm"));
     // Optional legs stay out of the readiness gate, matching production wiring.
+    coordinator.register_stage("vlm2", dir.endpoint("vlm2"));
     coordinator.register_stage("image", dir.endpoint("image"));
     coordinator.register_stage("tts", dir.endpoint("tts"));
     coordinator.register_stage("video", dir.endpoint("video"));
@@ -478,6 +482,7 @@ struct Harness {
     event_push.close();
     asr_recv.close();
     vlm_recv.close();
+    vlm2_recv.close();
     image_recv.close();
     tts_recv.close();
     video_recv.close();
@@ -489,6 +494,7 @@ struct Harness {
     // stage records them and skips to the next submit frame.
     const char* leg = (&socket == &asr_recv)     ? "asr"
                       : (&socket == &vlm_recv)   ? "vlm"
+                      : (&socket == &vlm2_recv)  ? "vlm2"
                       : (&socket == &image_recv) ? "image"
                       : (&socket == &video_recv) ? "video"
                                                  : "tts";

@@ -3236,9 +3236,62 @@ class SkyTagStreamFilter {
   std::vector<std::string> parse_errors_;
 };
 
+inline std::string sky_fast_action_tool_specs_json() {
+  static const char* kFastSpecs = R"JSON([
+  {"type":"function","function":{"name":"click","description":"Left-click at 1:1 image pixel (x,y).","parameters":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}}},
+  {"type":"function","function":{"name":"right_click","description":"Right-click at (x,y).","parameters":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}}},
+  {"type":"function","function":{"name":"drag","description":"Drag from (x1,y1) to (x2,y2).","parameters":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"}},"required":["x1","y1","x2","y2"]}}},
+  {"type":"function","function":{"name":"press","description":"Press a single key (left,right,up,down,space,enter,escape).","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}},
+  {"type":"function","function":{"name":"scroll","description":"Scroll at (x,y) by dy.","parameters":{"type":"object","properties":{"dy":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"}},"required":["dy"]}}},
+  {"type":"function","function":{"name":"wait","description":"Wait ms milliseconds.","parameters":{"type":"object","properties":{"ms":{"type":"integer"}}}}},
+  {"type":"function","function":{"name":"finish_task","description":"Finish when goal is complete.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}
+])JSON";
+  return kFastSpecs;
+}
+
 inline std::string default_sky_system_prompt(
     int screen_w, int screen_h, bool voice_output = false,
-    bool async_tools = false, const std::string& domain_skill = "") {
+    bool async_tools = false, const std::string& domain_skill = "",
+    bool compact_action_tags = false) {
+  const std::string sk = lower_ascii(domain_skill);
+  // Wave 154: Ultra-compact realtime fast-action system prompt (~260 tokens vs
+  // ~2,500 tokens) when running fast interactive profiles (`board`/`reflex`/`rts`)
+  // in `async_tools=true` mode — cuts KV prefix 8x-18x and accelerates every
+  // 40-layer prefill & attention pass without dropping any core OVP/domain law.
+  if (async_tools && (sk == "board" || sk == "reflex" || sk == "rts")) {
+    std::ostringstream fast;
+    fast << "You are ummInfer Sky, an ultra-fast real-time visual agent ("
+         << screen_w << "x" << screen_h
+         << " exact 1:1 pixel coordinates, X 0.." << screen_w << ", Y 0.."
+         << screen_h << ").\n";
+    if (compact_action_tags) {
+      fast << "ACTION FORMAT (STRICT, ZERO PROSE): Emit ONLY one compact tag per turn: "
+              "<sky_cmd>press left</sky_cmd>, <sky_cmd>click x y</sky_cmd>, "
+              "<sky_cmd>right_click x y</sky_cmd>, <sky_cmd>drag x1 y1 x2 y2</sky_cmd>, "
+              "or <sky_cmd>done summary</sky_cmd>. Never write explanations.\n";
+    } else {
+      fast << "Emit 1-2 crisp tool calls per turn, zero prose.\n";
+    }
+    fast << "CORE REALTIME LAWS (`async_tools=true`):\n"
+         << "1. OVP RULE (Observe->Verify->Pivot, Max 2 Tries): Verify visual change on the newest frame. "
+            "Never repeat the exact same blocked coordinate/key >2 times; pivot immediately.\n"
+         << "2. ASYNC CONCURRENCY: Never re-click a job already in `in_flight_tools` and never emit `wait` "
+            "while active actions exist — immediately switch threads!\n"
+         << "3. PRIORITY (P0>P1>P2): Handle `completed_async_tools` READY/errors & `pending_actionable` "
+            "alerts FIRST, then react to live threats/changes, then explore & expand.\n";
+    if (sk == "rts") {
+      fast << "RTS SKILL (`skill_profile=rts`) — MACRO-MICRO INTERLEAVING: Interleave 1 sidebar build with "
+              "4-8 turns of tank drag-select, enemy attacks & fog-of-war scouting. Brackets around a friendly "
+              "unit = ALREADY SELECTED (click enemies/fog, never click the selected unit again). Place READY "
+              "buildings immediately beside your base.\n";
+    } else if (sk == "reflex") {
+      fast << "REFLEX SKILL: Anticipate moving hazards 200-300ms ahead; emit 1 atomic action at max cadence.\n";
+    } else if (sk == "board") {
+      fast << "BOARD SKILL: Maintain core positional invariants across turns; if `chg=0`/`screen_changed=false`, "
+              "that direction is blocked — immediately pick a different valid direction.\n";
+    }
+    return fast.str();
+  }
   const int cx = screen_w / 2;
   const int cy = screen_h / 2;
   const int x25 = screen_w / 4;
@@ -3380,7 +3433,6 @@ inline std::string default_sky_system_prompt(
            "[P2] Actively explore unknown regions and advance primary goals at crisp 1-2 tool calls "
            "per turn (zero prose; skip `zoom_region` for targets >= 16px).\n";
   }
-  const std::string sk = lower_ascii(domain_skill);
   if (sk == "rts") {
     oss << "- [Domain Skill — Real-Time Strategy (`skill_profile=rts`)]:\n"
            "  * MACRO-MICRO INTERLEAVING: Click 1 sidebar build icon to start a multi-second "

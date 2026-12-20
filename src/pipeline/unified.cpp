@@ -309,7 +309,15 @@ std::string UnifiedEngine::submit(StagePayload payload) {
     }
     vlm_payload.request.metadata = record.vlm_metadata;
     record.phase = Phase::kVlm;
-    request_id = coordinator_.submit(vlm_payload, config_.vlm_stage);
+    std::string target_vlm = config_.vlm_stage;
+    if (!config_.vlm_secondary_stage.empty()) {
+      auto lane_it = vlm_payload.request.params.find("vlm_lane");
+      if (lane_it != vlm_payload.request.params.end() &&
+          lane_it->second.is_int() && lane_it->second.as_int() == 1) {
+        target_vlm = config_.vlm_secondary_stage;
+      }
+    }
+    request_id = coordinator_.submit(vlm_payload, target_vlm);
     record.vlm_id = request_id;
     record.vlm_started = record.started;
   }
@@ -461,7 +469,11 @@ void UnifiedEngine::handle_stream(const StreamMessage& msg) {
     if (record_it != records_.end() && record_it->second.phase != Phase::kDone) {
       Record& record = record_it->second;
       const std::string& unified_id = record_it->first;
-      if (msg.from_stage == config_.vlm_stage) {
+      const bool from_vlm =
+          (msg.from_stage == config_.vlm_stage) ||
+          (!config_.vlm_secondary_stage.empty() &&
+           msg.from_stage == config_.vlm_secondary_stage);
+      if (from_vlm) {
         if (record.phase == Phase::kVlm) {
           const std::string_view thinking =
               unified_detail::chunk_thinking(msg.chunk);
@@ -686,7 +698,15 @@ void UnifiedEngine::start_vlm_locked(const std::string& request_id,
   record.vlm_state = LegState::kRunning;
   record.public_info.current_stage = kVlmStageId;
   record.vlm_started = std::chrono::steady_clock::now();
-  coordinator_.submit(vlm_payload, config_.vlm_stage);
+  std::string target_vlm = config_.vlm_stage;
+  if (!config_.vlm_secondary_stage.empty()) {
+    auto lane_it = vlm_payload.request.params.find("vlm_lane");
+    if (lane_it != vlm_payload.request.params.end() &&
+        lane_it->second.is_int() && lane_it->second.as_int() == 1) {
+      target_vlm = config_.vlm_secondary_stage;
+    }
+  }
+  coordinator_.submit(vlm_payload, target_vlm);
 }
 
 

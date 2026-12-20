@@ -4090,7 +4090,8 @@ struct Engine::Impl {
       int max_new_tokens, bool use_dspark, const TokenCallback& on_token,
       const AbortCallback& abort_cb, bool commit_to_stream,
       const Engine::LiveFrameCallback& on_live_frame,
-      const SamplingOptions& sampling) {
+      const SamplingOptions& sampling,
+      const ImageInput* attached_image = nullptr) {
     auto it = visual_sessions_.find(session_id);
     if (it == visual_sessions_.end()) {
       throw std::runtime_error("stream_visual_query: unknown session " +
@@ -4117,12 +4118,20 @@ struct Engine::Impl {
       live_visual_session_id_.clear();
     }
 
+    PreparedVision pv;
+    const std::vector<int>* eff_ids = &query_token_ids;
+    if (attached_image != nullptr) {
+      const std::vector<ImageInput> imgs{*attached_image};
+      pv = prepare_vision_inputs(query_token_ids, imgs);
+      eff_ids = &pv.expanded_ids;
+    }
+
     const int base_len = cur_pos_;
     const int initial_live_frames = sess.stats.live_frames_injected;
     if (commit_to_stream) {
       save_rollback_tail(run_ds);
     }
-    const int q_len = static_cast<int>(query_token_ids.size());
+    const int q_len = static_cast<int>(eff_ids->size());
     {
       const int64_t phys_avail =
           static_cast<int64_t>(max_seq_) - base_len - q_len - kDsparkVerifyWidth;
@@ -4141,15 +4150,25 @@ struct Engine::Impl {
     res.prefix_cache_hit_tokens = base_len;
     const auto t_pre = std::chrono::steady_clock::now();
     double eng_ms = 0.0;
-    prefill_slice(query_token_ids.data(), nullptr, nullptr, base_len, q_len,
-                  run_ds, /*compute_last_logits=*/true, sampling, nullptr,
-                  nullptr, 0, &eng_ms);
+    prefill_slice(eff_ids->data(),
+                  pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
+                  pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr,
+                  base_len, q_len, run_ds, /*compute_last_logits=*/true,
+                  sampling,
+                  pv.num_vision_tokens > 0 ? vision_embeds_dev_ : nullptr,
+                  pv.num_vision_tokens > 0 ? vision_pos_dev_ : nullptr,
+                  pv.num_vision_tokens, &eng_ms);
     res.engram_h2d_ms += eng_ms;
     DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_out_, d_sampled_tokens_,
                                      sizeof(int), cudaMemcpyDeviceToHost,
                                      stream_));
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     res.prefill_ms = ms_since(t_pre);
+    if (attached_image != nullptr) {
+      sess.stats.frames_ingested += 1;
+      sess.stats.last_vision_ms = pv.vision_ms;
+      sess.stats.last_prefill_ms = res.prefill_ms;
+    }
     const int first_tok = h_pinned_out_[0];
 
     bool external_aborted = false;
@@ -4182,13 +4201,24 @@ struct Engine::Impl {
         throw GenerationAborted("aborted during stream_visual_query");
       }
       if (sess.ctrl) {
-        std::vector<int> committed = query_token_ids;
         const int gen_in_kv = std::max(0, cur_pos_ - (base_len + q_len));
         const int n_append =
             std::min(gen_in_kv, static_cast<int>(res.ids.size()));
-        committed.insert(committed.end(), res.ids.begin(),
-                         res.ids.begin() + n_append);
-        (void)sess.ctrl->begin_chunk(committed, /*pin=*/true);
+        if (attached_image != nullptr) {
+          // Keep visual frame chunks evictable under rolling visual_budget_tokens
+          // while pinning the short assistant action tokens!
+          (void)sess.ctrl->begin_chunk(*eff_ids, /*pin=*/false);
+          if (n_append > 0) {
+            std::vector<int> gen_only(res.ids.begin(),
+                                      res.ids.begin() + n_append);
+            (void)sess.ctrl->begin_chunk(gen_only, /*pin=*/true);
+          }
+        } else {
+          std::vector<int> committed = *eff_ids;
+          committed.insert(committed.end(), res.ids.begin(),
+                           res.ids.begin() + n_append);
+          (void)sess.ctrl->begin_chunk(committed, /*pin=*/true);
+        }
         const auto plans = sess.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];
@@ -5306,7 +5336,8 @@ struct Engine::FullTpCluster {
       int max_new_tokens, bool use_dspark, const TokenCallback& on_token,
       const AbortCallback& abort_cb, bool commit_to_stream,
       const Engine::LiveFrameCallback& on_live_frame,
-      const SamplingOptions& sampling) {
+      const SamplingOptions& sampling,
+      const ImageInput* attached_image = nullptr) {
     auto it0 = ranks[0]->visual_sessions_.find(session_id);
     if (it0 == ranks[0]->visual_sessions_.end()) {
       throw std::runtime_error("stream_visual_query: unknown session " +
@@ -5322,6 +5353,16 @@ struct Engine::FullTpCluster {
     auto& sess0 = it0->second;
     const bool run_ds = use_dspark && ranks[0]->enable_dspark_ &&
                         ranks[0]->weights_->dspark.loaded && sess0.track_dspark;
+
+    PreparedVision pv;
+    const std::vector<int>* eff_ids = &query_token_ids;
+    if (attached_image != nullptr) {
+      DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+      const std::vector<ImageInput> imgs{*attached_image};
+      pv = ranks[0]->prepare_vision_inputs(query_token_ids, imgs);
+      broadcast_vision_from_rank0(pv.num_vision_tokens);
+      eff_ids = &pv.expanded_ids;
+    }
 
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
@@ -5341,7 +5382,7 @@ struct Engine::FullTpCluster {
     const int base_len = ranks[0]->cur_pos_;
     const int64_t base_rope_off = ranks[0]->rope_offset_;
     const int initial_live_frames = sess0.stats.live_frames_injected;
-    const int q_len = static_cast<int>(query_token_ids.size());
+    const int q_len = static_cast<int>(eff_ids->size());
     int clamped_max_new = max_new_tokens;
     {
       const int64_t phys_avail = static_cast<int64_t>(ranks[0]->max_seq_) -
@@ -5367,9 +5408,14 @@ struct Engine::FullTpCluster {
         impl->save_rollback_tail(run_ds);
       }
       double em = 0.0;
-      impl->prefill_slice(query_token_ids.data(), nullptr, nullptr, base_len,
-                          q_len, run_ds, /*compute_last_logits=*/true, sampling,
-                          nullptr, nullptr, 0, &em);
+      impl->prefill_slice(
+          eff_ids->data(),
+          pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
+          pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr, base_len,
+          q_len, run_ds, /*compute_last_logits=*/true, sampling,
+          pv.num_vision_tokens > 0 ? impl->vision_embeds_dev_ : nullptr,
+          pv.num_vision_tokens > 0 ? impl->vision_pos_dev_ : nullptr,
+          pv.num_vision_tokens, &em);
       if (r == 0) {
         eng_ms = em;
         DSV41_CUDA_CHECK(cudaMemcpyAsync(
@@ -5380,6 +5426,11 @@ struct Engine::FullTpCluster {
     });
     res.engram_h2d_ms += eng_ms;
     res.prefill_ms = ms_since(t_pre);
+    if (attached_image != nullptr) {
+      sess0.stats.frames_ingested += 1;
+      sess0.stats.last_vision_ms = pv.vision_ms;
+      sess0.stats.last_prefill_ms = res.prefill_ms;
+    }
     const int first_tok = ranks[0]->h_pinned_out_[0];
 
     bool external_aborted = false;
@@ -5416,14 +5467,23 @@ struct Engine::FullTpCluster {
         throw GenerationAborted("aborted during TP stream_visual_query");
       }
       if (sess0.ctrl) {
-        std::vector<int> committed = query_token_ids;
         const int gen_in_kv =
             std::max(0, ranks[0]->cur_pos_ - (base_len + q_len));
         const int n_append =
             std::min(gen_in_kv, static_cast<int>(res.ids.size()));
-        committed.insert(committed.end(), res.ids.begin(),
-                         res.ids.begin() + n_append);
-        (void)sess0.ctrl->begin_chunk(committed, /*pin=*/true);
+        if (attached_image != nullptr) {
+          (void)sess0.ctrl->begin_chunk(*eff_ids, /*pin=*/false);
+          if (n_append > 0) {
+            std::vector<int> gen_only(res.ids.begin(),
+                                      res.ids.begin() + n_append);
+            (void)sess0.ctrl->begin_chunk(gen_only, /*pin=*/true);
+          }
+        } else {
+          std::vector<int> committed = *eff_ids;
+          committed.insert(committed.end(), res.ids.begin(),
+                           res.ids.begin() + n_append);
+          (void)sess0.ctrl->begin_chunk(committed, /*pin=*/true);
+        }
         const auto plans = sess0.ctrl->step_evict(nullptr);
         if (!plans.empty() && plans[0].changed) {
           const auto& keep_cols = plans[0].keep_cols[0];
@@ -5626,15 +5686,16 @@ GenResult Engine::stream_visual_query(const std::string& session_id,
                                       AbortCallback abort_cb,
                                       bool commit_to_stream,
                                       LiveFrameCallback on_live_frame,
-                                      const SamplingOptions& sampling) {
+                                      const SamplingOptions& sampling,
+                                      const ImageInput* attached_image) {
   if (full_tp_) {
     return full_tp_->stream_visual_query(
         session_id, query_token_ids, max_new_tokens, use_dspark, on_token,
-        abort_cb, commit_to_stream, on_live_frame, sampling);
+        abort_cb, commit_to_stream, on_live_frame, sampling, attached_image);
   }
   return impl_->stream_visual_query_single(
       session_id, query_token_ids, max_new_tokens, use_dspark, on_token,
-      abort_cb, commit_to_stream, on_live_frame, sampling);
+      abort_cb, commit_to_stream, on_live_frame, sampling, attached_image);
 }
 
 Engine::StreamVisualMemoryStats Engine::stream_visual_stats(

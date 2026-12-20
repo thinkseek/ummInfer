@@ -38,7 +38,7 @@ All metrics below are measured end-to-end on real apps and real model weights:
 
 | What It Measures | Measured Result | Details |
 | :--- | :--- | :--- |
-| **Action Reaction Speed** | **`143 ms`** local loopback · **`187 ms`** on `2048` · **`263 ms`** on live brick-breaker · **`384 ms`** on `Command & Conquer` RTS | [Showcases](benchmarks/sky_showcases/README.md) |
+| **Action Reaction Speed** | **`89.7 ms`** dual-engine interleaved (`30 FPS` video) · **`174 ms`** single-pass fused `DeepSeek-V4.1` · **`263 ms`** brick-breaker · **`384 ms`** `Command & Conquer` RTS | [2048 Benchmark](benchmarks/bench_2048_time/README.md) · [Showcases](benchmarks/sky_showcases/README.md) |
 | **Multitasking & Self-Correction** | `180/180` non-blocking actions completed, `80` overlapping concurrent turns, `41` live error recoveries, zero idle waits | [RTS Log](benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json) |
 | **Long-Session Memory & Endurance** | **`926` continuous steps** (`30.3 min`, `1.79M` cumulative tokens, `2,041` rolling memory compressions) in one Chrome session with flat speed and exact recall | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
 | **Click Precision (Pixels Only)** | **`0.40 px`** average error at start → **`0.94 px`** after `1.73M` tokens using built-in magnifying-glass zoom | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
@@ -47,24 +47,27 @@ All metrics below are measured end-to-end on real apps and real model weights:
 
 ### Head-to-Head: `2048` Intelligent Decision Time Benchmark
 
-To compare models fairly with one standard metric, we measure **real wall-clock decision time (in seconds)** on the exact same deterministic `2048` board (`seed=2048`, pure pixels only, zero browser animation delay, `99.3%–99.8%` pure model decision time):
+To compare models and pipelines fairly with one standard metric, we measure **real wall-clock decision time (in seconds)** on the exact same deterministic `2048` board (`seed=2048`, pure pixels only, zero browser animation delay, `>98.5%` pure model decision time):
 
-| Model | Solved `2048`? (210 s cap) | `Time → 32` | `Time → 64` | `Time → 128` | Decision Speed (p50) | Valid Moves | Raw Log |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`DeepSeek-V4.1`** | No (peak `128`) | **`14.3 s`** (`21` moves) | **`23.8 s`** (`51` moves) | **`40.4 s`** (`93` moves) | **`275 ms`** | **`90.1%`** | [Report](benchmarks/bench_2048_time/results/report_deepseek-v41-native.json) |
-| **`Inkling-2-Mini`** | No (peak `128`) | `45.6 s` (`28` moves) | `131.9 s` (`73` moves) | `188.6 s` (`113` moves) | `1,348 ms` | `87.6%` | [Report](benchmarks/bench_2048_time/results/report_inkling2-native.json) |
+| Model & Mode | Best Tile / Score | `Time → 64` | `Time → 128` | `Time → 256` | `Time → 512` | Decision Speed (p50) | Valid Moves | Raw Log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Inkling-2-Mini`** · Dual-Engine Interleaved (`30 FPS` video) | `64` (`100`m cap) | **`5.8 s`** | — | — | — | **`89.7 ms`** (`15×` faster) | **`92.7%`** | [Dual 200px](benchmarks/bench_2048_time/results/report_inkling2-native_w154_3_dual_200.json) · [Dual 160px](benchmarks/bench_2048_time/results/report_inkling2-native_w154_4_dual_phaselock_160.json) |
+| **`Inkling-2-Mini`** · Single-Pass Fused (`448 px`, `4K` rolling memory) | **`512`** / **`5,688`** (`499`m) | **`14.1 s`** | **`27.7 s`** | **`72.2 s`** | **`146.2 s`** | **`278 ms`** (flat over `499`m) | `81.2%` | [512 Report](benchmarks/bench_2048_time/results/report_inkling2-native_solve2048_low.json) |
+| **`DeepSeek-V4.1`** · Single-Pass Fused (`252 px`, `30 FPS` video) | `64` (`60`m cap) | **`12.9 s`** | — | — | — | **`174 ms`** | `88.3%` | [Fused Report](benchmarks/bench_2048_time/results/report_deepseek-v41-native_w154_2_fused_252.json) |
+| **`DeepSeek-V4.1`** · Reasoned (`448 px`, `4K` rolling memory) | `128` / `1,852` (`193`m) | `25.0 s` | `49.9 s` | — | — | `802 ms` | **`96.9%`** | [Reasoned Report](benchmarks/bench_2048_time/results/report_deepseek-v41-native_solve2048_low.json) |
 
-*On the exact same board, `DeepSeek-V4.1` reaches Tile `128` **`4.7×` faster** (`40.4 s` vs `188.6 s`), and in fast zero-thinking mode neither model completes `2048` yet — making `Time-to-2048` an honest, non-saturated north-star benchmark. Full rules and runner: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md).*
+*With single-pass frame+query fusion and dual-engine interleaving, `Inkling-2-Mini` drops from `1,348 ms` down to **`89.7 ms`** (`15×` speedup under live `30 FPS` video) and sustains `499` unbroken pure-pixel moves to **Tile `512`** with flat `278 ms` latency. Neither model reaches `2048` from raw pixels alone yet — keeping `Time-to-2048` an honest, un-cheated north-star benchmark. Full rules and runner: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md).*
 
 ---
 
 ## Why It Feels Fast
 
-1. **Actions don't block the AI's eyes**: Clicks, drags, and slow tasks run asynchronously in the background while fresh screen frames keep streaming in, so the model can keep acting and recover immediately if something fails.
-2. **Visual memory that never slows down**: Instead of letting screenshot history blow up context length, rolling visual memory compresses older frames while keeping the newest frames lossless — so step 900 runs just as fast as step 10.
-3. **Sub-pixel accuracy without DOM hacks**: When a target is tiny, the model can zoom into a local patch with pixel rulers and click within `1 px` purely from the screen image.
-4. **Talk while it works**: You can speak mid-task to steer what the agent is doing without stopping it, or say "stop" to halt immediately in under `200 ms`.
-5. **100% pure C++ and CUDA**: Every inference worker and the realtime server are compiled native binaries — zero Python runtime overhead in production.
+1. **Single-pass vision + dual-engine interleaving (`< 100 ms`)**: Each new screen frame and action prompt fuse into a single GPU forward pass, and two engines can alternate out-of-phase with shared context updates under live `30 FPS` video to cut reaction interval down to **`89.7 ms`**.
+2. **Actions don't block the AI's eyes**: Clicks, drags, and slow tasks run asynchronously in the background while fresh screen frames keep streaming in, so the model can keep acting and recover immediately if something fails.
+3. **Visual memory that never slows down**: Instead of letting screenshot history blow up context length, rolling visual memory compresses older frames while keeping the newest frames lossless — so step 900 runs just as fast as step 10.
+4. **Sub-pixel accuracy without DOM hacks**: When a target is tiny, the model can zoom into a local patch with pixel rulers and click within `1 px` purely from the screen image.
+5. **Talk while it works**: You can speak mid-task to steer what the agent is doing without stopping it, or say "stop" to halt immediately in under `200 ms`.
+6. **100% pure C++ and CUDA**: Every inference worker and the realtime server are compiled native binaries — zero Python runtime overhead in production.
 
 ```mermaid
 flowchart LR

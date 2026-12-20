@@ -1676,6 +1676,8 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           if (engine->stream_visual_stats(sid).session_id.empty()) {
             engine->stream_visual_reset(sid, build_sys_ids(), make_vs_cfg());
           }
+          std::vector<int> fused_q_ids;
+          const inkling2::ImageInput* fused_img = nullptr;
           if (has_attached) {
             const std::string meta = param_str("visual_frame_meta", "[CURRENT SCREEN]");
             const bool is_tool_turn =
@@ -1685,12 +1687,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                 is_tool_turn
                     ? (vs_tool_name.empty() ? std::string("desktop") : vs_tool_name)
                     : std::string("");
-            // For tool turns, image is attached under <|message_tool|> with empty
-            // meta here because the tool result JSON already carries screen meta.
-            engine->stream_visual_append_frame(
-                sid, build_frame_ids(is_tool_turn ? "" : meta, frame_tool_role),
-                attached_img);
+            // Wave 154.2 True Single-Pass CUDA Fused Frame+Query: merge frame
+            // tokens + query tokens into ONE forward_body pass instead of 2!
+            fused_q_ids = build_frame_ids(is_tool_turn ? "" : meta, frame_tool_role);
+            fused_q_ids.insert(fused_q_ids.end(), q_ids.begin(), q_ids.end());
+            fused_img = &attached_img;
           }
+          const std::vector<int>& run_q_ids = has_attached ? fused_q_ids : q_ids;
           auto abort_cb = [&tracker]() { return tracker(); };
           auto on_live_frame = [stream, req_id, &pending_utf8, &channel,
                                 &model_header_buf, &tool_payload_buf,
@@ -1725,10 +1728,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             }
           };
           try {
-            gen = engine->stream_visual_query(sid, q_ids, gen_max_tokens,
+            gen = engine->stream_visual_query(sid, run_q_ids, gen_max_tokens,
                                               /*use_mtp=*/use_mtp, emit_token,
                                               abort_cb, stream_commit,
-                                              on_live_frame);
+                                              on_live_frame, fused_img);
           } catch (const inkling2::GenerationAborted&) {
             if (!visible_cap_reached || tracker()) throw;
           }
