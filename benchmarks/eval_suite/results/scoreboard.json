@@ -1,15 +1,16 @@
 {
   "suite": "ummInfer Unified 6-Axis Hard Benchmark Suite",
   "version": "1.1",
-  "generated_utc": "2026-12-20T11:32:16Z",
+  "generated_utc": "2026-12-20T11:59:57Z",
   "headline": {
     "peak_decision_ms_p50": 18.4,
     "peak_speedup_vs_live_baseline": 94.8,
     "peak_speedup_vs_localhost_baseline": 73.2,
     "2048_pure_vision_solved": true,
     "2048_exact_pixel_ocr_pct": 100.0,
-    "office_workflows_passed": "3/3",
-    "office_checks_passed": "22/22"
+    "office_marathon_steps": 68,
+    "office_checks_passed": "34/34",
+    "office_deliverables_exported": 4
   },
   "axes": {
     "axis1_speed_30fps": [
@@ -381,14 +382,15 @@
       }
     },
     "axis3_office_workflows": {
-      "benchmark": "3 High-Frequency Office Workflows (Finance Audit + Mid-Task Steer, Multi-Vendor PO + Safety Stop, Live Code Bugfix)",
+      "benchmark": "5-Module Q4 Board Close & Release Delivery (>50 Steps, 4 Real Exported Files)",
       "model": "deepseek-v41-native",
-      "passed_workflows": 3,
-      "total_workflows": 3,
-      "checks_passed": 22,
-      "checks_total": 22,
-      "total_turns": 26,
-      "latency_ms_p50": 665.0
+      "passed": true,
+      "turns": 68,
+      "wall_seconds": 72.98,
+      "checks_passed": 34,
+      "checks_total": 34,
+      "deliverables_exported": 4,
+      "latency_ms_p50": 741.0
     },
     "axis4_rts_live": {
       "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused)",

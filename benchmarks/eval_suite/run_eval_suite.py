@@ -144,17 +144,18 @@ def build_scoreboard() -> dict:
         } if ds_vision_agent else None,
     }
 
-    # Axis 3: High-Frequency Office & Productivity Workflows (Eval-Workspace)
+    # Axis 3: End-to-End >50-Step Enterprise Office Delivery Marathon (Eval-Workspace)
     wf_rep = _load("benchmarks/sky_office_workflows/results/office_workflows_report.json")
     eval_office = {
-        "benchmark": "3 High-Frequency Office Workflows (Finance Audit + Mid-Task Steer, Multi-Vendor PO + Safety Stop, Live Code Bugfix)",
+        "benchmark": "5-Module Q4 Board Close & Release Delivery (>50 Steps, 4 Real Exported Files)",
         "model": (wf_rep or {}).get("model", "deepseek-v41-native"),
-        "passed_workflows": (wf_rep or {}).get("passed_workflows", 0),
-        "total_workflows": (wf_rep or {}).get("total_workflows", 3),
-        "checks_passed": (wf_rep or {}).get("total_checks_passed", 0),
-        "checks_total": (wf_rep or {}).get("total_checks", 0),
-        "total_turns": (wf_rep or {}).get("total_turns", 0),
-        "latency_ms_p50": (wf_rep or {}).get("overall_latency_ms_p50", 0.0),
+        "passed": bool((wf_rep or {}).get("passed", False)),
+        "turns": (wf_rep or {}).get("turns", 0),
+        "wall_seconds": (wf_rep or {}).get("wall_seconds", 0.0),
+        "checks_passed": (wf_rep or {}).get("checks_passed", 0),
+        "checks_total": (wf_rep or {}).get("checks_total", 34),
+        "deliverables_exported": len((wf_rep or {}).get("exported_deliverables", [])),
+        "latency_ms_p50": (wf_rep or {}).get("latency_ms_p50", 0.0),
     } if wf_rep else None
 
     # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x)
@@ -215,8 +216,9 @@ def build_scoreboard() -> dict:
             "peak_speedup_vs_localhost_baseline": round(base_ink_ms / max(0.1, fastest_ms), 1),
             "2048_pure_vision_solved": bool((ds_vision_agent or {}).get("solved_target", False)),
             "2048_exact_pixel_ocr_pct": (ds_vision_agent or {}).get("exact_board_ocr_pct", 0.0),
-            "office_workflows_passed": f"{(eval_office or {}).get('passed_workflows', 0)}/{(eval_office or {}).get('total_workflows', 3)}",
-            "office_checks_passed": f"{(eval_office or {}).get('checks_passed', 0)}/{(eval_office or {}).get('checks_total', 0)}",
+            "office_marathon_steps": (eval_office or {}).get("turns", 0),
+            "office_checks_passed": f"{(eval_office or {}).get('checks_passed', 0)}/{(eval_office or {}).get('checks_total', 34)}",
+            "office_deliverables_exported": (eval_office or {}).get("deliverables_exported", 0),
         },
         "axes": {
             "axis1_speed_30fps": speed_rows,
@@ -236,7 +238,7 @@ def render_markdown(sb: dict) -> str:
         "",
         "One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.",
         "",
-        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 OCR) · Office Workflows: **`{h['office_workflows_passed']}` PASSED (`{h['office_checks_passed']}` checks)**.",
+        f"> **Headline Results**: Peak **`{h['peak_decision_ms_p50']:.1f} ms` p50** action latency under continuous 30 FPS video (**`{h['peak_speedup_vs_live_baseline']:.1f}×`** faster than our initial live showcase, **`{h['peak_speedup_vs_localhost_baseline']:.1f}×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`{'YES (Tile 2048)' if h['2048_pure_vision_solved'] else 'In Progress'}`** (`{h['2048_exact_pixel_ocr_pct']:.2f}%` exact 16/16 OCR) · Enterprise Office Marathon: **`{h['office_marathon_steps']}` continuous steps, `{h['office_checks_passed']}` checks PASSED, `{h['office_deliverables_exported']}/4` real files exported**.",
         "",
         "## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video",
         "",
@@ -292,9 +294,9 @@ def render_markdown(sb: dict) -> str:
     a3_off = sb["axes"]["axis3_office_workflows"]
     if a3_off:
         lines.append(
-            f"| **Axis 3 · Office Workflows** | {a3_off['benchmark']} | "
-            f"**`{a3_off['passed_workflows']}/{a3_off['total_workflows']}` workflows PASSED** (`{a3_off['checks_passed']}/{a3_off['checks_total']}` ground-truth checks: live mid-task steer + payment safety stop + real JS bugfix) | "
-            f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 across `{a3_off['total_turns']}` dense 1280×720 turns |"
+            f"| **Axis 3 · Enterprise Office Delivery** | {a3_off['benchmark']} | "
+            f"**`{a3_off['turns']}` continuous steps PASSED** (`{a3_off['checks_passed']}/{a3_off['checks_total']}` checks, `{a3_off['deliverables_exported']}/4` real files exported on disk, live mid-task steer + wire/email safety stops) | "
+            f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 (`{a3_off['wall_seconds']:.1f}s` wall) |"
         )
     a4_rts = sb["axes"]["axis4_rts_live"]
     if a4_rts:

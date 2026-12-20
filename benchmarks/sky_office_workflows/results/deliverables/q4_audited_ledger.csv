@@ -1,0 +1,15 @@
+segment,q3_rev_m,q4_rev_m,gross_margin_pct,status
+NA Enterprise,4.10,4.45,68.1,Verified
+NA Mid-Market,1.95,2.12,64.8,Verified
+EMEA Core,2.35,2.52,65.4,Verified
+APAC Direct,1.84,3.12,74.2,Verified
+APAC Partner,0.88,1.18,71.5,Verified
+LATAM,0.92,1.01,61.0,Verified
+Public Sector,1.10,1.24,66.0,Verified
+Self-Serve,0.76,0.86,81.2,Verified
+
+invoice_id,vendor,amount_usd,decision
+INV-8840,DataDog Enterprise,18400,Approved
+INV-8842,CloudScale Hosting,42000,Flagged Duplicate
+INV-8847,Stripe Atlas Tax,9600,Approved
+INV-8851,GlobalEvents Summit,68000,Escalated to CFO
