@@ -45,6 +45,17 @@ All metrics below are measured end-to-end on real apps and real model weights:
 | **Live Voice & Instant Interrupt** | **`0.0%`** speech recognition error (`82–246 ms`), noise suppression + owner voiceprint lock, **`197 ms`** stop response | [Voice & Full-Duplex](docs/full-duplex.md) |
 | **Single-GPU Small Model Support** | Runs the exact same screen-watching & control stack on a single GPU with `Inkling-2-Mini` | [2048 Single-GPU Log](benchmarks/sky_showcases/results/showcase_b_2048_inkling2_mini_report.json) |
 
+### Head-to-Head: `2048` Intelligent Decision Time Benchmark
+
+To compare models fairly with one standard metric, we measure **real wall-clock decision time (in seconds)** on the exact same deterministic `2048` board (`seed=2048`, pure pixels only, zero browser animation delay, `99.3%–99.8%` pure model decision time):
+
+| Model | Solved `2048`? (210 s cap) | `Time → 32` | `Time → 64` | `Time → 128` | Decision Speed (p50) | Valid Moves | Raw Log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`DeepSeek-V4.1`** | No (peak `128`) | **`14.3 s`** (`21` moves) | **`23.8 s`** (`51` moves) | **`40.4 s`** (`93` moves) | **`275 ms`** | **`90.1%`** | [Report](benchmarks/bench_2048_time/results/report_deepseek-v41-native.json) |
+| **`Inkling-2-Mini`** | No (peak `128`) | `45.6 s` (`28` moves) | `131.9 s` (`73` moves) | `188.6 s` (`113` moves) | `1,348 ms` | `87.6%` | [Report](benchmarks/bench_2048_time/results/report_inkling2-native.json) |
+
+*On the exact same board, `DeepSeek-V4.1` reaches Tile `128` **`4.7×` faster** (`40.4 s` vs `188.6 s`), and in fast zero-thinking mode neither model completes `2048` yet — making `Time-to-2048` an honest, non-saturated north-star benchmark. Full rules and runner: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md).*
+
 ---
 
 ## Why It Feels Fast
@@ -169,6 +180,7 @@ docs/                      Architecture notes, supported models, and deployment 
 ## Further Reading
 
 - **Live Demos & Raw Logs**: [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md)
+- **`2048` Decision Time Benchmark**: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md)
 - **Long-Horizon Memory Benchmark**: [benchmarks/sky_longbench/README.md](benchmarks/sky_longbench/README.md)
 - **Architecture & Supported Models**: [docs/architecture.md](docs/architecture.md) · [docs/model-support.md](docs/model-support.md) · [docs/full-duplex.md](docs/full-duplex.md)
 - **Deployment & Clients**: [docs/native-service.md](docs/native-service.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
