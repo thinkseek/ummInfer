@@ -870,6 +870,8 @@ void test_realtime_deterministic_coordinator_history_stress();
 void test_realtime_playback_completion_and_default_exclusion();
 void test_realtime_spoken_audio_format_and_leg_error();
 void run_w155_tri_lane_reflex_subtest();
+void run_w157_action_cancel_preempt_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& rt);
 void test_retire_wait_fallback_order();
 void test_retired_cross_thread_order();
 void test_retired_reentry_exception_drains();

@@ -655,6 +655,7 @@
     width: 1280,
     height: 720,
     pendingCheckId: '',
+    latestActionEpoch: 0,
     inFlightTools: new Map(),
   };
 
@@ -763,6 +764,8 @@
           screen_height: skyState.height || 720,
           fuse_frame_query: true,
           async_tools: true,
+          action_preemption: true,
+          action_ttl_ms: 4000,
           skill_profile: 'workspace',
         } : false,
       },
@@ -1253,6 +1256,8 @@
         screen_height: skyState.height || 720,
         fuse_frame_query: true,
         async_tools: true,
+        action_preemption: true,
+        action_ttl_ms: 4000,
         skill_profile: 'workspace',
       };
     }
@@ -2326,7 +2331,39 @@
         }
         break;
       }
+      case 'computer.action.cancel': {
+        const ep = Number(event.action_epoch || 0);
+        if (ep > skyState.latestActionEpoch) skyState.latestActionEpoch = ep;
+        const ch = String(event.channel || 'motor');
+        const ids = Array.isArray(event.batch_ids) ? event.batch_ids : [];
+        if (event.target_batch_id) ids.push(event.target_batch_id);
+        if (ch === 'all' || ch === 'io') {
+          for (const [bid, ac] of Array.from(skyState.inFlightTools.entries())) {
+            try { ac.abort(); } catch (_) {}
+            skyState.inFlightTools.delete(bid);
+          }
+        } else {
+          for (const bid of ids) {
+            const ac = skyState.inFlightTools.get(bid);
+            if (ac) {
+              try { ac.abort(); } catch (_) {}
+              skyState.inFlightTools.delete(bid);
+            }
+          }
+        }
+        if (ch === 'all' || ch === 'motor') clearSkyOverlay();
+        if (event.mode === 'explicit') {
+          addMessage('system', `Action cancelled (${event.reason || 'model_cancelled'})`);
+        }
+        break;
+      }
       case 'computer.commands': {
+        const ep = Number(event.action_epoch || 0);
+        const ch = String(event.channel || 'motor');
+        if (ep > 0) {
+          if (ch === 'motor' && ep < skyState.latestActionEpoch) break;
+          if (ep > skyState.latestActionEpoch) skyState.latestActionEpoch = ep;
+        }
         const cmds = Array.isArray(event.commands) ? event.commands : [];
         if (cmds.length) {
           executeSkyCommandBatch(event.batch_id || '', cmds);

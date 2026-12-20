@@ -252,7 +252,7 @@ def encode_jpeg_url(png_bytes: bytes, w: int = VLM_W, h: int = VLM_H, quality: i
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True):
+async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True, action_preemption: bool = True):
     ws = await websockets.connect(ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None)
     await ws.send(json.dumps({
         "type": "session.update",
@@ -267,6 +267,8 @@ async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True):
                 "async_tools": async_tools,
                 "fuse_frame_query": True,
                 "compact_action_tags": True,
+                "action_preemption": action_preemption,
+                "action_ttl_ms": 4000,
                 "skill_profile": "reflex",
                 "screen_width": VLM_W,
                 "screen_height": VLM_H,
@@ -283,13 +285,16 @@ async def open_realtime(ws_url: str, max_steps: int, async_tools: bool = True):
             raise RuntimeError(ev)
 
 
-async def next_commands(ws, timeout: float = 30.0):
+async def next_commands(ws, timeout: float = 30.0, on_cancel=None):
     t0 = time.monotonic()
     cmd, text = None, []
     while time.monotonic() - t0 < timeout:
         ev = json.loads(await asyncio.wait_for(ws.recv(), max(1.0, timeout - (time.monotonic() - t0))))
         et = ev.get("type", "")
-        if et == "computer.commands":
+        if et == "computer.action.cancel":
+            if on_cancel is not None:
+                on_cancel(ev)
+        elif et == "computer.commands":
             cmd = ev
         elif et == "response.text.delta":
             text.append(ev.get("text", "") or ev.get("delta", ""))
@@ -344,9 +349,9 @@ async def run_session(args):
         browser = await p.chromium.launch(
             headless=True,
             executable_path=CHROME_PATH,
-            args=["--disable-gpu-vsync", "--force-device-scale-factor=1"],
+            args=["--disable-gpu-vsync", "--force-device-scale-factor=1", f"--window-size={VIEW_W},{VIEW_H + 140}"],
         )
-        context = await browser.new_context(viewport={"width": VIEW_W, "height": VIEW_H})
+        context = await browser.new_context(viewport={"width": VIEW_W, "height": VIEW_H}, device_scale_factor=1)
         page = await context.new_page()
         page.on("pageerror", lambda err: console_errors.append(str(err)))
         await page.goto(ws_page_url, wait_until="domcontentloaded")
@@ -466,15 +471,29 @@ async def run_session(args):
             "text": "Now play your own game live — keep the ball alive and clear those gold bricks!",
         })
 
-        ws = await open_realtime(args.ws_url, args.play_turns + 20, async_tools=True)
+        ws = await open_realtime(args.ws_url, args.play_turns + 20, async_tools=True, action_preemption=True)
         ws_send_lock = asyncio.Lock()
         async def ws_send(payload: dict):
             async with ws_send_lock:
                 await ws.send(json.dumps(payload))
 
-        # Wave 151: Non-blocking async key execution queue + continuous passive video append!
+        # Full-duplex async key execution queue + 30 FPS continuous live video + preemption!
         action_queue: asyncio.Queue = asyncio.Queue()
         async_key_done = 0
+        preempted_count = 0
+        latest_epoch = 0
+        canceled_batches: set[str] = set()
+        live_video_frames_sent = 0
+        video_stop = asyncio.Event()
+
+        def handle_cancel(ev: dict):
+            nonlocal preempted_count, latest_epoch
+            preempted_count += 1
+            for bid in ev.get("batch_ids") or []:
+                canceled_batches.add(str(bid))
+            ep = int(ev.get("action_epoch", 0) or 0)
+            if ep > latest_epoch:
+                latest_epoch = ep
 
         async def key_worker():
             nonlocal async_key_done
@@ -483,19 +502,25 @@ async def run_session(args):
                 if item is None:
                     action_queue.task_done()
                     break
-                batch_id, keys = item
+                batch_id, keys, epoch = item
+                if batch_id in canceled_batches or (epoch and epoch < latest_epoch):
+                    action_queue.task_done()
+                    continue
                 try:
                     for k in keys:
+                        if batch_id in canceled_batches or (epoch and epoch < latest_epoch):
+                            break
                         await page.keyboard.down(k)
                         await asyncio.sleep(0.085)
                         await page.keyboard.up(k)
-                    if keys:
+                    if keys and batch_id not in canceled_batches and not (epoch and epoch < latest_epoch):
                         async_key_done += 1
                         await ws_send({
                             "type": "computer.async.result",
                             "batch_id": batch_id,
                             "kind": "press",
                             "ok": True,
+                            "status": "succeeded",
                             "summary": f"pressed {','.join(keys)}",
                         })
                 except Exception:
@@ -542,6 +567,35 @@ async def run_session(args):
         })
         await ws_send({"type": "input_text", "text": PLAY_PROMPT})
 
+        async def video_stream_feeder():
+            nonlocal seq, live_video_frames_sent
+            fps = max(1.0, float(getattr(args, "video_fps", 30.0)))
+            interval = 1.0 / fps
+            while not video_stop.is_set():
+                t0_f = time.monotonic()
+                try:
+                    img_live = await grab_game_jpeg()
+                    if img_live:
+                        seq += 1
+                        live_video_frames_sent += 1
+                        await ws_send({
+                            "type": "input_screen_frame",
+                            "image": img_live,
+                            "width": VLM_W,
+                            "height": VLM_H,
+                            "front_app": "Chrome",
+                            "window_title": "Terracotta Bastion (30 FPS live)",
+                            "ax_elements": "",
+                            "frame_seq": seq,
+                            "passive": True,
+                        })
+                except Exception:
+                    pass
+                dt = time.monotonic() - t0_f
+                await asyncio.sleep(max(0.002, interval - dt))
+
+        video_task = asyncio.create_task(video_stream_feeder())
+
         key_map = {
             "left": "ArrowLeft", "arrowleft": "ArrowLeft", "a": "ArrowLeft",
             "right": "ArrowRight", "arrowright": "ArrowRight", "d": "ArrowRight",
@@ -549,9 +603,12 @@ async def run_session(args):
         }
         try:
             for turn in range(1, args.play_turns + 1):
-                cmd_ev, text, ms = await next_commands(ws)
+                cmd_ev, text, ms = await next_commands(ws, on_cancel=handle_cancel)
                 t_act = rec_cdp.now()
                 batch_id = (cmd_ev or {}).get("batch_id", f"tb-{turn}")
+                epoch = int((cmd_ev or {}).get("action_epoch", 0) or 0)
+                if epoch > latest_epoch:
+                    latest_epoch = epoch
                 keys_to_run = []
                 acts = []
                 for c in (cmd_ev or {}).get("commands", [])[:2]:
@@ -566,7 +623,7 @@ async def run_session(args):
 
                 # Enqueue key presses NON-BLOCKINGLY on background worker!
                 if keys_to_run:
-                    await action_queue.put((batch_id, keys_to_run))
+                    await action_queue.put((batch_id, keys_to_run, epoch))
 
                 st = await read_game_stats(page)
                 play_turns.append({
@@ -580,7 +637,8 @@ async def run_session(args):
                 if turn <= 6 or turn % 10 == 0:
                     print(
                         f"  [Play {turn:2d}/{args.play_turns}] {ms:5.0f}ms {','.join(acts) or '-':12s} "
-                        f"score={st.get('score','-')} bricks={st.get('bricksCleared','-')} misses={st.get('misses','-')}",
+                        f"score={st.get('score','-')} bricks={st.get('bricksCleared','-')} misses={st.get('misses','-')} "
+                        f"preempt={preempted_count} 30fps={live_video_frames_sent}",
                         flush=True,
                     )
 
@@ -606,6 +664,7 @@ async def run_session(args):
                 }
                 if keys_to_run:
                     res_msg["status"] = "running"
+                    res_msg["channel"] = "motor"
                     res_msg["summary"] = f"moving {','.join(acts)}"
                     for r in res_msg["results"]:
                         r["status"] = "running"
@@ -619,6 +678,11 @@ async def run_session(args):
                     })
                     await ws_send({"type": "input_text", "text": "Keep chasing the ball — push that score higher!"})
         finally:
+            video_stop.set()
+            try:
+                await asyncio.wait_for(video_task, timeout=2.0)
+            except Exception:
+                video_task.cancel()
             await action_queue.put(None)
             await worker_task
             await ws.close()
@@ -633,9 +697,13 @@ async def run_session(args):
     lats = [t["latency_ms"] for t in play_turns]
     final_stats = play_turns[-1]["stats"] if play_turns else {}
     report = {
-        "showcase": "C_Code_Debug_Play",
+        "showcase": "Code_Debug_Play",
         "model": "deepseek-v41-native",
         "async_tools": True,
+        "action_preemption": True,
+        "video_fps": getattr(args, "video_fps", 30.0),
+        "live_video_frames_sent": live_video_frames_sent,
+        "natural_preemptions": preempted_count,
         "async_results_completed": async_key_done,
         "v1_lines": len(v1_html.splitlines()),
         "v1_codegen_seconds": round(v1_sec, 2),
@@ -658,8 +726,8 @@ async def run_session(args):
     rep_path = out_dir / "report.json"
     rep_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(
-        f"\n[DONE Showcase C] V1={report['v1_lines']}L ({v1_sec:.1f}s) -> V2={report['v2_lines']}L (+{len(added_lines)}L, {v2_sec:.1f}s) | "
-        f"live play={len(play_turns)} turns p50={report['play_latency_ms_p50']}ms final_stats={final_stats}\n"
+        f"\n[DONE Code-Debug-Play] V1={report['v1_lines']}L ({v1_sec:.1f}s) -> V2={report['v2_lines']}L (+{len(added_lines)}L, {v2_sec:.1f}s) | "
+        f"live play={len(play_turns)} turns p50={report['play_latency_ms_p50']}ms 30fps={live_video_frames_sent} preempt={preempted_count} final_stats={final_stats}\n"
         f"report -> {rep_path}",
         flush=True,
     )
@@ -668,7 +736,8 @@ async def run_session(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ws-url", default=WS_URL)
-    ap.add_argument("--play-turns", type=int, default=75)
+    ap.add_argument("--play-turns", type=int, default=85)
+    ap.add_argument("--video-fps", type=float, default=30.0)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
     asyncio.run(run_session(args))

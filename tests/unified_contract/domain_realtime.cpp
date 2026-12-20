@@ -1809,6 +1809,7 @@ void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
 
 void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4);
 void run_w155_tri_lane_reflex_subtest();
+void run_w157_action_cancel_preempt_subtest();
 
 void test_realtime_spoken_audio_format_and_leg_error() {
   run_w130_speaker_verifier_unit_subtest();
@@ -5055,6 +5056,7 @@ void run_w155_tri_lane_reflex_subtest() {
             {"results", json::array({{{"kind", "done"}, {"ok", true}}})},
         });
       }
+      run_w157_action_cancel_preempt_subtest(h_tri, engine, rt);
       rt.stop();
       rt_thread.join();
       wait_until([&] { return engine.in_flight() == 0; },
@@ -5064,6 +5066,156 @@ void run_w155_tri_lane_reflex_subtest() {
       h_tri_ptr.reset();
     }
     std::cout << "W155_TRI_LANE_1TOK_REFLEX=PASS\n";
+}
+
+void run_w157_action_cancel_preempt_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& rt) {
+    // Wave 157: Full-duplex bidirectional action cancellation, natural `motor`
+    // channel preemption, world-state invalidation (`status="invalidated"`),
+    // and single-turn model-triggered `cancel_action` + replacement action!
+    using json = nlohmann::json;
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session", {
+                {"input_audio_format", "pcm16"},
+                {"audio_output", nullptr},
+                {"computer_use", {
+                    {"enabled", true},
+                    {"visual_budget_tokens", 2048},
+                    {"max_steps", 50},
+                    {"screen_width", 640},
+                    {"screen_height", 480},
+                    {"async_tools", true},
+                    {"fuse_frame_query", true},
+                    {"action_preemption", true},
+                    {"action_ttl_ms", 4000},
+                    {"skill_profile", "rts"},
+                }},
+            }},
+        });
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("action_preemption", false) &&
+                  upd->at("session").at("computer_use").value("action_ttl_ms", 0) == 4000,
+              "W157 session.update did not negotiate action_preemption=true / action_ttl_ms=4000");
+
+        // 1) Initial turn emits a motor action `click 230,405`.
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAA"},
+                         {"width", 640}, {"height", 480}, {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "Attack enemy"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W157 turn 1 did not reach VLM");
+        if (q1) {
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 230,405\n</sky_cmd>"));
+        }
+        auto cmd1 = client.wait_for("computer.commands");
+        check(cmd1.has_value() && cmd1->value("channel", "") == "motor" &&
+                  cmd1->value("action_epoch", 0) >= 1,
+              "W157 cmd1 missing motor channel or action_epoch");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 1 missing response.completed");
+        const std::string bid1 = cmd1 ? cmd1->value("batch_id", "sky-1") : "sky-1";
+
+        // 2) Client acks bid1 as running on `motor` channel; next VLM turn emits
+        // a NEW `motor` action `click 410,220` -> MUST naturally preempt bid1!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", bid1},
+            {"status", "running"},
+            {"channel", "motor"},
+            {"aborted", false},
+            {"has_done", false},
+            {"results", json::array({{{"kind", "click"}, {"ok", true}, {"status", "running"}}})},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W157 turn 2 did not reach VLM");
+        if (q2) {
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 410,220\n</sky_cmd>"));
+        }
+        auto cancel_preempt = client.wait_for("computer.action.cancel");
+        check(cancel_preempt.has_value() &&
+                  cancel_preempt->value("mode", "") == "preempt" &&
+                  cancel_preempt->value("channel", "") == "motor" &&
+                  cancel_preempt->at("batch_ids").size() == 1 &&
+                  cancel_preempt->at("batch_ids")[0] == bid1,
+              "W157 newer motor action did not emit natural computer.action.cancel(mode=preempt)");
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value() && cmd2->contains("supersedes") &&
+                  cmd2->at("supersedes").size() == 1 &&
+                  cmd2->at("supersedes")[0] == bid1,
+              "W157 cmd2 missing supersedes=[bid1]");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 2 missing response.completed");
+        const std::string bid2 = cmd2 ? cmd2->value("batch_id", "sky-2") : "sky-2";
+
+        // 3) Client reports world precondition invalidation (unit died!) on bid2
+        // AND has an orthogonal `io` job running -> model must see `invalidated_actions`
+        // + `invalidated_notice`, and then explicitly emit `cancel_action` + replacement!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", bid2},
+            {"status", "invalidated"},
+            {"invalidation_reason", "unit_died_selected_0"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+            {"width", 640}, {"height", 480}, {"frame_seq", 2},
+            {"results", json::array({{{"kind", "click"}, {"ok", false}, {"status", "invalidated"}}})},
+        });
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(), "W157 invalidated turn did not reach VLM");
+        if (q3) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const auto& c3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t3;
+          if (c3.is_str()) t3 = c3.as_str();
+          else if (c3.is_array()) {
+            for (const auto& p : c3.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) t3 += p.as_map().at("text").as_str();
+            }
+          }
+          check(t3.find("invalidated_actions") != std::string::npos &&
+                    t3.find("unit_died_selected_0") != std::string::npos &&
+                    t3.find("invalidated_notice") != std::string::npos &&
+                    t3.find("async_error_notice") == std::string::npos,
+                "W157 invalidated feedback missing or clean preempt falsely triggered async_error_notice");
+          // Model explicitly calls `cancel_action` + replacement `drag` in the SAME turn!
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\ncancel_action motor unit_died\ndrag 100,100 220,220\n</sky_cmd>"));
+        }
+        auto cancel_exp = client.wait_for("computer.action.cancel");
+        check(cancel_exp.has_value() &&
+                  cancel_exp->value("mode", "") == "explicit" &&
+                  cancel_exp->value("reason", "") == "unit_died",
+              "W157 model-triggered cancel_action did not emit computer.action.cancel(mode=explicit)");
+        auto cmd3 = client.wait_for("computer.commands");
+        check(cmd3.has_value() && cmd3->at("commands").size() == 1 &&
+                  cmd3->at("commands")[0].value("kind", "") == "drag",
+              "W157 single-turn Cancel + Re-Execute did not dispatch replacement drag");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 3 missing response.completed");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd3 ? cmd3->value("batch_id", "sky-3") : "sky-3"},
+            {"aborted", false},
+            {"has_done", true},
+            {"screen_changed", true},
+            {"results", json::array({{{"kind", "done"}, {"ok", true}}})},
+        });
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W157 engine left requests in flight");
+    }
+    std::cout << "W157_ACTION_CANCEL_PREEMPT_INVALIDATE=PASS\n";
 }
 
 

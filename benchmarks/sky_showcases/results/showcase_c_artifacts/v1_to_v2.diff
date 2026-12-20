@@ -1,468 +1,518 @@
 --- game.v1.html
 +++ game.v2.html
-@@ -16,6 +16,7 @@
+@@ -16,18 +16,25 @@
    const cv = document.getElementById('c');
    const ctx = cv.getContext('2d');
-   const CREAM = '#FAF3E6', TERRA = '#C85A36', OCHRE = '#D99B43', OLIVE = '#5B7553', INK = '#261E18';
-+  const GOLD1 = '#F6D365', GOLD2 = '#C9962B', BRASS = '#B8862B', BRASS_HI = '#FFE9A8';
+   const CREAM='#FAF3E6', TERRA='#C85A36', OCHRE='#D99B43', OLIVE='#5B7553', INK='#261E18', CRIMSON='#A8231C';
++  const GOLD1='#F6D365', GOLD2='#C98A1B', BRASS='#B8862D', BRASS_HI='#FFE9A8';
  
-   let W = 0, H = 0, DPR = 1;
-   const ROWS = 5, COLS = 8;
-@@ -25,12 +26,17 @@
-   };
+   let W=0,H=0,DPR=1;
+   const ROWS=5, COLS=8;
+   let bricks=[], brickW=0, brickH=0, brickTop=0, brickLeft=0, gap=8;
  
-   let bricks = [];
--  let paddle = { x: 0, w: 0, h: 0, y: 0, vx: 0 };
-+  let paddle = { x: 0, w: 0, baseW: 0, h: 0, y: 0, vx: 0, wideTimer: 0 };
-   let ball = { x: 0, y: 0, vx: 0, vy: 0, r: 9, speed: 310 };
-   let bumper = { x: 0, y: 0, w: 0, h: 0, phase: 0 };
-   let keys = { left: false, right: false };
-   let relaunchTimer = 0;
-   let lastT = 0;
-+  let shake = 0;
-+  let particles = [];
-+  let orbs = [];
-+  let hudTop = 0, brickTop = 0;
-+  let comboFlash = 0;
+-  const paddle={x:0,y:0,w:0,h:16,targetX:0,vx:0};
+-  const ball={x:0,y:0,vx:0,vy:0,r:9,speed:310};
++  const paddle={x:0,y:0,w:0,baseW:0,h:18,targetX:0,vx:0,wideTimer:0};
++  const ball={x:0,y:0,vx:0,vy:0,r:10,speed:320};
+   const bumper={y:0,h:14,x:0,w:0,phase:0,amp:0,baseX:0};
  
-   function resize() {
-     DPR = Math.min(window.devicePixelRatio || 1, 2);
-@@ -41,17 +47,21 @@
-   }
- 
-   function layout() {
--    paddle.w = Math.max(90, W * 0.19);
--    paddle.h = Math.max(14, H * 0.022);
--    paddle.y = H - paddle.h - Math.max(24, H * 0.06);
-+    hudTop = Math.max(10, H * 0.018);
-+    brickTop = Math.max(92, H * 0.145);
+   let score=0, wave=1, bricksCleared=0, bricksTotal=0, misses=0, combo=0, powerupsCaught=0;
+   let relaunchTimer=0, launched=false;
+   const keys={left:false,right:false};
 +
-+    paddle.baseW = Math.max(130, W * 0.22);
-+    paddle.w = paddle.baseW;
-+    paddle.h = Math.max(16, H * 0.024);
-+    paddle.y = H - paddle.h - Math.max(26, H * 0.065);
-     if (!paddle.x) paddle.x = W / 2 - paddle.w / 2;
-     paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
++  // Effects
++  let particles=[];
++  let powerups=[];
++  let shakeTime=0, shakeMag=0;
++  let comboFlash=0;
  
-     bumper.w = Math.max(120, W * 0.26);
-     bumper.h = Math.max(12, H * 0.018);
--    bumper.y = H * 0.56;
+   function resize(){
+     DPR = Math.min(window.devicePixelRatio||1, 2);
+@@ -41,26 +48,26 @@
+     gap = Math.max(6, Math.min(10, W*0.008));
+     const margin = Math.max(24, W*0.06);
+     brickW = (W - margin*2 - gap*(COLS-1)) / COLS;
+-    brickH = Math.max(18, Math.min(34, H*0.045));
++    brickH = Math.max(20, Math.min(36, H*0.046));
+     brickLeft = margin;
+-    brickTop = Math.max(84, H*0.13);
 -
--    ball.r = Math.max(7, Math.min(W, H) * 0.011);
-+    bumper.y = H * 0.58;
+-    paddle.w = Math.max(90, W*0.19);
+-    paddle.h = Math.max(14, Math.min(20, H*0.022));
+-    paddle.y = H - Math.max(46, H*0.075);
++    brickTop = Math.max(96, H*0.145);
 +
-+    ball.r = Math.max(8, Math.min(W, H) * 0.012);
-     buildBricks();
-     if (!ball.vx && !ball.vy) launchBall();
-   }
-@@ -59,12 +69,14 @@
-   function buildBricks() {
-     bricks = [];
-     const padX = W * 0.06;
--    const top = H * 0.10;
-+    const top = brickTop;
-     const gap = Math.max(5, W * 0.008);
-     const bw = (W - padX * 2 - gap * (COLS - 1)) / COLS;
--    const bh = Math.max(20, H * 0.045);
-+    const bh = Math.max(20, H * 0.042);
-     for (let r = 0; r < ROWS; r++) {
-       for (let c = 0; c < COLS; c++) {
-+        // Gold bonus bricks: scattered deterministic pattern
-+        const isGold = (r === 1 && (c === 2 || c === 5)) || (r === 3 && (c === 1 || c === 4 || c === 6));
++    paddle.baseW = Math.max(130, W*0.24);
++    paddle.w = paddle.wideTimer > 0 ? paddle.baseW * 1.55 : paddle.baseW;
++    paddle.h = Math.max(16, Math.min(22, H*0.024));
++    paddle.y = H - Math.max(48, H*0.075);
+     if(!launched) paddle.x = W/2;
+     paddle.x = Math.max(paddle.w/2, Math.min(W-paddle.w/2, paddle.x));
+     paddle.targetX = paddle.x;
+ 
+     bumper.h = Math.max(12, Math.min(18, H*0.02));
+-    bumper.y = brickTop + (ROWS*(brickH+gap)) + Math.max(40, H*0.09);
++    bumper.y = brickTop + (ROWS*(brickH+gap)) + Math.max(42, H*0.09);
+     bumper.w = Math.max(120, W*0.26);
+     bumper.amp = Math.max(40, W*0.16);
+     bumper.baseX = W/2;
+ 
+-    ball.r = Math.max(7, Math.min(11, W*0.008));
+-
+-    // reposition bricks if resized
++    ball.r = Math.max(9, Math.min(12, W*0.009));
++
+     if(bricks.length){
+       bricks.forEach((b,i)=>{
+         const r=Math.floor(i/COLS), c=i%COLS;
+@@ -75,13 +82,16 @@
+     bricks=[]; bricksCleared=0;
+     for(let r=0;r<ROWS;r++){
+       for(let c=0;c<COLS;c++){
++        // Gold bonus bricks: deterministic pattern per wave
++        const isGold = ((r===1 && (c===1||c===6)) || (r===3 && (c===3||c===4)) || (wave>1 && r===2 && c===0));
          bricks.push({
-           x: padX + c * (bw + gap),
-           y: top + r * (bh + gap),
-@@ -72,6 +84,7 @@
-           hp: r === 0 ? 2 : 1,
-           maxHp: r === 0 ? 2 : 1,
-           row: r,
-+          gold: isGold,
-           alive: true
+           x: brickLeft + c*(brickW+gap),
+           y: brickTop + r*(brickH+gap),
+           w: brickW, h: brickH,
+           hp: r===0 ? 2 : 1,
+           maxhp: r===0 ? 2 : 1,
+-          row: r, alive: true
++          row: r, col: c, alive: true,
++          gold: isGold
          });
        }
-@@ -82,7 +95,7 @@
+     }
+@@ -90,8 +100,8 @@
  
-   function launchBall() {
-     ball.x = paddle.x + paddle.w / 2;
--    ball.y = paddle.y - ball.r - 2;
-+    ball.y = paddle.y - ball.r - 3;
-     const ang = (-Math.PI / 2) + (Math.random() * 0.6 - 0.3);
-     ball.vx = Math.cos(ang) * ball.speed;
-     ball.vy = Math.sin(ang) * ball.speed;
-@@ -90,8 +103,10 @@
-   }
- 
-   function nudge(dir) {
--    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x + dir * 70));
--    paddle.vx = dir * 420;
-+    // Discrete tap moves paddle ~85px smoothly
-+    const target = paddle.x + dir * 85;
-+    paddle.x = Math.max(0, Math.min(W - paddle.w, target));
-+    paddle.vx = dir * 520;
-   }
- 
-   window.addEventListener('keydown', e => {
-@@ -121,9 +136,35 @@
-     ctx.closePath();
-   }
- 
-+  function spawnBurst(x, y, color, count) {
-+    for (let i = 0; i < count; i++) {
-+      const a = Math.random() * Math.PI * 2;
-+      const sp = 60 + Math.random() * 180;
+   function launchBall(){
+     launched = true;
+-    const ang = (-Math.PI/2) + (Math.random()*0.7 - 0.35);
+-    ball.speed = 300 + Math.min(40, (wave-1)*6);
++    const ang = (-Math.PI/2) + (Math.random()*0.6 - 0.3);
++    ball.speed = 310 + Math.min(50, (wave-1)*7);
+     ball.x = paddle.x;
+     ball.y = paddle.y - paddle.h/2 - ball.r - 2;
+     ball.vx = Math.cos(ang)*ball.speed;
+@@ -104,11 +114,32 @@
+     ball.x = paddle.x;
+     ball.y = paddle.y - paddle.h/2 - ball.r - 2;
+     ball.vx = 0; ball.vy = 0;
+-    relaunchTimer = 0.55;
++    relaunchTimer = 0.5;
++  }
++
++  function spawnBurst(x, y, color, count=14, speed=160){
++    for(let i=0;i<count;i++){
++      const a = Math.random()*Math.PI*2;
++      const sp = speed*(0.35 + Math.random()*0.85);
 +      particles.push({
 +        x, y,
-+        vx: Math.cos(a) * sp,
-+        vy: Math.sin(a) * sp - 40,
-+        life: 0.45 + Math.random() * 0.35,
++        vx: Math.cos(a)*sp,
++        vy: Math.sin(a)*sp - 30,
++        life: 0.45 + Math.random()*0.35,
 +        maxLife: 0.8,
-+        size: 2 + Math.random() * 3.5,
++        size: 2.5 + Math.random()*3.5,
 +        color
 +      });
 +    }
 +  }
 +
-+  function spawnOrb(x, y) {
-+    orbs.push({
-+      x, y,
-+      vx: (Math.random() - 0.5) * 40,
-+      vy: 95 + Math.random() * 35,
-+      r: 11,
-+      phase: Math.random() * Math.PI * 2
-+    });
-+  }
-+
-   function update(dt) {
-     // paddle movement
--    const accel = 2600, maxV = 900, friction = 12;
-+    const accel = 2800, maxV = 950, friction = 12;
-     if (keys.left) paddle.vx -= accel * dt;
-     if (keys.right) paddle.vx += accel * dt;
-     if (!keys.left && !keys.right) paddle.vx -= paddle.vx * Math.min(1, friction * dt);
-@@ -132,10 +173,58 @@
-     if (paddle.x < 0) { paddle.x = 0; paddle.vx = 0; }
-     if (paddle.x + paddle.w > W) { paddle.x = W - paddle.w; paddle.vx = 0; }
++  function triggerShake(mag=4, time=0.14){
++    shakeMag = Math.max(shakeMag, mag);
++    shakeTime = Math.max(shakeTime, time);
+   }
  
-+    // wide paddle timer
-+    if (paddle.wideTimer > 0) {
+   // ---------- Input ----------
+-  const NUDGE = 70;
++  const NUDGE = 85;
+   window.addEventListener('keydown', e=>{
+     const k = e.key;
+     if(k==='ArrowLeft'||k==='a'||k==='A'){
+@@ -129,18 +160,69 @@
+ 
+   // ---------- Update ----------
+   function update(dt){
++    // paddle wide timer
++    if(paddle.wideTimer > 0){
 +      paddle.wideTimer -= dt;
-+      const targetW = paddle.wideTimer > 0 ? paddle.baseW * 1.55 : paddle.baseW;
-+      const cx = paddle.x + paddle.w / 2;
-+      paddle.w += (targetW - paddle.w) * Math.min(1, dt * 10);
-+      paddle.x = Math.max(0, Math.min(W - paddle.w, cx - paddle.w / 2));
-+    } else if (Math.abs(paddle.w - paddle.baseW) > 0.5) {
-+      const cx = paddle.x + paddle.w / 2;
-+      paddle.w += (paddle.baseW - paddle.w) * Math.min(1, dt * 10);
-+      paddle.x = Math.max(0, Math.min(W - paddle.w, cx - paddle.w / 2));
++      if(paddle.wideTimer <= 0){
++        paddle.wideTimer = 0;
++        paddle.w = paddle.baseW;
++      }
 +    }
 +
+     // paddle movement
+-    const glide = 620; // px/s while held
++    const glide = 680;
+     if(keys.left) paddle.targetX -= glide*dt;
+     if(keys.right) paddle.targetX += glide*dt;
+     paddle.targetX = Math.max(paddle.w/2, Math.min(W-paddle.w/2, paddle.targetX));
+     const diff = paddle.targetX - paddle.x;
+-    paddle.x += diff * Math.min(1, dt*18);
+-    paddle.vx = diff * 18;
++    paddle.x += diff * Math.min(1, dt*20);
++    paddle.vx = diff * 20;
+ 
      // bumper oscillation
-     bumper.phase += dt * 0.9;
-     const span = W - bumper.w - W * 0.08;
-     bumper.x = W * 0.04 + (Math.sin(bumper.phase) * 0.5 + 0.5) * span;
+     bumper.phase += dt*0.9;
+     bumper.x = bumper.baseX + Math.sin(bumper.phase)*bumper.amp;
 +
 +    // particles
-+    for (let i = particles.length - 1; i >= 0; i--) {
++    for(let i=particles.length-1;i>=0;i--){
 +      const p = particles[i];
++      p.x += p.vx*dt;
++      p.y += p.vy*dt;
++      p.vy += 260*dt;
++      p.vx *= (1 - 1.8*dt);
 +      p.life -= dt;
-+      if (p.life <= 0) { particles.splice(i, 1); continue; }
-+      p.x += p.vx * dt;
-+      p.y += p.vy * dt;
-+      p.vy += 320 * dt;
-+      p.vx *= (1 - 1.5 * dt);
++      if(p.life <= 0) particles.splice(i,1);
 +    }
 +
-+    // orbs
-+    for (let i = orbs.length - 1; i >= 0; i--) {
-+      const o = orbs[i];
-+      o.phase += dt * 5;
-+      o.x += o.vx * dt;
-+      o.y += o.vy * dt;
-+      if (o.x < o.r) { o.x = o.r; o.vx = Math.abs(o.vx); }
-+      if (o.x > W - o.r) { o.x = W - o.r; o.vx = -Math.abs(o.vx); }
++    // powerups
++    for(let i=powerups.length-1;i>=0;i--){
++      const pu = powerups[i];
++      pu.y += pu.vy*dt;
++      pu.phase += dt*6;
 +      // catch by paddle
-+      if (o.y + o.r >= paddle.y && o.y - o.r <= paddle.y + paddle.h &&
-+          o.x >= paddle.x - o.r && o.x <= paddle.x + paddle.w + o.r) {
-+        state.powerupsCaught++;
-+        state.score += 100;
-+        paddle.wideTimer = 8;
-+        spawnBurst(o.x, o.y, GOLD1, 18);
-+        orbs.splice(i, 1);
++      if(pu.y + pu.r >= paddle.y - paddle.h/2 &&
++         pu.y - pu.r <= paddle.y + paddle.h/2 &&
++         pu.x >= paddle.x - paddle.w/2 - pu.r &&
++         pu.x <= paddle.x + paddle.w/2 + pu.r){
++        powerups.splice(i,1);
++        powerupsCaught++;
++        score += 100;
++        paddle.wideTimer = 8.0;
++        paddle.w = paddle.baseW * 1.55;
++        spawnBurst(pu.x, pu.y, BRASS_HI, 20, 200);
++        triggerShake(3, 0.12);
 +        continue;
 +      }
-+      if (o.y - o.r > H) orbs.splice(i, 1);
++      if(pu.y - pu.r > H + 20){
++        powerups.splice(i,1);
++      }
 +    }
 +
-+    if (shake > 0) shake = Math.max(0, shake - dt * 22);
-+    if (comboFlash > 0) comboFlash = Math.max(0, comboFlash - dt * 2.5);
++    // shake decay
++    if(shakeTime > 0){
++      shakeTime -= dt;
++      if(shakeTime <= 0){ shakeTime = 0; shakeMag = 0; }
++    }
++    if(comboFlash > 0) comboFlash -= dt;
  
-     // relaunch timer
-     if (relaunchTimer > 0) {
-@@ -200,13 +289,24 @@
-           if (overlapX < overlapY) ball.vx = -ball.vx;
-           else ball.vy = -ball.vy;
+     // relaunch countdown
+     if(!launched){
+@@ -153,7 +235,7 @@
+       return;
+     }
+ 
+-    // ball movement (substeps for stability)
++    // ball movement (substeps)
+     const steps = Math.max(1, Math.ceil((ball.speed*dt)/6));
+     const sdt = dt/steps;
+     for(let s=0;s<steps;s++){
+@@ -174,16 +256,15 @@
+         ball.y = paddle.y - paddle.h/2 - ball.r;
+         const rel = (ball.x - paddle.x) / (paddle.w/2);
+         const clamped = Math.max(-1, Math.min(1, rel));
+-        const ang = clamped * (Math.PI/3); // up to 60deg
++        const ang = clamped * (Math.PI/3);
+         const sp = Math.hypot(ball.vx, ball.vy);
+-        ball.vx = Math.sin(ang)*sp + paddle.vx*0.12;
++        ball.vx = Math.sin(ang)*sp + paddle.vx*0.14;
+         ball.vy = -Math.abs(Math.cos(ang)*sp);
+-        // renormalize
+         const nsp = Math.hypot(ball.vx, ball.vy);
+         ball.vx = ball.vx/nsp*sp; ball.vy = ball.vy/nsp*sp;
+       }
+ 
+-      // bumper (olive bar)
++      // bumper
+       if(ball.y + ball.r >= bumper.y - bumper.h/2 &&
+          ball.y - ball.r <= bumper.y + bumper.h/2 &&
+          ball.x >= bumper.x - bumper.w/2 - ball.r &&
+@@ -196,7 +277,6 @@
+           ball.y = bumper.y + bumper.h/2 + ball.r;
+           ball.vy = Math.abs(ball.vy);
+         }
+-        // dynamic deflection from bumper motion
+         const bvx = Math.cos(bumper.phase)*bumper.amp*0.9;
+         ball.vx += bvx*0.35;
+         const sp = Math.hypot(ball.vx, ball.vy);
+@@ -208,7 +288,6 @@
+         if(!b.alive) continue;
+         if(ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
+            ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h){
+-          // determine axis
+           const overlapX = Math.min(ball.x + ball.r - b.x, b.x + b.w - (ball.x - ball.r));
+           const overlapY = Math.min(ball.y + ball.r - b.y, b.y + b.h - (ball.y - ball.r));
+           if(overlapX < overlapY){
+@@ -219,13 +298,29 @@
+             ball.y += ball.vy > 0 ? overlapY : -overlapY;
+           }
            b.hp--;
-+          shake = Math.min(8, shake + 3.5);
-           if (b.hp <= 0) {
++          const cx = b.x + b.w/2, cy = b.y + b.h/2;
+           if(b.hp<=0){
              b.alive = false;
-             state.bricksCleared++;
-             state.combo++;
--            state.score += 10 * Math.max(1, Math.min(5, state.combo));
-+            comboFlash = 1;
-+            const mult = Math.max(1, Math.min(5, state.combo));
-+            if (b.gold) {
-+              state.score += 50 * mult;
-+              spawnBurst(b.x + b.w / 2, b.y + b.h / 2, GOLD1, 22);
-+              spawnOrb(b.x + b.w / 2, b.y + b.h / 2);
+             bricksCleared++;
+             combo++;
+-            score += 10 + Math.min(40, combo*2);
++            comboFlash = 0.25;
++            if(b.gold){
++              score += 50 + Math.min(50, combo*2);
++              spawnBurst(cx, cy, GOLD1, 22, 210);
++              triggerShake(5, 0.16);
++              // drop brass power-up orb
++              powerups.push({
++                x: cx, y: cy, r: 11, vy: 155, phase: Math.random()*6
++              });
 +            } else {
-+              state.score += 10 * mult;
-+              spawnBurst(b.x + b.w / 2, b.y + b.h / 2, b.row % 2 === 0 ? OCHRE : TERRA, 12);
++              score += 10 + Math.min(40, combo*2);
++              spawnBurst(cx, cy, b.row%2===0 ? TERRA : OCHRE, 14, 165);
++              triggerShake(3.2, 0.11);
 +            }
            } else {
-             state.score += 5;
-+            spawnBurst(ball.x, ball.y, OCHRE, 6);
+             score += 5;
++            spawnBurst(cx, cy, OCHRE, 8, 120);
++            triggerShake(2, 0.08);
            }
            break;
          }
-@@ -217,10 +317,10 @@
-     if (ball.y - ball.r > H) {
-       state.misses++;
-       state.combo = 0;
--      relaunchTimer = 0.55;
-+      relaunchTimer = 0.5;
-       ball.vx = 0; ball.vy = 0;
-       ball.x = paddle.x + paddle.w / 2;
--      ball.y = paddle.y - ball.r - 2;
-+      ball.y = paddle.y - ball.r - 3;
-     }
- 
-     // wave clear
-@@ -236,9 +336,16 @@
+@@ -261,39 +356,58 @@
    }
  
-   function draw() {
+   function draw(){
 +    ctx.save();
-+    if (shake > 0) {
-+      const sx = (Math.random() - 0.5) * shake;
-+      const sy = (Math.random() - 0.5) * shake;
++    if(shakeTime > 0){
++      const sx = (Math.random()*2-1)*shakeMag;
++      const sy = (Math.random()*2-1)*shakeMag;
 +      ctx.translate(sx, sy);
 +    }
 +
      // background
      ctx.fillStyle = CREAM;
--    ctx.fillRect(0, 0, W, H);
-+    ctx.fillRect(-20, -20, W + 40, H + 40);
+-    ctx.fillRect(0,0,W,H);
+-
+-    // subtle warm vignette bands
++    ctx.fillRect(-10,-10,W+20,H+20);
++
+     const g = ctx.createLinearGradient(0,0,0,H);
+-    g.addColorStop(0,'rgba(217,155,67,0.06)');
++    g.addColorStop(0,'rgba(217,155,67,0.07)');
+     g.addColorStop(0.5,'rgba(250,243,230,0)');
+-    g.addColorStop(1,'rgba(200,90,54,0.05)');
++    g.addColorStop(1,'rgba(200,90,54,0.06)');
+     ctx.fillStyle = g;
+-    ctx.fillRect(0,0,W,H);
++    ctx.fillRect(-10,-10,W+20,H+20);
  
-     // subtle warm vignette band
-     const g = ctx.createLinearGradient(0, 0, 0, H);
-@@ -252,25 +359,45 @@
-     for (const b of bricks) {
-       if (!b.alive) continue;
+     // bricks
+     for(const b of bricks){
+       if(!b.alive) continue;
+       const rowColors = [TERRA, OCHRE, OLIVE, TERRA, OCHRE];
+-      const base = rowColors[b.row % rowColors.length];
++      const base = b.gold ? GOLD2 : rowColors[b.row % rowColors.length];
        ctx.save();
 -      ctx.shadowColor = 'rgba(38,30,24,0.18)';
 -      ctx.shadowBlur = 10;
-+      ctx.shadowColor = b.gold ? 'rgba(184,134,43,0.45)' : 'rgba(38,30,24,0.18)';
-+      ctx.shadowBlur = b.gold ? 14 : 10;
++      ctx.shadowColor = b.gold ? 'rgba(201,138,27,0.55)' : 'rgba(38,30,24,0.18)';
++      ctx.shadowBlur = b.gold ? 16 : 10;
        ctx.shadowOffsetY = 4;
--      const armored = b.maxHp === 2;
--      ctx.fillStyle = armored ? (b.hp === 2 ? TERRA : OCHRE) : (b.row % 2 === 0 ? OCHRE : TERRA);
-+      if (b.gold) {
-+        const gg = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+-      ctx.fillStyle = base;
++      if(b.gold){
++        const gg = ctx.createLinearGradient(b.x, b.y, b.x, b.y+b.h);
 +        gg.addColorStop(0, GOLD1);
-+        gg.addColorStop(0.55, GOLD2);
-+        gg.addColorStop(1, '#A87A1E');
++        gg.addColorStop(0.55, '#E5B13A');
++        gg.addColorStop(1, GOLD2);
 +        ctx.fillStyle = gg;
 +      } else {
-+        const armored = b.maxHp === 2;
-+        ctx.fillStyle = armored ? (b.hp === 2 ? TERRA : OCHRE) : (b.row % 2 === 0 ? OCHRE : TERRA);
++        ctx.fillStyle = base;
 +      }
        roundRect(b.x, b.y, b.w, b.h, 7);
        ctx.fill();
        ctx.restore();
  
--      if (armored) {
-+      if (b.gold) {
-+        ctx.strokeStyle = 'rgba(255,240,180,0.85)';
-+        ctx.lineWidth = 1.5;
-+        roundRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, 6);
-+        ctx.stroke();
-+        // gleam
-+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
-+        roundRect(b.x + 4, b.y + 3, b.w - 8, Math.max(3, b.h * 0.26), 4);
-+        ctx.fill();
-+      } else if (b.maxHp === 2) {
-         ctx.strokeStyle = 'rgba(38,30,24,0.55)';
-         ctx.lineWidth = 2;
-         roundRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, 6);
-         ctx.stroke();
--      }
--      // highlight
--      ctx.fillStyle = 'rgba(255,255,255,0.22)';
--      roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
--      ctx.fill();
-+        ctx.fillStyle = 'rgba(255,255,255,0.22)';
-+        roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
-+        ctx.fill();
-+      } else {
-+        ctx.fillStyle = 'rgba(255,255,255,0.22)';
-+        roundRect(b.x + 3, b.y + 3, b.w - 6, Math.max(3, b.h * 0.28), 4);
-+        ctx.fill();
-+      }
-     }
+       // highlight
+-      ctx.fillStyle = 'rgba(255,255,255,0.18)';
++      ctx.fillStyle = b.gold ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.18)';
+       roundRect(b.x+3, b.y+3, b.w-6, b.h*0.35, 5);
+       ctx.fill();
  
-     // bumper
-@@ -286,47 +413,131 @@
-     roundRect(bumper.x + 4, bumper.y + 3, bumper.w - 8, Math.max(2, bumper.h * 0.3), 3);
+-      // armored rim
+-      if(b.maxhp===2){
++      if(b.gold){
++        // gleaming brass rim
++        ctx.strokeStyle = '#FFF3C4';
++        ctx.lineWidth = 2;
++        roundRect(b.x+1.5, b.y+1.5, b.w-3, b.h-3, 6);
++        ctx.stroke();
++      } else if(b.maxhp===2){
+         ctx.strokeStyle = b.hp===2 ? '#8C5A2B' : 'rgba(140,90,43,0.45)';
+         ctx.lineWidth = 3;
+         roundRect(b.x+1.5, b.y+1.5, b.w-3, b.h-3, 6);
+@@ -314,51 +428,144 @@
+     roundRect(bumper.x - bumper.w/2 + 4, bumper.y - bumper.h/2 + 3, bumper.w - 8, bumper.h*0.35, 4);
      ctx.fill();
  
 -    // paddle
-+    // soft paddle trajectory indicator line
-+    if (relaunchTimer <= 0) {
-+      const cx = paddle.x + paddle.w / 2;
-+      const topY = paddle.y - 4;
-+      const grad = ctx.createLinearGradient(0, topY, 0, topY - 90);
-+      grad.addColorStop(0, 'rgba(200,90,54,0.35)');
-+      grad.addColorStop(1, 'rgba(200,90,54,0)');
-+      ctx.strokeStyle = grad;
-+      ctx.lineWidth = 2;
-+      ctx.setLineDash([5, 6]);
-+      ctx.beginPath();
-+      ctx.moveTo(cx, topY);
-+      ctx.lineTo(cx + (ball.vx / 320) * 26, topY - 90);
-+      ctx.stroke();
-+      ctx.setLineDash([]);
-+    }
-+
-+    // orbs
-+    for (const o of orbs) {
++    // powerups (brass orbs)
++    for(const pu of powerups){
++      const pulse = 1 + Math.sin(pu.phase)*0.12;
 +      ctx.save();
-+      ctx.shadowColor = 'rgba(184,134,43,0.7)';
-+      ctx.shadowBlur = 14;
-+      const og = ctx.createRadialGradient(o.x - 3, o.y - 3, 1, o.x, o.y, o.r);
-+      og.addColorStop(0, BRASS_HI);
-+      og.addColorStop(0.6, GOLD1);
-+      og.addColorStop(1, BRASS);
-+      ctx.fillStyle = og;
++      ctx.shadowColor = 'rgba(184,134,45,0.65)';
++      ctx.shadowBlur = 16;
++      const rg = ctx.createRadialGradient(pu.x-3, pu.y-3, 2, pu.x, pu.y, pu.r*pulse);
++      rg.addColorStop(0, '#FFF6D0');
++      rg.addColorStop(0.45, GOLD1);
++      rg.addColorStop(1, BRASS);
++      ctx.fillStyle = rg;
 +      ctx.beginPath();
-+      ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
++      ctx.arc(pu.x, pu.y, pu.r*pulse, 0, Math.PI*2);
 +      ctx.fill();
 +      ctx.restore();
-+      ctx.strokeStyle = 'rgba(38,30,24,0.55)';
++      ctx.strokeStyle = 'rgba(255,243,196,0.85)';
 +      ctx.lineWidth = 1.5;
 +      ctx.beginPath();
-+      ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
++      ctx.arc(pu.x, pu.y, pu.r*pulse, 0, Math.PI*2);
 +      ctx.stroke();
 +    }
 +
 +    // particles
-+    for (const p of particles) {
-+      const a = Math.max(0, p.life / p.maxLife);
-+      ctx.globalAlpha = a;
++    for(const p of particles){
++      const alpha = Math.max(0, Math.min(1, p.life / p.maxLife));
++      ctx.globalAlpha = alpha;
 +      ctx.fillStyle = p.color;
 +      ctx.beginPath();
-+      ctx.arc(p.x, p.y, p.size * a, 0, Math.PI * 2);
++      ctx.arc(p.x, p.y, p.size * (0.5 + alpha*0.5), 0, Math.PI*2);
 +      ctx.fill();
 +    }
 +    ctx.globalAlpha = 1;
 +
++    // soft paddle trajectory indicator line
++    if(launched){
++      const dir = Math.hypot(ball.vx, ball.vy) || 1;
++      const nx = ball.vx / dir, ny = ball.vy / dir;
++      const startX = ball.x + nx * (ball.r + 4);
++      const startY = ball.y + ny * (ball.r + 4);
++      const len = Math.min(120, Math.max(55, H*0.09));
++      const endX = startX + nx * len;
++      const endY = startY + ny * len;
++      const lg = ctx.createLinearGradient(startX, startY, endX, endY);
++      lg.addColorStop(0, 'rgba(168,35,28,0.42)');
++      lg.addColorStop(1, 'rgba(168,35,28,0)');
++      ctx.strokeStyle = lg;
++      ctx.lineWidth = 2.5;
++      ctx.setLineDash([6, 6]);
++      ctx.beginPath();
++      ctx.moveTo(startX, startY);
++      ctx.lineTo(endX, endY);
++      ctx.stroke();
++      ctx.setLineDash([]);
++    }
++
 +    // paddle (wide & clearly visible)
++    const px = paddle.x - paddle.w/2;
++    const py = paddle.y - paddle.h/2;
      ctx.save();
 -    ctx.shadowColor = 'rgba(38,30,24,0.25)';
 -    ctx.shadowBlur = 14;
-+    ctx.shadowColor = 'rgba(38,30,24,0.30)';
++    ctx.shadowColor = 'rgba(38,30,24,0.32)';
 +    ctx.shadowBlur = 16;
-     ctx.shadowOffsetY = 6;
+     ctx.shadowOffsetY = 5;
      ctx.fillStyle = INK;
-     roundRect(paddle.x, paddle.y, paddle.w, paddle.h, paddle.h / 2);
+-    roundRect(paddle.x - paddle.w/2, paddle.y - paddle.h/2, paddle.w, paddle.h, paddle.h/2);
++    roundRect(px, py, paddle.w, paddle.h, paddle.h/2);
      ctx.fill();
      ctx.restore();
 -    ctx.fillStyle = OCHRE;
--    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, Math.max(3, paddle.h * 0.35), 3);
+-    roundRect(paddle.x - paddle.w/2 + 5, paddle.y - paddle.h/2 + 3, paddle.w - 10, paddle.h*0.32, 4);
 -    ctx.fill();
 -
 -    // ball
++    // warm ochre core
 +    ctx.fillStyle = paddle.wideTimer > 0 ? GOLD1 : OCHRE;
-+    roundRect(paddle.x + 5, paddle.y + 3, paddle.w - 10, Math.max(4, paddle.h * 0.42), 4);
++    roundRect(px + 5, py + 3, paddle.w - 10, paddle.h*0.36, 4);
 +    ctx.fill();
-+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-+    ctx.lineWidth = 1.5;
-+    roundRect(paddle.x + 2, paddle.y + 2, paddle.w - 4, paddle.h - 4, paddle.h / 2);
-+    ctx.stroke();
++    // bright top edge for contrast
++    ctx.fillStyle = 'rgba(255,255,255,0.35)';
++    roundRect(px + 8, py + 2, paddle.w - 16, 3, 2);
++    ctx.fill();
 +
-+    // ball (unmistakable contrast: bright core + thick dark ring)
++    // ball (high contrast crimson with cream ring)
      ctx.save();
--    ctx.shadowColor = 'rgba(38,30,24,0.35)';
--    ctx.shadowBlur = 12;
-+    ctx.shadowColor = 'rgba(38,30,24,0.45)';
-+    ctx.shadowBlur = 14;
-     ctx.shadowOffsetY = 4;
--    ctx.fillStyle = INK;
-+    ctx.fillStyle = '#FFFDF7';
+-    ctx.shadowColor = 'rgba(168,35,28,0.45)';
+-    ctx.shadowBlur = 14;
++    ctx.shadowColor = 'rgba(168,35,28,0.55)';
++    ctx.shadowBlur = 16;
+     ctx.fillStyle = CRIMSON;
      ctx.beginPath();
-     ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+     ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2);
      ctx.fill();
      ctx.restore();
-+    ctx.strokeStyle = INK;
-+    ctx.lineWidth = Math.max(2.5, ball.r * 0.34);
+-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
++    ctx.strokeStyle = '#FFF8EC';
++    ctx.lineWidth = 2;
 +    ctx.beginPath();
-+    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
++    ctx.arc(ball.x, ball.y, ball.r - 1, 0, Math.PI*2);
 +    ctx.stroke();
-     ctx.fillStyle = TERRA;
++    ctx.fillStyle = 'rgba(255,255,255,0.65)';
      ctx.beginPath();
--    ctx.arc(ball.x - ball.r * 0.25, ball.y - ball.r * 0.25, ball.r * 0.42, 0, Math.PI * 2);
--    ctx.fill();
--
+     ctx.arc(ball.x - ball.r*0.3, ball.y - ball.r*0.35, ball.r*0.32, 0, Math.PI*2);
+     ctx.fill();
+ 
 -    // HUD
--    ctx.fillStyle = 'rgba(38,30,24,0.72)';
--    ctx.font = '600 14px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
-+    ctx.arc(ball.x, ball.y, ball.r * 0.42, 0, Math.PI * 2);
-+    ctx.fill();
-+
-+    // HUD (dedicated top band, never overlaps bricks)
-+    ctx.fillStyle = 'rgba(38,30,24,0.78)';
-+    ctx.font = '700 15px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
++    // HUD (top-left, never overlaps bricks)
+     ctx.fillStyle = INK;
+-    ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
++    ctx.font = '700 16px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
      ctx.textAlign = 'left';
      ctx.textBaseline = 'top';
--    const hud = `SCORE ${state.score}   WAVE ${state.wave}   CLEARED ${state.bricksCleared}/${state.bricksTotal}   MISSES ${state.misses}`;
--    ctx.fillText(hud, 16, 14);
-+    const hud = `SCORE ${state.score}   WAVE ${state.wave}   CLEARED ${state.bricksCleared}/${state.bricksTotal}   MISSES ${state.misses}   CAUGHT ${state.powerupsCaught}`;
-+    ctx.fillText(hud, 16, hudTop);
+-    const hudY = 18;
++    const hudY = 16;
+     ctx.fillText(`SCORE ${score}`, 22, hudY);
+-    ctx.fillStyle = 'rgba(38,30,24,0.72)';
++    ctx.fillStyle = 'rgba(38,30,24,0.75)';
+     ctx.font = '500 13px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+-    ctx.fillText(`WAVE ${wave}   BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}`, 22, hudY + 22);
++    ctx.fillText(`WAVE ${wave}   BRICKS ${bricksCleared}/${bricksTotal}   MISSES ${misses}   ORBS ${powerupsCaught}`, 22, hudY + 24);
 +
-+    // combo/wave badge
-+    const badgeX = W - 16;
-+    const badgeY = hudTop + 26;
-+    const comboActive = state.combo > 1;
-+    const badgeText = comboActive ? `COMBO x${Math.min(5, state.combo)}  •  WAVE ${state.wave}` : `WAVE ${state.wave}`;
-+    ctx.font = '700 13px ui-sans-serif, system-ui, sans-serif';
-+    const tw = ctx.measureText(badgeText).width;
-+    const bw = tw + 22, bh = 24;
-+    const bx = badgeX - bw;
++    // live combo / wave badge (top-right)
++    const badgeW = 148, badgeH = 44;
++    const bx = W - badgeW - 20, by = 14;
 +    ctx.save();
-+    ctx.shadowColor = 'rgba(38,30,24,0.18)';
-+    ctx.shadowBlur = 8;
++    ctx.shadowColor = 'rgba(38,30,24,0.14)';
++    ctx.shadowBlur = 10;
 +    ctx.shadowOffsetY = 3;
-+    ctx.fillStyle = comboActive ? (comboFlash > 0 ? GOLD1 : OCHRE) : 'rgba(91,117,83,0.92)';
-+    roundRect(bx, badgeY, bw, bh, 12);
++    ctx.fillStyle = comboFlash > 0 ? 'rgba(246,211,101,0.95)' : 'rgba(255,250,240,0.92)';
++    roundRect(bx, by, badgeW, badgeH, 12);
 +    ctx.fill();
 +    ctx.restore();
-+    ctx.fillStyle = comboActive ? INK : '#FFFDF7';
-+    ctx.textAlign = 'center';
-+    ctx.textBaseline = 'middle';
-+    ctx.fillText(badgeText, bx + bw / 2, badgeY + bh / 2 + 0.5);
++    ctx.strokeStyle = combo > 0 ? 'rgba(200,90,54,0.55)' : 'rgba(38,30,24,0.18)';
++    ctx.lineWidth = 1.5;
++    roundRect(bx, by, badgeW, badgeH, 12);
++    ctx.stroke();
++
++    ctx.fillStyle = INK;
++    ctx.font = '700 13px ui-sans-serif, system-ui, sans-serif';
++    ctx.textAlign = 'left';
++    ctx.fillText(`WAVE ${wave}`, bx + 12, by + 8);
++    ctx.fillStyle = combo > 0 ? CRIMSON : 'rgba(38,30,24,0.55)';
++    ctx.font = '700 14px ui-sans-serif, system-ui, sans-serif';
++    ctx.fillText(`COMBO x${combo}`, bx + 12, by + 24);
  
-     if (relaunchTimer > 0) {
--      ctx.fillStyle = 'rgba(200,90,54,0.85)';
--      ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
--      ctx.fillText('RELAUNCHING…', 16, 36);
+     // relaunch hint
+     if(!launched && relaunchTimer>0){
+-      ctx.fillStyle = 'rgba(38,30,24,0.55)';
+-      ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
++      ctx.fillStyle = 'rgba(38,30,24,0.6)';
++      ctx.font = '600 14px ui-sans-serif, system-ui, sans-serif';
+       ctx.textAlign = 'center';
+-      ctx.fillText('relaunching…', W/2, paddle.y - 34);
 -    }
-+      ctx.fillStyle = 'rgba(200,90,54,0.9)';
-+      ctx.font = '700 14px ui-sans-serif, system-ui, sans-serif';
-+      ctx.textAlign = 'left';
-+      ctx.textBaseline = 'top';
-+      ctx.fillText('RELAUNCHING…', 16, hudTop + 24);
++      ctx.fillText('relaunching…', W/2, paddle.y - 38);
 +    }
 +
 +    ctx.restore();
    }
  
-   function frame(t) {
+   // ---------- Loop ----------

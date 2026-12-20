@@ -2,7 +2,7 @@
 
 One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.
 
-> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`68` continuous steps, `34/34` checks PASSED, `4/4` real files exported**.
+> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`67` continuous steps, `34/34` checks PASSED, `4/4` real files exported**.
 
 ## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video
 
@@ -36,10 +36,21 @@ We report two strictly separated, zero-cheat tiers:
 
 | Axis | Benchmark | Key Measured Outcome | Latency / Scale |
 | :--- | :--- | :--- | :--- |
-| **Axis 3 · Enterprise Office Delivery** | 5-Module Q4 Board Close & Release Delivery (>50 Steps, 4 Real Exported Files) | **`68` continuous steps PASSED** (`34/34` checks, `4/4` real files exported on disk, live mid-task steer + wire/email safety stops) | **`741.0 ms`** p50 (`73.0s` wall) |
-| **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused) | `140` live turns, `140` async actions (`62` overlapping, `36` recoveries), peak `3B/3U`, `1` enemy kills | **`312.5 ms`** steady / `356.8 ms` p50, max `2` in-flight |
-| **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play | V1 `350` lines (`29.4s`) → V2 `+261` diff lines (`48.0s`), `0` console errors, live play score `145` (`8` bricks, `0` misses) | **`297.2 ms`** p50 live steering (`85` turns) |
+| **Axis 3 · Enterprise Office Delivery** | 5-Module Q4 Board Close & Release Delivery (>50 Steps, 30 FPS Live Video, 4 Real Exported Files) | **`67` continuous steps PASSED** (`34/34` checks, `4/4` real files exported on disk, live mid-task steer + wire/email safety stops) | **`759.3 ms`** p50 (`2,082` frames @ `30 FPS`, `73.6s` wall) |
+| **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video) | `140` live turns, `140` async actions (`7` overlapping, `1` preemptions, `29` world invalidations, max dead-click streak `2` vs `16` before), peak `2B/3U`, `1` enemy kill | **`394.7 ms`** p50 (`2,839` frames @ `30 FPS`, max `2` in-flight) |
+| **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play | V1 `388` lines (`27.7s`) → V2 `+269` diff lines (`47.5s`), `0` console errors, live play score `178` (`10` bricks, `1` misses) | **`335.4 ms`** p50 live steering (`85` turns, `1,122` frames @ `30 FPS`) |
 | **Axis 6 · Long-Horizon Memory** | 10-Act Desktop Marathon (1.79M Logical Tokens) | **`10/10` acts passed**, `926` steps, `2,201` commands, `0` KV budget violations | **`1,786,722` logical tokens**, `2,041` rolling compactions |
+
+## Full-Duplex Action Cancellation & Preemption — 4-Arm Controlled Ablation (30 FPS Live RTS)
+
+To solve systemic uncancellable actions (e.g., repeatedly clicking a spot where a friendly RTS unit already died), we combine **Natural Channel Preemption** (newer `motor` commands supersede older in-flight `motor` commands without killing orthogonal `io` build jobs), **World-State Precondition Invalidation** (`status="invalidated"` when the target dies or placement is blocked), and **Explicit Model-Triggered `cancel_action`** (single-turn cancel + re-execute). Controlled 55-turn live runs at continuous `30 FPS`:
+
+| Experimental Arm | Decision p50 | 30 FPS Frames | Natural Preemptions | World Invalidations | Wasted Dead Clicks (Max Streak) | Base / Kills |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A_none_baseline** — Fire-and-forget baseline (no preemption, no invalidation) | **355.9 ms** | 1,136 | 0 | 0 | 1 (max `1`) | `2B/3U` · `1` kill |
+| **B_natural_preempt** — Natural motor-channel preemption + TTL lease | **328.9 ms** | 1,179 | 2 | 0 | 0 (max `0`) | `2B/3U` · `1` kill |
+| **C_preempt_invalidate** — Natural preemption + world-state precondition invalidation | **378.2 ms** | 1,267 | 2 | 5 | 4 (max `1`) | `2B/3U` · `1` kill |
+| **D_hybrid_full** — Full Hybrid (io/motor channel preemption + world invalidation + model cancel_action) | **446.0 ms** | 1,326 | 2 | 20 | 1 (max `1`) | `2B/3U` · `1` kill |
 
 ## Reproducing the Scoreboard
 

@@ -417,6 +417,9 @@ struct RealtimeSession {
   bool computer_compact_action_tags = false;
   bool computer_single_token_action = false;
   bool computer_interleaved_dual_engine = false;
+  bool computer_action_preemption = false;
+  int computer_action_ttl_ms = 4000;
+  uint64_t next_action_epoch = 0;
   int computer_max_thinking_tokens = 0;
   std::string computer_skill_profile;
   int visual_budget_tokens = 16384;
@@ -534,10 +537,15 @@ struct RealtimeSession {
     struct AsyncToolRecord {
       std::string batch_id;
       std::string kind;
+      std::string channel = "motor";           // motor | io | build | control
+      std::string terminal_status = "running"; // running | succeeded | failed | canceled | preempted | invalidated | expired
       std::string summary;
       std::string output;
       std::string error;
       int step = 0;
+      uint64_t action_epoch = 0;
+      int64_t frame_epoch = 0;
+      int ttl_ms = 4000;
       bool ok = true;
       int64_t ts_ms = 0;
     };
@@ -545,18 +553,18 @@ struct RealtimeSession {
     std::deque<AsyncToolRecord> async_completed;
     std::deque<std::string> recent_completed_ids;
     bool last_async_had_error = false;
+    bool last_async_had_invalidated = false;
 
     void clear_async_queue() {
       async_in_flight.clear();
       async_completed.clear();
       recent_completed_ids.clear();
       last_async_had_error = false;
+      last_async_had_invalidated = false;
     }
 
     void track_async_in_flight(AsyncToolRecord rec) {
       if (rec.batch_id.empty()) return;
-      // Fast tools often finish (computer.async.result) BEFORE the client's
-      // status=running ack lands; never resurrect an already-completed batch.
       for (const auto& done : async_completed) {
         if (done.batch_id == rec.batch_id) return;
       }
@@ -578,18 +586,25 @@ struct RealtimeSession {
     void complete_async_tool(const std::string& batch_id,
                              const std::string& kind, bool ok,
                              const std::string& summary, std::string output,
-                             const std::string& error, int64_t now_ms) {
+                             const std::string& error, int64_t now_ms,
+                             const std::string& terminal_status = "") {
       AsyncToolRecord rec;
       rec.batch_id = batch_id;
       rec.kind = kind.empty() ? std::string("tool") : kind;
       rec.summary = summary;
       rec.ok = ok;
+      rec.terminal_status = terminal_status.empty()
+                                ? (ok ? std::string("succeeded") : std::string("failed"))
+                                : terminal_status;
       rec.output = std::move(output);
       rec.error = error;
       rec.ts_ms = now_ms;
       for (auto it = async_in_flight.begin(); it != async_in_flight.end(); ++it) {
         if (!batch_id.empty() && it->batch_id == batch_id) {
           rec.step = it->step;
+          rec.channel = it->channel;
+          rec.action_epoch = it->action_epoch;
+          rec.frame_epoch = it->frame_epoch;
           if (rec.kind == "tool" && !it->kind.empty()) rec.kind = it->kind;
           if (rec.summary.empty()) rec.summary = it->summary;
           async_in_flight.erase(it);
@@ -606,26 +621,69 @@ struct RealtimeSession {
       }
     }
 
+    std::vector<std::string> cancel_or_preempt_actions(
+        const std::string& batch_id, const std::string& channel,
+        const std::string& terminal_status, const std::string& reason,
+        int64_t now_ms) {
+      std::vector<std::string> affected;
+      const bool match_all = (batch_id.empty() && (channel.empty() || channel == "all"));
+      const bool clean_cancel =
+          (terminal_status == "preempted" || terminal_status == "canceled");
+      for (auto it = async_in_flight.begin(); it != async_in_flight.end();) {
+        const bool match_id = (!batch_id.empty() && it->batch_id == batch_id);
+        const bool match_ch =
+            (batch_id.empty() && !channel.empty() && it->channel == channel);
+        if (match_all || match_id || match_ch) {
+          AsyncToolRecord rec = std::move(*it);
+          it = async_in_flight.erase(it);
+          affected.push_back(rec.batch_id);
+          rec.terminal_status = terminal_status;
+          rec.ok = clean_cancel;
+          rec.error = reason.empty() ? terminal_status
+                                     : (terminal_status + ": " + reason);
+          rec.ts_ms = now_ms;
+          if (!rec.batch_id.empty()) {
+            recent_completed_ids.push_back(rec.batch_id);
+            while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
+          }
+          async_completed.push_back(std::move(rec));
+          while (async_completed.size() > 16) async_completed.pop_front();
+        } else {
+          ++it;
+        }
+      }
+      return affected;
+    }
+
+    std::vector<std::string> expire_stale_actions(int64_t now_ms) {
+      std::vector<std::string> expired;
+      for (auto it = async_in_flight.begin(); it != async_in_flight.end();) {
+        if (it->ttl_ms > 0 && it->ts_ms > 0 && (now_ms - it->ts_ms) > it->ttl_ms) {
+          AsyncToolRecord rec = std::move(*it);
+          it = async_in_flight.erase(it);
+          expired.push_back(rec.batch_id);
+          rec.terminal_status = "expired";
+          rec.ok = false;
+          rec.error = "lease_expired";
+          rec.ts_ms = now_ms;
+          if (!rec.batch_id.empty()) {
+            recent_completed_ids.push_back(rec.batch_id);
+            while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
+          }
+          async_completed.push_back(std::move(rec));
+          while (async_completed.size() > 16) async_completed.pop_front();
+        } else {
+          ++it;
+        }
+      }
+      return expired;
+    }
+
     bool cancel_async_tool(const std::string& batch_id,
                            const std::string& reason, int64_t now_ms) {
       if (batch_id.empty()) return false;
-      std::string kind = "tool";
-      std::string summary;
-      bool found = false;
-      for (auto it = async_in_flight.begin(); it != async_in_flight.end(); ++it) {
-        if (it->batch_id == batch_id) {
-          kind = it->kind;
-          summary = it->summary;
-          async_in_flight.erase(it);
-          found = true;
-          break;
-        }
-      }
-      if (!found) return false;
-      complete_async_tool(batch_id, kind, /*ok=*/false, summary, "",
-                          reason.empty() ? "cancelled" : ("cancelled: " + reason),
-                          now_ms);
-      return true;
+      auto ids = cancel_or_preempt_actions(batch_id, "", "canceled", reason, now_ms);
+      return !ids.empty();
     }
 
     static void extract_stroke_fingerprints(
@@ -1173,6 +1231,12 @@ json effective_session(const RealtimeSession& session,
     }
     if (session.computer_interleaved_dual_engine) {
       effective["computer_use"]["interleaved_dual_engine"] = true;
+    }
+    if (session.computer_async_tools) {
+      effective["computer_use"]["action_preemption"] =
+          session.computer_action_preemption;
+      effective["computer_use"]["action_ttl_ms"] =
+          session.computer_action_ttl_ms;
     }
     if (!session.computer_skill_profile.empty()) {
       effective["computer_use"]["skill_profile"] = session.computer_skill_profile;
@@ -2540,6 +2604,8 @@ class RealtimeApi::Impl {
     bool computer_single_token_action = session->computer_single_token_action;
     bool computer_interleaved_dual_engine =
         session->computer_interleaved_dual_engine;
+    bool computer_action_preemption = session->computer_action_preemption;
+    int computer_action_ttl_ms = session->computer_action_ttl_ms;
     int computer_max_thinking_tokens = session->computer_max_thinking_tokens;
     std::string computer_skill_profile = session->computer_skill_profile;
     int visual_budget_tokens = session->visual_budget_tokens;
@@ -2658,6 +2724,21 @@ class RealtimeApi::Impl {
           computer_interleaved_dual_engine =
               cu["interleaved_dual_engine"].get<bool>();
         }
+        if (cu.contains("action_preemption")) {
+          if (!cu["action_preemption"].is_boolean()) {
+            throw ProtocolError(
+                "computer_use.action_preemption must be a boolean");
+          }
+          computer_action_preemption = cu["action_preemption"].get<bool>();
+        }
+        if (cu.contains("action_ttl_ms")) {
+          if (!cu["action_ttl_ms"].is_number_integer()) {
+            throw ProtocolError(
+                "computer_use.action_ttl_ms must be an integer");
+          }
+          computer_action_ttl_ms = std::clamp(
+              static_cast<int>(cu["action_ttl_ms"].get<int64_t>()), 500, 60000);
+        }
         if (cu.contains("skill_profile")) {
           if (!cu["skill_profile"].is_string()) {
             throw ProtocolError("computer_use.skill_profile must be a string");
@@ -2698,6 +2779,9 @@ class RealtimeApi::Impl {
     session->computer_interleaved_dual_engine =
         computer_use && computer_interleaved_dual_engine &&
         unified_ != nullptr && unified_->has_dual_vlm();
+    session->computer_action_preemption =
+        computer_use && computer_action_preemption;
+    session->computer_action_ttl_ms = computer_action_ttl_ms;
     session->computer_skill_profile =
         computer_use ? computer_skill_profile : std::string("");
     session->visual_budget_tokens = visual_budget_tokens;
@@ -3784,6 +3868,58 @@ class RealtimeApi::Impl {
       lws* wsi, RealtimeSession* session, const std::string& response_id,
       const std::vector<serve_detail::SkyCommand>& cmds, int lane = -1,
       uint64_t interleave_seq = 0, uint64_t shared_kv_epoch = 0) {
+    const int64_t now_ms = epoch_millis();
+    // Wave 157: Expire any overdue leases first and notify client cleanly.
+    auto expired_ids = session->sky.expire_stale_actions(now_ms);
+    if (!expired_ids.empty()) {
+      session->next_action_epoch += 1;
+      send(wsi, session,
+           {{"type", "computer.action.cancel"},
+            {"mode", "expired"},
+            {"batch_ids", expired_ids},
+            {"channel", "all"},
+            {"reason", "lease_expired"},
+            {"action_epoch", session->next_action_epoch}});
+    }
+    // Wave 157: Handle model-triggered explicit `cancel_action` verbs first,
+    // allowing single-turn Cancel + Re-Execute when paired with new commands!
+    std::vector<serve_detail::SkyCommand> exec_cmds;
+    exec_cmds.reserve(cmds.size());
+    for (const auto& c : cmds) {
+      if (c.kind == serve_detail::SkyCommandKind::kCancelAction) {
+        const std::string target_id = c.text;
+        const std::string target_ch =
+            c.shape.empty() ? (target_id.empty() ? "motor" : "") : c.shape;
+        const std::string reason =
+            c.label.empty() ? "model_cancelled" : c.label;
+        auto cancelled_ids = session->sky.cancel_or_preempt_actions(
+            target_id, target_ch, "canceled", reason, now_ms);
+        session->next_action_epoch += 1;
+        json cancel_ev = {{"type", "computer.action.cancel"},
+                          {"mode", "explicit"},
+                          {"batch_ids", cancelled_ids},
+                          {"channel", target_ch.empty() ? "batch" : target_ch},
+                          {"reason", reason},
+                          {"action_epoch", session->next_action_epoch}};
+        if (!target_id.empty()) cancel_ev["target_batch_id"] = target_id;
+        send(wsi, session, cancel_ev);
+        std::cerr << "realtime sky_model_cancel sid=" << session->unified_session
+                  << " target=\"" << (target_id.empty() ? target_ch : target_id)
+                  << "\" count=" << cancelled_ids.size()
+                  << " reason=\"" << reason << "\"\n";
+      } else {
+        exec_cmds.push_back(c);
+      }
+    }
+    if (exec_cmds.empty()) {
+      session->computer_step_count += 1;
+      send(wsi, session,
+           {{"type", "computer.status"},
+            {"phase", "action_cancelled"},
+            {"step", session->computer_step_count},
+            {"detail", "Model explicitly cancelled obsolete in-flight action(s)."}});
+      return;
+    }
     json arr = json::array();
     bool has_done = false;
     bool has_drag = false;
@@ -3791,6 +3927,8 @@ class RealtimeApi::Impl {
     bool has_non_scroll = false;
     bool has_select_all = false;
     bool has_delete_key = false;
+    bool all_io = true;
+    bool all_control = true;
     const bool on_excalidraw =
         serve_detail::lower_ascii(session->screen_ctx.window_title)
             .find("excalidraw") != std::string::npos;
@@ -3798,8 +3936,11 @@ class RealtimeApi::Impl {
     const int safe_y = std::max(165, session->screen_ctx.height / 6);
     bool hit_excalidraw_panel = false;
     std::string sig;
-    for (const auto& c : cmds) {
+    for (const auto& c : exec_cmds) {
       arr.push_back(serve_detail::sky_command_to_json(c));
+      const std::string ch = serve_detail::sky_command_channel(c.kind);
+      if (ch != "io") all_io = false;
+      if (ch != "control") all_control = false;
       if (c.kind == serve_detail::SkyCommandKind::kDone) has_done = true;
       if (c.kind == serve_detail::SkyCommandKind::kDrag) {
         has_drag = true;
@@ -3824,6 +3965,8 @@ class RealtimeApi::Impl {
       if (!sig.empty()) sig += "; ";
       sig += c.raw;
     }
+    const std::string batch_channel =
+        all_io ? "io" : (all_control ? "control" : "motor");
     const bool batch_is_clear = has_select_all && has_delete_key;
     const bool batch_draw_or_clear = has_drag || batch_is_clear;
     const bool batch_is_scroll = has_scroll && !has_non_scroll;
@@ -3831,7 +3974,7 @@ class RealtimeApi::Impl {
     std::string draw_region;
     if (has_drag) {
       RealtimeSession::SkyAgentLoop::extract_stroke_fingerprints(
-          cmds, stroke_fps, draw_region);
+          exec_cmds, stroke_fps, draw_region);
     }
     session->sky.record_dispatched_batch(
         sig, has_done, batch_draw_or_clear, batch_is_clear, batch_is_scroll,
@@ -3842,23 +3985,57 @@ class RealtimeApi::Impl {
                 << " count=" << session->sky.consecutive_repeat_batches << "\n";
     }
     session->next_sky_batch_no += 1;
+    session->next_action_epoch += 1;
     session->computer_step_count += 1;
     const std::string batch_id =
         "sky-" + std::to_string(session->next_sky_batch_no);
+    // Wave 157 Natural Channel Preemption: a fresh `motor` batch automatically
+    // supersedes any stale in-flight `motor` batch (orthogonal `io`/`build`
+    // tasks stay running concurrently!).
+    std::vector<std::string> superseded_ids;
+    if (session->computer_async_tools && session->computer_action_preemption &&
+        batch_channel == "motor") {
+      superseded_ids = session->sky.cancel_or_preempt_actions(
+          "", "motor", "preempted", "superseded_by_" + batch_id, now_ms);
+      if (!superseded_ids.empty()) {
+        send(wsi, session,
+             {{"type", "computer.action.cancel"},
+              {"mode", "preempt"},
+              {"batch_ids", superseded_ids},
+              {"channel", "motor"},
+              {"superseded_by", batch_id},
+              {"reason", "superseded_by_newer_motor_action"},
+              {"action_epoch", session->next_action_epoch}});
+      }
+    }
+    const int batch_ttl_ms =
+        (batch_channel == "io")
+            ? std::max(session->computer_action_ttl_ms, 30000)
+            : session->computer_action_ttl_ms;
     std::cerr << "realtime sky_cmds sid=" << session->unified_session
               << " batch=" << batch_id
+              << " ch=" << batch_channel
+              << " epoch=" << session->next_action_epoch
               << " step=" << session->computer_step_count << "/"
               << session->max_computer_steps
               << " done=" << (has_done ? 1 : 0)
+              << " preempted=" << superseded_ids.size()
               << " cmds=\"" << sig << "\"\n";
     json cmd_ev = {{"type", "computer.commands"},
                    {"batch_id", batch_id},
+                   {"action_epoch", session->next_action_epoch},
+                   {"frame_epoch", session->screen_ctx.frame_seq},
+                   {"channel", batch_channel},
+                   {"ttl_ms", batch_ttl_ms},
                    {"response_id", response_id},
                    {"segment_id", session->response_segment},
                    {"step", session->computer_step_count},
                    {"max_steps", session->max_computer_steps},
                    {"has_done", has_done},
                    {"commands", arr}};
+    if (!superseded_ids.empty()) {
+      cmd_ev["supersedes"] = superseded_ids;
+    }
     if (lane >= 0) {
       cmd_ev["lane"] = lane;
       cmd_ev["interleave_seq"] = interleave_seq;
@@ -4081,8 +4258,26 @@ class RealtimeApi::Impl {
                          ? ("step-" + std::to_string(session->computer_step_count))
                          : batch_id;
       rec.kind = primary_tool;
+      const std::string ev_ch =
+          serve_detail::lower_ascii(event.value("channel", std::string("")));
+      if (ev_ch == "motor" || ev_ch == "io" || ev_ch == "build" ||
+          ev_ch == "control") {
+        rec.channel = ev_ch;
+      } else if (primary_tool == "web_search" || primary_tool == "fetch_url" ||
+                 primary_tool == "shell") {
+        rec.channel = "io";
+      } else {
+        rec.channel = "motor";
+      }
       rec.summary = event.value("summary", step_brief);
       rec.step = session->computer_step_count;
+      rec.action_epoch = session->next_action_epoch;
+      rec.frame_epoch = session->screen_ctx.frame_seq;
+      rec.ttl_ms = event.value(
+          "ttl_ms",
+          (rec.channel == "io")
+              ? std::max(session->computer_action_ttl_ms, 30000)
+              : session->computer_action_ttl_ms);
       rec.ok = true;
       rec.ts_ms = epoch_millis();
       session->sky.track_async_in_flight(std::move(rec));
@@ -4113,25 +4308,66 @@ class RealtimeApi::Impl {
       }
     }
     const int64_t now_ms = epoch_millis();
+    auto expired_on_res = session->sky.expire_stale_actions(now_ms);
+    if (!expired_on_res.empty()) {
+      session->next_action_epoch += 1;
+      send(wsi, session,
+           {{"type", "computer.action.cancel"},
+            {"mode", "expired"},
+            {"batch_ids", expired_on_res},
+            {"channel", "all"},
+            {"reason", "lease_expired"},
+            {"action_epoch", session->next_action_epoch}});
+    }
     bool completed_async_has_error = false;
+    bool completed_async_has_invalidated = false;
     json completed_async_arr = json::array();
+    json invalidated_async_arr = json::array();
+    if (event_status == "invalidated" || event_status == "expired") {
+      completed_async_has_invalidated = true;
+      invalidated_async_arr.push_back(
+          {{"batch_id", batch_id},
+           {"tool", primary_tool},
+           {"status", event_status},
+           {"reason", event.value("invalidation_reason",
+                                  event.value("error", std::string("precondition_failed")))}});
+    }
     while (!session->sky.async_completed.empty()) {
       auto done_rec = std::move(session->sky.async_completed.front());
       session->sky.async_completed.pop_front();
-      if (!done_rec.ok) completed_async_has_error = true;
+      const bool is_inv = (done_rec.terminal_status == "invalidated" ||
+                           done_rec.terminal_status == "expired");
+      const bool is_clean_cancel =
+          (done_rec.terminal_status == "preempted" ||
+           done_rec.terminal_status == "canceled");
+      if (is_inv) {
+        completed_async_has_invalidated = true;
+        invalidated_async_arr.push_back(
+            {{"batch_id", done_rec.batch_id},
+             {"tool", done_rec.kind},
+             {"status", done_rec.terminal_status},
+             {"reason", done_rec.error.empty() ? done_rec.terminal_status
+                                               : done_rec.error}});
+      }
+      if (!done_rec.ok && !is_clean_cancel) completed_async_has_error = true;
       json cj = {{"batch_id", done_rec.batch_id},
                  {"tool", done_rec.kind},
+                 {"status", done_rec.terminal_status},
                  {"ok", done_rec.ok}};
       if (!done_rec.summary.empty()) cj["summary"] = done_rec.summary;
       if (!done_rec.output.empty()) cj["output"] = done_rec.output;
-      if (!done_rec.ok && !done_rec.error.empty()) cj["error"] = done_rec.error;
+      if (!done_rec.error.empty() && (!done_rec.ok || is_clean_cancel || is_inv)) {
+        cj["error"] = done_rec.error;
+      }
       completed_async_arr.push_back(std::move(cj));
     }
     session->sky.last_async_had_error = completed_async_has_error;
+    session->sky.last_async_had_invalidated = completed_async_has_invalidated;
     json in_flight_arr = json::array();
     for (const auto& infl : session->sky.async_in_flight) {
       json ij = {{"batch_id", infl.batch_id},
                  {"tool", infl.kind},
+                 {"channel", infl.channel},
                  {"status", "running"},
                  {"elapsed_ms", std::max<int64_t>(0, now_ms - infl.ts_ms)}};
       if (!infl.summary.empty()) ij["summary"] = infl.summary;
@@ -4145,6 +4381,7 @@ class RealtimeApi::Impl {
     const bool lean_async_obs =
         (session->computer_async_tools || ultra_fast_reflex) &&
         failed_cmds == 0 && !completed_async_has_error &&
+        !completed_async_has_invalidated &&
         session->sky.pending_live_utterances.empty() &&
         (ultra_fast_reflex ||
          !(has_visual_diff && ran_desktop_mutating && !screen_changed)) &&
@@ -4164,9 +4401,19 @@ class RealtimeApi::Impl {
     if (!completed_async_arr.empty()) {
       obs["completed_async_tools"] = std::move(completed_async_arr);
     }
+    if (!invalidated_async_arr.empty()) {
+      obs["invalidated_actions"] = std::move(invalidated_async_arr);
+    }
+    if (completed_async_has_invalidated) {
+      obs["invalidated_notice"] =
+          "One or more prior actions were INVALIDATED (target died, moved, "
+          "blocked, or lease expired — see invalidated_actions). DO NOT repeat "
+          "the invalidated click/target; inspect the newest 30 FPS frame and "
+          "pivot to a valid live target immediately.";
+    }
     if (completed_async_has_error) {
       obs["async_error_notice"] =
-          "One or more background async tools FAILED or were cancelled (see "
+          "One or more background async tools FAILED (see "
           "completed_async_tools). Diagnose the error and issue corrective "
           "tool call(s) immediately.";
     }
@@ -4427,13 +4674,17 @@ class RealtimeApi::Impl {
     while (!session->sky.async_completed.empty()) {
       auto done_rec = std::move(session->sky.async_completed.front());
       session->sky.async_completed.pop_front();
-      if (!done_rec.ok) completed_async_has_error = true;
+      const bool is_real_error =
+          (!done_rec.ok && done_rec.terminal_status != "preempted" &&
+           done_rec.terminal_status != "canceled");
+      if (is_real_error) completed_async_has_error = true;
       json cj = {{"batch_id", done_rec.batch_id},
                  {"tool", done_rec.kind},
                  {"ok", done_rec.ok}};
+      if (!done_rec.terminal_status.empty()) cj["status"] = done_rec.terminal_status;
       if (!done_rec.summary.empty()) cj["summary"] = done_rec.summary;
       if (!done_rec.output.empty()) cj["output"] = done_rec.output;
-      if (!done_rec.ok && !done_rec.error.empty()) cj["error"] = done_rec.error;
+      if (!done_rec.error.empty()) cj["error"] = done_rec.error;
       done_arr.push_back(std::move(cj));
     }
     session->sky.last_async_had_error = completed_async_has_error;
@@ -4516,13 +4767,22 @@ class RealtimeApi::Impl {
     }
     const std::string batch_id = event.value("batch_id", std::string(""));
     const std::string kind = event.value("kind", std::string("tool"));
-    const bool ok = event.value("ok", true);
+    const std::string term_status =
+        serve_detail::lower_ascii(event.value("status", std::string("")));
+    const bool ok =
+        (term_status == "preempted" || term_status == "canceled")
+            ? true
+            : ((term_status == "invalidated" || term_status == "expired")
+                   ? false
+                   : event.value("ok", true));
     const std::string summary = event.value("summary", std::string(""));
     std::string output = event.value("output", std::string(""));
     if (output.size() > 1400) utf8_truncate_safe(output, 1400);
-    const std::string error = event.value("error", std::string(""));
+    const std::string error = event.value(
+        "invalidation_reason", event.value("error", std::string("")));
     session->sky.complete_async_tool(batch_id, kind, ok, summary,
-                                     std::move(output), error, epoch_millis());
+                                     std::move(output), error, epoch_millis(),
+                                     term_status);
     std::cerr << "realtime sky_async_done sid=" << session->unified_session
               << " batch=" << batch_id << " kind=" << kind
               << " ok=" << (ok ? 1 : 0)
@@ -4629,6 +4889,18 @@ class RealtimeApi::Impl {
     clear_preview(wsi, session);
     session->final_committed = session->audio.size();
     reset_turn(session);
+    auto cancelled_all = session->sky.cancel_or_preempt_actions(
+        "", "all", "canceled", reason, epoch_millis());
+    if (!cancelled_all.empty()) {
+      session->next_action_epoch += 1;
+      send(wsi, session,
+           {{"type", "computer.action.cancel"},
+            {"mode", "interrupt"},
+            {"batch_ids", cancelled_all},
+            {"channel", "all"},
+            {"reason", reason},
+            {"action_epoch", session->next_action_epoch}});
+    }
     session->sky.interrupt();
     session->sky.pending_live_utterances.clear();
     if (!session->pending_safety_check_id.empty()) {

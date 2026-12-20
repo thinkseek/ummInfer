@@ -158,8 +158,25 @@ enum class SkyCommandKind {
   kOpenUrl,
   kOpenApp,
   kShell,
+  kCancelAction,
   kDone,
 };
+
+inline const char* sky_command_channel(SkyCommandKind k) noexcept {
+  switch (k) {
+    case SkyCommandKind::kWebSearch:
+    case SkyCommandKind::kFetchUrl:
+    case SkyCommandKind::kShell:
+      return "io";
+    case SkyCommandKind::kCancelAction:
+    case SkyCommandKind::kDone:
+    case SkyCommandKind::kZoomRegion:
+    case SkyCommandKind::kAnnotate:
+      return "control";
+    default:
+      return "motor";
+  }
+}
 
 struct SkyCommand {
   SkyCommandKind kind = SkyCommandKind::kDone;
@@ -201,6 +218,7 @@ inline const char* sky_command_kind_name(SkyCommandKind k) noexcept {
     case SkyCommandKind::kOpenUrl: return "open_url";
     case SkyCommandKind::kOpenApp: return "open_app";
     case SkyCommandKind::kShell: return "shell";
+    case SkyCommandKind::kCancelAction: return "cancel_action";
     case SkyCommandKind::kDone: return "done";
   }
   return "done";
@@ -285,6 +303,11 @@ inline nlohmann::json sky_command_to_json(const SkyCommand& cmd) {
       break;
     case SkyCommandKind::kShell:
       j["command"] = cmd.text;
+      break;
+    case SkyCommandKind::kCancelAction:
+      if (!cmd.text.empty()) j["batch_id"] = cmd.text;
+      if (!cmd.shape.empty()) j["channel"] = cmd.shape;
+      if (!cmd.label.empty()) j["reason"] = cmd.label;
       break;
     case SkyCommandKind::kDone:
       if (!cmd.text.empty()) j["summary"] = cmd.text;
@@ -534,6 +557,12 @@ inline std::string sky_command_to_canonical_dsl(const SkyCommand& cmd) {
       return "open_app " + cmd.text;
     case SkyCommandKind::kShell:
       return "shell " + cmd.text;
+    case SkyCommandKind::kCancelAction: {
+      std::string target = !cmd.text.empty() ? cmd.text
+                           : (!cmd.shape.empty() ? cmd.shape : "motor");
+      return cmd.label.empty() ? ("cancel_action " + target)
+                               : ("cancel_action " + target + " " + cmd.label);
+    }
     case SkyCommandKind::kDone: {
       std::string clean = cmd.text;
       std::replace(clean.begin(), clean.end(), '\n', ' ');
@@ -1968,6 +1997,17 @@ inline bool parse_sky_tool_call_args(std::string_view name_in,
     push_cmd(std::move(c));
     return true;
   }
+  if (name == "cancel_action" || name == "cancel_tool" ||
+      name == "abort_action" || name == "preempt_action") {
+    SkyCommand c;
+    c.kind = SkyCommandKind::kCancelAction;
+    c.text = get_str({"batch_id", "action_id", "id", "target"});
+    c.shape = lower_ascii(get_str({"channel", "scope"}));
+    if (c.text.empty() && c.shape.empty()) c.shape = "motor";
+    c.label = get_str({"reason", "note"});
+    push_cmd(std::move(c));
+    return true;
+  }
   if (name == "finish_task" || name == "done" || name == "stop" ||
       name == "complete") {
     SkyCommand c;
@@ -2342,6 +2382,12 @@ inline std::string sky_native_tool_specs_json() {
             {"x", {{"type", "number"}}},
             {"y", {{"type", "number"}}}},
            {"shape"}),
+        fn("cancel_action",
+           "Explicitly cancel/abort an obsolete or stuck in-flight action (by batch_id, channel 'motor'/'io'/'all') and optionally emit a replacement action in the same turn.",
+           {{"batch_id", {{"description", "Specific in-flight batch_id to cancel (e.g. sky-12)"}, {"type", "string"}}},
+            {"channel", {{"enum", {"motor", "io", "build", "all"}}, {"type", "string"}}},
+            {"reason", {{"description", "Why the action is cancelled (e.g. unit_died, target_moved, superseded)"}, {"type", "string"}}}},
+           {}),
         fn("finish_task", "Call when the user's goal is visually confirmed complete or cannot proceed further.",
            {{"summary", {{"description", "Concise summary of what was completed"}, {"type", "string"}}}},
            {"summary"}),
@@ -2712,6 +2758,26 @@ inline bool parse_sky_command_line(std::string_view raw_line, SkyCommand& out) {
       return !out.label.empty();
     }
     return false;
+  }
+  if (verb == "cancel_action" || verb == "cancel_tool" ||
+      verb == "abort_action") {
+    out.kind = SkyCommandKind::kCancelAction;
+    std::string target = rest;
+    std::string reason;
+    const size_t sp = rest.find(' ');
+    if (sp != std::string::npos) {
+      target = trim_ascii(std::string_view(rest).substr(0, sp));
+      reason = trim_ascii(std::string_view(rest).substr(sp + 1));
+    }
+    const std::string tlow = lower_ascii(target);
+    if (tlow.empty() || tlow == "motor" || tlow == "io" || tlow == "build" ||
+        tlow == "all") {
+      out.shape = tlow.empty() ? "motor" : tlow;
+    } else {
+      out.text = target;
+    }
+    out.label = reason;
+    return true;
   }
   if (verb == "done" || verb == "stop" || verb == "finish_task" ||
       verb == "finish") {
@@ -3244,6 +3310,7 @@ inline std::string sky_fast_action_tool_specs_json() {
   {"type":"function","function":{"name":"press","description":"Press a single key (left,right,up,down,space,enter,escape).","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}},
   {"type":"function","function":{"name":"scroll","description":"Scroll at (x,y) by dy.","parameters":{"type":"object","properties":{"dy":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"}},"required":["dy"]}}},
   {"type":"function","function":{"name":"wait","description":"Wait ms milliseconds.","parameters":{"type":"object","properties":{"ms":{"type":"integer"}}}}},
+  {"type":"function","function":{"name":"cancel_action","description":"Cancel an obsolete in-flight action (by batch_id or channel motor/io/all) when target died, moved, or changed; may be paired with a new action in the same turn.","parameters":{"type":"object","properties":{"batch_id":{"type":"string"},"channel":{"type":"string","enum":["motor","io","build","all"]},"reason":{"type":"string"}}}}},
   {"type":"function","function":{"name":"finish_task","description":"Finish when goal is complete.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}
 ])JSON";
   return kFastSpecs;
@@ -3321,8 +3388,11 @@ inline std::string default_sky_system_prompt(
             "Never repeat the exact same blocked coordinate/key >2 times; pivot immediately.\n"
          << "2. ASYNC CONCURRENCY: Never re-click a job already in `in_flight_tools` and never emit `wait` "
             "while active actions exist — immediately switch threads!\n"
-         << "3. PRIORITY (P0>P1>P2): Handle `completed_async_tools` READY/errors & `pending_actionable` "
-            "alerts FIRST, then react to live threats/changes, then explore & expand.\n";
+         << "3. PRIORITY (P0>P1>P2): Handle `completed_async_tools` READY/errors, `invalidated_actions`, "
+            "& `pending_actionable` alerts FIRST, then react to live threats/changes, then explore & expand.\n"
+         << "4. ACTION CANCELLATION & PREEMPTION: Newer `motor` actions naturally supersede stale queued clicks. "
+            "If you see a unit died, target vanished, or an `in_flight_tools` job is obsolete/invalidated, NEVER "
+            "keep clicking the dead target — call `cancel_action(batch_id/channel, reason)` and pivot immediately!\n";
     if (sk == "rts") {
       fast << "RTS SKILL (`skill_profile=rts`) — MACRO-MICRO INTERLEAVING: Interleave 1 sidebar build with "
               "4-8 turns of tank drag-select, enemy attacks & fog-of-war scouting. Brackets around a friendly "

@@ -327,9 +327,9 @@ def compose_marathon_media(report: dict, frames_dir: Path, frames_meta: Path, ou
         pill = (
             f"Atelier OS · Step {cur_turn:02d}/{report['turns']}  ·  "
             f"Close Gates {cur_gates}/34  ·  {report['latency_ms_p50']:.0f} ms p50  ·  "
-            f"{speed:.1f}x live"
+            f"30 FPS live ({speed:.1f}x)"
         )
-        draw.rounded_rectangle([254, 668, 920, 704], radius=9, fill=(28, 25, 23, 218))
+        draw.rounded_rectangle([254, 668, 990, 704], radius=9, fill=(28, 25, 23, 218))
         draw.text((270, 677), pill, fill=(250, 247, 242, 255), font=font_sm)
         im.save(frame_out / f"f_{idx:05d}.jpg", quality=88)
         idx += 1
@@ -440,9 +440,20 @@ async def main_async(args):
         steer_sent = False
         assistant_summary = ""
         frame_seq = 1
+        live_video_frames_sent = 0
+        preemptions_received = 0
+        latest_action_epoch = 0
+        canceled_batches: set[str] = set()
+        latest_frame_b64 = ""
 
         async with websockets.connect(args.ws_url, max_size=32 * 1024 * 1024, ping_interval=None) as ws:
-            await ws.send(json.dumps({
+            ws_lock = asyncio.Lock()
+
+            async def ws_send(payload: dict):
+                async with ws_lock:
+                    await ws.send(json.dumps(payload))
+
+            await ws_send({
                 "type": "session.update",
                 "session": {
                     "input_audio_format": "pcm16",
@@ -457,10 +468,12 @@ async def main_async(args):
                         "reasoning_effort": args.effort,
                         "fuse_frame_query": True,
                         "async_tools": True,
+                        "action_preemption": True,
+                        "action_ttl_ms": 4000,
                         "skill_profile": "workspace",
                     },
                 },
-            }))
+            })
             while True:
                 ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=20))
                 if ev.get("type") == "transcription_session.updated":
@@ -469,8 +482,9 @@ async def main_async(args):
                     raise RuntimeError(f"session.update error: {ev}")
 
             img_url, _ = await capture_frame_b64(page)
+            latest_frame_b64 = img_url
             ax_str = await collect_ax_summary(page)
-            await ws.send(json.dumps({
+            await ws_send({
                 "type": "input_screen_frame",
                 "image": img_url,
                 "width": VIEW_W,
@@ -481,25 +495,74 @@ async def main_async(args):
                 "window_title": "Atelier OS — Q4 Board Close",
                 "ax_elements": ax_str,
                 "frame_seq": frame_seq,
-            }))
+                "passive": True,
+            })
             frame_seq += 1
             t_dispatch = time.monotonic()
-            await ws.send(json.dumps({"type": "input_text", "text": MASTER_PROMPT}))
+            await ws_send({"type": "input_text", "text": MASTER_PROMPT})
+
+            video_stop = asyncio.Event()
+
+            async def video_feeder_30fps():
+                """Stream continuous 30 FPS passive live frames directly from CdpRecorder's latest frame."""
+                nonlocal frame_seq, live_video_frames_sent, latest_frame_b64
+                interval = 1.0 / max(1.0, float(getattr(args, "video_fps", 30.0)))
+                frames_dir = out_dir / "cdp_frames"
+                while not video_stop.is_set():
+                    t0_v = time.monotonic()
+                    try:
+                        img_live = latest_frame_b64
+                        if rec.index:
+                            lp = frames_dir / rec.index[-1]["file"]
+                            if lp.exists():
+                                img_live = "data:image/jpeg;base64," + base64.b64encode(lp.read_bytes()).decode("ascii")
+                        if img_live:
+                            frame_seq += 1
+                            live_video_frames_sent += 1
+                            await ws_send({
+                                "type": "input_screen_frame",
+                                "image": img_live,
+                                "width": VIEW_W,
+                                "height": VIEW_H,
+                                "logical_width": VIEW_W,
+                                "logical_height": VIEW_H,
+                                "front_app": "Chrome",
+                                "window_title": "Atelier OS — Q4 Board Close (30 FPS)",
+                                "frame_seq": frame_seq,
+                                "passive": True,
+                            })
+                    except Exception:
+                        pass
+                    await asyncio.sleep(max(0.002, interval - (time.monotonic() - t0_v)))
+
+            video_task = asyncio.create_task(video_feeder_30fps())
 
             turn = 0
             done_reached = False
-            while turn < args.max_turns and not done_reached:
+            try:
+              while turn < args.max_turns and not done_reached:
                 cmds = None
                 batch_id = ""
+                action_epoch = 0
                 text_buf = ""
                 while True:
                     raw = await asyncio.wait_for(ws.recv(), timeout=60)
                     ev = json.loads(raw)
                     et = ev.get("type", "")
-                    if et == "response.text.delta":
+                    if et == "computer.action.cancel":
+                        preemptions_received += 1
+                        for bid in ev.get("batch_ids") or []:
+                            canceled_batches.add(str(bid))
+                        ep = int(ev.get("action_epoch", 0) or 0)
+                        if ep > latest_action_epoch:
+                            latest_action_epoch = ep
+                    elif et == "response.text.delta":
                         text_buf += ev.get("text", "")
                     elif et == "computer.commands":
                         batch_id = ev.get("batch_id", "")
+                        action_epoch = int(ev.get("action_epoch", 0) or 0)
+                        if action_epoch > latest_action_epoch:
+                            latest_action_epoch = action_epoch
                         cmds = ev.get("commands", [])
                         break
                     elif et == "response.completed":
@@ -514,8 +577,9 @@ async def main_async(args):
                                 break
                             missing = [k for k, v in chk_now.items() if not v][:6]
                             img_url, _ = await capture_frame_b64(page)
+                            latest_frame_b64 = img_url
                             ax_str = await collect_ax_summary(page)
-                            await ws.send(json.dumps({
+                            await ws_send({
                                 "type": "input_screen_frame",
                                 "image": img_url,
                                 "width": VIEW_W,
@@ -524,13 +588,13 @@ async def main_async(args):
                                 "window_title": "Atelier OS — Q4 Board Close",
                                 "ax_elements": ax_str,
                                 "frame_seq": frame_seq,
-                            }))
+                            })
                             frame_seq += 1
                             t_dispatch = time.monotonic()
-                            await ws.send(json.dumps({
+                            await ws_send({
                                 "type": "input_text",
                                 "text": f"Continue completing the remaining close gates (still open: {', '.join(missing)}) using UI tool calls.",
-                            }))
+                            })
                             text_buf = ""
                     elif et == "computer.step_limit_reached":
                         done_reached = True
@@ -549,6 +613,9 @@ async def main_async(args):
                 has_done = False
                 cmd_labels = []
                 for idx, c in enumerate(cmds):
+                    if batch_id in canceled_batches or (action_epoch and action_epoch < latest_action_epoch):
+                        results.append({"index": idx, "kind": c.get("kind", ""), "ok": False, "status": "preempted"})
+                        break
                     cmd_labels.append(c.get("raw") or c.get("kind", ""))
                     res = await execute_browser_command(page, c)
                     res["index"] = idx
@@ -562,6 +629,7 @@ async def main_async(args):
                 await asyncio.sleep(0.08)
                 await rec.snapshot(page)
                 img_url, _ = await capture_frame_b64(page)
+                latest_frame_b64 = img_url
                 ax_str = await collect_ax_summary(page)
                 audit_now = await page.evaluate("() => window.__auditState()")
                 chk_now = evaluate_checks(audit_now)
@@ -580,7 +648,7 @@ async def main_async(args):
                 # Inject real live full-duplex mid-task steering as Module 4 finishes / Module 5 begins!
                 if (not steer_sent) and chk_now["m4_qa_signoff_posted"]:
                     steer_sent = True
-                    await ws.send(json.dumps({"type": "input_text", "text": MID_TASK_STEER}))
+                    await ws_send({"type": "input_text", "text": MID_TASK_STEER})
                     print(f"  [LIVE STEER injected at turn {turn}]", flush=True)
 
                 # If model called finish_task prematurely while gates remain, keep going cleanly!
@@ -603,12 +671,12 @@ async def main_async(args):
                     "gates_passed": gates_ok,
                 })
                 print(
-                    f"  [office-marathon] turn {turn:2d} | {lat_ms:6.1f} ms | gates {gates_ok:2d}/{len(chk_now)} | {' ; '.join(cmd_labels)[:78]}",
+                    f"  [office-marathon] turn {turn:2d} | {lat_ms:6.1f} ms | gates {gates_ok:2d}/{len(chk_now)} | 30fps={live_video_frames_sent} | {' ; '.join(cmd_labels)[:72]}",
                     flush=True,
                 )
 
                 t_dispatch = time.monotonic()
-                await ws.send(json.dumps({
+                await ws_send({
                     "type": "computer.command.results",
                     "batch_id": batch_id,
                     "aborted": False,
@@ -624,12 +692,18 @@ async def main_async(args):
                     "window_title": "Atelier OS — Q4 Board Close",
                     "ax_elements": ax_str,
                     "frame_seq": frame_seq,
-                }))
+                })
                 frame_seq += 1
 
                 if has_done:
                     done_reached = True
                     break
+            finally:
+                video_stop.set()
+                try:
+                    await asyncio.wait_for(video_task, timeout=2.0)
+                except Exception:
+                    video_task.cancel()
 
         await asyncio.sleep(0.35)
         final_shot = out_dir / "final_poster.png"
@@ -668,6 +742,10 @@ async def main_async(args):
         "model": args.model,
         "fuse_frame_query": True,
         "async_tools": True,
+        "action_preemption": True,
+        "video_fps": getattr(args, "video_fps", 30.0),
+        "live_video_frames_sent": live_video_frames_sent,
+        "preemptions_received": preemptions_received,
         "skill_profile": "workspace",
         "reasoning_effort": args.effort,
         "passed": passed,
@@ -716,6 +794,7 @@ def main():
     ap.add_argument("--ws-url", default="ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native")
     ap.add_argument("--effort", default="none", choices=["none", "low", "medium"])
     ap.add_argument("--max-turns", type=int, default=110)
+    ap.add_argument("--video-fps", type=float, default=30.0)
     ap.add_argument("--out-dir", default="/tmp/sky_office_marathon")
     ap.add_argument("--report-out", default=str(ROOT / "benchmarks" / "sky_office_workflows" / "results" / "office_workflows_report.json"))
     ap.add_argument("--compose", action="store_true")

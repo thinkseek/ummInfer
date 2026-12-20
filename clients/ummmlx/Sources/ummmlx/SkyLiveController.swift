@@ -194,6 +194,8 @@ enum SkyRealtimeWire {
             "reasoning_effort": reasoningEffort,
             "fuse_frame_query": fuseFrameQuery,
             "async_tools": asyncTools,
+            "action_preemption": asyncTools,
+            "action_ttl_ms": 4000,
             "skill_profile": resolvedProfile,
         ]
         if interleavedDualEngine {
@@ -401,6 +403,8 @@ final class SkyLiveController: ObservableObject {
     private var connectGeneration: UInt64 = 0
     private var connectTask: Task<Void, Never>?
     private var activeBatchTask: Task<Void, Never>?
+    private var activeMotorBatchID: String = ""
+    private var latestActionEpoch: UInt64 = 0
     private var inFlightAsyncTasks: [String: Task<Void, Never>] = [:]
     private var autoResumeTask: Task<Void, Never>?
     private var hearingDecayTask: Task<Void, Never>?
@@ -1547,8 +1551,55 @@ final class SkyLiveController: ObservableObject {
                 syncOverlay()
             }
 
+        case "computer.action.cancel":
+            let mode = (root["mode"] as? String) ?? "explicit"
+            let channel = (root["channel"] as? String) ?? "motor"
+            let targetBatchID = (root["target_batch_id"] as? String) ?? ""
+            let batchIDs = (root["batch_ids"] as? [String]) ?? []
+            if let ep = (root["action_epoch"] as? NSNumber)?.uint64Value, ep > latestActionEpoch {
+                latestActionEpoch = ep
+            }
+            var targets = Set(batchIDs)
+            if !targetBatchID.isEmpty { targets.insert(targetBatchID) }
+            let cancelAll = (channel == "all")
+            let cancelMotor = cancelAll || channel == "motor" || (!activeMotorBatchID.isEmpty && targets.contains(activeMotorBatchID))
+            if cancelMotor {
+                activeBatchTask?.cancel()
+                activeBatchTask = nil
+                executor.abortCurrentBatch()
+                humanGuard.setAgentExecuting(false)
+                isExecutingActions = false
+                activeMotorBatchID = ""
+            }
+            if cancelAll || channel == "io" {
+                for (_, t) in inFlightAsyncTasks { t.cancel() }
+                inFlightAsyncTasks.removeAll()
+            } else if !targets.isEmpty {
+                for bid in targets {
+                    inFlightAsyncTasks[bid]?.cancel()
+                    inFlightAsyncTasks.removeValue(forKey: bid)
+                }
+            }
+            inFlightAsyncCount = inFlightAsyncTasks.count
+            if mode == "explicit" {
+                let reason = (root["reason"] as? String) ?? "model_cancelled"
+                showNotice("已取消过期动作（\(reason)）")
+            }
+            syncOverlay()
+
         case "computer.commands":
             let batchID = (root["batch_id"] as? String) ?? ""
+            let actionEpoch = (root["action_epoch"] as? NSNumber)?.uint64Value ?? 0
+            let channel = (root["channel"] as? String) ?? "motor"
+            if actionEpoch > 0 {
+                if channel == "motor" && actionEpoch < latestActionEpoch {
+                    // Stale motor command superseded by a newer epoch -> drop cleanly!
+                    return
+                }
+                if actionEpoch > latestActionEpoch {
+                    latestActionEpoch = actionEpoch
+                }
+            }
             if !batchID.isEmpty {
                 if handledBatchIDs.contains(batchID) {
                     return
@@ -1809,6 +1860,7 @@ final class SkyLiveController: ObservableObject {
         }
         activeBatchTask?.cancel()
         activeBatchTask = nil
+        activeMotorBatchID = batchID
         isExecutingActions = true
         humanGuard.setAgentExecuting(true)
         status = "Executing (\(commands.count) action\(commands.count == 1 ? "" : "s"))…"

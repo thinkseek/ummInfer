@@ -242,7 +242,7 @@ STUDIO_HTML = """<!doctype html>
   <div class="rail">
     <div class="hdr">
       <h1>Command &amp; Conquer · Live RTS</h1>
-      <span class="pill">Wave 152 · Async Full-Duplex</span>
+      <span class="pill">30 FPS · Full-Duplex Preempt</span>
     </div>
     <div class="kpis">
       <div class="kpi"><div class="lbl">Turn</div><div id="k-turn" class="val">0</div></div>
@@ -397,7 +397,7 @@ def add_subtle_coord_grid(raw_jpeg_data_url: str, last_xy=None) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new_tokens: int):
+async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new_tokens: int, action_preemption: bool = True):
     ws = await websockets.connect(
         ws_url, max_size=32 << 20, ping_interval=None, proxy=None, compression=None
     )
@@ -413,6 +413,8 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new
                 "enabled": True,
                 "async_tools": True,
                 "fuse_frame_query": True,
+                "action_preemption": action_preemption,
+                "action_ttl_ms": 3500,
                 "skill_profile": "rts",
                 "screen_width": CANVAS_W,
                 "screen_height": CANVAS_H,
@@ -429,7 +431,7 @@ async def open_realtime(ws_url: str, max_steps: int, visual_budget: int, max_new
             raise RuntimeError(ev)
 
 
-async def next_commands(ws, timeout: float = 25.0):
+async def next_commands(ws, timeout: float = 25.0, on_cancel=None):
     t0 = time.monotonic()
     cmd = None
     text = []
@@ -437,7 +439,10 @@ async def next_commands(ws, timeout: float = 25.0):
     while time.monotonic() - t0 < timeout:
         ev = json.loads(await asyncio.wait_for(ws.recv(), max(1.0, timeout - (time.monotonic() - t0))))
         et = ev.get("type", "")
-        if et == "computer.commands":
+        if et == "computer.action.cancel":
+            if on_cancel is not None:
+                on_cancel(ev)
+        elif et == "computer.commands":
             cmd = ev
         elif et == "response.text.delta":
             text.append(ev.get("text", "") or ev.get("delta", ""))
@@ -475,7 +480,7 @@ async def run_session(args):
         browser = await p.chromium.launch(
             headless=True,
             executable_path=CHROME_PATH,
-            args=["--disable-gpu-vsync", "--force-device-scale-factor=1"],
+            args=["--disable-gpu-vsync", "--force-device-scale-factor=1", f"--window-size={VIEW_W},{VIEW_H + 140}"],
         )
         context = await browser.new_context(viewport={"width": VIEW_W, "height": VIEW_H})
         page = await context.new_page()
@@ -528,7 +533,10 @@ async def run_session(args):
         await rec_cdp.start(page)
         await page.wait_for_timeout(150)
 
-        ws = await open_realtime(args.ws_url, args.max_turns + 40, args.visual_budget, args.max_new_tokens)
+        cancel_mode = getattr(args, "cancel_mode", "hybrid")
+        use_preempt = cancel_mode in ("preempt", "invalidate", "hybrid")
+        use_invalidate = cancel_mode in ("invalidate", "hybrid")
+        ws = await open_realtime(args.ws_url, args.max_turns + 40, args.visual_budget, args.max_new_tokens, action_preemption=use_preempt)
         ws_lock = asyncio.Lock()
 
         async def ws_send(payload: dict):
@@ -537,9 +545,52 @@ async def run_session(args):
 
         action_queue: asyncio.Queue = asyncio.Queue()
         build_watchers: dict[str, dict] = {}  # item_name -> {batch_id, started_t}
+        cancelled_batches: set[str] = set()
+        latest_action_epoch = 0
+        natural_preemptions = 0
+        explicit_model_cancels = 0
+        world_invalidations = 0
+        wasted_dead_clicks = 0
+        cur_dead_streak = 0
+        max_dead_click_streak = 0
         stop_event = asyncio.Event()
         frame_seq = 0
         frame_lock = asyncio.Lock()
+
+        def handle_action_cancel(ev: dict):
+            nonlocal latest_action_epoch, natural_preemptions, explicit_model_cancels
+            ep = int(ev.get("action_epoch", 0) or 0)
+            if ep > latest_action_epoch:
+                latest_action_epoch = ep
+            mode = str(ev.get("mode", "explicit"))
+            bids = list(ev.get("batch_ids") or [])
+            if ev.get("target_batch_id"):
+                bids.append(ev["target_batch_id"])
+            for b in bids:
+                cancelled_batches.add(b)
+                active_jobs.pop(b, None)
+            if mode == "preempt":
+                natural_preemptions += max(1, len(bids))
+                push_rail_event("dir", f"⚡ Preempted stale motor: {','.join(bids) or 'motor'}", f"ep={ep}")
+            elif mode == "explicit":
+                explicit_model_cancels += 1
+                reason = str(ev.get("reason", "model_cancelled"))
+                push_rail_event("err", f"⊘ Model cancel_action ({reason})", ",".join(bids) or str(ev.get("channel", "motor")))
+
+        async def live_video_30fps_loop():
+            """Continuous 30 FPS live video feeder (O(1) latest-wins coalesced on server)."""
+            fps = float(getattr(args, "video_fps", 30.0))
+            if fps <= 0:
+                return
+            interval = 1.0 / fps
+            while not stop_event.is_set():
+                t_loop = time.monotonic()
+                try:
+                    await push_live_frame(trigger_turn=False)
+                except Exception:
+                    pass
+                dt = time.monotonic() - t_loop
+                await asyncio.sleep(max(0.004, interval - dt))
 
         async def push_live_frame(trigger_turn: bool = False) -> int:
             nonlocal frame_seq, live_frames_sent
@@ -723,12 +774,17 @@ async def run_session(args):
         # Async browser command worker: executes click/drag/scroll/right_click/press off the main loop!
         async def action_worker():
             nonlocal async_completed_total, async_errors_total, last_xy
+            nonlocal world_invalidations, wasted_dead_clicks, cur_dead_streak, max_dead_click_streak
             while True:
                 item = await action_queue.get()
                 if item is None:
                     action_queue.task_done()
                     break
-                batch_id, cmds, summary = item
+                batch_id, cmds, summary, cmd_epoch = item
+                if use_preempt and (batch_id in cancelled_batches or (cmd_epoch > 0 and cmd_epoch < latest_action_epoch)):
+                    active_jobs.pop(batch_id, None)
+                    action_queue.task_done()
+                    continue
                 try:
                     before_st = await read_forensics()
                     before_building = {
@@ -843,6 +899,7 @@ async def run_session(args):
                         bname = newly_building[0]
                         active_jobs[batch_id] = {
                             "desc": f"build({bname})",
+                            "channel": "io",
                             "model_summary": f"build({bname}) running in background — DO NOT re-click; micro tanks & defend base!",
                             "t0": time.monotonic(),
                         }
@@ -881,34 +938,98 @@ async def run_session(args):
                         for c in cmds
                     ):
                         # Placement click failed (blocked tile / fog / too far from base)!
-                        # Fire Wave 152 async ERROR result so model recovers immediately!
                         active_jobs.pop(batch_id, None)
                         async_completed_total += 1
-                        async_errors_total += 1
-                        err_msg = (
-                            f"Placement of {deploy_name or 'building'} blocked at ({int(last_xy[0])},{int(last_xy[1])}) "
-                            "(must be clear green grass directly adjacent to your Construction Yard, not on fog/water/units)."
-                        )
-                        push_rail_event("err", f"✕ {batch_id} placement blocked -> recover", deploy_name)
-                        await ws_send({
-                            "type": "computer.async.result",
-                            "batch_id": batch_id,
-                            "kind": primary_kind,
-                            "ok": False,
-                            "summary": f"place({deploy_name}) blocked",
-                            "error": err_msg,
-                        })
+                        if use_invalidate:
+                            world_invalidations += 1
+                            inv_msg = (
+                                f"deploy_tile_blocked at ({int(last_xy[0])},{int(last_xy[1])}) for {deploy_name or 'building'} — "
+                                "pivot to open green grass 60-90px west/south of Construction Yard (e.g. 375,270 or 385,335)!"
+                            )
+                            push_rail_event("err", f"⊘ {batch_id} invalidated: deploy blocked", deploy_name)
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": batch_id,
+                                "kind": primary_kind,
+                                "ok": False,
+                                "status": "invalidated",
+                                "invalidation_reason": inv_msg,
+                                "summary": f"place({deploy_name}) invalidated",
+                            })
+                        else:
+                            async_errors_total += 1
+                            err_msg = (
+                                f"Placement of {deploy_name or 'building'} blocked at ({int(last_xy[0])},{int(last_xy[1])}) "
+                                "(must be clear green grass directly adjacent to your Construction Yard, not on fog/water/units)."
+                            )
+                            push_rail_event("err", f"✕ {batch_id} placement blocked -> recover", deploy_name)
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": batch_id,
+                                "kind": primary_kind,
+                                "ok": False,
+                                "summary": f"place({deploy_name}) blocked",
+                                "error": err_msg,
+                            })
                     else:
+                        # World-State Precondition Invalidation check (Game AI Conditional Abort):
+                        # Detect dead-unit / empty-battlefield clicks (selected==0 before & after,
+                        # no building change, no unit gain) or unit death mid-action!
+                        is_bf_click = (
+                            primary_kind == "click"
+                            and not was_deploy
+                            and not after_st.get("deploy_mode")
+                            and last_xy is not None
+                            and float(last_xy[0]) < 480
+                        )
+                        before_sel = int(before_st.get("selected", 0) or 0)
+                        after_sel = int(after_st.get("selected", 0) or 0)
+                        before_u = len(before_st.get("my_units", []))
+                        after_u = len(after_st.get("my_units", []))
+                        before_b = len(before_st.get("my_buildings", []))
+                        after_b = len(after_st.get("my_buildings", []))
+                        unit_died_mid = (after_u < before_u)
+                        dead_empty_click = (
+                            is_bf_click and before_sel == 0 and after_sel == 0
+                            and after_b == before_b and after_u == before_u
+                        )
+                        if dead_empty_click:
+                            wasted_dead_clicks += 1
+                            cur_dead_streak += 1
+                            max_dead_click_streak = max(max_dead_click_streak, cur_dead_streak)
+                        else:
+                            cur_dead_streak = 0
+
                         active_jobs.pop(batch_id, None)
                         async_completed_total += 1
-                        push_rail_event("ok", f"✓ {batch_id} {summary}", f"sel={after_st.get('selected', 0)}")
-                        await ws_send({
-                            "type": "computer.async.result",
-                            "batch_id": batch_id,
-                            "kind": primary_kind,
-                            "ok": True,
-                            "summary": summary,
-                        })
+                        if use_invalidate and (dead_empty_click or unit_died_mid):
+                            world_invalidations += 1
+                            inv_reason = (
+                                "friendly_unit_destroyed_mid_action: your unit died! Do NOT click its old spot — drag-select surviving yellow GDI units or train new units in sidebar."
+                                if unit_died_mid else
+                                f"target_dead_or_no_unit_selected: click ({int(last_xy[0])},{int(last_xy[1])}) hit empty ground with 0 units selected! NEVER re-click empty ground — drag-select live yellow GDI tanks first (x=40..470) or click a READY sidebar building!"
+                            )
+                            push_rail_event("err", f"⊘ {batch_id} INVALIDATED ({'unit died' if unit_died_mid else 'sel=0 empty'})", "pivot")
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": batch_id,
+                                "kind": primary_kind,
+                                "status": "invalidated",
+                                "invalidation_reason": inv_reason,
+                                "ok": False,
+                                "summary": f"invalidated: {summary}",
+                                "error": inv_reason,
+                            })
+                        else:
+                            push_rail_event("ok", f"✓ {batch_id} {summary}", f"sel={after_sel}")
+                            await ws_send({
+                                "type": "computer.async.result",
+                                "batch_id": batch_id,
+                                "kind": primary_kind,
+                                "status": "succeeded",
+                                "ok": True,
+                                "summary": summary,
+                            })
                 except Exception as exc:
                     active_jobs.pop(batch_id, None)
                     async_completed_total += 1
@@ -927,6 +1048,7 @@ async def run_session(args):
         # background ViT queue flooding that would contend with GPU decode!).
         worker_task = asyncio.create_task(action_worker())
         monitor_task = asyncio.create_task(build_monitor_loop())
+        video_30fps_task = asyncio.create_task(live_video_30fps_loop())
 
         # Initial live frame + opening mission goal
         await push_live_frame(trigger_turn=False)
@@ -950,7 +1072,7 @@ async def run_session(args):
             with open(forensics_path, "w") as jf:
                 for turn in range(1, args.max_turns + 1):
                     try:
-                        cmd_ev, text, thinking, ms = await next_commands(ws, timeout=22.0)
+                        cmd_ev, text, thinking, ms = await next_commands(ws, timeout=22.0, on_cancel=handle_action_cancel)
                     except asyncio.TimeoutError:
                         # Recover from occasional slow turn via video-driven trigger_turn wakeup!
                         img_wake = await grab_canvas_jpeg()
@@ -969,9 +1091,12 @@ async def run_session(args):
                             "passive": True,
                             "trigger_turn": True,
                         })
-                        cmd_ev, text, thinking, ms = await next_commands(ws, timeout=25.0)
+                        cmd_ev, text, thinking, ms = await next_commands(ws, timeout=25.0, on_cancel=handle_action_cancel)
                     t_video = round(rec_cdp.now(), 3)
                     batch_id = (cmd_ev or {}).get("batch_id", f"cnc-{turn}")
+                    cmd_epoch = int((cmd_ev or {}).get("action_epoch", 0) or 0)
+                    if cmd_epoch > latest_action_epoch:
+                        latest_action_epoch = cmd_epoch
                     cmds = (cmd_ev or {}).get("commands", []) or []
                     cmd_summary = "; ".join(c.get("raw", c.get("kind", "")) for c in cmds[:2]) or "wait"
                     if len(cmd_summary) > 48:
@@ -980,7 +1105,7 @@ async def run_session(args):
                     # Dispatch non-blockingly into async worker queue!
                     if cmds and not all(str(c.get("kind", "")).lower() in ("wait", "done") for c in cmds):
                         active_jobs[batch_id] = {"desc": cmd_summary, "t0": time.monotonic()}
-                        await action_queue.put((batch_id, cmds, cmd_summary))
+                        await action_queue.put((batch_id, cmds, cmd_summary, cmd_epoch))
 
                     infl_now = len(active_jobs)
                     max_concurrent_inflight = max(max_concurrent_inflight, infl_now)
@@ -1074,6 +1199,7 @@ async def run_session(args):
                     if is_running:
                         job_info = active_jobs.get(batch_id, {})
                         res_msg["status"] = "running"
+                        res_msg["channel"] = job_info.get("channel", "motor")
                         res_msg["summary"] = job_info.get("model_summary", job_info.get("desc", cmd_summary))
                         res_msg["results"][0]["status"] = "running"
                     await ws_send(res_msg)
@@ -1091,6 +1217,7 @@ async def run_session(args):
         finally:
             stop_event.set()
             monitor_task.cancel()
+            video_30fps_task.cancel()
             await action_queue.put(None)
             await worker_task
             await ws.close()
@@ -1109,6 +1236,8 @@ async def run_session(args):
     report = {
         "showcase": "cnc_rts_async",
         "model": args.model,
+        "cancel_mode": cancel_mode,
+        "video_fps": float(getattr(args, "video_fps", 30.0)),
         "async_tools": True,
         "visual_budget_tokens": args.visual_budget,
         "turns": len(turns),
@@ -1120,6 +1249,11 @@ async def run_session(args):
         "live_frames_sent": live_frames_sent,
         "async_results_completed": async_completed_total,
         "async_errors_recovered": async_errors_total,
+        "natural_preemptions": natural_preemptions,
+        "explicit_model_cancels": explicit_model_cancels,
+        "world_invalidations": world_invalidations,
+        "wasted_dead_clicks": wasted_dead_clicks,
+        "max_dead_click_streak": max_dead_click_streak,
         "max_concurrent_in_flight": max_concurrent_inflight,
         "overlapping_async_turns": overlapping_turns,
         "peak_gdi_buildings": peak_gdi_buildings,
@@ -1148,6 +1282,8 @@ def main():
     ap.add_argument("--max-turns", type=int, default=180)
     ap.add_argument("--visual-budget", type=int, default=8192)
     ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--video-fps", type=float, default=30.0)
+    ap.add_argument("--cancel-mode", default="hybrid", choices=["none", "preempt", "invalidate", "hybrid"])
     args = ap.parse_args()
     asyncio.run(run_session(args))
 
