@@ -133,7 +133,7 @@ def build_items_and_meta(rep: dict):
             if act in ("jump", "duck"):
                 tag = f"{act}   {tr['total_ms']:.0f} ms"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 1.7})
-    elif kind == "C_Code_Debug_Play":
+    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
         for tr in rep.get("play_log", []):
             acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
             if acts:
@@ -184,7 +184,7 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
             if not passed_100 and tr.get("score", 0) >= 100:
                 passed_100 = True
                 add(ts + 0.03, tick(0.24, 880, 14, 0.15) + tick(0.24, 1320, 16, 0.08))
-    elif kind == "C_Code_Debug_Play":
+    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
             add(ts, tick(0.05, 560, 46, 0.09))
@@ -261,18 +261,18 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
         shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
         shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
 
-    elif kind == "C_Code_Debug_Play":
+    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
         if t_out < 3.6:
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
-            d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(188 * a),))
-            d.text((82, H - 190), "Code -> Visually Debug -> Play", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
+            d.rounded_rectangle([54, H - 206, 1240, H - 56], radius=24, fill=INK + (int(188 * a),))
+            d.text((82, H - 190), "Code -> Visually Debug -> Play (30 FPS)", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
             d.text((86, H - 106), "100% authored, inspected, upgraded & played live by DeepSeek-V4.1", font=SERIF_MID, fill=BRASS + (int(245 * a),))
     elif kind == "cnc_rts_async":
         if t_out < 3.6:
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
-            d.rounded_rectangle([54, H - 206, 1180, H - 56], radius=24, fill=INK + (int(196 * a),))
-            d.text((82, H - 190), "Command & Conquer · Live 1× RTS", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
-            d.text((86, H - 106), f"{rep['model']}  ·  full-duplex async & RTS play  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
+            d.rounded_rectangle([54, H - 206, 1280, H - 56], radius=24, fill=INK + (int(196 * a),))
+            d.text((82, H - 190), "Command & Conquer · Live 1× RTS (30 FPS)", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
+            d.text((86, H - 106), f"{rep['model']}  ·  full-duplex async + preemption  ·  pure pixels", font=SERIF_MID, fill=BRASS + (int(245 * a),))
 
     draw_danmaku(d, t_out, items)
     return ov
@@ -299,11 +299,14 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
         ]
     elif kind == "cnc_rts_async":
+        inv = rep.get("world_invalidations", 0)
+        pre = rep.get("natural_preemptions", 0)
+        fr = rep.get("live_frames_sent", 0)
         lines = [
-            (SERIF_BIG, "Command & Conquer · Live 1× RTS"),
-            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  peak {rep['peak_gdi_buildings']} GDI buildings  ·  {rep['nod_destroyed']} Nod destroyed"),
-            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {rep['async_results_completed']} async results  ·  {rep['overlapping_async_turns']} overlapping turns  ·  {rep['async_errors_recovered']} recoveries"),
-            (SANS, f"ummInfer  ·  {rep['model']}  ·  full-duplex async RTS  ·  $0 quota  ·  github.com/thinkseek/ummInfer"),
+            (SERIF_BIG, "Command & Conquer · Live 1× RTS (30 FPS)"),
+            (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {fr} frames @ 30 FPS  ·  {rep['nod_destroyed']} Nod destroyed"),
+            (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {pre} preemptions  ·  {inv} invalidations  ·  {rep['overlapping_async_turns']} overlapping turns"),
+            (SANS, f"ummInfer  ·  {rep['model']}  ·  full-duplex async + cancel  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})
@@ -480,7 +483,7 @@ def compose(report_path: Path, out_mp4: Path, out_poster: Path, out_gif: Path, s
 
     # Generate lightweight GIF preview (first 12s after t=3s, 640px wide, 10fps)
     if out_gif:
-        gif_start = 110.0 if (kind == "cnc_rts_async" and body_dur > 125.0) else min(3.0, max(0.0, body_dur * 0.2))
+        gif_start = min(14.0, max(3.0, body_dur * 0.2)) if kind == "cnc_rts_async" else min(3.0, max(0.0, body_dur * 0.2))
         gif_dur = min(12.0 if kind == "cnc_rts_async" else 10.0, max(3.0, body_dur - gif_start))
         subprocess.run([
             "ffmpeg", "-y", "-ss", f"{gif_start:.2f}", "-t", f"{gif_dur:.2f}", "-i", str(out_mp4),

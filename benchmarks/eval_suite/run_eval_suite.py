@@ -147,41 +147,53 @@ def build_scoreboard() -> dict:
     # Axis 3: End-to-End >50-Step Enterprise Office Delivery Marathon (Eval-Workspace)
     wf_rep = _load("benchmarks/sky_office_workflows/results/office_workflows_report.json")
     eval_office = {
-        "benchmark": "5-Module Q4 Board Close & Release Delivery (>50 Steps, 4 Real Exported Files)",
+        "benchmark": "5-Module Q4 Board Close & Release Delivery (>50 Steps, 30 FPS Live Video, 4 Real Exported Files)",
         "model": (wf_rep or {}).get("model", "deepseek-v41-native"),
         "passed": bool((wf_rep or {}).get("passed", False)),
         "turns": (wf_rep or {}).get("turns", 0),
         "wall_seconds": (wf_rep or {}).get("wall_seconds", 0.0),
+        "video_fps": (wf_rep or {}).get("video_fps", 30.0),
+        "live_video_frames_sent": (wf_rep or {}).get("live_video_frames_sent", 0),
         "checks_passed": (wf_rep or {}).get("checks_passed", 0),
         "checks_total": (wf_rep or {}).get("checks_total", 34),
         "deliverables_exported": len((wf_rep or {}).get("exported_deliverables", [])),
         "latency_ms_p50": (wf_rep or {}).get("latency_ms_p50", 0.0),
     } if wf_rep else None
 
-    # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x)
+    # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x @ 30 FPS)
     rts_rep = _load("benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json")
+    rts_ablation = _load("benchmarks/sky_showcases/results/rts_cancel_ablation_4arm.json")
     eval_rts = {
-        "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused)",
+        "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video)",
         "model": (rts_rep or {}).get("model", "deepseek-v41-native"),
+        "cancel_mode": (rts_rep or {}).get("cancel_mode", "hybrid"),
+        "video_fps": (rts_rep or {}).get("video_fps", 30.0),
+        "live_frames_sent": (rts_rep or {}).get("live_frames_sent", 0),
         "turns": (rts_rep or {}).get("turns", 0),
         "wall_seconds": (rts_rep or {}).get("play_wall_s", (rts_rep or {}).get("wall_seconds", 0.0)),
         "latency_ms_p50": (rts_rep or {}).get("latency_ms_p50", 0.0),
-        "latency_ms_steady_p50": (rts_rep or {}).get("latency_ms_last40_p50", 0.0),
+        "latency_ms_steady_p50": (rts_rep or {}).get("latency_ms_first40_p50", (rts_rep or {}).get("latency_ms_p50", 0.0)),
         "async_completed": (rts_rep or {}).get("async_results_completed", (rts_rep or {}).get("async_completed_total", 0)),
         "overlapping_async_turns": (rts_rep or {}).get("overlapping_async_turns", 0),
         "async_errors_recovered": (rts_rep or {}).get("async_errors_recovered", 0),
+        "natural_preemptions": (rts_rep or {}).get("natural_preemptions", 0),
+        "world_invalidations": (rts_rep or {}).get("world_invalidations", 0),
+        "max_dead_click_streak": (rts_rep or {}).get("max_dead_click_streak", 0),
         "max_concurrent_inflight": (rts_rep or {}).get("max_concurrent_in_flight", (rts_rep or {}).get("max_concurrent_inflight", 0)),
         "peak_gdi_buildings": (rts_rep or {}).get("peak_gdi_buildings", 0),
         "peak_gdi_units": (rts_rep or {}).get("peak_gdi_units", 0),
         "nod_eliminated": (rts_rep or {}).get("nod_destroyed", (rts_rep or {}).get("nod_eliminated", 0)),
+        "ablation_4arm": (rts_ablation or {}).get("arms", []),
     } if rts_rep else None
 
-    # Axis 4: Autonomous Engineering Loop (Eval-Code-Debug-Play)
+    # Axis 5: Autonomous Engineering Loop (Eval-Code-Debug-Play @ 30 FPS)
     cdp_rep = _load("benchmarks/sky_showcases/results/showcase_c_code_debug_play_report.json")
     cdp_errs = (cdp_rep or {}).get("console_errors", [])
     eval_code = {
-        "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> Live Play",
+        "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play",
         "model": (cdp_rep or {}).get("model", "deepseek-v41-native"),
+        "video_fps": (cdp_rep or {}).get("video_fps", 30.0),
+        "live_video_frames_sent": (cdp_rep or {}).get("live_video_frames_sent", 0),
         "v1_lines": (cdp_rep or {}).get("v1_lines", 0),
         "v1_seconds": (cdp_rep or {}).get("v1_codegen_seconds", (cdp_rep or {}).get("v1_seconds", 0.0)),
         "v2_lines": (cdp_rep or {}).get("v2_lines", 0),
@@ -296,14 +308,14 @@ def render_markdown(sb: dict) -> str:
         lines.append(
             f"| **Axis 3 · Enterprise Office Delivery** | {a3_off['benchmark']} | "
             f"**`{a3_off['turns']}` continuous steps PASSED** (`{a3_off['checks_passed']}/{a3_off['checks_total']}` checks, `{a3_off['deliverables_exported']}/4` real files exported on disk, live mid-task steer + wire/email safety stops) | "
-            f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 (`{a3_off['wall_seconds']:.1f}s` wall) |"
+            f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 (`{a3_off['live_video_frames_sent']:,}` frames @ `30 FPS`, `{a3_off['wall_seconds']:.1f}s` wall) |"
         )
     a4_rts = sb["axes"]["axis4_rts_live"]
     if a4_rts:
         lines.append(
             f"| **Axis 4 · Real-Time Strategy** | {a4_rts['game']} | "
-            f"`{a4_rts['turns']}` live turns, `{a4_rts['async_completed']}` async actions (`{a4_rts['overlapping_async_turns']}` overlapping, `{a4_rts['async_errors_recovered']}` recoveries), peak `{a4_rts['peak_gdi_buildings']}B/{a4_rts['peak_gdi_units']}U`, `{a4_rts['nod_eliminated']}` enemy kills | "
-            f"**`{a4_rts['latency_ms_steady_p50']:.1f} ms`** steady / `{a4_rts['latency_ms_p50']:.1f} ms` p50, max `{a4_rts['max_concurrent_inflight']}` in-flight |"
+            f"`{a4_rts['turns']}` live turns, `{a4_rts['async_completed']}` async actions (`{a4_rts['overlapping_async_turns']}` overlapping, `{a4_rts['natural_preemptions']}` preemptions, `{a4_rts['world_invalidations']}` world invalidations, max dead-click streak `{a4_rts['max_dead_click_streak']}` vs `16` before), peak `{a4_rts['peak_gdi_buildings']}B/{a4_rts['peak_gdi_units']}U`, `{a4_rts['nod_eliminated']}` enemy kill | "
+            f"**`{a4_rts['latency_ms_p50']:.1f} ms`** p50 (`{a4_rts['live_frames_sent']:,}` frames @ `30 FPS`, max `{a4_rts['max_concurrent_inflight']}` in-flight) |"
         )
     a5_code = sb["axes"]["axis5_code_debug_play"]
     if a5_code:
@@ -311,7 +323,7 @@ def render_markdown(sb: dict) -> str:
         lines.append(
             f"| **Axis 5 · Code-Debug-Play** | {a5_code['task']} | "
             f"V1 `{a5_code['v1_lines']}` lines (`{a5_code['v1_seconds']:.1f}s`) → V2 `+{a5_code['v2_changed_lines']}` diff lines (`{a5_code['v2_seconds']:.1f}s`), `{a5_code['console_errors']}` console errors, live play score `{fs.get('score', 0)}` (`{fs.get('bricksCleared', 0)}` bricks, `{fs.get('misses', 0)}` misses) | "
-            f"**`{a5_code['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a5_code['play_turns']}` turns) |"
+            f"**`{a5_code['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a5_code['play_turns']}` turns, `{a5_code['live_video_frames_sent']:,}` frames @ `30 FPS`) |"
         )
     a6_lh = sb["axes"]["axis6_long_horizon_1_79m"]
     if a6_lh:
@@ -320,6 +332,25 @@ def render_markdown(sb: dict) -> str:
             f"**`{a6_lh['acts_passed']}` acts passed**, `{a6_lh['total_steps']}` steps, `{a6_lh['total_commands']:,}` commands, `{a6_lh['over_budget_violations']}` KV budget violations | "
             f"**`{a6_lh['cumulative_logical_tokens']:,}` logical tokens**, `{a6_lh['kv_compactions']:,}` rolling compactions |"
         )
+
+    ab_arms = (a4_rts or {}).get("ablation_4arm") or []
+    if ab_arms:
+        lines += [
+            "",
+            "## Full-Duplex Action Cancellation & Preemption — 4-Arm Controlled Ablation (30 FPS Live RTS)",
+            "",
+            "To solve systemic uncancellable actions (e.g., repeatedly clicking a spot where a friendly RTS unit already died), we combine **Natural Channel Preemption** (newer `motor` commands supersede older in-flight `motor` commands without killing orthogonal `io` build jobs), **World-State Precondition Invalidation** (`status=\"invalidated\"` when the target dies or placement is blocked), and **Explicit Model-Triggered `cancel_action`** (single-turn cancel + re-execute). Controlled 55-turn live runs at continuous `30 FPS`:",
+            "",
+            "| Experimental Arm | Decision p50 | 30 FPS Frames | Natural Preemptions | World Invalidations | Wasted Dead Clicks (Max Streak) | Base / Kills |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for arm in ab_arms:
+            lines.append(
+                f"| **{arm['arm']}** — {arm['description']} | **{arm['latency_ms_p50']:.1f} ms** | {arm['live_frames_sent']:,} | "
+                f"{arm['natural_preemptions']} | {arm['world_invalidations']} | "
+                f"{arm['wasted_dead_clicks']} (max `{arm['max_dead_click_streak']}`) | "
+                f"`{arm['peak_gdi_buildings']}B/{arm['peak_gdi_units']}U` · `{arm['nod_destroyed']}` kill |"
+            )
 
     lines += [
         "",

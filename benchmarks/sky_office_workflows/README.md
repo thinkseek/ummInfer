@@ -1,16 +1,16 @@
-# 68-Step End-to-End Enterprise Office Delivery Benchmark
+# 67-Step End-to-End Enterprise Office Delivery Benchmark (`30 FPS` Live Video)
 
-One unbroken, **68-step autonomous real-world office delivery marathon** across **5 interconnected workspace modules** running live in Chromium over `ummInfer`'s `/v1/realtime` server (`fuse_frame_query=true`, `async_tools=true`, `skill_profile="workspace"`).
+One unbroken, **67-step autonomous real-world office delivery marathon** across **5 interconnected workspace modules** running live in Chromium at continuous **`30 FPS`** over `ummInfer`'s `/v1/realtime` server (`fuse_frame_query=true`, `async_tools=true`, `action_preemption=true`, `skill_profile="workspace"`).
 
 Zero short demos, zero hidden state, zero hard-coded scripts — every module transition, math correction, vendor comparison, code fix, mid-task executive steer, safety stop, and exported file is verified offline by **34 deterministic DOM & file assertions (`34/34` PASSED)**.
 
 ---
 
-## Verified Live Run (`68` Continuous Steps · `34/34` Checks · `4/4` Real Deliverables)
+## Verified Live Run (`67` Continuous Steps · `30 FPS` · `34/34` Checks · `4/4` Real Deliverables)
 
-- **Model & Pipeline**: `DeepSeek-V4.1` (single-pass fused vision + async tools + `workspace` profile)
-- **Scale & Speed**: **`68` continuous autonomous steps** in **`73.0 s` wall time** (flat **`741 ms` p50** across all 68 turns on dense `1280×720` enterprise UIs)
-- **Live Media**: [Full 68-Step Delivery Reel (MP4)](../../docs/media/showcase_office_workflows.mp4) · [Preview (GIF)](../../docs/media/showcase_office_workflows.gif) · [4-Panel Milestone Poster](../../docs/media/showcase_office_workflows_poster.png) · [Full Per-Turn Log (JSON)](results/office_workflows_report.json)
+- **Model & Pipeline**: `DeepSeek-V4.1` (single-pass fused vision + async tools + action preemption + `workspace` profile)
+- **Scale & Speed**: **`67` continuous autonomous steps** in **`73.6 s` wall time** (**`759.3 ms` p50** across all 67 turns while streaming **`2,082` live frames at `30 FPS`** across dense `1280×720` enterprise UIs)
+- **Live Media**: [Full 67-Step Delivery Reel (MP4)](../../docs/media/showcase_office_workflows.mp4) · [Preview (GIF)](../../docs/media/showcase_office_workflows.gif) · [4-Panel Milestone Poster](../../docs/media/showcase_office_workflows_poster.png) · [Full Per-Turn Log (JSON)](results/office_workflows_report.json)
 
 | Module (in Single Unbroken Session) | Autonomous Work Performed | Verified Checks |
 | :--- | :--- | :---: |
@@ -36,6 +36,7 @@ Zero short demos, zero hidden state, zero hard-coded scripts — every module tr
 ```bash
 python3 benchmarks/sky_office_workflows/run_office_workflows.py \
   --model deepseek-v41-native \
+  --video-fps 30 \
   --ws-url "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native" \
   --compose
 ```
