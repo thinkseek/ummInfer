@@ -5618,6 +5618,163 @@ void run_w157_action_cancel_preempt_subtest(
                  "W162 spec-verify engine left requests in flight");
     }
     std::cout << "W162_EXTREME_DUPLEX_EARLY_HOTSTEER_NVLINK_SPECVERIFY=PASS\n";
+
+    // Wave 164: DeepSeek-V4.1 Full-Duplex Async Tools Closure:
+    //   1) Mixed io+motor orthogonal batch split (`channel=io` + `channel=motor`)
+    //   2) Early-dispatch fast `status="running"` ACK deferred cleanly until EOS
+    //      (ZERO mid-decode `barge_in` / KV rollback!)
+    //   3) Waiting quietly for `async_in_flight` NEVER triggers false stall nudge
+    //   4) `computer.async.result(trigger_turn=true)` arriving mid-reply wakes
+    //      immediately on `kComplete` via `pending_async_wake`!
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"early_dispatch", true},
+                {"action_preemption", true},
+                {"screen_width", 1280},
+                {"screen_height", 720}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("async_tools", false) &&
+                  upd->at("session").at("computer_use").value("early_dispatch", false),
+              "W164 session.update did not negotiate async_tools + early_dispatch");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1280},
+                         {"height", 720},
+                         {"app", "Terminal"},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "跑一下构建并点开窗口"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W164 turn 1 did not reach VLM");
+        std::string io_bid;
+        if (q1.has_value()) {
+          h.stream(q1->request_id, "vlm",
+                   text_chunk("<sky_cmd>\nshell echo build_ok\nclick 400 300\n</sky_cmd>",
+                              false));
+          auto c_io = client.wait_for("computer.commands");
+          check(c_io.has_value() &&
+                    c_io->value("channel", "") == "io" &&
+                    c_io->at("commands").size() == 1 &&
+                    c_io->at("commands")[0].value("kind", "") == "shell",
+                "W164 mixed batch did not split orthogonal channel=io first!");
+          if (c_io.has_value()) io_bid = c_io->value("batch_id", "");
+          auto c_motor = client.wait_for("computer.commands");
+          check(c_motor.has_value() &&
+                    c_motor->value("channel", "") == "motor" &&
+                    c_motor->at("commands").size() == 1 &&
+                    c_motor->at("commands")[0].value("kind", "") == "click",
+                "W164 mixed batch did not emit orthogonal channel=motor second!");
+
+          // Client replies `status="running"` BEFORE EOS completes!
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", io_bid},
+              {"channel", "io"},
+              {"status", "running"},
+              {"results", json::array({{{"kind", "shell"}, {"ok", true}, {"status", "running"}}})},
+          });
+          // Must NOT trigger a premature second VLM request before q1 completes!
+          check(h.no_submit(h.vlm_recv),
+                "W164 fast running ACK after early_dispatch barged into active EOS!");
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nshell echo build_ok\nclick 400 300\n</sky_cmd>"));
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 1 missing response.completed after deferred ACK");
+        }
+
+        auto extract_msg_text = [](const Value& c) -> std::string {
+          if (c.is_str()) return c.as_str();
+          if (c.is_array()) {
+            for (const auto& p : c.as_array()) {
+              if (p.is_map() && p.as_map().count("text") &&
+                  p.as_map().at("text").is_str()) {
+                return p.as_map().at("text").as_str();
+              }
+            }
+          }
+          return "";
+        };
+
+        // Deferred `status="running"` result must now fire q2 cleanly!
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W164 deferred running ACK did not start turn 2 after EOS!");
+        if (q2.has_value()) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          const std::string q2_txt = extract_msg_text(
+              sp2.request.inputs.as_map()
+                  .at("messages")
+                  .as_array()
+                  .back()
+                  .as_map()
+                  .at("content"));
+          check(q2_txt.find("in_flight_tools") != std::string::npos &&
+                    q2_txt.find(io_bid) != std::string::npos,
+                "W164 turn 2 missing in_flight_tools for background shell!");
+          // Model streams quiet wait prose (NO tool call) while shell completes mid-reply!
+          h.stream(q2->request_id, "vlm",
+                   text_chunk("命令正在后台执行，完成后我会继续。", false));
+          client.send(json{
+              {"type", "computer.async.result"},
+              {"batch_id", io_bid},
+              {"kind", "shell"},
+              {"ok", true},
+              {"summary", "shell finished"},
+              {"output", "W164_BUILD_OK"},
+              {"trigger_turn", true},
+          });
+          auto ast = client.wait_for("computer.status");
+          check(ast.has_value() &&
+                    ast->value("phase", "") == "async_tool_completed",
+                "W164 missing async_tool_completed status!");
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("命令正在后台执行，完成后我会继续。"));
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 2 missing response.completed");
+        }
+
+        // `pending_async_wake` must immediately trigger q3 with W164_BUILD_OK (NO stall nudge!)
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(),
+              "W164 mid-reply computer.async.result did not wake turn 3 on kComplete!");
+        if (q3.has_value()) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const std::string q3_txt = extract_msg_text(
+              sp3.request.inputs.as_map()
+                  .at("messages")
+                  .as_array()
+                  .back()
+                  .as_map()
+                  .at("content"));
+          check(q3_txt.find("W164_BUILD_OK") != std::string::npos &&
+                    q3_txt.find("no_tool_called") == std::string::npos,
+                "W164 turn 3 did not carry W164_BUILD_OK or falsely nudged stall!");
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\ndone \"构建完成：W164_BUILD_OK\"\n</sky_cmd>"));
+          auto c_done = client.wait_for("computer.commands");
+          check(c_done.has_value() && c_done->value("has_done", false),
+                "W164 turn 3 missing final done command");
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 3 missing response.completed");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W164 engine left requests in flight");
+    }
+    std::cout << "W164_DSV41_DUPLEX_ASYNC_SPLIT_DEFER_WAKE=PASS\n";
 }
 
 

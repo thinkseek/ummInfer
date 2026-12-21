@@ -705,6 +705,8 @@ struct RealtimeSession {
   bool response_early_dispatched = false;
   bool preview_stop_fired = false;
   bool visual_close_aborted_think = false;
+  std::optional<json> pending_early_tool_result;
+  bool pending_async_wake = false;
   std::string last_response_role = "user";
   std::string last_response_tool;
 
@@ -1897,6 +1899,7 @@ class RealtimeApi::Impl {
   void reset_response_tracking(RealtimeSession* session) {
     session->response_in_thinking = false;
     session->response_early_dispatched = false;
+    session->pending_early_tool_result.reset();
     session->response_leg_error.clear();
     session->response_generation_complete = false;
     session->response_text.clear();
@@ -4061,11 +4064,22 @@ class RealtimeApi::Impl {
            session->sky.waiting_tool())))) {
       return;
     }
-    // Wave 154 Fused Single-Prefill Fast Path: when `fuse_frame_query=true`,
-    // keep the latest streaming video frame in O(1) latest-wins memory (zero
-    // extra 40-layer `visual_live_append` prefill!) and fuse it directly into
-    // the single `query` prefill on dispatch.
-    if (!session->computer_fuse_frame_query) {
+    // Wave 154 Fused Single-Prefill Fast Path: during active rapid task loops,
+    // `fuse_frame_query=true` keeps the latest streaming video frame in O(1)
+    // latest-wins memory (zero extra 40-layer `visual_live_append` prefill!)
+    // and fuses it directly into the single `query` prefill on dispatch.
+    // Wave 164 Idle Pre-Warm: when a dedicated live control channel
+    // (`dsv41-ctrl` / `ink2-ctrl`) is connected and the session is IDLE
+    // (watching screen / waiting for voice), still pre-ingest live frames into
+    // the 64K/24K visual KV so voice-to-action starts at ~110ms with zero ViT wait!
+    const bool idle_live_prewarm =
+        session->computer_fuse_frame_query &&
+        !dual_interleaved &&
+        live_visual_ctrl_.enabled() &&
+        !session->sky.task_active &&
+        session->response_request_id.empty() &&
+        !any_dual_lane_active(session);
+    if (!session->computer_fuse_frame_query || idle_live_prewarm) {
       if (dual_interleaved) {
         // Warm whichever engine lane is currently idle with live video frames
         // so both KV caches stay fresh without stalling the busy lane!
@@ -4157,6 +4171,8 @@ class RealtimeApi::Impl {
     session->computer_step_count = 0;
     session->sky.interrupt();
     session->sky.pending_live_utterances.clear();
+    session->pending_early_tool_result.reset();
+    session->pending_async_wake = false;
     json intr = {{"type", "computer.interrupted"},
                  {"reason", "user_voice_stop"},
                  {"segment_id", session->segment_id}};
@@ -4185,7 +4201,9 @@ class RealtimeApi::Impl {
                                   const std::string& text) {
     if (!(session->computer_use && !session->audio_output &&
           (session->sky.is_busy() || !session->response_request_id.empty() ||
-           any_dual_lane_active(session)))) {
+           any_dual_lane_active(session) ||
+           (!session->sky.async_in_flight.empty() &&
+            sky_is_explicit_stop_command(serve_detail::trim_ascii(text)))))) {
       return false;
     }
     const std::string trimmed = serve_detail::trim_ascii(text);
@@ -4380,6 +4398,26 @@ class RealtimeApi::Impl {
             {"step", session->computer_step_count},
             {"detail", "Model explicitly cancelled obsolete in-flight action(s)."}});
       return "";
+    }
+    // Wave 164 Orthogonal Channel Split: when `async_tools=true` and a single
+    // model turn mixes non-blocking `io` tools (`shell`/`web_search`/`fetch_url`)
+    // with desktop `motor`/`control` commands, emit the `io` sub-batch first so
+    // background I/O runs non-blockingly and is NEVER killed by motor preemption.
+    if (session->computer_async_tools && exec_cmds.size() >= 2) {
+      std::vector<serve_detail::SkyCommand> io_cmds;
+      std::vector<serve_detail::SkyCommand> non_io_cmds;
+      for (const auto& c : exec_cmds) {
+        if (serve_detail::sky_command_channel(c.kind) == "io") {
+          io_cmds.push_back(c);
+        } else {
+          non_io_cmds.push_back(c);
+        }
+      }
+      if (!io_cmds.empty() && !non_io_cmds.empty()) {
+        (void)emit_sky_commands(wsi, session, response_id, io_cmds, lane,
+                                interleave_seq, shared_kv_epoch);
+        exec_cmds = std::move(non_io_cmds);
+      }
     }
     json arr = json::array();
     bool has_done = false;
@@ -4727,6 +4765,21 @@ class RealtimeApi::Impl {
       }
       return;
     }
+    // Wave 164: When Mid-Stream Early Action Dispatch fired before EOS and the
+    // client already replied (e.g., <1ms async `status="running"` ACK), defer
+    // starting the next VLM turn until `kComplete` commits the active turn's
+    // KV cache cleanly — preventing `barge_in_response` from aborting EOS!
+    if (!interleaved_dual_active(session) &&
+        !session->response_request_id.empty() &&
+        session->response_early_dispatched &&
+        !session->sky.stale_batch_discard) {
+      session->pending_early_tool_result = event;
+      std::cerr << "realtime sky_results_deferred_until_eos sid="
+                << session->unified_session
+                << " batch=" << event.value("batch_id", std::string(""))
+                << "\n";
+      return;
+    }
     // Only drop stale results when an explicit stop / physical interrupt /
     // voice stop (or TTS barge-in) set `stale_batch_discard` — NEVER simply
     // because `session->speech_open == true` during non-destructive full-duplex!
@@ -5033,6 +5086,14 @@ class RealtimeApi::Impl {
     };
     if (is_async_running) {
       obs["status"] = "running";
+      if (completed_async_arr.empty() && !ultra_fast_reflex) {
+        obs["async_hint"] =
+            "The in_flight_tools above are ALREADY running asynchronously in "
+            "the background — do NOT re-invoke the same tool/query! Either "
+            "issue an independent desktop action in parallel now, or reply "
+            "briefly in one sentence that you are waiting for the background "
+            "result.";
+      }
     }
     if (!in_flight_arr.empty()) {
       obs["in_flight_tools"] = std::move(in_flight_arr);
@@ -5472,11 +5533,19 @@ class RealtimeApi::Impl {
             ? (pick_free_dual_lane(session) >= 0)
             : (session->response_request_id.empty() &&
                (!ok || !session->sky.waiting_tool()));
-    if (event.value("trigger_turn", false) && async_wake_ready &&
+    if (event.value("trigger_turn", false) &&
         !session->sky.waiting_safety() &&
         !session->sky.stale_batch_discard &&
         session->computer_step_count < session->max_computer_steps) {
-      trigger_async_observation_turn(wsi, session, kind);
+      if (async_wake_ready) {
+        session->pending_async_wake = false;
+        trigger_async_observation_turn(wsi, session, kind);
+      } else if (!interleaved_dual_active(session) &&
+                 !session->response_request_id.empty()) {
+        // Active VLM reply is still streaming: remember to wake immediately on
+        // `kComplete` so the completed async tool result is never stranded!
+        session->pending_async_wake = true;
+      }
     }
   }
 
@@ -5552,6 +5621,8 @@ class RealtimeApi::Impl {
     if (session->warmup_held) {
       abort_warmup(session, "computer_interrupt");
     }
+    session->pending_early_tool_result.reset();
+    session->pending_async_wake = false;
     barge_in_response(wsi, session);
     if (!session->request_id.empty()) {
       interrupt_request(session, "computer_interrupt");
@@ -5748,8 +5819,8 @@ class RealtimeApi::Impl {
          (session->latest_screen_dirty || lane_needs_frame) &&
          !session->latest_screen_image_url.empty());
     bool already_live_ingested = false;
-    if (!has_pending_zoom && !session->computer_fuse_frame_query) {
-      if (attach_screen && lane_ctrl_enabled) {
+    if (!has_pending_zoom && lane_ctrl_enabled) {
+      if (attach_screen) {
         attach_screen = lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
         if (!attach_screen) {
@@ -5760,8 +5831,7 @@ class RealtimeApi::Impl {
           }
           already_live_ingested = true;
         }
-      } else if (!attach_screen && session->computer_use &&
-                 lane_ctrl_enabled && session->screen_ctx.frame_seq > 0) {
+      } else if (session->computer_use && session->screen_ctx.frame_seq > 0) {
         already_live_ingested = !lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
       }
@@ -5775,7 +5845,7 @@ class RealtimeApi::Impl {
          session->sky_turns_since_attached_img >= 2) &&
         (session->last_query_attached_frame_seq != session->screen_ctx.frame_seq ||
          session->sky_turns_since_attached_img >= 1)) {
-      if (!session->computer_fuse_frame_query && lane_ctrl_enabled) {
+      if (lane_ctrl_enabled) {
         (void)lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
       }
@@ -5803,8 +5873,7 @@ class RealtimeApi::Impl {
           session->dual_lane_last_frame_seq[chosen_lane] =
               session->screen_ctx.frame_seq;
         }
-        if (!session->computer_fuse_frame_query && lane_ctrl_enabled &&
-            session->screen_ctx.frame_seq > 0) {
+        if (lane_ctrl_enabled && session->screen_ctx.frame_seq > 0) {
           lane_ctrl->mark_ingested(visual_sid, session->screen_ctx.frame_seq);
         }
       } else {
@@ -7031,12 +7100,17 @@ class RealtimeApi::Impl {
                        session->last_response_tool == "fetch_url") &&
                       trimmed_reply.size() >= 12 &&
                       !sky_looks_like_unexecuted_action_promise(trimmed_reply);
+                  const bool has_in_flight_async =
+                      !session->sky.async_in_flight.empty() ||
+                      !session->sky.async_completed.empty();
                   const bool mid_task_stall =
                       (session->computer_step_count > 0 &&
                        session->sky.task_active &&
-                       !answered_after_readonly_inspect);
+                       !answered_after_readonly_inspect &&
+                       !has_in_flight_async);
                   const bool action_prose_stall =
                       (session->sky.task_active &&
+                       !has_in_flight_async &&
                        session->computer_step_count == 0 &&
                        !sky_wants_no_tools(session->sky.goal) &&
                        (trimmed_reply.empty() ||
@@ -7085,6 +7159,14 @@ class RealtimeApi::Impl {
                                 "Call the exact tool(s) now to carry out the action, "
                                 "or call finish_task(summary) if the goal is already "
                                 "complete or cannot proceed."}});
+                    } else if (has_in_flight_async) {
+                      // Background async I/O tool(s) still running and no
+                      // synchronous desktop motor batch is blocking: keep
+                      // `task_active=true` with `phase=kIdle` so
+                      // `computer.async.result(trigger_turn=true)` wakes
+                      // the VLM immediately!
+                      session->sky.phase =
+                          RealtimeSession::SkyAgentLoop::Phase::kIdle;
                     } else {
                       session->sky.stop_task();
                     }
@@ -7190,14 +7272,32 @@ class RealtimeApi::Impl {
             }
             if (!session->playback_ack ||
                 !session->response_leg_error.empty()) {
+              std::optional<json> deferred_early_res =
+                  std::move(session->pending_early_tool_result);
+              session->pending_early_tool_result.reset();
+              const bool want_async_wake =
+                  session->pending_async_wake &&
+                  !session->sky.async_completed.empty();
               if (unified_ != nullptr) unified_->release(event.request_id);
               disown_unified_response(event.request_id);
               session->response_request_id.clear();
               reset_response_tracking(session);
-              if (session->computer_use && session->latest_screen_dirty &&
-                  !session->sky.waiting_tool() &&
+              if (deferred_early_res.has_value() &&
+                  !session->sky.stale_batch_discard &&
                   !session->sky.waiting_safety()) {
-                if (!session->computer_fuse_frame_query &&
+                handle_computer_results(wsi, session, *deferred_early_res);
+              } else if (want_async_wake &&
+                         !session->sky.stale_batch_discard &&
+                         !session->sky.waiting_safety() &&
+                         session->computer_step_count <
+                             session->max_computer_steps) {
+                session->pending_async_wake = false;
+                trigger_async_observation_turn(wsi, session, "async_result");
+              } else if (session->computer_use && session->latest_screen_dirty &&
+                         !session->sky.waiting_tool() &&
+                         !session->sky.waiting_safety()) {
+                if ((!session->computer_fuse_frame_query ||
+                     !session->sky.task_active) &&
                     live_visual_ctrl_.enabled() &&
                     !session->latest_screen_image_url.empty()) {
                   LiveVisualCtrlClient::FrameJob job;
@@ -7216,8 +7316,9 @@ class RealtimeApi::Impl {
               }
             } else {
               session->response_in_thinking = false;
-    session->response_early_dispatched = false;
-    session->response_leg_error.clear();
+              session->response_early_dispatched = false;
+              session->pending_early_tool_result.reset();
+              session->response_leg_error.clear();
             }
             break;
           }
