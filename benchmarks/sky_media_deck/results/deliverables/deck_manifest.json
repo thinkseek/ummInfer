@@ -1,0 +1,202 @@
+{
+  "slides": [
+    {
+      "id": "s01_title",
+      "title": "ummInfer: Pure C++/CUDA Full-Duplex Realtime AI",
+      "theme": "dark",
+      "layout": "HERO COVER",
+      "primary_media": "hero_showcase_collage",
+      "secondary_media": "",
+      "bullets": [
+        "Zero Python inference stages · Self-hosted · Unlimited computer use",
+        "30 FPS live vision · Sub-20 ms reflex · Bidirectional action preemption"
+      ]
+    },
+    {
+      "id": "s02_problem",
+      "title": "Why Cloud Computer-Use Agents Stall in Real Time",
+      "theme": "light",
+      "layout": "PROBLEM STATEMENT",
+      "primary_media": "",
+      "secondary_media": "",
+      "bullets": [
+        "Multi-second turn latency breaks games, live UIs, and voice steering",
+        "Fire-and-forget clicks hammer dead targets and stale windows",
+        "Context bloat slows step 500 to a crawl while burning cloud quotas"
+      ]
+    },
+    {
+      "id": "s03_architecture",
+      "title": "Pure C++/CUDA Full-Duplex Engine Architecture",
+      "theme": "light",
+      "layout": "ARCHITECTURE DIAGRAM",
+      "primary_media": "chart_engine_architecture",
+      "secondary_media": "",
+      "bullets": [
+        "Single-pass fused frame+query prefill eliminates redundant weight reads",
+        "N-GPU shared-KV interleaved pool triples effective action cadence",
+        "Orthogonal motor/io/control channels with monotonic action_epoch preemption"
+      ]
+    },
+    {
+      "id": "s04_speed",
+      "title": "94.8x Faster Reflex: 1,745 ms to 18.4 ms at 30 FPS",
+      "theme": "light",
+      "layout": "DATA WATERFALL",
+      "primary_media": "chart_latency_waterfall",
+      "secondary_media": "",
+      "bullets": [
+        "Single-pass fusion cuts 1-GPU latency 11.3x (154.2 ms)",
+        "1-Token Atomic Reflex drops decode overhead to 0 ms (60.2 ms)",
+        "3-GPU interleaved pool hits 18.4 ms p50 peak (21.2 moves/s at 30 FPS)"
+      ]
+    },
+    {
+      "id": "s05_cancel",
+      "title": "Full-Duplex Action Cancellation & Preemption Study",
+      "theme": "light",
+      "layout": "4-ARM ABLATION",
+      "primary_media": "chart_cancel_ablation",
+      "secondary_media": "",
+      "bullets": [
+        "Natural motor preemption cuts latency -7.6% with zero dead clicks",
+        "World-state precondition invalidation slices dead-click streaks 16x -> 2",
+        "Orthogonal io construction survives motor preemption (111 overlapping turns)"
+      ]
+    },
+    {
+      "id": "s06_rts_video",
+      "title": "Live 1x Real-Time Strategy: MISSION ACCOMPLISHED",
+      "theme": "dark",
+      "layout": "EMBEDDED VIDEO DEMO",
+      "primary_media": "clip_rts_victory",
+      "secondary_media": "",
+      "bullets": [
+        "Command & Conquer played unpaused at 1x speed (17,035 frames @ 30 FPS)",
+        "309 turns · 10/10 Nod targets eliminated (0B/0T/0U remaining)",
+        "5-building GDI base · Peak 15 units · 111 concurrent io+motor turns"
+      ]
+    },
+    {
+      "id": "s08_2048_video",
+      "title": "Pure-Vision 2048 Clear & Autonomous Code-Debug-Play",
+      "theme": "light",
+      "layout": "EMBEDDED VIDEO + DIFF",
+      "primary_media": "clip_2048_clear",
+      "secondary_media": "",
+      "bullets": [
+        "Tile 2048 cleared purely from pixels: 967/967 = 100.00% exact visual OCR",
+        "Autonomous game authoring -> live visual debug diff -> Wave 1 cleared (21/21)",
+        "Zero hidden game memory or DOM shortcuts on every benchmark"
+      ]
+    },
+    {
+      "id": "s07_office_video",
+      "title": "67-Step Enterprise Office Delivery Marathon (34/34)",
+      "theme": "light",
+      "layout": "EMBEDDED VIDEO + FILES",
+      "primary_media": "clip_office_delivery",
+      "secondary_media": "",
+      "bullets": [
+        "One unbroken 67-step session across 5 interconnected modules (73.6 s)",
+        "Live mid-task executive steer + strict wire/email safety stops",
+        "Exports 4 real audited files: Board Brief HTML, Ledger CSV, PO JSON, Patch JS"
+      ]
+    },
+    {
+      "id": "s09_scoreboard",
+      "title": "Unified 6-Axis Hard Benchmark Scoreboard",
+      "theme": "light",
+      "layout": "BENCHMARK TABLE + CHART",
+      "primary_media": "chart_6axis_completion",
+      "secondary_media": "",
+      "bullets": [
+        "All 6 axes verified from archived real live JSON logs (zero simulations)",
+        "1.79M logical tokens across 926 continuous steps with 0 KV budget violations",
+        "Sub-pixel 0.40-0.94 px grounding precision maintained end-to-end"
+      ]
+    },
+    {
+      "id": "s10_roadmap",
+      "title": "Open-Source Production Stack & Next Milestones",
+      "theme": "dark",
+      "layout": "EXECUTIVE CLOSE",
+      "primary_media": "",
+      "secondary_media": "",
+      "bullets": [
+        "Native macOS App (ummmlx), Browser Studio (live.html) & OpenAI HTTP/WS API",
+        "100% pure C++/CUDA default stack: DeepSeek-V4.1, Inkling-2-Mini, MiniMax-H3",
+        "github.com/thinkseek/ummInfer — zero quota caps, full local privacy"
+      ]
+    }
+  ],
+  "assets": [
+    {
+      "id": "chart_6axis_completion",
+      "label": "Chart 6Axis Completion",
+      "kind": "image",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/chart_6axis_completion.png",
+      "url": "/files/media/chart_6axis_completion.png",
+      "meta": "94 KB"
+    },
+    {
+      "id": "chart_cancel_ablation",
+      "label": "Chart Cancel Ablation",
+      "kind": "image",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/chart_cancel_ablation.png",
+      "url": "/files/media/chart_cancel_ablation.png",
+      "meta": "125 KB"
+    },
+    {
+      "id": "chart_engine_architecture",
+      "label": "Chart Engine Architecture",
+      "kind": "image",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/chart_engine_architecture.png",
+      "url": "/files/media/chart_engine_architecture.png",
+      "meta": "122 KB"
+    },
+    {
+      "id": "chart_latency_waterfall",
+      "label": "Chart Latency Waterfall",
+      "kind": "image",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/chart_latency_waterfall.png",
+      "url": "/files/media/chart_latency_waterfall.png",
+      "meta": "99 KB"
+    },
+    {
+      "id": "clip_2048_clear",
+      "label": "Clip 2048 Clear",
+      "kind": "video",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/clip_2048_clear.mp4",
+      "url": "/files/media/clip_2048_clear.mp4",
+      "poster": "/files/media/clip_2048_clear_poster.png",
+      "meta": "243 KB MP4"
+    },
+    {
+      "id": "clip_office_delivery",
+      "label": "Clip Office Delivery",
+      "kind": "video",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/clip_office_delivery.mp4",
+      "url": "/files/media/clip_office_delivery.mp4",
+      "poster": "/files/media/clip_office_delivery_poster.png",
+      "meta": "56 KB MP4"
+    },
+    {
+      "id": "clip_rts_victory",
+      "label": "Clip Rts Victory",
+      "kind": "video",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/clip_rts_victory.mp4",
+      "url": "/files/media/clip_rts_victory.mp4",
+      "poster": "/files/media/clip_rts_victory_poster.png",
+      "meta": "107 KB MP4"
+    },
+    {
+      "id": "hero_showcase_collage",
+      "label": "Hero Showcase Collage",
+      "kind": "image",
+      "path": "/private/tmp/sky_multimedia_keynote_deck_final/media/hero_showcase_collage.png",
+      "url": "/files/media/hero_showcase_collage.png",
+      "meta": "657 KB"
+    }
+  ]
+}

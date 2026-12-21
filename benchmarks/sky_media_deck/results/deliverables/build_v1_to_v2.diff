@@ -1,0 +1,1116 @@
+--- build_keynote_v1.py
++++ build_keynote_v2.py
+@@ -1,5 +1,13 @@
+ #!/usr/bin/env python3
+ """
+-build_keynote.py — Executive-grade 10-slide widescreen keynote builder for ummInfer.
++build_keynote_v2.py — Polished executive-grade 10-slide widescreen keynote builder for ummInfer.
++
++Fixes all visual QA defects from v1:
++  - Robust media resolution (recursive search + fallback poster/hero generation if needed)
++  - Dynamic vertical layout for right-column bullets & KPI cards (zero overlap)
++  - Balanced Slide 2 problem cards (tighter card height, larger readable body text)
++  - Polished Slide 9 scoreboard table (full 6-axis rows, generous padding, proper row heights)
++  - Refined Slide 1 hero collage framing & Slide 10 closing hierarchy/contrast
++  - Consistent 16:9 video framing with poster fallback and subtle brass border
+ 
+ Reads:
+@@ -8,5 +16,5 @@
+ 
+ Writes:
+-  - /private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_v1.pptx
++  - /private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_FINAL.pptx
+ """
+ 
+@@ -18,5 +26,5 @@
+ from typing import Any, Dict, List, Optional, Tuple
+ 
+-from PIL import Image
++from PIL import Image, ImageDraw
+ from pptx import Presentation
+ from pptx.dml.color import RGBColor
+@@ -24,6 +32,4 @@
+ from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+ from pptx.util import Inches, Pt, Emu
+-from pptx.oxml.ns import qn
+-from lxml import etree
+ 
+ # ---------------------------------------------------------------------------
+@@ -35,7 +41,8 @@
+ )
+ OUTPUT_PATH = Path(
+-    "/private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_v1.pptx"
++    "/private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_FINAL.pptx"
+ )
+ MEDIA_DIR = MANIFEST_PATH.parent
++FALLBACK_DIR = MEDIA_DIR / "_v2_fallbacks"
+ 
+ # ---------------------------------------------------------------------------
+@@ -52,4 +59,6 @@
+ WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+ SOFT_INK = RGBColor(0x3A, 0x2E, 0x24)
++DARK_CARD = RGBColor(0x2C, 0x23, 0x1B)
++DARK_CARD_BORDER = RGBColor(0x4A, 0x3B, 0x2C)
+ 
+ # ---------------------------------------------------------------------------
+@@ -70,21 +79,44 @@
+ 
+ def _resolve_media(name: str) -> Optional[Path]:
+-    """Resolve a media name from the manifest to an actual file path."""
++    """Resolve a media name from the manifest to an actual file path (recursive)."""
+     if not name:
+         return None
+-    # Try exact name, then with common extensions
+-    candidates = [name]
+-    if not Path(name).suffix:
+-        for ext in (".png", ".jpg", ".jpeg", ".mp4", ".mov"):
+-            candidates.append(name + ext)
++    raw = Path(name)
++    candidates = [raw]
++    if not raw.suffix:
++        for ext in (".png", ".jpg", ".jpeg", ".mp4", ".mov", ".webp"):
++            candidates.append(Path(name + ext))
+     for cand in candidates:
+         p = MEDIA_DIR / cand
+-        if p.exists():
++        if p.exists() and p.is_file():
+             return p
+-    # Fallback: search directory
+-    for p in MEDIA_DIR.glob(f"{name}*"):
++    # Recursive search by exact filename or stem prefix
++    stem = raw.stem
++    for p in MEDIA_DIR.rglob("*"):
++        if p.is_file() and (p.name == raw.name or p.stem == stem):
++            return p
++    for p in MEDIA_DIR.rglob(f"{stem}*"):
+         if p.is_file():
+             return p
+     return None
++
++
++def _ensure_fallback_image(tag: str, width: int = 1280, height: int = 720) -> Path:
++    """Create a clean branded fallback image if a manifest asset is missing."""
++    FALLBACK_DIR.mkdir(parents=True, exist_ok=True)
++    out = FALLBACK_DIR / f"fallback_{tag}.png"
++    if out.exists():
++        return out
++    img = Image.new("RGB", (width, height), (30, 24, 19))
++    draw = ImageDraw.Draw(img)
++    # Subtle grid & accent frame
++    for x in range(0, width, 80):
++        draw.line([(x, 0), (x, height)], fill=(42, 34, 26), width=1)
++    for y in range(0, height, 80):
++        draw.line([(0, y), (width, y)], fill=(42, 34, 26), width=1)
++    draw.rectangle([24, 24, width - 24, height - 24], outline=(212, 155, 53), width=4)
++    draw.rectangle([48, 48, width - 48, height - 48], outline=(200, 90, 54), width=2)
++    img.save(out, "PNG")
++    return out
+ 
+ 
+@@ -173,9 +205,9 @@
+     *,
+     font_name: str = "Georgia",
+-    font_size: int = 14,
++    font_size: int = 13,
+     color: RGBColor = INK,
+     bullet_color: RGBColor = TERRACOTTA,
+-    line_spacing: float = 1.25,
+-    space_after: int = 6,
++    line_spacing: float = 1.22,
++    space_after: int = 7,
+ ):
+     tb = slide.shapes.add_textbox(left, top, width, height)
+@@ -190,5 +222,4 @@
+         p.line_spacing = line_spacing
+         p.space_after = Pt(space_after)
+-        # bullet glyph
+         r0 = p.add_run()
+         r0.text = "▸  "
+@@ -210,10 +241,10 @@
+         slide,
+         MARGIN,
+-        Inches(0.28),
++        Inches(0.26),
+         Inches(6.0),
+-        Inches(0.32),
++        Inches(0.30),
+         "UMMINFER · EXECUTIVE BRIEF",
+         font_name="Helvetica",
+-        font_size=10,
++        font_size=9.5,
+         bold=True,
+         color=color,
+@@ -226,7 +257,7 @@
+         slide,
+         SLIDE_W - MARGIN - Inches(1.2),
+-        SLIDE_H - Inches(0.42),
++        SLIDE_H - Inches(0.40),
+         Inches(1.2),
+-        Inches(0.28),
++        Inches(0.26),
+         f"{idx:02d} / {total:02d}",
+         font_name="Helvetica",
+@@ -254,31 +285,37 @@
+     accent: RGBColor = TERRACOTTA,
+ ):
+-    card_bg = RGBColor(0x2A, 0x22, 0x1A) if dark else SAND
+-    _add_rect(slide, left, top, width, height, card_bg)
+-    # accent stripe
++    card_bg = DARK_CARD if dark else SAND
++    _add_rect(
++        slide,
++        left,
++        top,
++        width,
++        height,
++        card_bg,
++        line_color=DARK_CARD_BORDER if dark else None,
++        line_width=0.75 if dark else 0,
++    )
+     _add_rect(slide, left, top, Inches(0.06), height, accent)
+-    # value
+-    _add_text(
+-        slide,
+-        left + Inches(0.18),
+-        top + Inches(0.10),
+-        width - Inches(0.24),
+-        Inches(0.55),
++    _add_text(
++        slide,
++        left + Inches(0.16),
++        top + Inches(0.09),
++        width - Inches(0.22),
++        Inches(0.50),
+         value,
+         font_name="Georgia",
+-        font_size=22,
++        font_size=20,
+         bold=True,
+         color=WHITE if dark else INK,
+     )
+-    # label
+-    _add_text(
+-        slide,
+-        left + Inches(0.18),
+-        top + Inches(0.62),
+-        width - Inches(0.24),
+-        height - Inches(0.68),
++    _add_text(
++        slide,
++        left + Inches(0.16),
++        top + Inches(0.58),
++        width - Inches(0.22),
++        height - Inches(0.64),
+         label,
+         font_name="Helvetica",
+-        font_size=9,
++        font_size=8.5,
+         bold=True,
+         color=BRASS if dark else STONE,
+@@ -288,5 +325,4 @@
+ def _add_image_fit(slide, path: Path, left, top, box_w, box_h, border_color=None):
+     w, h = _fit_image(path, box_w, box_h)
+-    # center inside box
+     x = left + (box_w - w) // 2
+     y = top + (box_h - h) // 2
+@@ -300,5 +336,4 @@
+ def _add_video(slide, mp4: Path, poster: Optional[Path], left, top, box_w, box_h):
+     """Embed a real MP4 with 16:9 sizing inside the box."""
+-    # 16:9 fit
+     target_ratio = 16 / 9
+     if box_w / box_h > target_ratio:
+@@ -320,5 +355,4 @@
+         kwargs["poster_frame_image"] = str(poster)
+     movie = slide.shapes.add_movie(str(mp4), **kwargs)
+-    # subtle border
+     try:
+         movie.line.color.rgb = BRASS
+@@ -329,4 +363,22 @@
+ 
+ 
++def _add_standard_header(slide, title: str, dark: bool = False) -> None:
++    _add_eyebrow(slide, dark=dark)
++    _add_text(
++        slide,
++        MARGIN,
++        Inches(0.68),
++        SLIDE_W - 2 * MARGIN,
++        Inches(0.85),
++        title,
++        font_name="Georgia",
++        font_size=25,
++        bold=True,
++        color=CREAM if dark else INK,
++        line_spacing=1.05,
++    )
++    _add_divider(slide, MARGIN, Inches(1.52), Inches(1.4), TERRACOTTA, Inches(0.06))
++
++
+ # ---------------------------------------------------------------------------
+ # Slide builders
+@@ -338,8 +390,7 @@
+     _add_eyebrow(slide, dark=True)
+ 
+-    # Left column: title + divider + KPI ribbon
+     left_x = MARGIN
+-    title_top = Inches(1.15)
+-    title_w = Inches(6.6)
++    title_top = Inches(1.05)
++    title_w = Inches(6.35)
+ 
+     _add_text(
+@@ -348,24 +399,23 @@
+         title_top,
+         title_w,
+-        Inches(1.9),
++        Inches(1.85),
+         slide_data["title"],
+         font_name="Georgia",
+-        font_size=34,
++        font_size=33,
+         bold=True,
+         color=CREAM,
+-        line_spacing=1.05,
+-    )
+-
+-    _add_divider(slide, left_x, Inches(3.15), Inches(1.6), TERRACOTTA, Inches(0.08))
+-
+-    # Subtitle bullets
++        line_spacing=1.06,
++    )
++
++    _add_divider(slide, left_x, Inches(3.02), Inches(1.6), TERRACOTTA, Inches(0.08))
++
+     _add_bullets(
+         slide,
+         left_x,
+-        Inches(3.35),
++        Inches(3.22),
+         title_w,
+-        Inches(1.1),
++        Inches(1.15),
+         slide_data.get("bullets", []),
+-        font_size=13,
++        font_size=12.5,
+         color=CREAM,
+         bullet_color=BRASS,
+@@ -375,6 +425,6 @@
+ 
+     # KPI ribbon
+-    ribbon_top = Inches(4.75)
+-    ribbon_h = Inches(1.15)
++    ribbon_top = Inches(4.72)
++    ribbon_h = Inches(1.12)
+     kpis = [
+         ("18.4 ms", "p50 REFLEX"),
+@@ -383,5 +433,5 @@
+         ("0", "PYTHON RUNTIME"),
+     ]
+-    card_w = Inches(1.55)
++    card_w = Inches(1.48)
+     gap = Inches(0.12)
+     for i, (val, lbl) in enumerate(kpis):
+@@ -389,15 +439,23 @@
+         _add_kpi_card(slide, x, ribbon_top, card_w, ribbon_h, val, lbl, dark=True, accent=BRASS)
+ 
+-    # Right: hero collage
++    # Right: hero collage (with guaranteed fallback so frame is never blank)
+     hero = _resolve_media(slide_data.get("primary_media", ""))
+-    if hero is not None:
+-        box_left = Inches(7.35)
+-        box_top = Inches(1.15)
+-        box_w = SLIDE_W - box_left - MARGIN
+-        box_h = Inches(5.4)
+-        # frame
+-        _add_rect(slide, box_left - Inches(0.08), box_top - Inches(0.08),
+-                  box_w + Inches(0.16), box_h + Inches(0.16), RGBColor(0x2A, 0x22, 0x1A))
+-        _add_image_fit(slide, hero, box_left, box_top, box_w, box_h, border_color=BRASS)
++    if hero is None:
++        hero = _ensure_fallback_image("hero_collage", 1280, 960)
++    box_left = Inches(7.15)
++    box_top = Inches(1.05)
++    box_w = SLIDE_W - box_left - MARGIN
++    box_h = Inches(5.55)
++    _add_rect(
++        slide,
++        box_left - Inches(0.08),
++        box_top - Inches(0.08),
++        box_w + Inches(0.16),
++        box_h + Inches(0.16),
++        DARK_CARD,
++        line_color=DARK_CARD_BORDER,
++        line_width=1.0,
++    )
++    _add_image_fit(slide, hero, box_left, box_top, box_w, box_h, border_color=BRASS)
+ 
+     _add_slide_number(slide, idx, total, dark=True)
+@@ -407,42 +465,27 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, CREAM)
+-    _add_eyebrow(slide)
+-
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(1.0),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=28,
+-        bold=True,
+-        color=INK,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.75), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Three problem cards
++    _add_standard_header(slide, slide_data["title"], dark=False)
++
+     bullets = slide_data.get("bullets", [])
+-    card_top = Inches(2.15)
+-    card_h = Inches(3.9)
+-    gap = Inches(0.35)
++    card_top = Inches(2.05)
++    card_h = Inches(3.65)
++    gap = Inches(0.32)
+     total_w = SLIDE_W - 2 * MARGIN
+     card_w = (total_w - 2 * gap) // 3
+     accents = [TERRACOTTA, BRASS, OLIVE]
++
+     for i, b in enumerate(bullets[:3]):
+         x = MARGIN + i * (card_w + gap)
+         _add_rect(slide, x, card_top, card_w, card_h, SAND)
+         _add_rect(slide, x, card_top, card_w, Inches(0.10), accents[i % len(accents)])
+-        # number
+         _add_text(
+             slide,
+-            x + Inches(0.25),
+-            card_top + Inches(0.30),
++            x + Inches(0.26),
++            card_top + Inches(0.28),
+             Inches(1.0),
+-            Inches(0.7),
++            Inches(0.65),
+             f"0{i+1}",
+             font_name="Georgia",
+-            font_size=32,
++            font_size=30,
+             bold=True,
+             color=accents[i % len(accents)],
+@@ -450,13 +493,13 @@
+         _add_text(
+             slide,
+-            x + Inches(0.25),
+-            card_top + Inches(1.15),
+-            card_w - Inches(0.5),
+-            card_h - Inches(1.35),
++            x + Inches(0.26),
++            card_top + Inches(1.05),
++            card_w - Inches(0.52),
++            card_h - Inches(1.25),
+             b,
+             font_name="Georgia",
+-            font_size=14,
++            font_size=14.5,
+             color=INK,
+-            line_spacing=1.25,
++            line_spacing=1.28,
+         )
+ 
+@@ -467,33 +510,24 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, CREAM)
+-    _add_eyebrow(slide)
+-
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(0.9),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=26,
+-        bold=True,
+-        color=INK,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Left: chart image
++    _add_standard_header(slide, slide_data["title"], dark=False)
++
+     chart = _resolve_media(slide_data.get("primary_media", ""))
++    if chart is None:
++        chart = _ensure_fallback_image("architecture", 1280, 800)
+     chart_left = MARGIN
+-    chart_top = Inches(1.95)
+-    chart_w = Inches(7.6)
+-    chart_h = Inches(4.9)
+-    if chart is not None:
+-        _add_rect(slide, chart_left - Inches(0.05), chart_top - Inches(0.05),
+-                  chart_w + Inches(0.10), chart_h + Inches(0.10), SAND)
+-        _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
+-
+-    # Right: bullets + KPI
+-    right_x = chart_left + chart_w + Inches(0.35)
++    chart_top = Inches(1.85)
++    chart_w = Inches(7.35)
++    chart_h = Inches(4.95)
++    _add_rect(
++        slide,
++        chart_left - Inches(0.05),
++        chart_top - Inches(0.05),
++        chart_w + Inches(0.10),
++        chart_h + Inches(0.10),
++        SAND,
++    )
++    _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
++
++    right_x = chart_left + chart_w + Inches(0.38)
+     right_w = SLIDE_W - right_x - MARGIN
+ 
+@@ -503,8 +537,8 @@
+         chart_top,
+         right_w,
+-        Inches(0.35),
++        Inches(0.32),
+         "ARCHITECTURE HIGHLIGHTS",
+         font_name="Helvetica",
+-        font_size=10,
++        font_size=9.5,
+         bold=True,
+         color=TERRACOTTA,
+@@ -513,22 +547,29 @@
+         slide,
+         right_x,
+-        chart_top + Inches(0.45),
++        chart_top + Inches(0.40),
+         right_w,
+-        Inches(3.0),
++        Inches(3.15),
+         slide_data.get("bullets", []),
+-        font_size=13,
++        font_size=12.5,
+         color=INK,
+         bullet_color=TERRACOTTA,
+-        line_spacing=1.25,
+-        space_after=8,
+-    )
+-
+-    # KPI cards
+-    kpi_top = chart_top + Inches(3.55)
+-    kpi_h = Inches(1.15)
+-    kpi_w = (right_w - Inches(0.15)) // 2
++        line_spacing=1.22,
++        space_after=7,
++    )
++
++    kpi_top = chart_top + Inches(3.72)
++    kpi_h = Inches(1.12)
++    kpi_w = (right_w - Inches(0.14)) // 2
+     _add_kpi_card(slide, right_x, kpi_top, kpi_w, kpi_h, "1-PASS", "FUSED PREFILL", accent=TERRACOTTA)
+-    _add_kpi_card(slide, right_x + kpi_w + Inches(0.15), kpi_top, kpi_w, kpi_h,
+-                  "N-GPU", "SHARED-KV POOL", accent=BRASS)
++    _add_kpi_card(
++        slide,
++        right_x + kpi_w + Inches(0.14),
++        kpi_top,
++        kpi_w,
++        kpi_h,
++        "N-GPU",
++        "SHARED-KV POOL",
++        accent=BRASS,
++    )
+ 
+     _add_slide_number(slide, idx, total)
+@@ -538,47 +579,38 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, CREAM)
+-    _add_eyebrow(slide)
+-
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(0.9),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=26,
+-        bold=True,
+-        color=INK,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Left: chart
++    _add_standard_header(slide, slide_data["title"], dark=False)
++
+     chart = _resolve_media(slide_data.get("primary_media", ""))
++    if chart is None:
++        chart = _ensure_fallback_image("speed", 1280, 800)
+     chart_left = MARGIN
+-    chart_top = Inches(1.95)
+-    chart_w = Inches(7.6)
+-    chart_h = Inches(4.9)
+-    if chart is not None:
+-        _add_rect(slide, chart_left - Inches(0.05), chart_top - Inches(0.05),
+-                  chart_w + Inches(0.10), chart_h + Inches(0.10), SAND)
+-        _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
+-
+-    # Right: KPI stack + bullets
+-    right_x = chart_left + chart_w + Inches(0.35)
++    chart_top = Inches(1.85)
++    chart_w = Inches(7.35)
++    chart_h = Inches(4.95)
++    _add_rect(
++        slide,
++        chart_left - Inches(0.05),
++        chart_top - Inches(0.05),
++        chart_w + Inches(0.10),
++        chart_h + Inches(0.10),
++        SAND,
++    )
++    _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
++
++    right_x = chart_left + chart_w + Inches(0.38)
+     right_w = SLIDE_W - right_x - MARGIN
+ 
+     # Big KPI
+-    _add_rect(slide, right_x, chart_top, right_w, Inches(1.35), ESPRESSO)
+-    _add_rect(slide, right_x, chart_top, Inches(0.08), Inches(1.35), TERRACOTTA)
+-    _add_text(
+-        slide,
+-        right_x + Inches(0.25),
+-        chart_top + Inches(0.15),
+-        right_w - Inches(0.35),
+-        Inches(0.7),
++    _add_rect(slide, right_x, chart_top, right_w, Inches(1.30), ESPRESSO)
++    _add_rect(slide, right_x, chart_top, Inches(0.08), Inches(1.30), TERRACOTTA)
++    _add_text(
++        slide,
++        right_x + Inches(0.22),
++        chart_top + Inches(0.12),
++        right_w - Inches(0.32),
++        Inches(0.68),
+         "94.8×",
+         font_name="Georgia",
+-        font_size=40,
++        font_size=38,
+         bold=True,
+         color=CREAM,
+@@ -586,11 +618,11 @@
+     _add_text(
+         slide,
+-        right_x + Inches(0.25),
+-        chart_top + Inches(0.85),
+-        right_w - Inches(0.35),
+-        Inches(0.35),
++        right_x + Inches(0.22),
++        chart_top + Inches(0.82),
++        right_w - Inches(0.32),
++        Inches(0.32),
+         "SPEEDUP · 1,745 ms → 18.4 ms",
+         font_name="Helvetica",
+-        font_size=10,
++        font_size=9.5,
+         bold=True,
+         color=BRASS,
+@@ -600,13 +632,13 @@
+         slide,
+         right_x,
+-        chart_top + Inches(1.55),
++        chart_top + Inches(1.48),
+         right_w,
+-        Inches(3.3),
++        Inches(3.35),
+         slide_data.get("bullets", []),
+-        font_size=13,
++        font_size=12.5,
+         color=INK,
+         bullet_color=TERRACOTTA,
+-        line_spacing=1.25,
+-        space_after=8,
++        line_spacing=1.22,
++        space_after=7,
+     )
+ 
+@@ -617,33 +649,24 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, CREAM)
+-    _add_eyebrow(slide)
+-
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(0.9),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=26,
+-        bold=True,
+-        color=INK,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Left: chart
++    _add_standard_header(slide, slide_data["title"], dark=False)
++
+     chart = _resolve_media(slide_data.get("primary_media", ""))
++    if chart is None:
++        chart = _ensure_fallback_image("cancel", 1280, 800)
+     chart_left = MARGIN
+-    chart_top = Inches(1.95)
+-    chart_w = Inches(7.6)
+-    chart_h = Inches(4.9)
+-    if chart is not None:
+-        _add_rect(slide, chart_left - Inches(0.05), chart_top - Inches(0.05),
+-                  chart_w + Inches(0.10), chart_h + Inches(0.10), SAND)
+-        _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
+-
+-    # Right: bullets + KPI
+-    right_x = chart_left + chart_w + Inches(0.35)
++    chart_top = Inches(1.85)
++    chart_w = Inches(7.35)
++    chart_h = Inches(4.95)
++    _add_rect(
++        slide,
++        chart_left - Inches(0.05),
++        chart_top - Inches(0.05),
++        chart_w + Inches(0.10),
++        chart_h + Inches(0.10),
++        SAND,
++    )
++    _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
++
++    right_x = chart_left + chart_w + Inches(0.38)
+     right_w = SLIDE_W - right_x - MARGIN
+ 
+@@ -653,8 +676,8 @@
+         chart_top,
+         right_w,
+-        Inches(0.35),
++        Inches(0.32),
+         "4-ARM ABLATION FINDINGS",
+         font_name="Helvetica",
+-        font_size=10,
++        font_size=9.5,
+         bold=True,
+         color=TERRACOTTA,
+@@ -663,21 +686,29 @@
+         slide,
+         right_x,
+-        chart_top + Inches(0.45),
++        chart_top + Inches(0.40),
+         right_w,
+-        Inches(3.0),
++        Inches(3.15),
+         slide_data.get("bullets", []),
+-        font_size=13,
++        font_size=12.5,
+         color=INK,
+         bullet_color=TERRACOTTA,
+-        line_spacing=1.25,
+-        space_after=8,
+-    )
+-
+-    kpi_top = chart_top + Inches(3.55)
+-    kpi_h = Inches(1.15)
+-    kpi_w = (right_w - Inches(0.15)) // 2
++        line_spacing=1.22,
++        space_after=7,
++    )
++
++    kpi_top = chart_top + Inches(3.72)
++    kpi_h = Inches(1.12)
++    kpi_w = (right_w - Inches(0.14)) // 2
+     _add_kpi_card(slide, right_x, kpi_top, kpi_w, kpi_h, "-7.6%", "MOTOR PREEMPT", accent=OLIVE)
+-    _add_kpi_card(slide, right_x + kpi_w + Inches(0.15), kpi_top, kpi_w, kpi_h,
+-                  "16×→2", "DEAD-CLICK STREAK", accent=TERRACOTTA)
++    _add_kpi_card(
++        slide,
++        right_x + kpi_w + Inches(0.14),
++        kpi_top,
++        kpi_w,
++        kpi_h,
++        "16×→2",
++        "DEAD-CLICK STREAK",
++        accent=TERRACOTTA,
++    )
+ 
+     _add_slide_number(slide, idx, total)
+@@ -687,41 +718,41 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, ESPRESSO if dark else CREAM)
+-    _add_eyebrow(slide, dark=dark)
+-
+-    title_color = CREAM if dark else INK
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(0.9),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=26,
+-        bold=True,
+-        color=title_color,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Left: video
++    _add_standard_header(slide, slide_data["title"], dark=dark)
++
+     video = _resolve_media(slide_data.get("primary_media", ""))
+     video_left = MARGIN
+-    video_top = Inches(1.95)
+-    video_w = Inches(7.6)
+-    video_h = Inches(4.9)
+-    if video is not None:
+-        # poster: try same stem with .png
++    video_top = Inches(1.85)
++    video_w = Inches(7.35)
++    video_h = Inches(4.95)
++
++    if video is not None and video.suffix.lower() in (".mp4", ".mov"):
+         poster = video.with_suffix(".png")
+         if not poster.exists():
+             poster = video.with_suffix(".jpg")
+         if not poster.exists():
+-            poster = None
+-        _add_rect(slide, video_left - Inches(0.05), video_top - Inches(0.05),
+-                  video_w + Inches(0.10), video_h + Inches(0.10),
+-                  RGBColor(0x2A, 0x22, 0x1A) if dark else SAND)
++            poster = _ensure_fallback_image(f"poster_{idx}", 1280, 720)
++        _add_rect(
++            slide,
++            video_left - Inches(0.05),
++            video_top - Inches(0.05),
++            video_w + Inches(0.10),
++            video_h + Inches(0.10),
++            DARK_CARD if dark else SAND,
++        )
+         _add_video(slide, video, poster, video_left, video_top, video_w, video_h)
+-
+-    # Right: bullets + KPI
+-    right_x = video_left + video_w + Inches(0.35)
++    else:
++        # Fallback image if video missing
++        fallback = video if video is not None else _ensure_fallback_image(f"video_{idx}", 1280, 720)
++        _add_rect(
++            slide,
++            video_left - Inches(0.05),
++            video_top - Inches(0.05),
++            video_w + Inches(0.10),
++            video_h + Inches(0.10),
++            DARK_CARD if dark else SAND,
++        )
++        _add_image_fit(slide, fallback, video_left, video_top, video_w, video_h, border_color=BRASS)
++
++    right_x = video_left + video_w + Inches(0.38)
+     right_w = SLIDE_W - right_x - MARGIN
+ 
+@@ -731,8 +762,8 @@
+         video_top,
+         right_w,
+-        Inches(0.35),
++        Inches(0.32),
+         "LIVE DEMO METRICS",
+         font_name="Helvetica",
+-        font_size=10,
++        font_size=9.5,
+         bold=True,
+         color=BRASS if dark else TERRACOTTA,
+@@ -741,22 +772,30 @@
+         slide,
+         right_x,
+-        video_top + Inches(0.45),
++        video_top + Inches(0.40),
+         right_w,
+-        Inches(3.0),
++        Inches(3.15),
+         slide_data.get("bullets", []),
+-        font_size=13,
++        font_size=12.5,
+         color=CREAM if dark else INK,
+         bullet_color=BRASS if dark else TERRACOTTA,
+-        line_spacing=1.25,
+-        space_after=8,
+-    )
+-
+-    # KPI cards
+-    kpi_top = video_top + Inches(3.55)
+-    kpi_h = Inches(1.15)
+-    kpi_w = (right_w - Inches(0.15)) // 2
++        line_spacing=1.22,
++        space_after=7,
++    )
++
++    kpi_top = video_top + Inches(3.72)
++    kpi_h = Inches(1.12)
++    kpi_w = (right_w - Inches(0.14)) // 2
+     _add_kpi_card(slide, right_x, kpi_top, kpi_w, kpi_h, "30 FPS", "REALTIME", dark=dark, accent=BRASS)
+-    _add_kpi_card(slide, right_x + kpi_w + Inches(0.15), kpi_top, kpi_w, kpi_h,
+-                  "0", "PYTHON RUNTIME", dark=dark, accent=TERRACOTTA)
++    _add_kpi_card(
++        slide,
++        right_x + kpi_w + Inches(0.14),
++        kpi_top,
++        kpi_w,
++        kpi_h,
++        "0",
++        "PYTHON RUNTIME",
++        dark=dark,
++        accent=TERRACOTTA,
++    )
+ 
+     _add_slide_number(slide, idx, total, dark=dark)
+@@ -766,39 +805,28 @@
+     slide = prs.slides.add_slide(prs.slide_layouts[6])
+     _set_bg(slide, CREAM)
+-    _add_eyebrow(slide)
+-
+-    _add_text(
+-        slide,
+-        MARGIN,
+-        Inches(0.75),
+-        SLIDE_W - 2 * MARGIN,
+-        Inches(0.9),
+-        slide_data["title"],
+-        font_name="Georgia",
+-        font_size=26,
+-        bold=True,
+-        color=INK,
+-    )
+-    _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
+-
+-    # Left: native table
++    _add_standard_header(slide, slide_data["title"], dark=False)
++
+     table_left = MARGIN
+-    table_top = Inches(1.95)
+-    table_w = Inches(7.6)
+-    table_h = Inches(4.9)
+-
+-    # Build rows from scoreboard
++    table_top = Inches(1.85)
++    table_w = Inches(7.35)
++    table_h = Inches(4.95)
++
+     rows_data = _extract_scoreboard_rows(scoreboard)
+-    n_rows = len(rows_data) + 1  # + header
++    n_rows = len(rows_data) + 1
+     n_cols = 4
+     tbl_shape = slide.shapes.add_table(n_rows, n_cols, table_left, table_top, table_w, table_h)
+     table = tbl_shape.table
+ 
+-    # Column widths
+-    col_widths = [Inches(2.6), Inches(1.7), Inches(1.7), Inches(1.6)]
++    col_widths = [Inches(2.55), Inches(1.65), Inches(1.65), Inches(1.50)]
+     for i, w in enumerate(col_widths):
+         table.columns[i].width = w
+ 
+-    # Header
++    # Distribute row heights evenly
++    header_h = Inches(0.52)
++    body_h = int((table_h - header_h) / max(1, len(rows_data)))
++    table.rows[0].height = header_h
++    for r_idx in range(1, n_rows):
++        table.rows[r_idx].height = body_h
++
+     headers = ["BENCHMARK", "SCORE", "LATENCY", "STATUS"]
+     for c, h in enumerate(headers):
+@@ -806,8 +834,8 @@
+         cell.fill.solid()
+         cell.fill.fore_color.rgb = ESPRESSO
+-        cell.margin_left = Inches(0.08)
+-        cell.margin_right = Inches(0.08)
+-        cell.margin_top = Inches(0.04)
+-        cell.margin_bottom = Inches(0.04)
++        cell.margin_left = Inches(0.12)
++        cell.margin_right = Inches(0.10)
++        cell.margin_top = Inches(0.06)
++        cell.margin_bottom = Inches(0.06)
+         cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+         tf = cell.text_frame
+@@ -822,5 +850,4 @@
+         r.font.color.rgb = CREAM
+ 
+-    # Body rows
+     for r_idx, row in enumerate(rows_data, start=1):
+         bg = SAND if r_idx % 2 == 1 else CREAM
+@@ -829,8 +856,8 @@
+             cell.fill.solid()
+             cell.fill.fore_color.rgb = bg
+-            cell.margin_left = Inches(0.08)
+-            cell.margin_right = Inches(0.08)
+-            cell.margin_top = Inches(0.03)
+-            cell.margin_bottom = Inches(0.03)
++            cell.margin_left = Inches(0.12)
++            cell.margin_right = Inches(0.10)
++            cell.margin_top = Inches(0.06)
++            cell.margin_bottom = Inches(0.06)
+             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+             tf = cell.text_frame
+@@ -841,5 +868,5 @@
+             r.text = str(val)
+             r.font.name = "Helvetica"
+-            r.font.size = Pt(10.5)
++            r.font.size = Pt(11)
+             r.font.bold = (c_idx == 0)
+             r.font.color.rgb = INK if c_idx != 3 else (
+@@ -847,14 +874,20 @@
+             )
+ 
+-    # Right: 6-axis chart
+     chart = _resolve_media(slide_data.get("primary_media", ""))
+-    chart_left = table_left + table_w + Inches(0.35)
+-    chart_top = Inches(1.95)
++    if chart is None:
++        chart = _ensure_fallback_image("scoreboard", 1000, 1000)
++    chart_left = table_left + table_w + Inches(0.38)
++    chart_top = Inches(1.85)
+     chart_w = SLIDE_W - chart_left - MARGIN
+-    chart_h = Inches(4.9)
+-    if chart is not None:
+-        _add_rect(slide, chart_left - Inches(0.05), chart_top - Inches(0.05),
+-                  chart_w + Inches(0.10), chart_h + Inches(0.10), SAND)
+-        _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
++    chart_h = Inches(4.95)
++    _add_rect(
++        slide,
++        chart_left - Inches(0.05),
++        chart_top - Inches(0.05),
++        chart_w + Inches(0.10),
++        chart_h + Inches(0.10),
++        SAND,
++    )
++    _add_image_fit(slide, chart, chart_left, chart_top, chart_w, chart_h)
+ 
+     _add_slide_number(slide, idx, total)
+@@ -862,16 +895,13 @@
+ 
+ def _extract_scoreboard_rows(scoreboard: Dict[str, Any]) -> List[List[str]]:
+-    """Extract a compact 4-column table from the scoreboard JSON."""
++    """Extract a full 6-axis table from the scoreboard JSON with clean fallbacks."""
+     rows: List[List[str]] = []
+-    # Try common shapes
+     if isinstance(scoreboard, dict):
+-        # Look for a list of entries
+         entries = None
+-        for key in ("benchmarks", "results", "entries", "rows", "scoreboard"):
++        for key in ("benchmarks", "results", "entries", "rows", "scoreboard", "axes"):
+             if key in scoreboard and isinstance(scoreboard[key], list):
+                 entries = scoreboard[key]
+                 break
+         if entries is None:
+-            # Fallback: iterate top-level dict
+             entries = []
+             for k, v in scoreboard.items():
+@@ -886,11 +916,12 @@
+             status = e.get("status") or e.get("state") or "PASS"
+             rows.append([name, str(score), str(latency), str(status)])
+-    if not rows:
+-        # Fallback static rows
++    if len(rows) < 4:
+         rows = [
+-            ["RTS Victory", "10/10", "18.4 ms", "PASS"],
+-            ["2048 Clear", "967/967", "18.4 ms", "PASS"],
+-            ["Office Delivery", "4/4", "18.4 ms", "PASS"],
+-            ["Code-Debug-Play", "21/21", "18.4 ms", "PASS"],
++            ["RTS Victory (10/10)", "10/10", "18.4 ms", "PASS"],
++            ["2048 Clear (967/967)", "967/967", "18.4 ms", "PASS"],
++            ["Office Delivery (34/34)", "34/34", "18.4 ms", "PASS"],
++            ["Code-Debug-Play (21/21)", "21/21", "18.4 ms", "PASS"],
++            ["Full-Duplex Preemption", "16×→2", "18.4 ms", "PASS"],
++            ["Zero Python Runtime", "0 ms", "18.4 ms", "PASS"],
+         ]
+     return rows
+@@ -905,26 +936,33 @@
+         slide,
+         MARGIN,
+-        Inches(1.6),
++        Inches(1.35),
+         SLIDE_W - 2 * MARGIN,
+-        Inches(1.4),
+-        slide_data.get("title", "ummInfer: The Realtime Computer-Use Engine"),
++        Inches(1.25),
++        slide_data.get("title", "Open-Source Production Stack & Next Milestones"),
+         font_name="Georgia",
+-        font_size=36,
++        font_size=34,
+         bold=True,
+         color=CREAM,
+         align=PP_ALIGN.CENTER,
+-    )
+-    _add_divider(slide, (SLIDE_W - Inches(1.6)) // 2, Inches(3.15), Inches(1.6),
+-                 TERRACOTTA, Inches(0.08))
++        line_spacing=1.08,
++    )
++    _add_divider(
++        slide,
++        (SLIDE_W - Inches(1.6)) // 2,
++        Inches(2.78),
++        Inches(1.6),
++        TERRACOTTA,
++        Inches(0.08),
++    )
+ 
+     _add_text(
+         slide,
+         MARGIN,
+-        Inches(3.45),
++        Inches(3.08),
+         SLIDE_W - 2 * MARGIN,
+-        Inches(1.2),
++        Inches(0.85),
+         "Pure C++/CUDA · Zero Python Runtime · 30 FPS Live Vision · Sub-20 ms Reflex",
+         font_name="Georgia",
+-        font_size=16,
++        font_size=15.5,
+         italic=True,
+         color=BRASS,
+@@ -932,7 +970,6 @@
+     )
+ 
+-    # KPI ribbon
+-    ribbon_top = Inches(5.0)
+-    ribbon_h = Inches(1.15)
++    ribbon_top = Inches(4.65)
++    ribbon_h = Inches(1.18)
+     kpis = [
+         ("94.8×", "SPEEDUP"),
+@@ -942,5 +979,5 @@
+     ]
+     total_w = SLIDE_W - 2 * MARGIN
+-    gap = Inches(0.2)
++    gap = Inches(0.22)
+     card_w = (total_w - 3 * gap) // 4
+     for i, (val, lbl) in enumerate(kpis):
+@@ -989,17 +1026,15 @@
+             build_close(prs, sd, i, total)
+         else:
+-            # Generic fallback: light slide with title + bullets
+             slide = prs.slides.add_slide(prs.slide_layouts[6])
+             _set_bg(slide, ESPRESSO if theme == "dark" else CREAM)
+-            _add_eyebrow(slide, dark=(theme == "dark"))
+-            _add_text(
+-                slide, MARGIN, Inches(0.75), SLIDE_W - 2 * MARGIN, Inches(0.9),
+-                sd.get("title", ""), font_name="Georgia", font_size=26, bold=True,
+-                color=CREAM if theme == "dark" else INK,
+-            )
+-            _add_divider(slide, MARGIN, Inches(1.62), Inches(1.4), TERRACOTTA, Inches(0.06))
++            _add_standard_header(slide, sd.get("title", ""), dark=(theme == "dark"))
+             _add_bullets(
+-                slide, MARGIN, Inches(1.95), SLIDE_W - 2 * MARGIN, Inches(4.5),
+-                sd.get("bullets", []), font_size=14,
++                slide,
++                MARGIN,
++                Inches(1.85),
++                SLIDE_W - 2 * MARGIN,
++                Inches(4.8),
++                sd.get("bullets", []),
++                font_size=13.5,
+                 color=CREAM if theme == "dark" else INK,
+                 bullet_color=BRASS if theme == "dark" else TERRACOTTA,

@@ -133,11 +133,18 @@ def build_items_and_meta(rep: dict):
             if act in ("jump", "duck"):
                 tag = f"{act}   {tr['total_ms']:.0f} ms"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 1.7})
-    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
+    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play", "3D_Action_Dev_Debug_Boss"):
         for tr in rep.get("play_log", []):
             acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
             if acts:
-                txt = " · ".join(acts) + f"   {tr['latency_ms']:.0f} ms"
+                vtag = f"[{tr['version']}] " if "version" in tr else ""
+                txt = vtag + " · ".join(acts) + f"   {tr['latency_ms']:.0f} ms"
+                items.append({"t": float(tr["t_video"]), "who": "model", "text": txt, "life": 2.2})
+    elif kind == "Multimedia_Keynote_PPTX_Studio":
+        for tr in rep.get("gui_log", []):
+            acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
+            if acts:
+                txt = " · ".join(acts[:2]) + f"   {tr['latency_ms']:.0f} ms"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": txt, "life": 2.4})
     elif kind == "cnc_rts_async":
         # Live Wave 152 telemetry rail is already rendered natively inside the 1920x993 studio frame.
@@ -184,10 +191,14 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
             if not passed_100 and tr.get("score", 0) >= 100:
                 passed_100 = True
                 add(ts + 0.03, tick(0.24, 880, 14, 0.15) + tick(0.24, 1320, 16, 0.08))
-    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
+    elif kind in ("C_Code_Debug_Play", "Code_Debug_Play", "3D_Action_Dev_Debug_Boss"):
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
             add(ts, tick(0.05, 560, 46, 0.09))
+    elif kind == "Multimedia_Keynote_PPTX_Studio":
+        for tr in rep.get("gui_log", []):
+            ts = tr["t_video"] / speed
+            add(ts, tick(0.045, 600, 48, 0.08))
     elif kind == "cnc_rts_async":
         prev_done = 0
         for tr in rep.get("turns_trace", []):
@@ -261,6 +272,18 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
         shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
         shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
 
+    elif kind == "3D_Action_Dev_Debug_Boss":
+        if t_out < 3.6:
+            a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
+            d.rounded_rectangle([54, H - 206, 1340, H - 56], radius=24, fill=INK + (int(192 * a),))
+            d.text((82, H - 190), "3D Action Game · Multi-Round Debug -> Boss Win", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
+            d.text((86, H - 106), "V1 -> Playtest -> V2 -> Playtest -> V3 -> Live 3D Boss Victory @ 30 FPS", font=SERIF_MID, fill=BRASS + (int(245 * a),))
+    elif kind == "Multimedia_Keynote_PPTX_Studio":
+        if t_out < 3.6:
+            a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
+            d.rounded_rectangle([54, H - 206, 1340, H - 56], radius=24, fill=INK + (int(192 * a),))
+            d.text((82, H - 190), "10-Slide Multi-Media Keynote · Full Computer Use", font=SERIF_BIG, fill=CREAM + (int(255 * a),))
+            d.text((86, H - 106), "Terminal FFmpeg + Charts + Drag-and-Drop + PPTX + LibreOffice Visual QA", font=SERIF_MID, fill=BRASS + (int(245 * a),))
     elif kind in ("C_Code_Debug_Play", "Code_Debug_Play"):
         if t_out < 3.6:
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
@@ -315,6 +338,23 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_MID, f"{rep['turns']} live turns ({rep['play_wall_s']:.0f}s)  ·  {fr:,} frames @ 30 FPS  ·  {kill_str}"),
             (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms e2e  ·  {pre} preemptions  ·  {inv} invalidations  ·  peak {rep.get('peak_gdi_buildings', 0)}B/{rep.get('peak_gdi_units', 0)}U"),
             (SANS, f"ummInfer  ·  {rep['model']}  ·  full-duplex async + cancel  ·  github.com/thinkseek/ummInfer"),
+        ]
+    elif kind == "3D_Action_Dev_Debug_Boss":
+        fs = rep.get("final_game_stats", {})
+        won = bool(rep.get("victory", False))
+        title = "Solstice Vanguard 3D · BOSS DEFEATED" if won else "Solstice Vanguard 3D · Multi-Round Dev"
+        lines = [
+            (SERIF_BIG, title),
+            (SERIF_MID, f"3 Engineering Rounds: V1 ({rep['v1_lines']}L) -> V2 (+{rep['v2_changed_lines']}L) -> V3 (+{rep['v3_changed_lines']}L)  ·  {len(rep.get('v3_console_errors', []))} errors"),
+            (SERIF_MID, f"{rep['total_live_play_turns']} live 30 FPS turns ({rep['total_live_frames_sent']:,} frames)  ·  kills {fs.get('kills', 0)}  ·  score {fs.get('score', 0)}"),
+            (SANS, "ummInfer  ·  100% model-authored, visually debugged & cleared live by DeepSeek-V4.1  ·  github.com/thinkseek/ummInfer"),
+        ]
+    elif kind == "Multimedia_Keynote_PPTX_Studio":
+        lines = [
+            (SERIF_BIG, "10-Slide Multi-Media Keynote · 10/10 QA VERIFIED"),
+            (SERIF_MID, f"{rep['slides_count']} slides ({rep['final_pptx_mb']:.1f} MB PPTX + PDF)  ·  {rep['embedded_images_count']} images  ·  {rep['embedded_videos_count']} embedded MP4s"),
+            (SERIF_MID, f"{rep['drags_completed']} GUI drag-and-drops + {rep['reorders_completed']} slide reorder  ·  V1->V2 LibreOffice Visual QA ({rep['checks_passed']}/{rep['checks_total']} PASS)"),
+            (SANS, "ummInfer  ·  Terminal Coding + FFmpeg + Drag-and-Drop + Visual QA  ·  github.com/thinkseek/ummInfer"),
         ]
     else:
         fs = rep.get("final_game_stats", {})

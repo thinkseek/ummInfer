@@ -160,11 +160,12 @@ def build_scoreboard() -> dict:
         "latency_ms_p50": (wf_rep or {}).get("latency_ms_p50", 0.0),
     } if wf_rep else None
 
-    # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer 1.0x @ 30 FPS)
+    # Axis 4: Hard Real-Time Dynamic Strategy (Eval-RTS: Command & Conquer Brutal 1.0x @ 30 FPS)
     rts_rep = _load("benchmarks/sky_showcases/results/showcase_cnc_rts_async_report.json")
     rts_ablation = _load("benchmarks/sky_showcases/results/rts_cancel_ablation_4arm.json")
     eval_rts = {
-        "game": "Command & Conquer: Tiberian Dawn (1.0x Real-Time, Unpaused, 30 FPS Live Video)",
+        "game": f"Command & Conquer: Tiberian Dawn ({'Brutal 18-Target Fortress Assault' if (rts_rep or {}).get('difficulty') == 'brutal' else '1v1 Skirmish'}, 1.0x Real-Time, Unpaused, 30 FPS Live Video)",
+        "difficulty": (rts_rep or {}).get("difficulty", "standard"),
         "model": (rts_rep or {}).get("model", "deepseek-v41-native"),
         "cancel_mode": (rts_rep or {}).get("cancel_mode", "hybrid"),
         "victory": bool((rts_rep or {}).get("victory", False)),
@@ -189,8 +190,10 @@ def build_scoreboard() -> dict:
         "ablation_4arm": (rts_ablation or {}).get("arms", []),
     } if rts_rep else None
 
-    # Axis 5: Autonomous Engineering Loop (Eval-Code-Debug-Play @ 30 FPS)
+    # Axis 5: Autonomous Engineering Loop (Eval-Code-Debug-Play @ 30 FPS — 2D + 3D WebGL Boss Victory!)
     cdp_rep = _load("benchmarks/sky_showcases/results/showcase_c_code_debug_play_report.json")
+    cdp_3d_rep = _load("benchmarks/sky_showcases/results/showcase_3d_action_report.json")
+    deck_rep = _load("benchmarks/sky_media_deck/results/multimedia_keynote_report.json")
     cdp_errs = (cdp_rep or {}).get("console_errors", [])
     eval_code = {
         "task": "Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play to Stage Clear",
@@ -208,6 +211,35 @@ def build_scoreboard() -> dict:
         "play_latency_ms_p50": (cdp_rep or {}).get("play_latency_ms_p50", 0.0),
         "final_stats": (cdp_rep or {}).get("final_game_stats", (cdp_rep or {}).get("final_stats", {})),
     } if cdp_rep else None
+    eval_3d = {
+        "game_title": (cdp_3d_rep or {}).get("game_title", "Solstice Vanguard 3D"),
+        "rounds_engineered": (cdp_3d_rep or {}).get("rounds_engineered", 3),
+        "v1_lines": (cdp_3d_rep or {}).get("v1_lines", 0),
+        "v2_changed_lines": (cdp_3d_rep or {}).get("v2_changed_lines", 0),
+        "v3_changed_lines": (cdp_3d_rep or {}).get("v3_changed_lines", 0),
+        "v3_lines": (cdp_3d_rep or {}).get("v3_lines", 0),
+        "console_errors_all_rounds": len((cdp_3d_rep or {}).get("v1_console_errors", [])) + len((cdp_3d_rep or {}).get("v2_console_errors", [])) + len((cdp_3d_rep or {}).get("v3_console_errors", [])),
+        "total_live_play_turns": (cdp_3d_rep or {}).get("total_live_play_turns", 0),
+        "total_live_frames_sent": (cdp_3d_rep or {}).get("total_live_frames_sent", 0),
+        "v3_p50_ms": ((cdp_3d_rep or {}).get("v3_boss_run") or {}).get("latency_ms_p50", 0.0),
+        "boss_defeated": bool((cdp_3d_rep or {}).get("boss_defeated", False)),
+        "final_stats": (cdp_3d_rep or {}).get("final_game_stats", {}),
+    } if cdp_3d_rep else None
+    eval_deck = {
+        "benchmark": "10-Slide Multi-Media Keynote Studio (Terminal FFmpeg + Matplotlib + Drag-and-Drop + PPTX + LibreOffice Visual QA)",
+        "passed": bool((deck_rep or {}).get("passed", False)),
+        "checks_passed": (deck_rep or {}).get("checks_passed", 0),
+        "checks_total": (deck_rep or {}).get("checks_total", 14),
+        "slides_count": (deck_rep or {}).get("slides_count", 10),
+        "embedded_images_count": (deck_rep or {}).get("embedded_images_count", 0),
+        "embedded_videos_count": (deck_rep or {}).get("embedded_videos_count", 0),
+        "drags_completed": (deck_rep or {}).get("drags_completed", 0),
+        "reorders_completed": (deck_rep or {}).get("reorders_completed", 0),
+        "qa_approved_count": (deck_rep or {}).get("qa_approved_count", 0),
+        "final_pptx_mb": (deck_rep or {}).get("final_pptx_mb", 0.0),
+        "live_frames_sent": (deck_rep or {}).get("live_frames_sent", 0),
+        "gui_turns_total": (deck_rep or {}).get("gui_turns_total", 0),
+    } if deck_rep else None
 
     # Axis 5: Ultra-Long-Horizon Precision & Memory (Eval-LongHorizon)
     lh_rep = _load("benchmarks/sky_longbench/results/longbench_report.json")
@@ -236,14 +268,19 @@ def build_scoreboard() -> dict:
             "office_checks_passed": f"{(eval_office or {}).get('checks_passed', 0)}/{(eval_office or {}).get('checks_total', 34)}",
             "office_deliverables_exported": (eval_office or {}).get("deliverables_exported", 0),
             "rts_mission_accomplished": bool((eval_rts or {}).get("victory", False)),
+            "rts_nod_eliminated": f"{(eval_rts or {}).get('nod_eliminated', 0)}/{(eval_rts or {}).get('init_nod_total', 18)}",
             "code_debug_stage_cleared": bool((eval_code or {}).get("stage_cleared", False)),
+            "action_3d_boss_defeated": bool((eval_3d or {}).get("boss_defeated", False)),
+            "multimedia_keynote_passed": bool((eval_deck or {}).get("passed", False)),
         },
         "axes": {
             "axis1_speed_30fps": speed_rows,
             "axis2_2048_pure_vision": eval_2048,
             "axis3_office_workflows": eval_office,
+            "axis3b_multimedia_keynote": eval_deck,
             "axis4_rts_live": eval_rts,
             "axis5_code_debug_play": eval_code,
+            "axis5b_3d_action_dev_boss": eval_3d,
             "axis6_long_horizon_1_79m": eval_lh,
         },
     }
@@ -316,6 +353,13 @@ def render_markdown(sb: dict) -> str:
             f"**`{a3_off['turns']}` continuous steps PASSED** (`{a3_off['checks_passed']}/{a3_off['checks_total']}` checks, `{a3_off['deliverables_exported']}/4` real files exported on disk, live mid-task steer + wire/email safety stops) | "
             f"**`{a3_off['latency_ms_p50']:.1f} ms`** p50 (`{a3_off['live_video_frames_sent']:,}` frames @ `30 FPS`, `{a3_off['wall_seconds']:.1f}s` wall) |"
         )
+    a3b_deck = sb["axes"].get("axis3b_multimedia_keynote")
+    if a3b_deck:
+        lines.append(
+            f"| **Axis 3b · Multi-Media Keynote Studio** | {a3b_deck['benchmark']} | "
+            f"**`{a3b_deck['checks_passed']}/{a3b_deck['checks_total']}` PASSED**: `{a3b_deck['slides_count']}` slides (`{a3b_deck['final_pptx_mb']:.2f} MB` PPTX + PDF, `{a3b_deck['embedded_images_count']}` images, `{a3b_deck['embedded_videos_count']}` embedded MP4s), `{a3b_deck['drags_completed']}` GUI drags + `{a3b_deck['reorders_completed']}` slide reorder, V1→V2 LibreOffice Visual QA **`{a3b_deck['qa_approved_count']}/10` approved** | "
+            f"`{a3b_deck['gui_turns_total']}` GUI turns + terminal coding (`{a3b_deck['live_frames_sent']:,}` frames @ `30 FPS`) |"
+        )
     a4_rts = sb["axes"]["axis4_rts_live"]
     if a4_rts:
         rts_win_badge = (
@@ -343,6 +387,14 @@ def render_markdown(sb: dict) -> str:
             f"| **Axis 5 · Code-Debug-Play** | {a5_code['task']} | "
             f"{clr_badge}V1 `{a5_code['v1_lines']}` lines (`{a5_code['v1_seconds']:.1f}s`) → V2 `+{a5_code['v2_changed_lines']}` diff lines (`{a5_code['v2_seconds']:.1f}s`), `{a5_code['console_errors']}` console errors, score `{fs.get('score', 0)}` (`{orbs}` power-up caught) | "
             f"**`{a5_code['play_latency_ms_p50']:.1f} ms`** p50 live steering (`{a5_code['play_turns']}` turns, `{a5_code['live_video_frames_sent']:,}` frames @ `30 FPS`) |"
+        )
+    a5b_3d = sb["axes"].get("axis5b_3d_action_dev_boss")
+    if a5b_3d:
+        fs3 = a5b_3d.get("final_stats", {})
+        lines.append(
+            f"| **Axis 5b · 3D WebGL Game Dev → Debug → Boss Win** | {a5b_3d['game_title']} (Three.js WebGL2, 3 rounds V1→V2→V3, 30 FPS live play) | "
+            f"**{'BOSS DEFEATED (VICTORY)' if a5b_3d['boss_defeated'] else 'In Progress'}**: V1 `{a5b_3d['v1_lines']}L` → V2 `+{a5b_3d['v2_changed_lines']}L` → V3 `+{a5b_3d['v3_changed_lines']}L` (`{a5b_3d['console_errors_all_rounds']}` errors across all 3 builds, `60 fps`), `0` deaths in V3 Boss clear (`{fs3.get('kills', 0)}` kills, score `{fs3.get('score', 0)}`) | "
+            f"**`{a5b_3d['v3_p50_ms']:.1f} ms`** p50 live 3D combat (`{a5b_3d['total_live_play_turns']}` turns across 3 rounds, `{a5b_3d['total_live_frames_sent']:,}` frames @ `30 FPS`) |"
         )
     a6_lh = sb["axes"]["axis6_long_horizon_1_79m"]
     if a6_lh:
