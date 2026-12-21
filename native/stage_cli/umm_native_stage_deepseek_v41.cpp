@@ -635,10 +635,12 @@ class Dsv41ControlServer {
               const auto sys_ids = build_visual_system_prefix_ids(
                   *tokenizer_, sys_prompt, tools_json, append_rc);
               dsv::Engine::StreamVisualMemoryConfig cfg;
-              int req_budget = req.value("budget_tokens", 16384);
+              int req_budget = req.value("budget_tokens", 65536);
               cfg.budget_tokens = std::max(2048, req_budget);
-              cfg.recent_window = std::clamp(cfg.budget_tokens / 3, 512, 4608);
-              cfg.min_recent_visual_chunks = (cfg.budget_tokens >= 8192) ? 2 : 1;
+              cfg.recent_window = std::clamp(cfg.budget_tokens / 4, 1024, 16384);
+              cfg.min_recent_visual_chunks =
+                  (cfg.budget_tokens >= 32768) ? 8
+                                               : ((cfg.budget_tokens >= 8192) ? 2 : 1);
               cfg.sink_tokens = 8;
               cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
               cfg.shared_all = true;
@@ -951,13 +953,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       auto make_vs_cfg = [&]() {
         dsv::Engine::StreamVisualMemoryConfig vcfg;
         const int full_default = std::max(1024, max_seq - 4096);
-        int req_budget = param_int("visual_budget_tokens", 16384);
+        int req_budget = param_int("visual_budget_tokens", 65536);
         vcfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
         const int default_recent =
-            std::clamp(vcfg.budget_tokens / 3, 512, 4608);
+            std::clamp(vcfg.budget_tokens / 4, 1024, 16384);
         vcfg.recent_window = param_int("visual_recent_window", default_recent);
+        const int default_min_frames =
+            (vcfg.budget_tokens >= 32768) ? 8
+                                          : ((vcfg.budget_tokens >= 8192) ? 2 : 1);
         vcfg.min_recent_visual_chunks = param_int(
-            "visual_min_recent_frames", vcfg.budget_tokens >= 8192 ? 2 : 1);
+            "visual_min_recent_frames", default_min_frames);
         vcfg.sink_tokens = param_int("visual_sink_tokens", 8);
         vcfg.nonvis_scale = param_float("visual_nonvis_scale",
                                         vcfg.budget_tokens >= 8192 ? 1.0f : 0.0f);
