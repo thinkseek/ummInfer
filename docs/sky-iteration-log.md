@@ -33,6 +33,10 @@ Push **strictly single-model** full-duplex speed, thinking interruptibility, and
   - **Cross-GPU NV18 NVLink Import (`kv_import_ipc`, GPU 0 → GPU 1 / GPU 2)**: **`1.23 ms` / `1.24 ms`** steady-state (~194 GB/s end-to-end NVLink P2P + scatter), **`2.03 ms`** total RPC end-to-end — **678×** faster than re-prefill!
 - **Live `:43511` WebSocket E2E Verification**:
   - Confirmed `KvIpcSyncPool` automatic background NVLink sync of **`7,756` tokens (`445.7 MiB`)** from GPU 0 → GPU 2 (`export_ms=1.26 ms`), Mid-Stream Early Action Dispatch firing `computer.commands` before `response.completed`, and live Same-Model Speculative Dual-Branch Verifier (`lane=1`) rolling back & replacing a mismatched fast-branch action (`mode="speculative_rollback"`).
+- **Live `DeepSeek-V4.1` TP=4 (4×H20 + DSpark k=5 Speculative Decode `625 tok/s`) Prefill & Vision Stream Optimization (Wave 163)**:
+  - Raised `kMaxPrefillChunk` `512 → 1536` (`kSwaRingSlots` `1024 → 2048`) in `native/deepseek_v41/engine.cu` so full `1280×720` (`~618` tok) and `1722×966` Retina (`~1,029` tok) desktop frames execute in ONE 384-expert pass instead of 2–3 passes; fixed expert-count-aware `compact13`/`compact2` (`m * top_k <= num_experts * 8`) in `native/deepseek_v41/kernels/dsv41_moe_sm90.cu` (`M=128..512` MoE `67.8–71.4 ms → 50.8–53.9 ms`); wired `UMM_VLM_CONTROL_ENDPOINT=ipc:///workspace/live_ipc/dsv41-ctrl` on `:43500/:43501`.
+  - **Measured Vision Stream FPS**: `448×448` **`8.18 FPS`** (`122.2 ms`), `896×504` **`5.91 FPS`** (`169.2 ms`), `1280×720` **`3.15 FPS`** (`317.2 ms`), `1722×966` Retina **`1.75 FPS`** (`571.2 ms`).
+  - **Measured Action Latency / FPS**: `1280×720` background-streamed voice-to-action **`115.3 ms` (`8.67 FPS`)**, `1280×720` fused sync desktop **`438.4 ms` (`2.28 FPS`, vs `488.0 ms` before)** / compact **`372.4 ms` (`2.69 FPS`)**, `896×504` compact **`221.3 ms` (`4.52 FPS`)**, `448×448` compact **`169.5 ms` (`5.90 FPS`)**, `160×160` 1-token reflex **`129.5 ms` (`7.72 FPS`)**.
 
 ---
 
