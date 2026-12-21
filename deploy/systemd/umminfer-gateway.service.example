@@ -1,0 +1,37 @@
+# ummInfer C++20 Unified HTTP + Realtime WebSocket Gateway (systemd unit)
+#
+# Copy to /etc/systemd/system/umminfer-gateway.service, create /etc/umminfer/gateway.env
+# (with UMMINFER_API_KEY=... and UMM_VLM_CONTROL_ENDPOINT=ipc:///tmp/umm/vlm-ctrl),
+# then: systemctl daemon-reload && systemctl enable --now umminfer-gateway
+
+[Unit]
+Description=ummInfer C++20 Realtime Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=umminfer
+Group=umminfer
+WorkingDirectory=/opt/umminfer
+EnvironmentFile=-/etc/umminfer/gateway.env
+ExecStart=/opt/umminfer/bin/umm-infer serve \
+  --host 127.0.0.1 \
+  --port 43500 \
+  --realtime-port 43501 \
+  --model deepseek-v41-native \
+  --session-history \
+  --web-root /opt/umminfer/web \
+  --entry asr --entry-endpoint ipc:///tmp/umm/asr \
+  --vlm-entry deepseek-v41 --vlm-entry-endpoint ipc:///tmp/umm/vlm \
+  --atd-endpoint ipc:///tmp/umm/atd \
+  --completion ipc:///tmp/umm/done \
+  --abort ipc:///tmp/umm/abort
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

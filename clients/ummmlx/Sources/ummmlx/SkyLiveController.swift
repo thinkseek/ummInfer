@@ -1268,11 +1268,15 @@ final class SkyLiveController: ObservableObject {
         if !enabled {
             stopMicrophone()
             isMicEnabled = false
+            showNotice("麦克风已静音")
             syncOverlay()
             return
         }
         guard isActive else { return }
         startMicrophone()
+        if isMicEnabled {
+            showNotice("麦克风已开启")
+        }
     }
 
     private func sendScreenFrame(_ frame: SkyScreenFrame, passive: Bool = false) {
@@ -2771,7 +2775,38 @@ struct SkyLivePanelView: View {
             .fixedSize()
             .help("切换思考深度（直出 / 轻思 / 深思）")
 
-            // 2. Compact Voiceprint icon/pill
+            // 2. One-click Mic Mute / Unmute button (keeps WebSocket + screen watcher live)
+            Button {
+                sky.setMicEnabled(!sky.isMicEnabled)
+            } label: {
+                Image(systemName: sky.isMicEnabled ? "mic.fill" : "mic.slash.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(
+                        !sky.isActive ? theme.tertiary :
+                        (sky.isMicEnabled ? theme.accent : .orange)
+                    )
+                    .frame(width: 26, height: 26)
+                    .background(
+                        sky.isActive && !sky.isMicEnabled
+                            ? Color.orange.opacity(0.14)
+                            : theme.surface
+                    )
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().stroke(
+                            sky.isActive && !sky.isMicEnabled
+                                ? Color.orange.opacity(0.45)
+                                : theme.line,
+                            lineWidth: 1
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(!sky.isActive)
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .help(sky.isMicEnabled ? "静音麦克风（⌘⇧M，保留屏幕连接）" : "取消静音（⌘⇧M）")
+
+            // 3. Compact Voiceprint icon/pill
             voiceprintControl
 
             // 3. Crisp Stop / Connect button

@@ -1,9 +1,18 @@
 # ummmlx
 
-A native macOS SwiftUI client for a local or remote ummInfer unified server.
-No third-party runtime dependencies.
+A native macOS SwiftUI desktop client for **ummInfer Sky Live** (full-duplex screen control, voice steering, and realtime visual memory) and the OpenAI-compatible unified server. Zero third-party runtime dependencies.
 
-## Features
+## Sky Live (Default Zero-Config Mode)
+
+Launching `ummmlx.app` enters Sky Live mode directly with all optimal engine features active by default:
+
+- **Automatic gateway discovery**: Connects to the configured endpoint (default `http://127.0.0.1:43500/v1`, or any production `https://host/v1` over port `443`) and falls back across healthy local ports (`43500`, `43510`, `30002`, `8080`) automatically.
+- **Single-pass fused vision + cancellable async tools**: `fuse_frame_query=true`, `async_tools=true`, `action_preemption=true`, `action_ttl_ms=4000`, and `skill_profile="workspace"` are enabled out of the box with zero manual tuning.
+- **Full-duplex voice & one-click mic mute (`⌘⇧M`)**: Continuous 16 kHz mono PCM16 streaming via `AVCaptureSession` (works across USB/wireless/built-in mics), instant voice stop, optional opt-in 5 s CAM++ personal voiceprint lock, and a top-bar mute button that silences the mic without dropping screen monitoring.
+- **Pinned clickable permissions & local safety**: Missing macOS Screen Recording or Accessibility permissions stay pinned directly under the top bar (and in Settings) with one-click deep links into System Settings and **重启生效** relaunch. High-risk desktop actions always pause for a local **Guardian** approval card; moving the physical mouse/keyboard or pressing `Esc` twice yields control immediately.
+- **Minimal Settings sheet**: Daily controls (connection status + reconnect, clickable system permissions, mic selector, appearance, clear history) stay front and center, while developer knobs (`Base URL`, `Model`, `skill_profile`, multi-GPU interleaving, preview overlay) stay collapsed inside a fixed-size `.sheet`.
+
+## Legacy Chat & Multimodal Features (`--automation`)
 
 - Text chat over `POST /chat/completions` with incremental SSE output.
 - Parsed `unified` events: `asr_final`, `vlm_delta`, `artifact`, `leg_error`,
@@ -83,9 +92,11 @@ Requirements:
   it, macOS returns "Siri and Dictation are disabled".
 - The first microphone or file run asks for Speech Recognition permission;
   microphone input also asks for Microphone permission.
-- `Scripts/build.sh` ad-hoc signs the bundle, which TCC requires before it
-  considers speech or microphone access. The ad-hoc signature is cdhash-only,
-  so every rebuild changes the identity and macOS may ask for the grant again.
+- `Scripts/build.sh` automatically signs the bundle with a persistent certificate
+  when present in the login keychain (e.g. `"ummmlx Dev"` or `UMMMLX_SIGN_IDENTITY`),
+  falling back to ad-hoc signing only if no persistent identity exists. Using a
+  persistent certificate binds macOS TCC grants to the certificate root rather than
+  per-build `cdhash`, so rebuilds never invalidate Screen Recording or Accessibility permissions.
 
 The recognizer is behind `protocol SpeechTranscribing`; unit tests use a fake
 and need neither a microphone nor permissions. The default language is en-US.
@@ -118,17 +129,21 @@ directly, forward it over SSH (substituting your real `<container-ip>` and
 - The client timeout is 600 s per request and 900 s per resource. Image
   generation measured about 225 s on the NVIDIA Hopper (SM90) native chain.
 
-## Build and test
+## Build, sign, and install
 
 ```sh
 cd clients/ummmlx
 swift test
-Scripts/build.sh release
-open build/ummmlx.app
+Scripts/build.sh release --install
+open -a /Applications/ummmlx.app
 ```
 
-`build/ummmlx.app` is unsigned development output apart from the ad-hoc
-signature used for TCC. No notarization, sandbox, or DMG.
+`Scripts/build.sh release --install` builds the Release bundle, signs it with the
+persistent `"ummmlx Dev"` certificate (or `UMMMLX_SIGN_IDENTITY` if set), copies it
+to `/Applications/ummmlx.app` via `ditto` without stripping the signature, and verifies
+the designated requirement so macOS TCC permissions survive future upgrades.
+See [docs/production-deployment.md](../../docs/production-deployment.md) for single-domain
+`https://` + `wss://` (`:443`) deployment.
 
 ## Automation
 

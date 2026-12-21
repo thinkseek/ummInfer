@@ -1,0 +1,32 @@
+# ummInfer Production Edge Proxy (Caddy — automatic HTTPS + WSS on :443)
+#
+# Replace sky.example.com with your domain and point DNS A/AAAA to this host.
+# Clients only configure: https://sky.example.com/v1
+# (ummmlx and web/live.html automatically upgrade /v1/realtime to wss:// on :443).
+
+sky.example.com {
+    encode zstd gzip
+
+    # Full-duplex WebSocket realtime channel (zero buffering, long-lived stream)
+    @realtime path /v1/realtime*
+    handle @realtime {
+        reverse_proxy 127.0.0.1:43501 {
+            flush_interval -1
+            transport http {
+                read_timeout 1h
+                write_timeout 1h
+            }
+        }
+    }
+
+    # OpenAI-compatible HTTP API, /health, and Browser Realtime Studio (/live.html)
+    handle {
+        reverse_proxy 127.0.0.1:43500 {
+            flush_interval -1
+            transport http {
+                read_timeout 10m
+                write_timeout 10m
+            }
+        }
+    }
+}
