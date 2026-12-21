@@ -933,10 +933,14 @@ class InklingControlServer {
                   (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
               if (promote_legacy && req_budget <= 4096) req_budget = 8192;
               cfg.budget_tokens = std::max(2048, req_budget);
-              cfg.recent_window = (cfg.budget_tokens >= 16384)
-                                      ? 4608
-                                      : std::clamp(cfg.budget_tokens / 4, 512, 2048);
-              cfg.min_recent_visual_chunks = (cfg.budget_tokens >= 8192) ? 2 : 1;
+              cfg.recent_window = (cfg.budget_tokens >= 24576)
+                                      ? 6144
+                                      : ((cfg.budget_tokens >= 16384)
+                                             ? 4608
+                                             : std::clamp(cfg.budget_tokens / 4, 512, 2048));
+              cfg.min_recent_visual_chunks =
+                  (cfg.budget_tokens >= 24576) ? 4
+                                               : ((cfg.budget_tokens >= 8192) ? 2 : 1);
               cfg.sink_tokens = 8;
               cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
               cfg.vnorm_pow = 1.0f;
@@ -1291,13 +1295,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         }
         cfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
         const int default_recent =
-            (cfg.budget_tokens >= 16384)
-                ? 4608
-                : std::clamp(cfg.budget_tokens / 4, 512, 2048);
+            (cfg.budget_tokens >= 24576)
+                ? 6144
+                : ((cfg.budget_tokens >= 16384)
+                       ? 4608
+                       : std::clamp(cfg.budget_tokens / 4, 512, 2048));
         cfg.recent_window = param_int("visual_recent_window", default_recent);
         cfg.min_recent_visual_chunks = param_int(
             "visual_min_recent_visual_chunks",
-            (cfg.budget_tokens >= 8192) ? 2 : 1);
+            (cfg.budget_tokens >= 24576) ? 4
+                                         : ((cfg.budget_tokens >= 8192) ? 2 : 1));
         cfg.sink_tokens = param_int("visual_sink_tokens", 8);
         cfg.nonvis_scale = param_float("visual_nonvis_scale",
                                        cfg.budget_tokens >= 8192 ? 1.0f : 0.0f);

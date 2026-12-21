@@ -128,7 +128,7 @@ constexpr int kPrefillIdxBatch = 64;
 constexpr int kSwaRingSlots = 2048;
 constexpr int kSwaRingMask = kSwaRingSlots - 1;
 constexpr int kDsparkSwaSlots = kSwaWindow + kDsparkBlockSize;  // 133
-constexpr size_t kMaxPrefixEntries = 4;
+constexpr size_t kMaxPrefixEntries = 16;
 // Minimum reusable LCP for a partial prefix-cache hit (below this a full
 // recompute is cheaper than the restore + SWA warmup).
 constexpr int kPrefixLcpMin = 256;
@@ -3587,11 +3587,16 @@ struct Engine::Impl {
     }
     auto& sess = it->second;
     const auto t0 = std::chrono::steady_clock::now();
+    size_t free_b = 0, total_b = 0;
+    const bool keep_hbm3 =
+        !spill_to_l3 && (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+        free_b > (4ULL << 30);
     snapshot_live_kv_into(sess.snapshot, cur_pos_, sess.track_dspark,
-                          /*to_host=*/true);
+                          /*to_host=*/!keep_hbm3);
     sess.stats.offload_bytes = sess.snapshot.total_bytes;
     sess.stats.last_offload_ms = ms_since(t0);
-    sess.stats.resident_tier = spill_to_l3 ? "L3_NVME" : "L2_PINNED_RAM";
+    sess.stats.resident_tier =
+        spill_to_l3 ? "L3_NVME" : (keep_hbm3 ? "L1_HBM3_POOL" : "L2_PINNED_RAM");
     live_visual_session_id_.clear();
   }
 
@@ -4069,8 +4074,12 @@ struct Engine::Impl {
     snap.token_ids = prompt_ids;
     snap.has_first_tok = has_first;
     snap.first_gen_tok = first_tok;
+    size_t free_b = 0, total_b = 0;
+    const bool keep_hbm3 =
+        (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+        free_b > (4ULL << 30);
     snapshot_live_kv_into(snap, static_cast<int>(prompt_ids.size()), has_dspark,
-                          /*to_host=*/true);
+                          /*to_host=*/!keep_hbm3);
     prefix_cache_.push_back(std::move(snap));
   }
 
@@ -4211,8 +4220,12 @@ struct Engine::Impl {
     if (!commit_to_stream &&
         (sess.snapshot.len != sess.live_len ||
          sess.snapshot.rope_offset != sess.live_rope_offset)) {
+      size_t free_b = 0, total_b = 0;
+      const bool keep_hbm3 =
+          (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+          free_b > (4ULL << 30);
       snapshot_live_kv_into(sess.snapshot, cur_pos_, sess.track_dspark,
-                            /*to_host=*/true);
+                            /*to_host=*/!keep_hbm3);
       sess.stats.offload_bytes = sess.snapshot.total_bytes;
       live_visual_session_id_.clear();
     }
