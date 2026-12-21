@@ -991,12 +991,14 @@ struct Engine::Impl {
     ensure_workspace(std::min(max_seq_, kMaxPrefillChunk));
     ensure_engram_staging(kMaxPrefillChunk);
 
-    // Eager-load 32-layer Vision ViT + 2-layer Aligner on rank 0 (~1.1 GB VRAM,
-    // ~0.5 s) so status reports `vision_loaded: true` immediately and first-frame
-    // Sky visual turns incur zero cold-load spike. Gracefully skips on text-only
-    // partial dev subsets lacking vision shards.
+    // Eager-load 32-layer Vision ViT + 2-layer Aligner (~1.1 GB VRAM, ~0.5 s)
+    // so status reports `vision_loaded: true` immediately and first-frame Sky
+    // visual turns incur zero cold-load spike. When Full-TP Vision is active
+    // (tp_world_ > 1 && UMM_DSV41_TP_VISION=1), FullTpCluster loads all sharded
+    // TP vision ranks in parallel and links their NVLink P2P buffers instead.
     if (tp_rank_ == 0 && cfg_.vision_config.enabled() &&
-        env_flag("UMM_DSV41_LOAD_VISION", true)) {
+        env_flag("UMM_DSV41_LOAD_VISION", true) &&
+        (tp_world_ <= 1 || !env_flag("UMM_DSV41_TP_VISION", true))) {
       try {
         ensure_vision_loaded();
       } catch (const std::exception& e) {
@@ -4524,6 +4526,20 @@ struct Engine::FullTpCluster {
         }
       });
     }
+
+    // Eager-load 4-GPU TP Vision ViT + Aligner across all ranks so first-frame
+    // Sky visual turns incur zero cold-load spike.
+    if (ranks[0]->cfg_.vision_config.enabled() &&
+        env_flag("UMM_DSV41_LOAD_VISION", true) &&
+        env_flag("UMM_DSV41_TP_VISION", true)) {
+      try {
+        ensure_tp_vision_loaded();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr,
+                     "dsv41: eager TP vision load skipped (%s); will lazy-load on first image\n",
+                     e.what());
+      }
+    }
   }
 
   ~FullTpCluster() {
@@ -4565,6 +4581,134 @@ struct Engine::FullTpCluster {
         std::rethrow_exception(rank_exc[static_cast<size_t>(r)]);
       }
     }
+  }
+
+  // Lazily load 4-GPU Tensor-Parallel ViT + Aligner across all ranks and wire
+  // zero-NCCL NVLink P2P AllReduce buffers (Wave 165: ~3x ViT speedup!).
+  bool tp_vision_linked = false;
+  void ensure_tp_vision_loaded() {
+    if (tp_vision_linked) return;
+    run_parallel([&](int r) {
+      auto* impl = ranks[static_cast<size_t>(r)];
+      if (!impl->vision_) {
+        DSV41_CUDA_CHECK(cudaSetDevice(impl->gpu_));
+        impl->vision_ = std::make_unique<Dsv41VisionEncoder>(
+            impl->cfg_, impl->model_dir_, impl->gpu_, r, world);
+      }
+    });
+    std::vector<Dsv41VisionEncoder*> encs(static_cast<size_t>(world));
+    for (int r = 0; r < world; ++r) {
+      encs[static_cast<size_t>(r)] = ranks[static_cast<size_t>(r)]->vision_.get();
+    }
+    Dsv41VisionEncoder::link_tp_peers(encs);
+    tp_vision_linked = true;
+  }
+
+  // Preprocess images ONCE on host, encode in parallel across all TP ranks via
+  // 4-GPU TP ViT + Aligner (every rank gets identical full [M_span, 5120] BF16
+  // embeddings in local HBM3 — zero rank0->peers broadcast!).
+  PreparedVision prepare_vision_inputs_tp(const std::vector<int>& prompt_ids,
+                                          const std::vector<ImageInput>& images) {
+    if (!env_flag("UMM_DSV41_TP_VISION", true)) {
+      DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
+      PreparedVision pv = ranks[0]->prepare_vision_inputs(prompt_ids, images);
+      broadcast_vision_from_rank0(pv.num_vision_tokens);
+      return pv;
+    }
+    PreparedVision pv;
+    if (images.empty()) {
+      pv.expanded_ids = prompt_ids;
+      pv.is_image_mask.assign(prompt_ids.size(), 0);
+      pv.engram_mask.assign(prompt_ids.size(), 1);
+      return pv;
+    }
+    ensure_tp_vision_loaded();
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<PreprocessedVisionImage> pres;
+    pres.reserve(images.size());
+    std::vector<int> span_lens;
+    span_lens.reserve(images.size());
+    int total_vis_rows = 0;
+    for (const auto& img : images) {
+      if (img.width <= 0 || img.height <= 0 ||
+          img.rgb_hwc.size() !=
+              static_cast<size_t>(img.width) * img.height * 3u) {
+        throw std::invalid_argument("dsv41: invalid ImageInput dimensions");
+      }
+      auto pre = preprocess_rgb_to_vision_patches(
+          img.rgb_hwc.data(), img.height, img.width,
+          ranks[0]->cfg_.vision_config);
+      const int rows = pre.plan.num_span_tokens();
+      span_lens.push_back(rows);
+      total_vis_rows += rows;
+      pres.push_back(std::move(pre));
+    }
+
+    // Expand placeholders or match already-expanded kImgTokenId runs.
+    int placeholder_count = 0;
+    for (int id : prompt_ids) {
+      if (id == kImgTokenId) ++placeholder_count;
+    }
+    if (placeholder_count == static_cast<int>(images.size())) {
+      pv.expanded_ids.reserve(prompt_ids.size() + total_vis_rows);
+      size_t img_i = 0;
+      for (int id : prompt_ids) {
+        if (id == kImgTokenId && img_i < span_lens.size()) {
+          const int sl = span_lens[img_i++];
+          for (int k = 0; k < sl; ++k) {
+            pv.vision_positions.push_back(
+                static_cast<int>(pv.expanded_ids.size()));
+            pv.expanded_ids.push_back(kImgTokenId);
+          }
+        } else {
+          pv.expanded_ids.push_back(id);
+        }
+      }
+    } else if (placeholder_count == total_vis_rows) {
+      pv.expanded_ids = prompt_ids;
+      pv.vision_positions.reserve(total_vis_rows);
+      for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == kImgTokenId) {
+          pv.vision_positions.push_back(static_cast<int>(i));
+        }
+      }
+    } else {
+      throw std::invalid_argument(
+          "dsv41: image placeholder count mismatch in prompt_ids");
+    }
+
+    pv.num_vision_tokens = total_vis_rows;
+    pv.is_image_mask.assign(pv.expanded_ids.size(), 0);
+    pv.engram_mask.assign(pv.expanded_ids.size(), 1);
+    for (int p : pv.vision_positions) {
+      pv.is_image_mask[static_cast<size_t>(p)] = 1;
+      pv.engram_mask[static_cast<size_t>(p)] = 0;
+    }
+
+    run_parallel([&](int r) {
+      auto* impl = ranks[static_cast<size_t>(r)];
+      impl->ensure_vision_buf(total_vis_rows);
+      size_t row_off = 0;
+      for (size_t i = 0; i < pres.size(); ++i) {
+        VisionEncodeOutput out =
+            impl->vision_->encode_patches_span_to_device_bf16(
+                pres[i].patches_bf16.data(), pres[i].plan, impl->stream_);
+        DSV41_CUDA_CHECK(cudaMemcpyAsync(
+            impl->vision_embeds_dev_ + row_off * kHidden,
+            out.embeddings_bf16_dev,
+            static_cast<size_t>(out.num_rows) * kHidden * sizeof(bf16),
+            cudaMemcpyDeviceToDevice, impl->stream_));
+        row_off += static_cast<size_t>(out.num_rows);
+      }
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(
+          impl->vision_pos_dev_, pv.vision_positions.data(),
+          static_cast<size_t>(total_vis_rows) * sizeof(int),
+          cudaMemcpyHostToDevice, impl->stream_));
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
+    });
+    pv.vision_ms = ms_since(t0);
+    return pv;
   }
 
   // Broadcast rank 0's encoded vision embeddings + positions to ranks 1..W-1 over NVLink P2P.
@@ -5049,9 +5193,7 @@ struct Engine::FullTpCluster {
       }
     });
 
-    DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
-    const PreparedVision pv = ranks[0]->prepare_vision_inputs(prompt_ids, images);
-    broadcast_vision_from_rank0(pv.num_vision_tokens);
+    const PreparedVision pv = prepare_vision_inputs_tp(prompt_ids, images);
 
     const int p_len = static_cast<int>(pv.expanded_ids.size());
     if (p_len >= ranks[0]->max_seq_) {
@@ -5152,9 +5294,7 @@ struct Engine::FullTpCluster {
   std::vector<float> forward_logits(const std::vector<int>& ids,
                                     const std::vector<ImageInput>& images,
                                     bool first_call) {
-    DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
-    const PreparedVision pv = ranks[0]->prepare_vision_inputs(ids, images);
-    broadcast_vision_from_rank0(pv.num_vision_tokens);
+    const PreparedVision pv = prepare_vision_inputs_tp(ids, images);
     std::vector<std::vector<float>> shards(static_cast<size_t>(world));
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
@@ -5238,10 +5378,8 @@ struct Engine::FullTpCluster {
     ranks[0]->clear_pending_live_frame(session_id);
     auto& sess0 = it0->second;
 
-    DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
     const std::vector<ImageInput> imgs{frame_image};
-    const PreparedVision pv = ranks[0]->prepare_vision_inputs(frame_token_ids, imgs);
-    broadcast_vision_from_rank0(pv.num_vision_tokens);
+    const PreparedVision pv = prepare_vision_inputs_tp(frame_token_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
 
     const int store_len_before = sess0.ctrl->store_len(0);
@@ -5394,16 +5532,14 @@ struct Engine::FullTpCluster {
     bridge_ids.insert(bridge_ids.end(), live_f.frame_token_ids.begin(),
                       live_f.frame_token_ids.end());
 
-    DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
     const std::vector<ImageInput> imgs{live_f.image};
-    const PreparedVision pv = ranks[0]->prepare_vision_inputs(bridge_ids, imgs);
+    const PreparedVision pv = prepare_vision_inputs_tp(bridge_ids, imgs);
     const int m = static_cast<int>(pv.expanded_ids.size());
     if (ranks[0]->cur_pos_ + m + 32 > ranks[0]->max_seq_ ||
         ranks[0]->cur_pos_ + ranks[0]->rope_offset_ + m + 32 >
             ranks[0]->rope_max_pos_) {
       return false;
     }
-    broadcast_vision_from_rank0(pv.num_vision_tokens);
 
     const auto t0 = std::chrono::steady_clock::now();
     run_parallel([&](int r) {
@@ -5485,10 +5621,8 @@ struct Engine::FullTpCluster {
     PreparedVision pv;
     const std::vector<int>* eff_ids = &query_token_ids;
     if (attached_image != nullptr) {
-      DSV41_CUDA_CHECK(cudaSetDevice(gpus[0]));
       const std::vector<ImageInput> imgs{*attached_image};
-      pv = ranks[0]->prepare_vision_inputs(query_token_ids, imgs);
-      broadcast_vision_from_rank0(pv.num_vision_tokens);
+      pv = prepare_vision_inputs_tp(query_token_ids, imgs);
       eff_ids = &pv.expanded_ids;
     }
 

@@ -729,6 +729,308 @@ __global__ void __launch_bounds__(256, 2) sparse_mla_split_kernel(
   }
 }
 
+// ---- Wave 165 Single-Pass Online-Softmax FlashMLA Prefill (M >= 32) ---------
+//
+// Eliminates 100% of split-K `work_o`/`work_ml` HBM3 traffic (~24.7 GB/frame
+// across 40 layers at M=591!), 16x redundant Q loads, and the separate combine
+// kernel. Keeps exact per-head FP32 online softmax, attention sink, BF16 round,
+// and fused inverse GPT-J RoPE directly in warp 7 registers (zero extra SMEM!).
+// Grid: (M, 1, 1). Block: 256 threads (8 warps).
+
+__global__ void __launch_bounds__(256, 2) sparse_mla_prefill_online_kernel(
+    const bf16* __restrict__ q, const SwaKvRecord* __restrict__ swa_cache,
+    const int* __restrict__ swa_indices, int swa_k,
+    const CompKvRecord* __restrict__ comp_cache,
+    const int* __restrict__ comp_indices, int comp_k,
+    const float* __restrict__ attn_sink, float softmax_scale,
+    const int64_t* __restrict__ positions, const float* __restrict__ cos_sin,
+    bf16* __restrict__ out, int n_heads, int n_swa_splits, int n_splits,
+    bool apply_inv_rope) {
+  pdl_launch_dependents();
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+
+  extern __shared__ uint8_t smem_raw[];
+  bf16* sm_q = reinterpret_cast<bf16*>(smem_raw);  // [16][520]
+  bf16* sm_k = sm_q + 16 * kMlaStride;             // [64][520]
+  float* sm_s = reinterpret_cast<float*>(sm_k + kMlaKeys * kMlaStride);  // [16][68]
+  bf16* sm_p = reinterpret_cast<bf16*>(sm_s + 16 * 68);                  // [16][68]
+  int* sm_valid = reinterpret_cast<int*>(sm_p + 16 * 68);                // [64]
+  __shared__ float sm_m[16];
+  __shared__ float sm_l[16];
+  __shared__ float sm_alpha[16];
+  __shared__ int sm_any_valid;
+
+  pdl_wait();
+
+  if (tid < 16) {
+    sm_m[tid] = -1e30f;
+    sm_l[tid] = 0.0f;
+  }
+
+  // 1. Load Q[0..n_heads-1, 0..511] ONCE per token into sm_q[16][520].
+  for (int i = tid; i < 16 * (kHeadDim / 8); i += 256) {
+    const int h = i >> 6;
+    const int col8 = i & 63;
+    uint4 qv = make_uint4(0, 0, 0, 0);
+    if (h < n_heads) {
+      qv = ldg_cg_u4(reinterpret_cast<const uint4*>(
+          q + (static_cast<size_t>(t) * n_heads + h) * kHeadDim + col8 * 8));
+    }
+    reinterpret_cast<uint4*>(sm_q + h * kMlaStride + col8 * 8)[0] = qv;
+  }
+
+  const int key_id = tid >> 2;  // 0..63
+  const int seg = tid & 3;      // 0..3 -> 128 dims each
+  const int k_warp = warp * 8;
+  const int d_warp = warp * 64;
+  float acc_o[8][4] = {};
+
+  for (int split = 0; split < n_splits; ++split) {
+    const bool is_swa = (split < n_swa_splits);
+    const int base_idx = is_swa ? (split * kMlaKeys)
+                                : ((split - n_swa_splits) * kMlaKeys);
+    const int max_k = is_swa ? swa_k : comp_k;
+    const int* idx_row = is_swa
+                             ? (swa_indices + static_cast<size_t>(t) * swa_k)
+                             : (comp_indices + static_cast<size_t>(t) * comp_k);
+
+    if (tid == 0) sm_any_valid = 0;
+    __syncthreads();
+    if (tid < kMlaKeys) {
+      const int kpos = base_idx + tid;
+      const int sl = (kpos < max_k) ? ldg_cg_s32(idx_row + kpos) : -1;
+      sm_valid[tid] = sl;
+      if (sl >= 0) sm_any_valid = 1;
+    }
+    __syncthreads();
+    if (!sm_any_valid) continue;
+
+    // 2. Dequant 64 keys into sm_k[64][520].
+    const int slot = sm_valid[key_id];
+    bf16* dst_k = sm_k + key_id * kMlaStride + seg * 128;
+    if (slot < 0) {
+      uint4 z = make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) reinterpret_cast<uint4*>(dst_k)[i] = z;
+    } else if (is_swa) {
+      const SwaKvRecord& rec = swa_cache[slot];
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const int blk = seg * 4 + b;
+        const float sc = e8m0_to_float(ldg_cg_u8(&rec.scale[blk]));
+        const uint4* fp8_ptr =
+            reinterpret_cast<const uint4*>(rec.fp8 + blk * 32);
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+          const uint4 raw = ldg_cg_u4(fp8_ptr + v);
+          const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+          uint4 out_bf0, out_bf1;
+          uint32_t* o0 = reinterpret_cast<uint32_t*>(&out_bf0);
+          uint32_t* o1 = reinterpret_cast<uint32_t*>(&out_bf1);
+#pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            const uint32_t h_lo =
+                cvt_e4m3x2_to_f16x2(static_cast<uint16_t>(words[w] & 0xFFFFu));
+            const uint32_t h_hi =
+                cvt_e4m3x2_to_f16x2(static_cast<uint16_t>(words[w] >> 16));
+            const float2 f0 =
+                __half22float2(*reinterpret_cast<const __half2*>(&h_lo));
+            const float2 f1 =
+                __half22float2(*reinterpret_cast<const __half2*>(&h_hi));
+            const uint32_t p0 = pack_bf16x2(f0.x * sc, f0.y * sc);
+            const uint32_t p1 = pack_bf16x2(f1.x * sc, f1.y * sc);
+            if (w < 2) {
+              o0[2 * w] = p0;
+              o0[2 * w + 1] = p1;
+            } else {
+              o1[2 * (w - 2)] = p0;
+              o1[2 * (w - 2) + 1] = p1;
+            }
+          }
+          reinterpret_cast<uint4*>(dst_k + b * 32 + v * 16)[0] = out_bf0;
+          reinterpret_cast<uint4*>(dst_k + b * 32 + v * 16 + 8)[0] = out_bf1;
+        }
+      }
+    } else {
+      const CompKvRecord& rec = comp_cache[slot];
+#pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        const int blk = seg * 8 + b;
+        const float sc = e4m3_byte_to_f32(ldg_cg_u8(&rec.scale_e4m3[blk]));
+        const uint2 raw =
+            ldg_cg_u2(reinterpret_cast<const uint2*>(rec.fp4 + blk * 8));
+        const uint32_t ws[2] = {raw.x, raw.y};
+        const float ksc = 16384.0f * sc;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+          uint32_t a[4];
+          dequant_e2m1(ws[w], a);
+          const float2 e0 =
+              __half22float2(*reinterpret_cast<const __half2*>(&a[0]));
+          const float2 e1 =
+              __half22float2(*reinterpret_cast<const __half2*>(&a[1]));
+          const float2 e2 =
+              __half22float2(*reinterpret_cast<const __half2*>(&a[2]));
+          const float2 e3 =
+              __half22float2(*reinterpret_cast<const __half2*>(&a[3]));
+          uint4 out_bf;
+          uint32_t* o = reinterpret_cast<uint32_t*>(&out_bf);
+          o[0] = pack_bf16x2(e0.x * ksc, e2.x * ksc);
+          o[1] = pack_bf16x2(e1.x * ksc, e3.x * ksc);
+          o[2] = pack_bf16x2(e0.y * ksc, e2.y * ksc);
+          o[3] = pack_bf16x2(e1.y * ksc, e3.y * ksc);
+          reinterpret_cast<uint4*>(dst_k + b * 16 + w * 8)[0] = out_bf;
+        }
+      }
+    }
+    __syncthreads();
+
+    // 3. QK^T: [16, 512] @ [64, 512]^T -> [16, 64]
+    float acc_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d0 = 0; d0 < kHeadDim; d0 += 16) {
+      uint32_t a[4];
+      a[0] = *reinterpret_cast<const uint32_t*>(sm_q + g * kMlaStride + d0 +
+                                                2 * c);
+      a[1] = *reinterpret_cast<const uint32_t*>(
+          sm_q + (g + 8) * kMlaStride + d0 + 2 * c);
+      a[2] = *reinterpret_cast<const uint32_t*>(sm_q + g * kMlaStride + d0 +
+                                                2 * c + 8);
+      a[3] = *reinterpret_cast<const uint32_t*>(
+          sm_q + (g + 8) * kMlaStride + d0 + 2 * c + 8);
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+          sm_k + (k_warp + g) * kMlaStride + d0 + 2 * c);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(
+          sm_k + (k_warp + g) * kMlaStride + d0 + 2 * c + 8);
+      mma_m16n8k16_bf16(acc_s, a, b0, b1);
+    }
+    const int key_even = k_warp + 2 * c;
+    const int key_odd = key_even + 1;
+    const bool v_even = (sm_valid[key_even] >= 0);
+    const bool v_odd = (sm_valid[key_odd] >= 0);
+    sm_s[g * 68 + key_even] = v_even ? (acc_s[0] * softmax_scale) : -1e30f;
+    sm_s[g * 68 + key_odd] = v_odd ? (acc_s[1] * softmax_scale) : -1e30f;
+    sm_s[(g + 8) * 68 + key_even] = v_even ? (acc_s[2] * softmax_scale) : -1e30f;
+    sm_s[(g + 8) * 68 + key_odd] = v_odd ? (acc_s[3] * softmax_scale) : -1e30f;
+    __syncthreads();
+
+    // 4. Online per-head softmax update over 64 keys.
+    for (int sub_h = 0; sub_h < 2; ++sub_h) {
+      const int h = warp * 2 + sub_h;
+      const float s0 = sm_s[h * 68 + lane * 2];
+      const float s1 = sm_s[h * 68 + lane * 2 + 1];
+      const bool ok0 = (sm_valid[lane * 2] >= 0);
+      const bool ok1 = (sm_valid[lane * 2 + 1] >= 0);
+      const float old_m = sm_m[h];
+      const float old_l = sm_l[h];
+      float mx = fmaxf(ok0 ? s0 : -1e30f, ok1 ? s1 : -1e30f);
+      mx = warp_max_f32(mx);
+      const float new_m = fmaxf(old_m, mx);
+      const float alpha = (old_l > 0.0f) ? expf(old_m - new_m) : 0.0f;
+      const float p0 = (ok0 && new_m > -1e29f) ? expf(s0 - new_m) : 0.0f;
+      const float p1 = (ok1 && new_m > -1e29f) ? expf(s1 - new_m) : 0.0f;
+      const float l_tile = warp_sum_f32(p0 + p1);
+      sm_p[h * 68 + lane * 2] = __float2bfloat16_rn(p0);
+      sm_p[h * 68 + lane * 2 + 1] = __float2bfloat16_rn(p1);
+      if (lane == 0) {
+        sm_m[h] = new_m;
+        sm_l[h] = old_l * alpha + l_tile;
+        sm_alpha[h] = alpha;
+      }
+    }
+    __syncthreads();
+
+    // 5. Rescale running O accumulator & accumulate PV: [16, 64] @ [64, 512].
+    const float a_lo = sm_alpha[g];
+    const float a_hi = sm_alpha[g + 8];
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+      acc_o[dt][0] *= a_lo;
+      acc_o[dt][1] *= a_lo;
+      acc_o[dt][2] *= a_hi;
+      acc_o[dt][3] *= a_hi;
+    }
+    for (int k0 = 0; k0 < kMlaKeys; k0 += 16) {
+      uint32_t a[4];
+      a[0] = *reinterpret_cast<const uint32_t*>(sm_p + g * 68 + k0 + 2 * c);
+      a[1] = *reinterpret_cast<const uint32_t*>(sm_p + (g + 8) * 68 + k0 + 2 * c);
+      a[2] = *reinterpret_cast<const uint32_t*>(sm_p + g * 68 + k0 + 2 * c + 8);
+      a[3] = *reinterpret_cast<const uint32_t*>(
+          sm_p + (g + 8) * 68 + k0 + 2 * c + 8);
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        const int d_col = d_warp + dt * 8 + g;
+        const uint16_t k00 =
+            __bfloat16_as_ushort(sm_k[(k0 + 2 * c) * kMlaStride + d_col]);
+        const uint16_t k01 =
+            __bfloat16_as_ushort(sm_k[(k0 + 2 * c + 1) * kMlaStride + d_col]);
+        const uint16_t k10 =
+            __bfloat16_as_ushort(sm_k[(k0 + 2 * c + 8) * kMlaStride + d_col]);
+        const uint16_t k11 =
+            __bfloat16_as_ushort(sm_k[(k0 + 2 * c + 9) * kMlaStride + d_col]);
+        const uint32_t b0 =
+            static_cast<uint32_t>(k00) | (static_cast<uint32_t>(k01) << 16);
+        const uint32_t b1 =
+            static_cast<uint32_t>(k10) | (static_cast<uint32_t>(k11) << 16);
+        mma_m16n8k16_bf16(acc_o[dt], a, b0, b1);
+      }
+    }
+  }
+
+  // 6. Fused Attention Sink normalization + BF16 round + Inverse GPT-J RoPE!
+  if (tid < n_heads) {
+    const float mv = sm_m[tid];
+    const float lv = sm_l[tid];
+    const float sink_v = __ldg(attn_sink + tid);
+    sm_alpha[tid] =
+        (lv > 0.0f) ? (1.0f / (lv + expf(sink_v - mv))) : 0.0f;
+  }
+  __syncthreads();
+
+  const float inv_lo = (g < n_heads) ? sm_alpha[g] : 0.0f;
+  const float inv_hi = (g + 8 < n_heads) ? sm_alpha[g + 8] : 0.0f;
+  const float* cs_row =
+      (apply_inv_rope && d_warp >= kNopeDim)
+          ? (cos_sin + static_cast<size_t>(ldg_cg_s64(positions + t)) * 64)
+          : nullptr;
+
+#pragma unroll
+  for (int dt = 0; dt < 8; ++dt) {
+    const int d0 = d_warp + dt * 8 + 2 * c;
+    float r0 = __bfloat162float(__float2bfloat16_rn(acc_o[dt][0] * inv_lo));
+    float r1 = __bfloat162float(__float2bfloat16_rn(acc_o[dt][1] * inv_lo));
+    float r2 = __bfloat162float(__float2bfloat16_rn(acc_o[dt][2] * inv_hi));
+    float r3 = __bfloat162float(__float2bfloat16_rn(acc_o[dt][3] * inv_hi));
+    if (cs_row != nullptr) {
+      const int pair = (d0 - kNopeDim) >> 1;
+      const float cv = __ldg(cs_row + pair);
+      const float sv = __ldg(cs_row + 32 + pair);
+      const float nr0 = r0 * cv + r1 * sv;
+      const float nr1 = r1 * cv - r0 * sv;
+      const float nr2 = r2 * cv + r3 * sv;
+      const float nr3 = r3 * cv - r2 * sv;
+      r0 = nr0;
+      r1 = nr1;
+      r2 = nr2;
+      r3 = nr3;
+    }
+    if (g < n_heads) {
+      *reinterpret_cast<uint32_t*>(
+          out + (static_cast<size_t>(t) * n_heads + g) * kHeadDim + d0) =
+          pack_bf16x2(r0, r1);
+    }
+    if (g + 8 < n_heads) {
+      *reinterpret_cast<uint32_t*>(
+          out + (static_cast<size_t>(t) * n_heads + (g + 8)) * kHeadDim + d0) =
+          pack_bf16x2(r2, r3);
+    }
+  }
+}
+
 // ---- Fused Combine + Attention Sink + Inverse GPT-J RoPE --------------------
 //
 // Grid: (M * n_heads). Block: 128 threads (each thread owns 4 consecutive dims).
@@ -1038,6 +1340,43 @@ __global__ void __launch_bounds__(128, 4) indexer_logits_fp8_kernel(
   const int p1 = p0 + 8;
   const bool v0 = (p0 < max_comp_len);
   const bool v1 = (p1 < max_comp_len);
+
+  // Wave 165: In masked layers (L > 20), check candidate bitmap across the
+  // chunk's <=8 tokens FIRST so completely masked-out 16-position warp tiles
+  // skip all 16 global FP8 K loads (~2x-4x less HBM3 traffic at 32K-64K ctx)!
+  if constexpr (kMasked) {
+    bool any_hit0 = false;
+    bool any_hit1 = false;
+    for (int t = 0; t < m_rem; ++t) {
+      const int seq_len = sm_lens[t];
+      if (p0 < seq_len) {
+        const uint32_t bw = ldg_cg_u32(
+            cand_bits + static_cast<size_t>(m0 + t) * cand_bits_stride +
+            (p0 >> 8));
+        if (((bw >> ((p0 >> 3) & 31)) & 1u) != 0u) any_hit0 = true;
+      }
+      if (p1 < seq_len) {
+        const uint32_t bw = ldg_cg_u32(
+            cand_bits + static_cast<size_t>(m0 + t) * cand_bits_stride +
+            (p1 >> 8));
+        if (((bw >> ((p1 >> 3) & 31)) & 1u) != 0u) any_hit1 = true;
+      }
+    }
+    if (!__any_sync(0xFFFFFFFFu, any_hit0 || any_hit1)) {
+      if (c == 0) {
+        for (int t = 0; t < m_rem; ++t) {
+          if (p0 < logits_stride)
+            logits_out[static_cast<size_t>(m0 + t) * logits_stride + p0] =
+                -INFINITY;
+          if (p1 < logits_stride)
+            logits_out[static_cast<size_t>(m0 + t) * logits_stride + p1] =
+                -INFINITY;
+        }
+      }
+      return;
+    }
+  }
+
   const float ks0 = v0 ? ldg_cg_f32(k_scale + p0) : 0.0f;
   const float ks1 = v1 ? ldg_cg_f32(k_scale + p1) : 0.0f;
 
@@ -1889,9 +2228,24 @@ void launch_dsv41_sparse_mla(
     cudaFuncSetAttribute(sparse_mla_split_kernel,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(kSplitSmem));
+    cudaFuncSetAttribute(sparse_mla_prefill_online_kernel,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(kSplitSmem));
     if (dev_bit != 0u) {
       smem_dev_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
+  }
+
+  // Wave 165: For prefill (m >= 32), single-pass online-softmax FlashMLA
+  // saturates all 78 SMs directly with `m` CTAs, eliminating 100% of split-K
+  // `work_o` HBM3 traffic and the separate combine kernel!
+  if (m >= 32) {
+    launch_pdl(sparse_mla_prefill_online_kernel, dim3(m, 1, 1),
+               dim3(256, 1, 1), kSplitSmem, stream, enable_pdl, q, swa_cache,
+               swa_indices, swa_k, comp_cache, comp_indices, comp_k, attn_sink,
+               softmax_scale, positions, cos_sin, out, n_heads, n_swa_splits,
+               n_splits, apply_inv_rope);
+    return;
   }
 
   launch_pdl(sparse_mla_split_kernel, dim3(n_splits, m, 1), dim3(256, 1, 1),

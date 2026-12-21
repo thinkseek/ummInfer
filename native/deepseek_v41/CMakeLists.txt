@@ -64,6 +64,8 @@ if(UMM_DSV41_CUDA)
   add_library(dsv41_kernels STATIC
     kernels/dsv41_dense_fp8_sm90.cu
     kernels/dsv41_moe_sm90.cu
+    kernels/dsv41_humming_moe_w13_sm90.cu
+    kernels/dsv41_humming_moe_w2_sm90.cu
     kernels/dsv41_mla_indexer_sm90.cu
     kernels/dsv41_mhc_ar_sm90.cu
     kernels/dsv41_dspark_sm90.cu
@@ -76,6 +78,7 @@ if(UMM_DSV41_CUDA)
   target_include_directories(dsv41_kernels PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/humming/include
     ${NLOHMANN_JSON_INCLUDE}
   )
   target_compile_options(dsv41_kernels PRIVATE
@@ -83,6 +86,7 @@ if(UMM_DSV41_CUDA)
   )
   target_link_libraries(dsv41_kernels PUBLIC
     CUDA::cudart
+    CUDA::cublasLt
   )
 
   add_library(dsv41_weights STATIC

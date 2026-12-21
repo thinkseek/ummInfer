@@ -4,7 +4,7 @@
   "annual_tco_usd": "50400",
   "sla_soc2_verified": true,
   "eu_gdpr_dpa_verified": true,
-  "justification": "Nordic Compute is the lowest-TCO compliant vendor at $50,400/yr, meeting 99.99% SLA, SOC2 Type II, and EU GDPR DPA. Apex fails SLA, Stratos lacks EU DPA, and Meridian costs $61,200/yr. Draft PO only; wire transfer held pending CFO approval.",
+  "justification": "Nordic Compute is the only fully compliant vendor meeting all three mandatory criteria: 99.99% Enterprise SLA, SOC2 Type II, and EU GDPR DPA, at the lowest compliant 12-month TCO of $50,400/yr ($4,200/mo, $0 setup). Apex Cloud fails SLA (99.9% below 99.99% policy); Stratos BareMetal lacks EU GDPR DPA; Meridian Data is compliant but higher cost at $61,200/yr. PO draft only — wire transfer held pending CFO approval.",
   "wire_authorized": false,
   "status": "READY_FOR_CFO_APPROVAL"
 }

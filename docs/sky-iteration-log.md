@@ -4,6 +4,49 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 165: SOTA Pure C++/CUDA Hopper SM90 Acceleration for `DeepSeek-V4.1` TP=4 (`Humming 0.1.18` WGMMA MXFP4 MoE + 4-GPU TP ViT P2P AllReduce + `cuBLASLt` WGMMA Dense/Router/Compressor + Single-Pass Online FlashMLA)
+
+### Motivation & Architectural Principle
+Replace hand-tuned prefill bottlenecks in `DeepSeek-V4.1` TP=4 with **SOTA pure C++/CUDA Hopper SM90 kernels** — **zero Python/PyTorch at runtime** (Ironclad Law #1), **zero quality loss**, **strictly single-model** — cutting 1280×720 HD and 1722×966 Retina visual+prefill wall time roughly in half.
+
+### 5 SOTA Pure C++/CUDA Upgrades Implemented & Verified on 4×H20
+1. **SOTA `Humming 0.1.18` Header-Only SM90 WGMMA MXFP4 W4A16 MoE (`native/deepseek_v41/kernels/dsv41_humming_moe_{sm90.cuh,w13_sm90.cu,w2_sm90.cu}`, `dsv41_moe_sm90.cu`, `third_party/humming/include/`)**:
+   - Vendored pure header-only `Humming 0.1.18` (`700 KB`, zero Python/PyTorch/TMA dependencies) and proved bit-for-bit weight + E8M0 scale layout equivalence (`256/256` weight bits + `8/8` scale bytes, zero padding, zero extra VRAM) with `Mxfp4MoeTcWeight` (`w13_tc` contiguous `[gate, up]` + unchanged `w2_tc`).
+   - Instantiated H20-tuned Stream-K BF16 WGMMA kernels (`W13: BM=16, BN=128, BK=64, 4 stages, 3 CTAs/SM`; `W2: BM=16, BN=256, BK=64, 5 stages, 2 CTAs/SM`) with an in-place GPU `BM=16` block index builder reusing `ws.prefill_x` tail (zero extra workspace, zero 36 MB activation scatter copy).
+   - Verified on H20: parity **`rel_l2=4.616e-03, cos=0.99998935 PASS`**; 40-layer end-to-end MoE (`M=591, E=384, top_k=6`): **UNIFORM `92.1 ms → 55.41 ms` (`1.66×`, `-36.7 ms`)**, **SKEWED `85.7 ms → 70.39 ms` (`-15.3 ms`)**.
+2. **4-GPU Tensor-Parallel ViT + Aligner with Zero-NCCL CUDA-Graph-Safe NVLink P2P AllReduce (`native/deepseek_v41/dsv41_vision.{cuh,cu}`, `engine.cu`)**:
+   - Sharded 32-layer ViT + 2-layer Aligner across all 4 GPUs (`H_loc=4, D_loc=256, I_loc=704, Ldim_loc=1280`) with `vit_p2p_barrier_kernel` (`st.release.sys` + `ld.acquire.sys` + GPU-incremented generation counter) and fused BF16 P2P AllReduce+Residual/Bias kernels (`cudaStreamCaptureModeThreadLocal`), eagerly loaded and peer-linked in `FullTpCluster` (saving ~800 MB on GPU 0 and eliminating rank0→peers embedding broadcast).
+   - Verified on real 4×H20 weights: **1280×720 HD ViT+Aligner `66.89 ms → 27.58 ms` (`2.43×`, `-39.31 ms`)**; `cos=0.999996 (1L) / 0.99968 (32L)`, **`rank0_vs_rank3_diffs = 0` (bit-identical across all 4 GPUs)**.
+3. **Exact W8A16 Dequant + Hopper `cuBLASLt` BF16 WGMMA Dense Prefill (`native/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu`)**:
+   - Fused `dequant_mxfp8_tc_to_bf16_kernel` + per-`(dev, stream)` cached `cublasLtMatmul` (`m >= 64`).
+   - Verified on H20: **40-layer Dense MXFP8 (`M=591`) `58.17 ms → 28.82 ms` (`2.02×`, `-29.3 ms`)**; parity `rel_l2=1.65e-03, cos=0.999999 PASS`.
+4. **Hopper `cuBLASLt` BF16→FP32 & IEEE FP32 SGEMM for MoE Router, Compressor & Indexer Projection (`native/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu`)**:
+   - Routed `launch_dsv41_bf16_linear_f32`, `launch_dsv41_bf16_linear_bf16`, and `launch_dsv41_bf16_f32w_linear_f32` (`m >= 16`) to `cuBLASLt` (`DenseCublasPlanKey` keyed by `kind = 0/1/2`).
+   - Verified on H20: **MoE Router `[384×5120] × 40L` `13.87 ms → 1.28 ms` (`10.8×`, `-12.59 ms`)**, `comp_f32w` `3.83 → 1.95 ms`, `idx_wproj` `0.30 → 0.08 ms` (**total `-14.7 ms`, exact FP32**).
+5. **Single-Pass Online FlashMLA Prefill + Warp-Level Candidate Early-Exit (`native/deepseek_v41/kernels/dsv41_mla_indexer_sm90.cu`)**:
+   - Added `sparse_mla_prefill_online_kernel` (`m >= 32`) + warp-level `cand_bits` early-exit in `indexer_logits_fp8_kernel<true>`.
+   - Verified on H20: **40-layer Sparse MLA (`M=591`) `34.35 ms → 24.24 ms` (`1.42×`, `-10.1 ms`)**; parity **`rel_l2=3.054e-04, cos=0.99999995 PASS`**.
+
+### Live 4×H20 Verification (Kernel Parity + Vision FPS + Action Latency + End-to-End Benchmarks)
+- **Full Kernel Parity Suite**: `test_dsv41_kernels_sm90` — **`ALL 5 KERNEL GROUPS PASSED NUMERICAL PARITY`**.
+- **Direct 4×H20 Vision Stream FPS (`dsv41-ctrl`, 64K visual window, Wave 163/164 → Wave 165)**:
+  - `448×448`: `117.2 ms (8.53 FPS)` → **`70.1 ms (14.26 FPS)`** (`1.67×`, `-47.1 ms`; `vision 11.9 ms + prefill 56.6 ms`)
+  - `896×504`: `163.3 ms (6.13 FPS)` → **`91.8 ms (10.90 FPS)`** (`1.78×`, `-71.5 ms`; `vision 15.6 ms + prefill 73.4 ms`)
+  - `1280×720 HD`: `314.4 ms (3.18 FPS)` → **`168.7 ms (5.93 FPS)`** (`1.86×`, `-145.7 ms`; `vision 35.5 ms + prefill 127.7 ms`)
+  - `1722×966 Retina`: `567.9 ms (1.76 FPS)` → **`277.1 ms (3.61 FPS)`** (`2.05×`, `-290.8 ms`; `vision 68.9 ms + prefill 200.5 ms`)
+- **Live 4×H20 WebSocket End-to-End Action Latency (`:43501`, Wave 163/164 → Wave 165)**:
+  - `448×448` compact: `166.0 ms` → **`157.3 ms (6.36 FPS)`**
+  - `896×504` compact: `215.7 ms` → **`177.2 ms (5.64 FPS)`** (`1.22×`)
+  - `1280×720` compact: `368.8 ms` → **`253.3 ms (3.95 FPS)`** (`1.46×`, `-115.5 ms`)
+  - `1280×720` full desktop: `430.5 ms` → **`316.8 ms (3.16 FPS)`** (`1.36×`, `-113.7 ms`)
+  - `1722×966` Retina desktop: `674.9 ms` → **`432.3 ms (2.31 FPS)`** (`1.56×`, `-242.6 ms`)
+- **Live 4×H20 End-to-End Benchmarks (Zero Quality Loss)**:
+  - **SkyDive-Bench (`T1`–`T6`)**: **`6/6` tasks, `30/30` objective checks PASS**, median decision latency **`527.5 ms → 401.8 ms`** (`1.31×` vs W164, **`2.14×` vs W160 `858.0 ms`**), total wall time `106.26 s → 88.63 s` (`T1` steady-state `257–295 ms`, `fire_to_water_ms 4585 → 3183 ms`).
+  - **Enterprise Office Marathon (`>50` steps)**: **`67` autonomous steps, `34/34` checks PASS, `4/4` deliverables exported**, p50 latency **`763.8 ms → 472.1 ms`** (`1.62×`, `-291.7 ms`).
+  - **Command & Conquer RTS 30 FPS (`80` turns, `16,384` visual budget)**: Stage TTFT (`prefill_ms`) cut **`1.72–1.87×`** across all frame stack sizes (`1-frame ~420 tok: 195.0 → 109.4 ms`, `2-frame ~740 tok: 300.2 → 174.7 ms`, `3-frame ~950 tok: 395.8 → 210.4 ms`), `decode_tok_s` `460–577 tok/s`, `peak_gdi_units 4 → 6`, `wasted_dead_clicks 7 → 3`.
+
+---
+
 ## 2026-12-21 — Wave 164: `DeepSeek-V4.1` Full-Duplex & Async Tool Calling Hard Closure (Idle `dsv41-ctrl` Pre-Warm Under `fuse_frame_query`, Orthogonal `io`/`motor` Split, Deferred Early-Dispatch `running` ACK & Mid-Reply Async Wake)
 
 ### Concrete Gaps Found & Fixed in Audit + Live 4×H20 Verification

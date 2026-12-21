@@ -2,15 +2,15 @@
   "benchmark": "SkyDive-Bench (Single-Computer Viral X Showcase Suite)",
   "version": "1.0",
   "model": "deepseek-v41-native",
-  "timestamp_utc": "2026-12-21T08:04:52Z",
+  "timestamp_utc": "2026-12-21T17:37:11Z",
   "summary": {
     "tasks_passed": "6/6",
     "all_passed": true,
     "objective_checks_passed": "30/30",
-    "median_decision_ms": 858.0,
-    "total_turns": 47,
-    "total_frames_sent": 54,
-    "total_wall_s": 128.99
+    "median_decision_ms": 401.8,
+    "total_turns": 35,
+    "total_frames_sent": 42,
+    "total_wall_s": 88.63
   },
   "tasks": [
     {
@@ -18,18 +18,18 @@
       "turns": 7,
       "actions_executed": 7,
       "frames_sent": 8,
-      "wall_s": 10.98,
-      "decision_p50_ms": 632.1,
+      "wall_s": 6.57,
+      "decision_p50_ms": 278.4,
       "mid_voice_sent": false,
       "mid_voice_at_turn": null,
       "model_done": false,
       "final_state": {
         "slot": 1,
-        "hp": 54.57440000004797,
+        "hp": 74.8311999999764,
         "onFire": false,
-        "ignitedAt": 5.9000000059604645,
-        "extinguishedAt": 5685.70000000298,
-        "fireToWaterMs": 5680,
+        "ignitedAt": 4.799999997019768,
+        "extinguishedAt": 3187.7000000029802,
+        "fireToWaterMs": 3183,
         "survivedLava": true,
         "waterPlaced": true,
         "eggThrown": true,
@@ -44,9 +44,9 @@
         "trapX": 430,
         "trapY": 265,
         "eggAnim": null,
-        "statusMsg": "VICTORY! Lava Clutch (5680 ms) + Iron Golem Defeated!"
+        "statusMsg": "VICTORY! Lava Clutch (3183 ms) + Iron Golem Defeated!"
       },
-      "fire_to_water_ms": 5680,
+      "fire_to_water_ms": 3183,
       "skydive_reference_ms": 1250,
       "checks": {
         "survived_lava": true,
@@ -61,8 +61,8 @@
       "turns": 7,
       "actions_executed": 7,
       "frames_sent": 8,
-      "wall_s": 13.37,
-      "decision_p50_ms": 876.4,
+      "wall_s": 7.66,
+      "decision_p50_ms": 282.5,
       "mid_voice_sent": true,
       "mid_voice_at_turn": 1,
       "model_done": false,
@@ -98,43 +98,43 @@
       "turns": 4,
       "actions_executed": 12,
       "frames_sent": 5,
-      "wall_s": 8.43,
-      "decision_p50_ms": 1207.3,
+      "wall_s": 4.95,
+      "decision_p50_ms": 474.1,
       "mid_voice_sent": false,
       "mid_voice_at_turn": null,
       "model_done": false,
       "final_state": {
         "currentIdx": 3,
-        "startedAt": 7.200000002980232,
-        "claimEnteredAt": 7547.70000000298,
+        "startedAt": 6.700000002980232,
+        "claimEnteredAt": 4279.5,
         "verdicts": [
           {
             "id": 1,
             "chosen": false,
             "truth": false,
             "ok": true,
-            "reactMs": 4421
+            "reactMs": 2655
           },
           {
             "id": 2,
             "chosen": true,
             "truth": true,
             "ok": true,
-            "reactMs": 1270
+            "reactMs": 837
           },
           {
             "id": 3,
             "chosen": false,
             "truth": false,
             "ok": true,
-            "reactMs": 1850
+            "reactMs": 780
           },
           {
             "id": 4,
             "chosen": true,
             "truth": true,
             "ok": true,
-            "reactMs": 981
+            "reactMs": 809
           }
         ],
         "verdictsCorrect": 4,
@@ -143,56 +143,56 @@
           {
             "claimId": 2,
             "x": 190,
-            "y": 181,
-            "t": 4431
+            "y": 137,
+            "t": 2671
           },
           {
             "claimId": 2,
             "x": 472,
-            "y": 285,
-            "t": 4440
+            "y": 181,
+            "t": 2681
           },
           {
             "claimId": 3,
             "x": 247,
-            "y": 137,
-            "t": 5701
+            "y": 285,
+            "t": 3501
           },
           {
             "claimId": 3,
-            "x": 529,
-            "y": 181,
-            "t": 5712
+            "x": 550,
+            "y": 311,
+            "t": 3511
           },
           {
             "claimId": 4,
             "x": 168,
-            "y": 267,
-            "t": 7552
-          },
-          {
-            "claimId": 4,
-            "x": 550,
-            "y": 137,
-            "t": 7562
-          },
-          {
-            "claimId": 4,
-            "x": 303,
-            "y": 311,
-            "t": 8531
+            "y": 181,
+            "t": 4282
           },
           {
             "claimId": 4,
             "x": 641,
+            "y": 137,
+            "t": 4289
+          },
+          {
+            "claimId": 4,
+            "x": 303,
+            "y": 137,
+            "t": 5091
+          },
+          {
+            "claimId": 4,
+            "x": 585,
             "y": 225,
-            "t": 8540
+            "t": 5102
           }
         ],
         "videoNeverPaused": true,
         "finished": true
       },
-      "mean_claim_reaction_ms": 2130.5,
+      "mean_claim_reaction_ms": 1270.2,
       "checks": {
         "all_4_verdicts_correct": true,
         "lies_caught_exact_2": true,
@@ -203,13 +203,13 @@
     },
     {
       "task_id": "T4_notes_spec_clone",
-      "clone_lines": 553,
-      "code_gen_s": 28.92,
+      "clone_lines": 509,
+      "code_gen_s": 27.28,
       "console_errors": [],
-      "turns": 19,
-      "frames_sent": 21,
-      "decision_p50_ms": 564.5,
-      "wall_s": 57.23,
+      "turns": 8,
+      "frames_sent": 10,
+      "decision_p50_ms": 329.5,
+      "wall_s": 36.43,
       "checks": {
         "clone_authored_ge_80_lines": true,
         "zero_console_errors": true,
@@ -227,8 +227,8 @@
       "turns": 3,
       "actions_executed": 11,
       "frames_sent": 4,
-      "wall_s": 6.53,
-      "decision_p50_ms": 940.3,
+      "wall_s": 3.94,
+      "decision_p50_ms": 563.9,
       "mid_voice_sent": true,
       "mid_voice_at_turn": 2,
       "model_done": false,
@@ -310,9 +310,9 @@
         "faders": {
           "Kick": 72,
           "Snare": 68,
-          "Bass": 93,
+          "Bass": 88,
           "Lead": 65,
-          "Master": 73
+          "Master": 68
         },
         "muted": {
           "Kick": false,
@@ -322,7 +322,7 @@
         },
         "playing": true,
         "reverbOn": true,
-        "curStep": 10
+        "curStep": 6
       },
       "checks": {
         "kick_4_on_floor": true,
@@ -337,11 +337,11 @@
     },
     {
       "task_id": "T6_icon_folder_clock",
-      "turns": 7,
-      "actions_executed": 11,
-      "frames_sent": 8,
-      "wall_s": 13.18,
-      "decision_p50_ms": 839.7,
+      "turns": 6,
+      "actions_executed": 10,
+      "frames_sent": 7,
+      "wall_s": 8.92,
+      "decision_p50_ms": 525.2,
       "mid_voice_sent": true,
       "mid_voice_at_turn": 2,
       "model_done": false,
@@ -360,37 +360,37 @@
             "tool": "circle",
             "color": "#111111",
             "sx": 260,
-            "sy": 211,
-            "ex": 455,
-            "ey": 211
+            "sy": 213,
+            "ex": 477,
+            "ey": 213
           },
           {
             "tool": "line",
             "color": "#111111",
             "sx": 260,
-            "sy": 211,
+            "sy": 213,
             "ex": 260,
-            "ey": 84
+            "ey": 68
           },
           {
             "tool": "line",
             "color": "#111111",
             "sx": 260,
-            "sy": 211,
-            "ex": 343,
-            "ey": 254
+            "sy": 213,
+            "ex": 349,
+            "ey": 163
           },
           {
             "tool": "line",
             "color": "#d90429",
             "sx": 260,
-            "sy": 211,
+            "sy": 213,
             "ex": 154,
-            "ey": 302
+            "ey": 312
           }
         ],
-        "blackPixels": 8090,
-        "redPixels": 1193
+        "blackPixels": 8516,
+        "redPixels": 1229
       },
       "checks": {
         "exact_4_comms_apps": true,
