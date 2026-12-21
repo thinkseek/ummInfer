@@ -27,4 +27,11 @@ if [ -n "$SIGN_ID" ]; then
 else
   codesign --force --sign - --identifier dev.umminfer.ummmlx "$APP" >/dev/null
 fi
-printf '%s\n' "$APP"
+if [ "${2:-}" = "--install" ] || [ "${UMMMLX_INSTALL:-0}" = "1" ]; then
+  rm -rf /Applications/ummmlx.app
+  ditto "$APP" /Applications/ummmlx.app
+  codesign --verify --deep --strict /Applications/ummmlx.app
+  printf 'installed:%s (signed with: %s)\n' "/Applications/ummmlx.app" "${SIGN_ID:-ad-hoc}"
+else
+  printf '%s\n' "$APP"
+fi
