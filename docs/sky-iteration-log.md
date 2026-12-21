@@ -4,6 +4,30 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-21 — Wave 164: `DeepSeek-V4.1` Full-Duplex & Async Tool Calling Hard Closure (Idle `dsv41-ctrl` Pre-Warm Under `fuse_frame_query`, Orthogonal `io`/`motor` Split, Deferred Early-Dispatch `running` ACK & Mid-Reply Async Wake)
+
+### Concrete Gaps Found & Fixed in Audit + Live 4×H20 Verification
+1. **Idle `dsv41-ctrl` Visual Pre-Warm Under `fuse_frame_query=true` (`src/serve/realtime_api.cpp`)**:
+   - `ummmlx` defaults to `fuse_frame_query=true` to eliminate double prefill during rapid multi-step loops, which previously left `dsv41-ctrl` idle even while watching the screen before a voice command.
+   - Enabled `idle_live_prewarm` whenever `live_visual_ctrl_.enabled()` and the session is idle (`!task_active && response_request_id.empty()`), and let `start_response` reuse `prepare_for_query` / `mark_ingested` across both fused and unfused paths. Result: **`113.0 ms`** pre-ingested `1280×720` action latency in `ummmlx`'s default `fuse_frame_query=true` mode, while active multi-step loops still fuse in a single pass.
+2. **Deferred Early-Dispatch `status="running"` ACK (`pending_early_tool_result`, `src/serve/realtime_api.cpp`)**:
+   - Prevented <1 ms `computer.command.results(status="running")` replies after mid-stream `early_dispatch` from triggering `barge_in_response` on the still-finishing EOS tokens (zero premature KV rollback).
+3. **Orthogonal Mixed `io` + `motor` Batch Split & `shell` Native Schema (`src/serve/realtime_api.cpp`, `src/serve/computer_dsl.hpp`)**:
+   - Declared Guardian-guarded `shell` in `sky_native_tool_specs_json()` alongside `web_search` and `fetch_url`; when `async_tools=true` and a single turn mixes `io` (`shell`/`web_search`/`fetch_url`) with desktop `motor` commands, `emit_sky_commands` emits the orthogonal `channel="io"` batch first so background I/O never blocks desktop clicks or gets killed by motor-channel preemption.
+4. **In-Flight Async Wait Without False Stall Nudges + Mid-Reply `pending_async_wake` + `async_hint` (`src/serve/realtime_api.cpp`)**:
+   - Suppressed `mid_task_stall` false nudges while `async_in_flight` or `async_completed` is non-empty (keeping `task_active=true`, `phase=kIdle`), added concise `async_hint` on `status="running"` so `DeepSeek-V4.1` never spams duplicate background queries, added `pending_async_wake` so `computer.async.result(trigger_turn=true)` arriving mid-reply wakes immediately on `kComplete`, and routed explicit voice/text stop commands (`停下`) to cancel in-flight background `io` batches even while VLM is idle.
+
+### Verification (Contract + Live 4×H20 `DeepSeek-V4.1` `:43501`)
+- **Offline Contract Suite**: `zig build unified-test` 100% PASS including new `W164_DSV41_DUPLEX_ASYNC_SPLIT_DEFER_WAKE=PASS`.
+- **Live 4×H20 `DeepSeek-V4.1` (`:43501` + `dsv41-ctrl` + 64K visual window + DSpark k=5)**:
+  - **T1 (Idle Pre-Warm `fuse_frame_query=true` + Early Dispatch → Async `shell`)**: **`113.0 ms`** (`ch=io`, `early_before_eos=True`).
+  - **T2 (Fast `status="running"` ACK + Zero Cancel + `computer.async.result` Wake)**: `saw_cancelled=False`, woke & summarized `DS_ASYNC_OK_2026` in **`183.9 ms`**.
+  - **T3 (Hot Thought Steering on TP=4)**: `computer.thought_steered` in **`0.3 ms`**, pivoted to `open_app Safari` in **`150.6 ms`** (zero TP=4 NCCL deadlock).
+  - **T4 (Instant Stop + In-Flight Async Cancel)**: **`0.4 ms`** (`computer.interrupted` + `computer.action.cancel(channel="all", batch_ids=["sky-1"])`).
+  - **T5 (Mid-Decode Live Visual Frame Injection `fuse_frame_query=false`)**: **100% PASS** (`live_mid_decode_queued` cleanly injected on TP=4).
+
+---
+
 ## 2026-12-21 — Wave 162: Extreme Single-Model Full-Duplex (Mid-Stream Early Dispatch, Sub-150ms Partial-ASR Stop, Hot Thought Steering, Inter-Layer Abort, Hopper NVLink CUDA IPC Physical KV Sync & Same-Model Speculative Dual-Branch Decode)
 
 ### Motivation & Architectural Principle
