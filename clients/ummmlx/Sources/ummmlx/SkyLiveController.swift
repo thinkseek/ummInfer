@@ -866,7 +866,7 @@ final class SkyLiveController: ObservableObject {
     private var permissionPollTask: Task<Void, Never>?
     private var enrollPCMBuffer = Data()
     private static let enrollTargetBytes = 160_000  // 5.0s @ 16 kHz mono PCM16
-    private static let voiceprintThreshold = 0.42
+    private static let voiceprintThreshold = 0.34
     private static let voiceprintStorageURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -2310,6 +2310,7 @@ final class SkyLiveController: ObservableObject {
         voiceprintProgress = 0.0
         enrollPCMBuffer.removeAll(keepingCapacity: false)
         try? FileManager.default.removeItem(at: Self.voiceprintStorageURL)
+        userDefaults.set(false, forKey: "sky.voiceprintEnabled")
         voiceprintEnrolled = false
         Task { [weak self] in
             guard let self, self.isActive else { return }
@@ -2331,6 +2332,7 @@ final class SkyLiveController: ObservableObject {
         voiceprintProgress = 1.0
         status = "正在绑定 CAM++ 声纹…"
         try? captured.write(to: Self.voiceprintStorageURL, options: .atomic)
+        userDefaults.set(true, forKey: "sky.voiceprintEnabled")
         let endpoint = self.lastEndpoint
         let micName = self.selectedMicName
         Task { [weak self] in
@@ -2427,7 +2429,10 @@ final class SkyLiveController: ObservableObject {
     }
 
     private func autoEnrollSavedVoiceprintIfPresent() {
-        guard let saved = try? Data(contentsOf: Self.voiceprintStorageURL),
+        // Opt-in only: never silently load a stale voiceprint from a different mic/day
+        // that could chop the owner's own voice chunks in CAM++.
+        guard userDefaults.bool(forKey: "sky.voiceprintEnabled"),
+              let saved = try? Data(contentsOf: Self.voiceprintStorageURL),
               saved.count >= 12_800 else { return }
         Task { [weak self] in
             guard let self, self.isActive else { return }
@@ -3452,73 +3457,33 @@ private struct SkySettingsPopoverView: View {
     let onReconnect: () -> Void
     let onToggleConnection: () -> Void
 
+    @State private var showDeveloperOptions: Bool = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Section 1: Server & Connection
-            VStack(alignment: .leading, spacing: 8) {
+            // Section 1: Zero-Config Live Status & One-Click Reconnect
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("实时服务")
-                        .font(.system(size: 12, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sky.isActive ? "已连接 · \(sky.resolvedModelName.isEmpty ? "自动识别" : sky.resolvedModelName)" : "未连接实时服务")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("单次融合 · 全双工异步 · 动作抢占已默认开启")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button(sky.isActive ? "断开连接" : "连接 Sky") {
-                        onToggleConnection()
+                    Button(sky.isActive ? "重连" : "连接") {
+                        onReconnect()
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
                     .controlSize(.small)
-                }
-
-                if let endpoint {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Base URL")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        TextField("http://127.0.0.1:43500/v1", text: endpoint)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.small)
-                            .autocorrectionDisabled()
-                    }
-                    HStack(spacing: 6) {
-                        Button("DeepSeek :43500") {
-                            endpoint.wrappedValue = "http://127.0.0.1:43500/v1"
-                            onReconnect()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        Button("Inkling :43510") {
-                            endpoint.wrappedValue = "http://127.0.0.1:43510/v1"
-                            onReconnect()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-                if let modelName {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Model")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        TextField("deepseek-v41-native", text: modelName)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.small)
-                            .autocorrectionDisabled()
-                    }
-                }
-                if endpoint != nil {
-                    HStack {
-                        Spacer()
-                        Button("自动探测并重连") {
-                            onReconnect()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                        .controlSize(.small)
-                    }
                 }
             }
 
             Divider()
 
-            // Section 2: Audio & Appearance
+            // Section 2: Microphone & Appearance (the only everyday controls)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("麦克风")
@@ -3574,135 +3539,113 @@ private struct SkySettingsPopoverView: View {
                         .controlSize(.small)
                     }
                 }
-            }
-
-            Divider()
-
-            // Section 3: Autonomy & Display
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("场景模式")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("", selection: Binding(
-                        get: { sky.skillProfile },
-                        set: { sky.setSkillProfile($0) }
-                    )) {
-                        Text("办公").tag("workspace")
-                        Text("通用").tag("general")
-                        Text("极速").tag("reflex")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 170)
-                    .controlSize(.small)
-                }
-
-                Toggle(isOn: Binding(
-                    get: { sky.fuseFrameQuery && sky.asyncToolsEnabled },
-                    set: { sky.setFuseAndAsyncEnabled(fuse: $0, asyncTools: $0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("单次融合极速 + 全双工异步工具")
-                            .font(.system(size: 11.5))
-                        Text("看图与决策单次前向，搜索/命令后台并行不阻塞")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-
-                Toggle(isOn: Binding(
-                    get: { sky.interleavedDualEngine },
-                    set: { sky.setFuseAndAsyncEnabled(interleaved: $0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("多卡共享 KV 交错加速")
-                            .font(.system(size: 11.5))
-                        Text("连接 2–3 卡 VLM 池时启用；单卡自动忽略")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
 
                 HStack {
-                    Text("单轮最大步数")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("", selection: Binding(
-                        get: { sky.maxStepsLimit },
-                        set: { sky.setMaxStepsLimit($0) }
-                    )) {
-                        Text("1000").tag(1000)
-                        Text("2000").tag(2000)
-                        Text("5000").tag(5000)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 170)
-                    .controlSize(.small)
-                }
-
-                Toggle(isOn: Binding(
-                    get: { sky.autoResumeLongTasks },
-                    set: { sky.setAutoResumeLongTasks($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("满步/断连自动续跑")
-                            .font(.system(size: 11.5))
-                        Text("仅在通宵千步长任务时按需开启")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-
-                Toggle("显示实时屏幕缩略预览", isOn: $sky.showScreenPreview)
-                    .font(.system(size: 11.5))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                HStack {
-                    Button("清空历史对话", role: .destructive) {
-                        sky.clearHistory()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Spacer()
-                }
-            }
-
-            Divider()
-
-            // Section 4: Permissions & Diagnostics
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 12) {
                     Label(
                         sky.hasScreenPermission ? "录屏已就绪" : "录屏未授权",
                         systemImage: sky.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .font(.system(size: 10.5))
                     .foregroundStyle(sky.hasScreenPermission ? .green : .orange)
-
                     Label(
                         sky.hasAccessibilityPermission ? "键鼠已就绪" : "键鼠未授权",
                         systemImage: sky.hasAccessibilityPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .font(.system(size: 10.5))
                     .foregroundStyle(sky.hasAccessibilityPermission ? .green : .orange)
+                    Spacer()
+                    Button("清空对话", role: .destructive) {
+                        sky.clearHistory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
-
-                Text(sky.memoryHUD.compactSummary)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
             }
+
+            Divider()
+
+            // Section 3: Collapsed Developer Options (all optimal defaults are already active!)
+            DisclosureGroup("开发者高级选项", isExpanded: $showDeveloperOptions) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let endpoint {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Base URL")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            TextField("http://127.0.0.1:43500/v1", text: endpoint)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .autocorrectionDisabled()
+                        }
+                        HStack(spacing: 6) {
+                            Button("DeepSeek :43500") {
+                                endpoint.wrappedValue = "http://127.0.0.1:43500/v1"
+                                onReconnect()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            Button("Inkling :43510") {
+                                endpoint.wrappedValue = "http://127.0.0.1:43510/v1"
+                                onReconnect()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            Spacer()
+                            Button(sky.isActive ? "断开" : "连接") {
+                                onToggleConnection()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    if let modelName {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Model")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            TextField("deepseek-v41-native", text: modelName)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .autocorrectionDisabled()
+                        }
+                    }
+                    HStack {
+                        Text("场景模式")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { sky.skillProfile },
+                            set: { sky.setSkillProfile($0) }
+                        )) {
+                            Text("办公").tag("workspace")
+                            Text("通用").tag("general")
+                            Text("极速").tag("reflex")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 155)
+                        .controlSize(.small)
+                    }
+                    Toggle("多卡共享 KV 交错加速", isOn: Binding(
+                        get: { sky.interleavedDualEngine },
+                        set: { sky.setFuseAndAsyncEnabled(interleaved: $0) }
+                    ))
+                    .font(.system(size: 11))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    Toggle("显示实时屏幕缩略预览", isOn: $sky.showScreenPreview)
+                        .font(.system(size: 11))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    Text(sky.memoryHUD.compactSummary)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.top, 6)
+            }
+            .font(.system(size: 11.5, weight: .medium))
         }
         .padding(14)
         .frame(width: 312)
