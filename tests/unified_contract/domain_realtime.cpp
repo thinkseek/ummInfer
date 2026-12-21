@@ -5216,6 +5216,220 @@ void run_w157_action_cancel_preempt_subtest(
                  "W157 engine left requests in flight");
     }
     std::cout << "W157_ACTION_CANCEL_PREEMPT_INVALIDATE=PASS\n";
+
+    // Wave 158: Session 12/13/14 forensic fixes — workspace profile does NOT
+    // force spurious nudges on standby replies, fuse_frame_query preserves tool
+    // results/screen metadata in workspace mode, zoom_region crop never clobbers
+    // latest full-screen frame, async I/O completion waits for active motor
+    // batch, live task pivot replaces stale goal, and casual "行了 ok 了" halts!
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"input_audio_format", "pcm16"},
+              {"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"async_tools", true},
+                {"skill_profile", "workspace"},
+                {"screen_width", 1722},
+                {"screen_height", 966}}}}},
+        });
+        check(client.wait_for("transcription_session.updated").has_value(),
+              "W158 missing session.updated");
+
+        const std::string full_img = "data:image/jpeg;base64,/9j/4AAQFULLSCREEN01";
+        const std::string zoom_img = "data:image/jpeg;base64,/9j/4AAQZOOMCROP9999";
+        client.send(json{
+            {"type", "input_screen_frame"},
+            {"image", full_img},
+            {"width", 1722},
+            {"height", 966},
+            {"front_app", "Google Chrome"},
+            {"frame_seq", 1},
+        });
+
+        // 1) Standby reply in workspace mode must NOT trigger sky_nudge!
+        client.send(json{{"type", "input_text"}, {"text", "你别动我测试一下"}});
+        auto q_chat = h.next_submit(h.vlm_recv);
+        check(q_chat.has_value(), "W158 standby query missing");
+        if (q_chat) {
+          h.complete(q_chat->request_id, "vlm", true,
+                     text_result("好的，我不动了，你继续。"));
+        }
+        check(client.wait_for("response.completed").has_value(),
+              "W158 standby response.completed missing");
+        check(!h.vlm_recv.recv_timeout(120).has_value(),
+              "W158 standby reply falsely triggered sky_nudge!");
+
+        // 2) Start an action task -> verify workspace fuse_frame_query keeps
+        //    `results` & `screen`, zoom_region does NOT clobber full_img, and
+        //    async I/O completion while motor batch is running does NOT race!
+        client.send(json{{"type", "input_text"}, {"text", "帮我打开飞书录个屏"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W158 action turn 1 missing");
+        if (q1) {
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nopen_app Lark\n</sky_cmd>"));
+        }
+        auto cmd1 = client.wait_for("computer.commands");
+        check(cmd1.has_value(), "W158 cmd1 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 1 response.completed missing");
+        const std::string b1 = cmd1 ? cmd1->value("batch_id", "sky-1") : "sky-1";
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b1},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", full_img},
+            {"width", 1722},
+            {"height", 966},
+            {"front_app", "Lark"},
+            {"frame_seq", 2},
+            {"results", json::array({{{"kind", "open_app"},
+                                      {"ok", true},
+                                      {"output", "Opened app 'Lark' (frontmost: Lark)"}}})},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W158 turn 2 missing");
+        if (q2) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          const auto& c2 = sp2.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t2;
+          if (c2.is_array()) {
+            for (const auto& p : c2.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) t2 += p.as_map().at("text").as_str();
+            }
+          }
+          check(t2.find("Opened app 'Lark'") != std::string::npos &&
+                    t2.find("\"screen\"") != std::string::npos,
+                "W158 workspace fuse_frame_query stripped open_app results/screen into ultra!");
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nzoom_region 900,500 84\n</sky_cmd>"));
+        }
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value(), "W158 zoom cmd2 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 2 response.completed missing");
+        const std::string b2 = cmd2 ? cmd2->value("batch_id", "sky-2") : "sky-2";
+        // Return zoom crop with is_zoom_crop=true + send a live TASK PIVOT!
+        client.send(json{{"type", "input_text"},
+                         {"text", "行了不要录飞书了打开Chrome看淘宝"}});
+        check(client.wait_for("computer.live_input_queued").has_value(),
+              "W158 stop+pivot utterance should queue as pivot, not halt!");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b2},
+            {"aborted", false},
+            {"has_done", false},
+            {"is_zoom_crop", true},
+            {"image", zoom_img},
+            {"width", 1722},
+            {"height", 966},
+            {"frame_seq", 3},
+            {"results", json::array({{{"kind", "zoom_region"},
+                                      {"ok", true},
+                                      {"output", "ZOOM 8x crop"}}})},
+        });
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(), "W158 turn 3 (zoom + pivot) missing");
+        if (q3) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const auto& c3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t3, img3;
+          if (c3.is_array()) {
+            for (const auto& p : c3.as_array()) {
+              if (!p.is_map()) continue;
+              if (p.as_map().count("text")) t3 += p.as_map().at("text").as_str();
+              if (p.as_map().count("image_url")) {
+                img3 = p.as_map().at("image_url").as_map().at("url").as_str();
+              }
+            }
+          }
+          check(img3 == zoom_img,
+                "W158 zoom_region turn did not attach zoom crop");
+          check(t3.find("USER TASK PIVOT") != std::string::npos &&
+                    t3.find("帮我打开飞书录个屏") == std::string::npos,
+                "W158 live task pivot did not replace stale goal!");
+          // Now emit web_search (async IO) so we can test async+motor race!
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nweb_search taobao\n</sky_cmd>"));
+        }
+        auto cmd3 = client.wait_for("computer.commands");
+        check(cmd3.has_value(), "W158 cmd3 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 3 response.completed missing");
+        const std::string b3 = cmd3 ? cmd3->value("batch_id", "sky-3") : "sky-3";
+        // Ack web_search as running -> VLM emits motor `hotkey cmd+l`.
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b3},
+            {"status", "running"},
+            {"aborted", false},
+            {"has_done", false},
+            {"results", json::array({{{"kind", "web_search"},
+                                      {"ok", true},
+                                      {"status", "running"}}})},
+        });
+        auto q4 = h.next_submit(h.vlm_recv);
+        check(q4.has_value(), "W158 turn 4 missing");
+        if (q4) {
+          // Verify latest_screen_image_url stayed full_img (NOT clobbered by zoom_img!).
+          const StagePayload sp4 = StagePayload::from_value(q4->data);
+          const auto& c4 = sp4.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string img4;
+          if (c4.is_array()) {
+            for (const auto& p : c4.as_array()) {
+              if (p.is_map() && p.as_map().count("image_url")) {
+                img4 = p.as_map().at("image_url").as_map().at("url").as_str();
+              }
+            }
+          }
+          check(img4 == full_img,
+                "W158 zoom_region permanently clobbered latest_screen_image_url!");
+          h.complete(q4->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nhotkey cmd+l\n</sky_cmd>"));
+        }
+        auto cmd4 = client.wait_for("computer.commands");
+        check(cmd4.has_value(), "W158 cmd4 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 4 response.completed missing");
+        // While motor batch cmd4 is executing (waiting_tool), async b3 finishes!
+        // Server MUST NOT fire a premature VLM turn before cmd4's results arrive!
+        client.send(json{
+            {"type", "computer.async.result"},
+            {"batch_id", b3},
+            {"kind", "web_search"},
+            {"ok", true},
+            {"output", "Taobao homepage"},
+            {"trigger_turn", true},
+        });
+        check(client.wait_for("computer.status").has_value(),
+              "W158 async_tool_completed status missing");
+        check(!h.vlm_recv.recv_timeout(120).has_value(),
+              "W158 async completion prematurely raced ahead of in-flight motor batch!");
+
+        // 3) Casual pure stop "行了 ok 了" while motor batch is running MUST halt!
+        client.send(json{{"type", "input_text"}, {"text", "行了 ok 了"}});
+        auto inter = client.wait_for("computer.interrupted");
+        check(inter.has_value() &&
+                  inter->value("reason", "") == "user_voice_stop",
+              "W158 casual stop '行了 ok 了' did not immediately trigger user_voice_stop!");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 stop acknowledgment missing response.completed");
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W158 engine left requests in flight");
+    }
+    std::cout << "W158_VISUAL_SYNC_STOP_PIVOT_ZOOM_ASYNC=PASS\n";
 }
 
 

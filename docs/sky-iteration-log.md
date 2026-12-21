@@ -1,0 +1,54 @@
+# ummInfer Sky Engineering Iteration Log
+
+Living record of every major Sky desktop agent & full-duplex realtime iteration, the concrete failure mode or bottleneck observed in real sessions/benchmarks, the exact root cause, the fix applied, and verification results.
+
+---
+
+## 2026-12-21 — Wave 158: Live Session Forensics (`session 12 / 13 / 14`) — Visual Sync, Goal Pivot, Casual Stop & Async Race
+
+### Problems Observed in Live Sessions
+From forensic analysis of real user sessions `realtime-834167310-12` (1,112 events, 118 `repeat_hint`, 23 `changed=0`), `-13` (322 events), and `-14` (492 events, 48 `repeat_hint`, 4 spurious `sky_nudge`) on `DeepSeek-V4.1` + macOS `ummmlx` (5K `DELL P2725QE`, `2560x1440` logical -> `1722x966` / `1722x1008` 1:1 VLM grid):
+
+1. **Stale / Half-Transitioned Vision Frames (`changed=0` & repeated actions)**
+   - **Root Cause A (Voice-to-Vision Lag)**: `SkyScreenCapture` passive watcher polled at 1.0 Hz with a 2.0 s cooldown; `speech_started` called `captureSingleFrame(skipIfUnchanged: true)` (still blocked by the 2.0 s cooldown) and `speech_stopped` captured nothing. Voice commands spoken within 2 s of switching windows/tabs saw pre-switch frames.
+   - **Root Cause B (100 ms Blind Post-Action Settle)**: `captureSettledFrameAfterAction` slept a fixed 100 ms for every non-`open_app`/`open_url` action, photographing macOS `cmd+shift+5` toolbar animations, Chrome `cmd+t`/`cmd+w`/`cmd+shift+t` tab transitions, and `type + return` page loads mid-animation or before paint — causing false `changed=0` warnings and repeated clicks/hotkeys.
+   - **Root Cause C (`zoom_region` Clobbered Full-Screen State)**: Returning a magnified `1344x840` loupe crop from `zoom_region` overwrote `session->latest_screen_image_url` (and `latestPreviewImage`), leaving subsequent turns or follow-up questions anchored on a cropped tile; `captureZoomRegionFrame` also cropped cached `lastRawCGImage` without checking freshness.
+2. **`workspace` + `fuse_frame_query` Erased Tool Outputs & Forced `task_active=true`**
+   - **Root Cause D (`ultra` Observation Strip)**: `realtime_api.cpp` collapsed normal tool observations to `{"s":N,"chg":1}` whenever `computer_fuse_frame_query=true` — stripping `results` (`open_app`, `open_url`, `shell`, `web_search` outputs) and `screen` metadata on every `ummmlx` interactive desktop turn.
+   - **Root Cause E (Spurious Nudges & Accidental Triggers)**: `start_response` forced `task_active=true` whenever `!computer_skill_profile.empty()` (including `workspace`), and `sky_looks_like_unexecuted_action_promise` matched `"好的，我"` inside `"好的，我不动了，你继续。"` — causing `sky_nudge` after standby acknowledgments and after read-only `zoom_region` answers.
+3. **Stale Goal Contamination, Missed Casual Stops & Async-vs-Motor Race**
+   - **Root Cause F (Infinite Goal Concatenation)**: Voice steering (`live_user_message`) always appended onto `session->sky.goal` instead of replacing abandoned goals. Periodic `step % 20` `active_goal` re-anchors dragged Sky back to old tasks (e.g., hunting Chrome tabs `cmd+1..9` and re-opening `generals.io` after the user had already pivoted to Taobao and said `"行吧就不登录了"`).
+   - **Root Cause G (Missed Casual Stops & Stop+Pivot Conflict)**: `sky_is_explicit_stop_command` had a 30-byte limit (~10 Chinese chars) and missed natural stops like `"行了 ok 了"`, `"好了"`, `"够了"`, `"不用了"`, `"不玩了"`, `"停手"`, `"结束吧"` — so Sky closed one extra Chrome tab after the user said `"行了 ok 了"`.
+   - **Root Cause H (Async I/O Racing Active Motor Batch)**: `handle_computer_async_result` triggered a VLM turn without checking `!session->sky.waiting_tool()` in single-lane mode, prematurely switching `phase` to `kThinking` and causing the in-flight motor batch's screenshot to be dropped (`sky_results_dropped_after_barge_in`).
+
+### Fixes Implemented
+- **Server (`src/serve/realtime_api.cpp`)**:
+  - Added single-use `pending_zoom_image_url` for `is_zoom_crop=true` results so `latest_screen_image_url` always stays a full desktop frame.
+  - Scoped `ultra` minimal JSON stripping strictly to explicit reflex/compact benchmark modes (`compact_action_tags`, `single_token_action`, `board`, `reflex`), preserving full `results` and `screen` in interactive `workspace`/`general` sessions.
+  - Scoped forced `task_active=true` to `dual_interleaved` and game/benchmark profiles (`rts`, `reflex`, `board`), excluded standby/pause replies from `sky_looks_like_unexecuted_action_promise`, and skipped `mid_task_stall` nudges after substantive read-only (`zoom_region`/`web_search`/`fetch_url`) replies.
+  - Added task-pivot replacement for `session->sky.goal` + expanded `sky_is_explicit_stop_command` with casual stops while distinguishing stop+pivot imperatives.
+  - Guarded single-lane `handle_computer_async_result` wakeup with `!session->sky.waiting_tool()`.
+- **macOS Client (`clients/ummmlx/Sources/ummmlx/SkyScreenCapture.swift`, `SkyLiveController.swift`)**:
+  - Added `ignoreCooldown` on `speech_started` and guaranteed fresh ~18 ms screen capture on `speech_stopped` in parallel with FireRedASR2-LLM (~110–150 ms); lowered idle watcher poll to 0.5 s / 0.35–0.85 s change-gated cooldown.
+  - Implemented 4-tier `SkyPostActionSettleProfile` (`.fast` 85 ms, `.interactive` 120 ms + 1x 160 ms retry if unchanged, `.transition` early-exit poll up to ~590 ms for `cmd+shift+5`/tabs/`type+return`, `.launch` up to ~840 ms).
+  - Added `captureFreshZoomRegionFrame` (refreshes raw frame if >0.5 s stale), tagged `is_zoom_crop: true`, preserved `latestPreviewImage`, and synced `isExplicitStopCommand`.
+- **Regression Coverage**:
+  - C++ contract test `W158_VISUAL_SYNC_STOP_PIVOT_ZOOM_ASYNC` in `tests/unified_contract/domain_realtime.cpp`.
+  - Swift unit tests `stopCommandsAndSettleClassifier` in `clients/ummmlx/Tests/ummmlxTests/SkyClientTests.swift`.
+
+---
+
+## 2026-12-21 — Earlier Iterations (Summary)
+
+| Commit | Area | Problem Addressed | Key Fix & Verification |
+|---|---|---|---|
+| `d7142aab` | `ummmlx` Guardian UX | High-risk confirmation card (`cmd+delete`, etc.) scrolled off-screen and required clicking | Pinned `pinnedBottomBanners` outside `ScrollView` above composer; added `parseGuardianDecision` for hands-free voice & typed `"允许"/"拒绝"` approval (`SkyClientTests` PASS). |
+| `e8d1fcaa` | X Technical Article | Need accessible English technical explainer with clean diagrams | Authored X Article + 3 white-background HTML/2x Retina PNG diagrams, published live on X Articles. |
+| `08e0d4d0` | SkyDive-Bench | Need reproducible single-computer benchmark covering top viral Skydive cases | Built `benchmarks/sky_viral_bench` (6 realistic apps/tasks); verified `6/6` tasks, `30/30` objective checks PASS on `DeepSeek-V4.1` (`858 ms` median). |
+| `0ef95f04` | `FireRedASR2-LLM` & Gateway | Sticky `CUDA illegal memory access` on >200 s ambient audio turns (`pe_tmax/2 - T2 + 1` signed-to-`size_t` underflow) | Bounded trailing audio window to 60 s + hard `T2 <= (pe_tmax-1)/2` guard in `native/firered_asr2/engine.cu` and 45 s cap in `realtime_api.cpp`; verified 104–159 ms accurate Chinese tongue twisters & 220 s stress test with zero CUDA errors. |
+| `8e5c1e8e` | `ummmlx` & Production Ops | No one-click mic mute without disconnecting; missing production serving configs | Added top-bar Mic Mute (`⌘⇧M`), `docs/production-deployment.md`, and `deploy/` configs (`Caddyfile`, `nginx`, `systemd`). |
+| `97533c23` | `ummmlx` Stability | macOS 26 `NSPopover` animated resize `SIGSEGV` crash; permission buttons hard to reach | Converted Settings to fixed-size `.sheet`; pinned clickable `pinnedPermissionBanner` outside `ScrollView`. |
+| `44e6cdf6` | `ummmlx` ASR / UX | Stale CAM++ voiceprint silently rejected user's own voice; cluttered settings | Made voiceprint strictly opt-in (`voiceprintEnabled=false`, threshold `0.34`), simplified Settings to zero-config defaults. |
+| `9cfebf78` | macOS Code Signing | Rebuilding app invalidated macOS TCC Screen Recording / Accessibility grants | Added `--install` mode to `clients/ummmlx/Scripts/build.sh` signing with persistent `"ummmlx Dev"` certificate. |
+| `2d3db0e3` | Realtime Cancellation | Stale actions kept executing after world state changed (e.g. unit died in RTS) | Implemented bidirectional action cancellation (`cancel_action`), channel preemption, action TTL leases, and precondition invalidation (`W157`). |
+| `5e38f06e` / `7ce07f7d` | Hopper SM90 Latency | Multi-pass visual prefill & single-lane decode bottlenecked reflex speed | Single-pass fused CUDA frame+query (`fuse_frame_query`), 1-token reflex, and N-way shared-KV interleaved pool (`18.4 ms` p50). |

@@ -472,6 +472,9 @@ struct RealtimeSession {
   bool visual_clock_started = false;
   std::string latest_screen_image_url;
   bool latest_screen_dirty = false;
+  // Single-use vernier zoom crop attached ONLY to the immediate next query
+  // without clobbering the persistent full-screen `latest_screen_image_url`.
+  std::string pending_zoom_image_url;
   int64_t last_query_attached_frame_seq = 0;
   int sky_turns_since_attached_img = 0;
   std::string visual_ingest_request_id;
@@ -1014,21 +1017,56 @@ inline bool sky_is_explicit_stop_command(std::string_view raw) {
       return false;
     }
   }
+  // If the utterance combines a stop/abandon phrase WITH a new concrete action
+  // imperative (e.g. "停止吧不要玩儿了把那个多余的 tab 都关掉",
+  // "行了不要录飞书了打开chrome"), treat it as a TASK PIVOT rather than a full
+  // halt so Sky immediately switches to the new instruction!
+  static const char* kPivotFollowup[] = {
+      "把", "打开", "关掉", "关闭", "换", "搞个", "帮我", "重录",
+      "重新", "再打开", "切到", "切回", "搜索", "改画", "改成", "画个", "画一",
+      "open ", "close ", "switch ", "instead", "search ", "draw "};
+  const bool has_followup_action = [&]() {
+    for (const char* pf : kPivotFollowup) {
+      if (s.find(pf) != std::string::npos ||
+          low.find(pf) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  }();
   static const char* kZhStops[] = {
-      "停", "停下", "停一下", "停一停", "停止", "先停", "打住",
-      "别画了", "不要画了", "别乱画", "别动", "不要动", "暂停",
-      "取消", "不要操作"};
+      "停", "停下", "停一下", "停一停", "停止", "先停", "停手", "打住",
+      "别画了", "不要画了", "别乱画", "别动", "不要动", "别点了", "不要点了",
+      "别关了", "不要关了", "别玩了", "不要玩了", "不玩了", "别操作了",
+      "暂停", "取消", "不要操作", "结束吧"};
   for (const char* kw : kZhStops) {
-    if (s == kw || (s.size() <= 30 && s.find(kw) != std::string::npos)) {
+    if (s == kw) return true;
+    if (!has_followup_action && s.size() <= 48 &&
+        s.find(kw) != std::string::npos) {
       return true;
     }
   }
+  // Short casual completion/stop acknowledgments (e.g. "行了 ok 了", "好了",
+  // "够了", "不用了", "算了") — only trigger pure stop when short and without
+  // a new follow-up command.
+  static const char* kCasualStops[] = {
+      "行了", "好了", "够了", "可以了", "不用了", "算了", "ok了", "ok 了",
+      "行了行了", "好了好了"};
+  if (!has_followup_action && s.size() <= 30) {
+    for (const char* kw : kCasualStops) {
+      if (s == kw || low == kw ||
+          s.find(kw) != std::string::npos ||
+          low.find(kw) != std::string::npos) {
+        return true;
+      }
+    }
+  }
   static const char* kEnStops[] = {
-      "stop", "pause", "cancel", "halt", "abort", "freeze"};
+      "stop", "pause", "cancel", "halt", "abort", "freeze", "never mind"};
   for (const char* kw : kEnStops) {
     const std::string_view k(kw);
     if (low == k) return true;
-    if (low.size() <= 30) {
+    if (!has_followup_action && low.size() <= 40) {
       size_t pos = 0;
       while ((pos = low.find(k, pos)) != std::string::npos) {
         const bool left_ok =
@@ -1113,9 +1151,23 @@ inline bool sky_looks_like_action_goal(std::string_view text) {
 
 inline bool sky_looks_like_unexecuted_action_promise(std::string_view reply) {
   std::string low = serve_detail::lower_ascii(reply);
+  // Explicit idle/standby/stop acknowledgments (e.g. "好的，我不动了，你继续。",
+  // "好的，我保持不动") are NOT unexecuted action promises and must NEVER
+  // trigger an unwanted agent_loop nudge!
+  static const char* kStandbyAckKw[] = {
+      "不动", "停下", "停手", "保持不动", "不操作", "已暂停", "已停止",
+      "等你", "有需要", "随时叫我", "你继续", "i won't touch", "i'll stay still",
+      "i will stay", "standing by", "paused"};
+  for (const char* ack : kStandbyAckKw) {
+    if (low.find(ack) != std::string::npos ||
+        reply.find(ack) != std::string_view::npos) {
+      return false;
+    }
+  }
   static const char* kPromiseKw[] = {
       "我来帮你", "我先帮你", "我先打开", "我来打开", "我来点", "我先点",
-      "我来画", "我先画", "我来搜索", "接下来我", "好的，我", "好的,我",
+      "我来画", "我先画", "我来搜索", "接下来我", "好的，我来", "好的,我来",
+      "好的，我先", "好的,我先", "好的，我马上", "好的,我马上",
       "马上帮你", "现在帮你", "我帮你", "继续画", "继续操作",
       "i will ", "i'll ", "let me ", "next, i"};
   for (const char* kw : kPromiseKw) {
@@ -4054,13 +4106,35 @@ class RealtimeApi::Impl {
           "computer.command.results requires session.update with computer_use=true");
     }
     const std::string fresh_img = normalize_image_data_url(event);
+    const bool is_zoom_crop = [&]() {
+      if (event.value("is_zoom_crop", false)) return true;
+      if (event.contains("results") && event["results"].is_array() &&
+          !event["results"].empty()) {
+        bool all_zoom = true;
+        for (const auto& r : event["results"]) {
+          if (!r.is_object() ||
+              r.value("kind", std::string("")) != "zoom_region") {
+            all_zoom = false;
+            break;
+          }
+        }
+        if (all_zoom) return true;
+      }
+      return false;
+    }();
     if (!fresh_img.empty()) {
-      bool explicit_ts = false;
-      if (update_screen_context_from_json(session->screen_ctx, event,
-                                          explicit_ts)) {
-        apply_frame_timestamp(session, explicit_ts);
-        session->latest_screen_image_url = fresh_img;
-        session->latest_screen_dirty = true;
+      if (is_zoom_crop) {
+        // Attach the vernier loupe crop ONLY to the immediate next turn so
+        // `latest_screen_image_url` stays a valid full-screen frame forever!
+        session->pending_zoom_image_url = fresh_img;
+      } else {
+        bool explicit_ts = false;
+        if (update_screen_context_from_json(session->screen_ctx, event,
+                                            explicit_ts)) {
+          apply_frame_timestamp(session, explicit_ts);
+          session->latest_screen_image_url = fresh_img;
+          session->latest_screen_dirty = true;
+        }
       }
     }
     const bool res_aborted = event.value("aborted", false);
@@ -4577,24 +4651,40 @@ class RealtimeApi::Impl {
     }
     if (!live_msg.empty()) {
       const std::string lm_low = serve_detail::lower_ascii(live_msg);
-      const bool live_switches_subject =
+      const bool live_pivots_task =
+          live_msg.find("不要") != std::string::npos ||
+          live_msg.find("别") != std::string::npos ||
+          live_msg.find("停止") != std::string::npos ||
+          live_msg.find("算了") != std::string::npos ||
+          live_msg.find("不玩了") != std::string::npos ||
+          live_msg.find("不登录") != std::string::npos ||
           live_msg.find("换") != std::string::npos ||
+          live_msg.find("再打开") != std::string::npos ||
+          live_msg.find("打开") != std::string::npos ||
+          live_msg.find("搞个") != std::string::npos ||
+          live_msg.find("关掉") != std::string::npos ||
+          live_msg.find("退出") != std::string::npos ||
+          live_msg.find("切回") != std::string::npos ||
           live_msg.find("清空") != std::string::npos ||
           live_msg.find("重新") != std::string::npos ||
           live_msg.find("重画") != std::string::npos ||
-          live_msg.find("画") != std::string::npos ||
           live_msg.find("改") != std::string::npos ||
           lm_low.find("clear") != std::string::npos ||
           lm_low.find("instead") != std::string::npos ||
+          lm_low.find("switch to") != std::string::npos ||
+          lm_low.find("open ") != std::string::npos ||
           lm_low.find("draw ") != std::string::npos;
-      if (live_switches_subject) {
+      if (live_pivots_task) {
         session->sky.canvas_clear_count = 0;
         session->sky.drawn_stroke_sigs.clear();
-        session->sky.consecutive_repeat_batches = 0;
+        session->sky.reset_batch_guards();
+        session->sky.executed_steps.clear();
       }
       const bool live_is_question =
           live_msg.find("什么") != std::string::npos ||
           live_msg.find("啥") != std::string::npos ||
+          live_msg.find("干嘛") != std::string::npos ||
+          live_msg.find("干什么") != std::string::npos ||
           live_msg.find("为什么") != std::string::npos ||
           live_msg.find("在哪") != std::string::npos ||
           live_msg.find("吗") != std::string::npos ||
@@ -4603,8 +4693,13 @@ class RealtimeApi::Impl {
           lm_low.find("what") != std::string::npos ||
           lm_low.find("why") != std::string::npos ||
           lm_low.find("how") != std::string::npos;
-      if (session->sky.goal.empty()) {
-        session->sky.goal = live_msg;
+      if (session->sky.goal.empty() || live_pivots_task) {
+        // Replace stale abandoned goals cleanly on explicit task pivots so
+        // periodic step%20 active_goal re-anchors NEVER drag Sky back to an
+        // old game/app from 10 minutes ago!
+        std::string fresh_goal = live_msg;
+        utf8_truncate_safe(fresh_goal, 400);
+        session->sky.goal = std::move(fresh_goal);
       } else if (session->sky.goal.find(live_msg) == std::string::npos) {
         std::string merged_goal = session->sky.goal + "；" + live_msg;
         utf8_truncate_safe(merged_goal, 400);
@@ -4619,11 +4714,18 @@ class RealtimeApi::Impl {
                  "'. FIRST output ONE concise visible reply sentence directly "
                  "answering their question BEFORE invoking your next tool call "
                  "(do NOT stay silent!), then continue or adjust your actions.")
-              : ("The user just spoke/sent live input while you were executing: '" +
-                 live_msg +
-                 "'. Seamlessly incorporate their request (if they asked for a "
-                 "new subject, clear the canvas once and draw the new subject "
-                 "immediately) in your VERY NEXT tool call!");
+              : (live_pivots_task
+                     ? ("USER TASK PIVOT: Abandon the previous task immediately "
+                        "and switch exclusively to the user's new instruction: '" +
+                        live_msg +
+                        "'. Do NOT resume or return to the old task. Act on the "
+                        "new instruction right now (or call finish_task if the "
+                        "user simply wants to stop/leave it as-is).")
+                     : ("The user just spoke/sent live input while you were "
+                        "executing: '" +
+                        live_msg +
+                        "'. Seamlessly incorporate their request in your VERY "
+                        "NEXT tool call!"));
     } else if (primary_tool == "zoom_region" && failed_cmds == 0) {
       obs["next_instruction"] =
           "The latest frame is your MAGNIFIED vernier zoom crop with exact 1px/5px/10px "
@@ -4639,9 +4741,13 @@ class RealtimeApi::Impl {
                 "tool(s) immediately to advance the goal, or call finish_task(summary) "
                 "only when the goal is visibly complete.";
     }
+    // Only collapse observations down to ultra-minimal `{"s":N,"chg":1}` in
+    // explicit reflex/compact benchmark modes (`compact_action_tags`,
+    // `single_token_action`, `board`, `reflex`) — NEVER strip `results` /
+    // `screen` in interactive desktop `workspace`/`general` sessions just
+    // because `fuse_frame_query` (single-pass ViT fusion) is enabled!
     if ((lean_async_obs && advisory_hint.empty() && !obs.contains("active_goal") &&
-         (session->computer_fuse_frame_query ||
-          session->computer_compact_action_tags ||
+         (session->computer_compact_action_tags ||
           session->computer_single_token_action)) ||
         (ultra_fast_reflex && lean_async_obs)) {
       json ultra = {{"s", session->computer_step_count},
@@ -4802,7 +4908,8 @@ class RealtimeApi::Impl {
     const bool async_wake_ready =
         interleaved_dual_active(session)
             ? (pick_free_dual_lane(session) >= 0)
-            : session->response_request_id.empty();
+            : (session->response_request_id.empty() &&
+               (!ok || !session->sky.waiting_tool()));
     if (event.value("trigger_turn", false) && async_wake_ready &&
         !session->sky.waiting_safety() &&
         !session->sky.stale_batch_discard &&
@@ -4984,7 +5091,11 @@ class RealtimeApi::Impl {
         }
         session->sky.begin_user_turn(is_cont ? session->sky.goal : clean_goal,
                                      is_cont);
-        if (dual_interleaved || !session->computer_skill_profile.empty()) {
+        const bool is_benchmark_loop_profile =
+            (session->computer_skill_profile == "rts" ||
+             session->computer_skill_profile == "reflex" ||
+             session->computer_skill_profile == "board");
+        if (dual_interleaved || is_benchmark_loop_profile) {
           session->sky.task_active = true;
         }
         if (dual_interleaved) {
@@ -5052,11 +5163,20 @@ class RealtimeApi::Impl {
         dual_interleaved && !session->latest_screen_image_url.empty() &&
         session->screen_ctx.frame_seq >
             session->dual_lane_last_frame_seq[chosen_lane];
-    bool attach_screen = session->computer_use &&
-                         (session->latest_screen_dirty || lane_needs_frame) &&
-                         !session->latest_screen_image_url.empty();
+    const bool has_pending_zoom =
+        session->computer_use && !session->pending_zoom_image_url.empty();
+    std::string zoom_img_for_turn;
+    if (has_pending_zoom) {
+      zoom_img_for_turn = std::move(session->pending_zoom_image_url);
+      session->pending_zoom_image_url.clear();
+    }
+    bool attach_screen =
+        has_pending_zoom ||
+        (session->computer_use &&
+         (session->latest_screen_dirty || lane_needs_frame) &&
+         !session->latest_screen_image_url.empty());
     bool already_live_ingested = false;
-    if (!session->computer_fuse_frame_query) {
+    if (!has_pending_zoom && !session->computer_fuse_frame_query) {
       if (attach_screen && lane_ctrl_enabled) {
         attach_screen = lane_ctrl->prepare_for_query(
             visual_sid, session->screen_ctx.frame_seq);
@@ -5094,7 +5214,8 @@ class RealtimeApi::Impl {
       Value::Map img_part;
       img_part["type"] = Value("image_url");
       Value::Map img_url;
-      img_url["url"] = Value(session->latest_screen_image_url);
+      img_url["url"] = Value(has_pending_zoom ? zoom_img_for_turn
+                                              : session->latest_screen_image_url);
       img_part["image_url"] = Value(std::move(img_url));
       parts.push_back(Value(std::move(img_part)));
       Value::Map txt_part;
@@ -5102,16 +5223,22 @@ class RealtimeApi::Impl {
       txt_part["text"] = Value(effective_text);
       parts.push_back(Value(std::move(txt_part)));
       message["content"] = Value(std::move(parts));
-      session->latest_screen_dirty = false;
-      session->last_query_attached_frame_seq = session->screen_ctx.frame_seq;
-      session->sky_turns_since_attached_img = 0;
-      if (dual_interleaved) {
-        session->dual_lane_last_frame_seq[chosen_lane] =
-            session->screen_ctx.frame_seq;
-      }
-      if (!session->computer_fuse_frame_query && lane_ctrl_enabled &&
-          session->screen_ctx.frame_seq > 0) {
-        lane_ctrl->mark_ingested(visual_sid, session->screen_ctx.frame_seq);
+      if (!has_pending_zoom) {
+        session->latest_screen_dirty = false;
+        session->last_query_attached_frame_seq = session->screen_ctx.frame_seq;
+        session->sky_turns_since_attached_img = 0;
+        if (dual_interleaved) {
+          session->dual_lane_last_frame_seq[chosen_lane] =
+              session->screen_ctx.frame_seq;
+        }
+        if (!session->computer_fuse_frame_query && lane_ctrl_enabled &&
+            session->screen_ctx.frame_seq > 0) {
+          lane_ctrl->mark_ingested(visual_sid, session->screen_ctx.frame_seq);
+        }
+      } else {
+        // Keep the persistent full-screen frame marked dirty so the next turn
+        // after precision zoom sees the live desktop again if no new frame arrived.
+        session->latest_screen_dirty = !session->latest_screen_image_url.empty();
       }
     } else {
       message["content"] = Value(effective_text);
@@ -6081,14 +6208,23 @@ class RealtimeApi::Impl {
                   const bool has_parse_err = !perrs.empty();
                   const bool has_live_input =
                       !session->sky.pending_live_utterances.empty();
+                  const std::string trimmed_reply =
+                      serve_detail::trim_ascii(session->response_text);
+                  const bool answered_after_readonly_inspect =
+                      (session->last_response_tool == "zoom_region" ||
+                       session->last_response_tool == "web_search" ||
+                       session->last_response_tool == "fetch_url") &&
+                      trimmed_reply.size() >= 12 &&
+                      !sky_looks_like_unexecuted_action_promise(trimmed_reply);
                   const bool mid_task_stall =
                       (session->computer_step_count > 0 &&
-                       session->sky.task_active);
+                       session->sky.task_active &&
+                       !answered_after_readonly_inspect);
                   const bool action_prose_stall =
                       (session->sky.task_active &&
                        session->computer_step_count == 0 &&
                        !sky_wants_no_tools(session->sky.goal) &&
-                       (serve_detail::trim_ascii(session->response_text).empty() ||
+                       (trimmed_reply.empty() ||
                         sky_looks_like_unexecuted_action_promise(
                             session->response_text)));
                   if (has_live_input && !has_parse_err) {
