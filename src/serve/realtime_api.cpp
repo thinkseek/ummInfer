@@ -85,9 +85,11 @@ constexpr size_t kMaxAudioBytes = 64u << 20;
 // of new audio while no request is in flight.
 constexpr size_t kPreviewWindowBytes = 6400;
 // Bound preview re-transcription to the most recent 15 s (16 kHz mono PCM16)
-// so a long monologue stays O(1) per preview instead of O(N^2); final commit
-// still transcribes the full turn.
+// so a long monologue stays O(1) per preview instead of O(N^2), and bound final
+// commit to the trailing 45 s so long ambient-noise holds never exceed ASR
+// positional-encoding limits or OOM.
 constexpr size_t kMaxPreviewSpanBytes = 32000u * 15u;
+constexpr size_t kMaxFinalSpanBytes = 32000u * 45u;
 constexpr size_t kMaxRealtimeSessions = 64;
 constexpr size_t kMaxOutboundFrames = 1024;
 constexpr size_t kMaxRealtimeAudioDeltaPcmBytes = 256u << 10;
@@ -1900,8 +1902,9 @@ class RealtimeApi::Impl {
     if (length == 0 || length % 2 != 0) return false;
     try {
       size_t slice_offset = session->turn_audio_start;
-      if (!final && length > kMaxPreviewSpanBytes) {
-        slice_offset = session->audio.size() - kMaxPreviewSpanBytes;
+      const size_t max_span = final ? kMaxFinalSpanBytes : kMaxPreviewSpanBytes;
+      if (length > max_span) {
+        slice_offset = session->audio.size() - max_span;
         if ((slice_offset - session->turn_audio_start) % 2 != 0) ++slice_offset;
       }
       // Feed raw PCM16 (+ clean adaptive gain below) directly to FireRedASR2-LLM

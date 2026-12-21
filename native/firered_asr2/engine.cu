@@ -1304,6 +1304,16 @@ struct FireRedAsr2Engine::Impl {
                                            enc_d, 0);
     }
 
+    // Hard bounds check: positional encoding table has pe_tmax entries centered
+    // at pe_tmax / 2, requiring (pe_tmax / 2 - T2 + 1) >= 0 and
+    // (pe_tmax / 2 + T2 - 1) < pe_tmax. Never allow signed-to-size_t underflow.
+    const int max_t2 = (pe_tmax - 1) / 2;
+    if (T2 > max_t2) {
+      throw std::runtime_error("FireRedASR2: encoder frames T2=" +
+                               std::to_string(T2) + " exceeds pe_tmax limit " +
+                               std::to_string(max_t2));
+    }
+
     const bf16* pos_emb =
         pe_bf16 + static_cast<size_t>(pe_tmax / 2 - T2 + 1) * enc_d;
     const uint8_t* mask_ptr = d_mask.as<uint8_t>();
@@ -1576,7 +1586,18 @@ std::vector<int> FireRedAsr2Engine::transcribe_tokens(
   FR2_CUDA_CHECK(cudaSetDevice(impl_->gpu_id));
   if (aborted && aborted()) throw RequestAborted("before_fbank");
 
-  const FbankFeatures feat = impl_->frontend.compute(samples_16k);
+  // FireRedASR2-LLM is trained on <=60s utterances and its relative positional
+  // table covers at most (pe_tmax - 1)/2 subsampled frames (~200s). Bound any
+  // oversized input cleanly to the trailing 60s window so long ambient-noise
+  // captures never underflow pe_bf16 or trigger sticky CUDA illegal accesses.
+  constexpr size_t kMaxUtteranceSamples = 16000u * 60u;
+  const FbankFeatures feat =
+      (samples_16k.size() > kMaxUtteranceSamples)
+          ? impl_->frontend.compute(std::vector<float>(
+                samples_16k.end() -
+                    static_cast<std::ptrdiff_t>(kMaxUtteranceSamples),
+                samples_16k.end()))
+          : impl_->frontend.compute(samples_16k);
   if (feat.num_frames < 1) return {};
 
   const int S = impl_->encode_speech(feat);
