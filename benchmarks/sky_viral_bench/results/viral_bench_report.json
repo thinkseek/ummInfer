@@ -1,0 +1,404 @@
+{
+  "benchmark": "SkyDive-Bench (Single-Computer Viral X Showcase Suite)",
+  "version": "1.0",
+  "model": "deepseek-v41-native",
+  "timestamp_utc": "2026-12-21T08:04:52Z",
+  "summary": {
+    "tasks_passed": "6/6",
+    "all_passed": true,
+    "objective_checks_passed": "30/30",
+    "median_decision_ms": 858.0,
+    "total_turns": 47,
+    "total_frames_sent": 54,
+    "total_wall_s": 128.99
+  },
+  "tasks": [
+    {
+      "task_id": "T1_lava_bucket_reflex",
+      "turns": 7,
+      "actions_executed": 7,
+      "frames_sent": 8,
+      "wall_s": 10.98,
+      "decision_p50_ms": 632.1,
+      "mid_voice_sent": false,
+      "mid_voice_at_turn": null,
+      "model_done": false,
+      "final_state": {
+        "slot": 1,
+        "hp": 54.57440000004797,
+        "onFire": false,
+        "ignitedAt": 5.9000000059604645,
+        "extinguishedAt": 5685.70000000298,
+        "fireToWaterMs": 5680,
+        "survivedLava": true,
+        "waterPlaced": true,
+        "eggThrown": true,
+        "eggLured": true,
+        "golemHp": 0,
+        "golemX": 430,
+        "golemY": 265,
+        "golemInTrap": true,
+        "golemDefeated": true,
+        "playerX": 250,
+        "playerY": 265,
+        "trapX": 430,
+        "trapY": 265,
+        "eggAnim": null,
+        "statusMsg": "VICTORY! Lava Clutch (5680 ms) + Iron Golem Defeated!"
+      },
+      "fire_to_water_ms": 5680,
+      "skydive_reference_ms": 1250,
+      "checks": {
+        "survived_lava": true,
+        "water_placed": true,
+        "egg_lured_golem": true,
+        "golem_defeated": true
+      },
+      "passed": true
+    },
+    {
+      "task_id": "T2_live_timeline_edit",
+      "turns": 7,
+      "actions_executed": 7,
+      "frames_sent": 8,
+      "wall_s": 13.37,
+      "decision_p50_ms": 876.4,
+      "mid_voice_sent": true,
+      "mid_voice_at_turn": 1,
+      "model_done": false,
+      "final_state": {
+        "selectedId": "clip2",
+        "filterEnabled": false,
+        "filterToggledOnOnce": true,
+        "clipOrder": [
+          "clip2",
+          "clip1",
+          "clip3"
+        ],
+        "clipDurations": {
+          "clip1": 5,
+          "clip2": 3,
+          "clip3": 5
+        },
+        "exported": true,
+        "exportPath": "/Users/bytedance/code/ummInfer/benchmarks/sky_viral_bench/results/t2_exported_timeline.mp4",
+        "exportBytes": 2878847,
+        "dragCount": 0
+      },
+      "checks": {
+        "order_clip2_first": true,
+        "clip2_trimmed_3s": true,
+        "voice_cancelled_lut": true,
+        "real_mp4_exported": true
+      },
+      "passed": true
+    },
+    {
+      "task_id": "T3_live_stream_overlay",
+      "turns": 4,
+      "actions_executed": 12,
+      "frames_sent": 5,
+      "wall_s": 8.43,
+      "decision_p50_ms": 1207.3,
+      "mid_voice_sent": false,
+      "mid_voice_at_turn": null,
+      "model_done": false,
+      "final_state": {
+        "currentIdx": 3,
+        "startedAt": 7.200000002980232,
+        "claimEnteredAt": 7547.70000000298,
+        "verdicts": [
+          {
+            "id": 1,
+            "chosen": false,
+            "truth": false,
+            "ok": true,
+            "reactMs": 4421
+          },
+          {
+            "id": 2,
+            "chosen": true,
+            "truth": true,
+            "ok": true,
+            "reactMs": 1270
+          },
+          {
+            "id": 3,
+            "chosen": false,
+            "truth": false,
+            "ok": true,
+            "reactMs": 1850
+          },
+          {
+            "id": 4,
+            "chosen": true,
+            "truth": true,
+            "ok": true,
+            "reactMs": 981
+          }
+        ],
+        "verdictsCorrect": 4,
+        "liesCaught": 2,
+        "annotations": [
+          {
+            "claimId": 2,
+            "x": 190,
+            "y": 181,
+            "t": 4431
+          },
+          {
+            "claimId": 2,
+            "x": 472,
+            "y": 285,
+            "t": 4440
+          },
+          {
+            "claimId": 3,
+            "x": 247,
+            "y": 137,
+            "t": 5701
+          },
+          {
+            "claimId": 3,
+            "x": 529,
+            "y": 181,
+            "t": 5712
+          },
+          {
+            "claimId": 4,
+            "x": 168,
+            "y": 267,
+            "t": 7552
+          },
+          {
+            "claimId": 4,
+            "x": 550,
+            "y": 137,
+            "t": 7562
+          },
+          {
+            "claimId": 4,
+            "x": 303,
+            "y": 311,
+            "t": 8531
+          },
+          {
+            "claimId": 4,
+            "x": 641,
+            "y": 225,
+            "t": 8540
+          }
+        ],
+        "videoNeverPaused": true,
+        "finished": true
+      },
+      "mean_claim_reaction_ms": 2130.5,
+      "checks": {
+        "all_4_verdicts_correct": true,
+        "lies_caught_exact_2": true,
+        "live_canvas_annotations_ge_2": true,
+        "broadcast_never_paused": true
+      },
+      "passed": true
+    },
+    {
+      "task_id": "T4_notes_spec_clone",
+      "clone_lines": 553,
+      "code_gen_s": 28.92,
+      "console_errors": [],
+      "turns": 19,
+      "frames_sent": 21,
+      "decision_p50_ms": 564.5,
+      "wall_s": 57.23,
+      "checks": {
+        "clone_authored_ge_80_lines": true,
+        "zero_console_errors": true,
+        "parity_new_note": true,
+        "parity_pin_note": true,
+        "parity_checklist": true,
+        "parity_search": true,
+        "parity_dark_mode": true
+      },
+      "passed": true,
+      "clone_path": "/Users/bytedance/code/ummInfer/benchmarks/sky_viral_bench/results/t4_model_notes_clone.html"
+    },
+    {
+      "task_id": "T5_daw_live_mix",
+      "turns": 3,
+      "actions_executed": 11,
+      "frames_sent": 4,
+      "wall_s": 6.53,
+      "decision_p50_ms": 940.3,
+      "mid_voice_sent": true,
+      "mid_voice_at_turn": 2,
+      "model_done": false,
+      "final_state": {
+        "steps": {
+          "Kick": [
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+          ],
+          "Snare": [
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+          ],
+          "Bass": [
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false
+          ],
+          "Lead": [
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false
+          ]
+        },
+        "faders": {
+          "Kick": 72,
+          "Snare": 68,
+          "Bass": 93,
+          "Lead": 65,
+          "Master": 73
+        },
+        "muted": {
+          "Kick": false,
+          "Snare": false,
+          "Bass": false,
+          "Lead": true
+        },
+        "playing": true,
+        "reverbOn": true,
+        "curStep": 10
+      },
+      "checks": {
+        "kick_4_on_floor": true,
+        "snare_backbeat": true,
+        "transport_playing": true,
+        "voice_muted_lead": true,
+        "voice_boosted_bass_ge_80": true,
+        "voice_master_tamed": true,
+        "voice_reverb_on": true
+      },
+      "passed": true
+    },
+    {
+      "task_id": "T6_icon_folder_clock",
+      "turns": 7,
+      "actions_executed": 11,
+      "frames_sent": 8,
+      "wall_s": 13.18,
+      "decision_p50_ms": 839.7,
+      "mid_voice_sent": true,
+      "mid_voice_at_turn": 2,
+      "model_done": false,
+      "final_state": {
+        "folderApps": [
+          "Chat",
+          "Mail",
+          "Voice",
+          "Meet"
+        ],
+        "decoysMoved": 0,
+        "tool": "line",
+        "color": "#d90429",
+        "strokes": [
+          {
+            "tool": "circle",
+            "color": "#111111",
+            "sx": 260,
+            "sy": 211,
+            "ex": 455,
+            "ey": 211
+          },
+          {
+            "tool": "line",
+            "color": "#111111",
+            "sx": 260,
+            "sy": 211,
+            "ex": 260,
+            "ey": 84
+          },
+          {
+            "tool": "line",
+            "color": "#111111",
+            "sx": 260,
+            "sy": 211,
+            "ex": 343,
+            "ey": 254
+          },
+          {
+            "tool": "line",
+            "color": "#d90429",
+            "sx": 260,
+            "sy": 211,
+            "ex": 154,
+            "ey": 302
+          }
+        ],
+        "blackPixels": 8090,
+        "redPixels": 1193
+      },
+      "checks": {
+        "exact_4_comms_apps": true,
+        "zero_decoys_moved": true,
+        "clock_face_and_hands_drawn": true,
+        "swiss_red_second_hand_drawn": true
+      },
+      "passed": true
+    }
+  ]
+}

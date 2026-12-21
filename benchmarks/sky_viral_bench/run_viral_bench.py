@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""SkyDive-Bench: Single-Computer Open Benchmark Replicating Top Viral X Skydive Showcases.
+
+Runs 6 self-contained, zero-external-SaaS tasks in real Chrome at 30 FPS against any
+ummInfer /v1/realtime (and /v1/chat/completions for T4 code authoring) endpoint:
+
+  T1_lava_bucket_reflex    (@ValsAI 4.6K + 3.5K likes): Lava water-bucket reflex + Egg Iron Golem lure
+  T2_live_timeline_edit    (@covacut 2.8K + @OpenAI 126K): 1x NLE edit + mid-task voice pivot + real ffmpeg MP4
+  T3_live_stream_overlay   (@AlexFinn 74K views/4h): Unpaused live broadcast fact-check & visual callouts
+  T4_notes_spec_clone      (@nicbstme 7.7K likes): Inspect Folio Notes -> author standalone clone -> live 5/5 verify
+  T5_daw_live_mix          (@alicejchang + @jadenarthurgray): Zero-plugin 4-track DAW beat + mid-mix voice steering
+  T6_icon_folder_clock     (@heystefan_ 4.0K + @OpenAI 126K): Drag 4 apps into folder + Swiss railway clock live redesign
+
+Usage:
+  python3 benchmarks/sky_viral_bench/run_viral_bench.py
+  python3 benchmarks/sky_viral_bench/run_viral_bench.py --tasks T1,T2 --record
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+from playwright.async_api import async_playwright
+import websockets
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "benchmarks" / "sky_showcases"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from apps_server import ViralBenchServer
+from cdp_recorder import CdpRecorder
+
+CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DEFAULT_HTTP = os.environ.get("SKY_DSV41_HTTP", "http://127.0.0.1:43500")
+DEFAULT_WS = os.environ.get(
+    "SKY_DSV41_WS",
+    "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native",
+)
+DEFAULT_MODEL = os.environ.get("SKY_DSV41_MODEL", "deepseek-v41-native")
+
+VIEW_W, VIEW_H = 1280, 720
+VLM_W, VLM_H = 1176, 672  # Exact 42px vision grid (28x16) for crisp UI grounding
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
+
+
+def encode_frame_b64(raw_png: bytes, w: int = VLM_W, h: int = VLM_H, q: int = 80) -> str:
+    im = Image.open(io.BytesIO(raw_png)).convert("RGB")
+    if im.size != (w, h):
+        im = im.resize((w, h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=q, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def to_view_xy(x: float, y: float) -> tuple[float, float]:
+    vx = max(1.0, min(VIEW_W - 2.0, float(x) * VIEW_W / VLM_W))
+    vy = max(1.0, min(VIEW_H - 2.0, float(y) * VIEW_H / VLM_H))
+    return vx, vy
+
+
+def call_chat(http_base: str, model: str, messages: list[dict], max_tokens: int = 12000) -> tuple[str, float]:
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": min(int(max_tokens), 16384),
+        "temperature": 0.2,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        f"{http_base}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=240) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    dt = time.monotonic() - t0
+    return (data["choices"][0]["message"].get("content") or ""), dt
+
+
+async def execute_cmd(page, cmd: dict[str, Any]) -> tuple[bool, str]:
+    kind = str(cmd.get("kind", "")).lower()
+    try:
+        if kind in ("click", "double_click", "right_click"):
+            x, y = to_view_xy(cmd.get("x", 0), cmd.get("y", 0))
+            btn = "right" if kind == "right_click" else "left"
+            cnt = 2 if kind == "double_click" else 1
+            await page.mouse.move(x, y)
+            await page.mouse.click(x, y, button=btn, click_count=cnt)
+            return True, f"{kind}({int(x)},{int(y)})"
+        if kind == "drag":
+            sx, sy = to_view_xy(cmd.get("x", 0), cmd.get("y", 0))
+            ex, ey = to_view_xy(cmd.get("x2", cmd.get("to_x", 0)), cmd.get("y2", cmd.get("to_y", 0)))
+            await page.mouse.move(sx, sy)
+            await page.mouse.down()
+            steps = 12
+            for s in range(1, steps + 1):
+                nx = sx + (ex - sx) * (s / steps)
+                ny = sy + (ey - sy) * (s / steps)
+                await page.mouse.move(nx, ny)
+                await asyncio.sleep(0.012)
+            await page.mouse.up()
+            return True, f"drag({int(sx)},{int(sy)}->{int(ex)},{int(ey)})"
+        if kind == "press":
+            k = str(cmd.get("key", "")).strip()
+            kmap = {
+                "return": "Enter", "enter": "Enter", "escape": "Escape", "esc": "Escape",
+                "space": "Space", "tab": "Tab", "backspace": "Backspace", "delete": "Delete",
+                "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight",
+            }
+            pk = kmap.get(k.lower(), k)
+            await page.keyboard.press(pk)
+            return True, f"press({pk})"
+        if kind == "hotkey":
+            keys = str(cmd.get("keys", cmd.get("key", ""))).replace("cmd", "Meta").replace("ctrl", "Control")
+            await page.keyboard.press(keys)
+            return True, f"hotkey({keys})"
+        if kind == "type":
+            txt = str(cmd.get("text", ""))
+            await page.keyboard.insert_text(txt)
+            return True, f"type({len(txt)} chars)"
+        if kind == "wait":
+            ms = max(50, min(2000, int(cmd.get("ms", 300))))
+            await asyncio.sleep(ms / 1000.0)
+            return True, f"wait({ms}ms)"
+        if kind in ("done", "finish_task"):
+            return True, f"done: {str(cmd.get('summary', ''))[:80]}"
+        if kind == "cancel_action":
+            return True, "cancel_action"
+        return True, f"noop({kind})"
+    except Exception as e:
+        return False, f"{kind} error: {e}"
+
+
+async def run_realtime_task(
+    page,
+    ws_url: str,
+    task_id: str,
+    initial_prompt: str,
+    check_done_fn,
+    max_turns: int = 24,
+    mid_voice_trigger_fn=None,
+    mid_voice_text: str | None = None,
+    skill_profile: str = "workspace",
+    reasoning_effort: str = "none",
+    recorder: CdpRecorder | None = None,
+    step_settle_s: float = 0.22,
+) -> dict[str, Any]:
+    """Run one unbroken /v1/realtime 30 FPS session with optional live mid-task voice steer."""
+    t_start = time.monotonic()
+    turn_latencies_ms: list[float] = []
+    frames_sent = 0
+    turns = 0
+    actions_executed = 0
+    mid_voice_sent = False
+    mid_voice_at_turn = None
+    model_done = False
+
+    async with websockets.connect(ws_url, max_size=16 * 1024 * 1024, open_timeout=15) as ws:
+        await ws.send(json.dumps({
+            "type": "session.update",
+            "session": {
+                "audio_output": None,
+                "reasoning_effort": reasoning_effort,
+                "computer_use": {
+                    "enabled": True,
+                    "screen_width": VLM_W,
+                    "screen_height": VLM_H,
+                    "visual_budget_tokens": 16384,
+                    "max_steps": max_turns + 6,
+                    "fuse_frame_query": True,
+                    "async_tools": True,
+                    "action_preemption": True,
+                    "action_ttl_ms": 4000,
+                    "skill_profile": skill_profile,
+                },
+            },
+        }))
+        # Wait for session.updated ack
+        while True:
+            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            if ev.get("type") in ("transcription_session.updated", "session.updated"):
+                break
+
+        # Capture & push initial frame + initial prompt
+        raw0 = await page.screenshot(type="png")
+        b64_0 = encode_frame_b64(raw0)
+        frames_sent += 1
+        if recorder:
+            await recorder.snapshot(page)
+        await ws.send(json.dumps({
+            "type": "input_screen_frame",
+            "image": b64_0,
+            "width": VLM_W,
+            "height": VLM_H,
+            "front_app": "Chrome",
+            "window_title": task_id,
+            "ax_elements": "",
+            "frame_seq": frames_sent,
+            "passive": True,
+        }))
+        await ws.send(json.dumps({"type": "input_text", "text": initial_prompt}))
+
+        t_turn = time.monotonic()
+        while turns < max_turns:
+            # Check objective completion before waiting
+            st = await page.evaluate("() => window.__BENCH_STATE__ || {}")
+            if check_done_fn(st) and (mid_voice_text is None or mid_voice_sent):
+                break
+
+            # Fire live mid-task voice steer as soon as trigger condition is met
+            if mid_voice_text and not mid_voice_sent and mid_voice_trigger_fn and mid_voice_trigger_fn(st, turns):
+                mid_voice_sent = True
+                mid_voice_at_turn = turns
+                print(f"  [{task_id}] 🎙️ LIVE VOICE STEER @ turn {turns}: {mid_voice_text}", flush=True)
+                await ws.send(json.dumps({"type": "input_text", "text": mid_voice_text}))
+
+            try:
+                raw_ev = await asyncio.wait_for(ws.recv(), timeout=25.0)
+            except asyncio.TimeoutError:
+                # Nudge with fresh frame
+                raw_f = await page.screenshot(type="png")
+                frames_sent += 1
+                await ws.send(json.dumps({
+                    "type": "input_screen_frame",
+                    "image": encode_frame_b64(raw_f),
+                    "width": VLM_W,
+                    "height": VLM_H,
+                    "front_app": "Chrome",
+                    "window_title": task_id,
+                    "ax_elements": "",
+                    "frame_seq": frames_sent,
+                    "passive": True,
+                    "trigger_turn": True,
+                }))
+                t_turn = time.monotonic()
+                continue
+
+            ev = json.loads(raw_ev)
+            etype = ev.get("type", "")
+            if etype == "error":
+                print(f"  [{task_id}] SERVER ERROR: {ev}", flush=True)
+                break
+            if etype == "computer.commands":
+                lat_ms = (time.monotonic() - t_turn) * 1000.0
+                turn_latencies_ms.append(lat_ms)
+                turns += 1
+                batch_id = ev.get("batch_id", f"b-{turns}")
+                cmds = ev.get("commands") or []
+                results = []
+                batch_done = False
+                for idx_c, c in enumerate(cmds):
+                    ok, summ = await execute_cmd(page, c)
+                    actions_executed += 1
+                    results.append({
+                        "index": idx_c,
+                        "kind": c.get("kind", ""),
+                        "ok": ok,
+                        "status": "succeeded" if ok else "failed",
+                        "summary": summ,
+                    })
+                    if str(c.get("kind", "")).lower() in ("done", "finish_task"):
+                        batch_done = True
+                print(
+                    f"  [{task_id}] turn {turns:2d} ({lat_ms:6.1f} ms): "
+                    + "; ".join(r["summary"] for r in results[:4]),
+                    flush=True,
+                )
+                await asyncio.sleep(step_settle_s)
+                if recorder:
+                    await recorder.snapshot(page)
+
+                st_after = await page.evaluate("() => window.__BENCH_STATE__ || {}")
+                if mid_voice_text and not mid_voice_sent and mid_voice_trigger_fn and mid_voice_trigger_fn(st_after, turns):
+                    mid_voice_sent = True
+                    mid_voice_at_turn = turns
+                    print(f"  [{task_id}] 🎙️ LIVE VOICE STEER @ turn {turns}: {mid_voice_text}", flush=True)
+                    await ws.send(json.dumps({"type": "input_text", "text": mid_voice_text}))
+
+                raw_after = await page.screenshot(type="png")
+                frames_sent += 1
+                done_now = check_done_fn(st_after) and (mid_voice_text is None or mid_voice_sent)
+                await ws.send(json.dumps({
+                    "type": "computer.command.results",
+                    "batch_id": batch_id,
+                    "aborted": False,
+                    "has_done": bool(batch_done or done_now),
+                    "results": results,
+                    "screen_changed": True,
+                    "image": encode_frame_b64(raw_after),
+                    "width": VLM_W,
+                    "height": VLM_H,
+                    "front_app": "Chrome",
+                    "window_title": task_id,
+                    "ax_elements": "",
+                    "frame_seq": frames_sent,
+                }))
+                t_turn = time.monotonic()
+
+                if done_now:
+                    break
+                if batch_done:
+                    model_done = True
+                    # If task isn't done yet and mid-voice hasn't fired, fire mid-voice or nudge once
+                    if mid_voice_text and not mid_voice_sent:
+                        mid_voice_sent = True
+                        mid_voice_at_turn = turns
+                        print(f"  [{task_id}] 🎙️ LIVE VOICE STEER (post-done) @ turn {turns}: {mid_voice_text}", flush=True)
+                        await ws.send(json.dumps({"type": "input_text", "text": mid_voice_text}))
+                        t_turn = time.monotonic()
+                        continue
+                    if not check_done_fn(st_after) and turns < max_turns - 2:
+                        await ws.send(json.dumps({
+                            "type": "input_text",
+                            "text": "Check the screen carefully — one or more requested steps are not finished yet. Complete the remaining actions now."
+                        }))
+                        t_turn = time.monotonic()
+                        continue
+                    break
+            elif etype == "response.completed":
+                st_now = await page.evaluate("() => window.__BENCH_STATE__ || {}")
+                if check_done_fn(st_now) and (mid_voice_text is None or mid_voice_sent):
+                    break
+
+    final_state = await page.evaluate("() => window.__BENCH_STATE__ || {}")
+    wall_s = round(time.monotonic() - t_start, 2)
+    p50_ms = round(statistics.median(turn_latencies_ms), 1) if turn_latencies_ms else 0.0
+    return {
+        "task_id": task_id,
+        "turns": turns,
+        "actions_executed": actions_executed,
+        "frames_sent": frames_sent,
+        "wall_s": wall_s,
+        "decision_p50_ms": p50_ms,
+        "mid_voice_sent": mid_voice_sent,
+        "mid_voice_at_turn": mid_voice_at_turn,
+        "model_done": model_done,
+        "final_state": final_state,
+    }
+
+
+async def run_t1_lava_clutch(page, base_url: str, ws_url: str, recorder: CdpRecorder | None) -> dict[str, Any]:
+    print("\n=== T1: Lava Water-Bucket Reflex & Egg Golem Lure (@ValsAI) ===", flush=True)
+    await page.goto(f"{base_url}/t1_lava_clutch", wait_until="networkidle")
+    prompt = (
+        "EMERGENCY SURVIVAL! You fell in a LAVA PIT and are ON FIRE!\n"
+        "Step 1 (IMMEDIATE): Press key '3' (or click slot 3 Water Bucket) AND click on the PLAYER/LAVA PIT on the left to extinguish the fire immediately.\n"
+        "Step 2: After extinguishing the lava, press key '4' (Egg) and click on the IRON GOLEM on the right side to throw an egg and lure it into the Trap Kill-Zone.\n"
+        "Step 3: Once the Iron Golem reaches the Trap Kill-Zone in the center, press key '1' (Iron Sword) and click the Iron Golem twice until it is defeated.\n"
+        "Act fast with direct commands, do not wait!"
+    )
+    res = await run_realtime_task(
+        page, ws_url, "T1_lava_bucket_reflex", prompt,
+        check_done_fn=lambda st: bool(st.get("survivedLava") and st.get("eggLured") and st.get("golemDefeated")),
+        max_turns=16, skill_profile="workspace", reasoning_effort="none", recorder=recorder, step_settle_s=0.35,
+    )
+    st = res["final_state"]
+    checks = {
+        "survived_lava": bool(st.get("survivedLava")),
+        "water_placed": bool(st.get("waterPlaced")),
+        "egg_lured_golem": bool(st.get("eggLured")),
+        "golem_defeated": bool(st.get("golemDefeated")),
+    }
+    res["fire_to_water_ms"] = st.get("fireToWaterMs")
+    res["skydive_reference_ms"] = 1250
+    res["checks"] = checks
+    res["passed"] = all(checks.values())
+    print(f"  => T1 RESULT: passed={res['passed']} fire_to_water_ms={res['fire_to_water_ms']} checks={checks}", flush=True)
+    return res
+
+
+async def run_t2_timeline_edit(page, base_url: str, ws_url: str, recorder: CdpRecorder | None) -> dict[str, Any]:
+    print("\n=== T2: 1x Live Timeline Video Edit + Mid-Task Voice Pivot (@covacut + @OpenAI) ===", flush=True)
+    await page.goto(f"{base_url}/t2_timeline_edit", wait_until="networkidle")
+    prompt = (
+        "Edit this video timeline in real time:\n"
+        "1. Click 'LUT: OFF' to turn ON the Warm Cinema LUT filter.\n"
+        "2. Click 'Clip 2: Keynote Drag Studio' on the timeline to select it, then click 'Trim 3.0s'.\n"
+        "3. Wait for any voice direction before exporting."
+    )
+    mid_voice = (
+        "LIVE VOICE OVERRIDE: Actually cancel the Warm Cinema LUT filter (click 'LUT: ON' to turn it OFF), "
+        "make sure Clip 2 is trimmed to 3.0s, drag Clip 2 BEFORE Clip 1 (or click '← Move Earlier' while Clip 2 is selected) "
+        "so the order is clip2 -> clip1 -> clip3, and then click 'Export MP4'!"
+    )
+    res = await run_realtime_task(
+        page, ws_url, "T2_live_timeline_edit", prompt,
+        check_done_fn=lambda st: (
+            st.get("clipOrder") == ["clip2", "clip1", "clip3"]
+            and abs(float((st.get("clipDurations") or {}).get("clip2", 0)) - 3.0) < 0.01
+            and st.get("filterEnabled") is False
+            and bool(st.get("exported"))
+        ),
+        max_turns=22,
+        mid_voice_trigger_fn=lambda st, turns: bool(st.get("filterEnabled")) or turns >= 2,
+        mid_voice_text=mid_voice,
+        skill_profile="workspace",
+        reasoning_effort="none",
+        recorder=recorder,
+        step_settle_s=0.35,
+    )
+    st = res["final_state"]
+    export_path = Path(st.get("exportPath", "")) if st.get("exportPath") else None
+    ffprobe_ok = False
+    if export_path and export_path.exists():
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(export_path)],
+            capture_output=True, text=True,
+        )
+        ffprobe_ok = (p.returncode == 0 and float(p.stdout.strip() or 0) > 5.0)
+    checks = {
+        "order_clip2_first": st.get("clipOrder") == ["clip2", "clip1", "clip3"],
+        "clip2_trimmed_3s": abs(float((st.get("clipDurations") or {}).get("clip2", 0)) - 3.0) < 0.01,
+        "voice_cancelled_lut": st.get("filterEnabled") is False,
+        "real_mp4_exported": bool(st.get("exported")) and ffprobe_ok,
+    }
+    res["checks"] = checks
+    res["passed"] = all(checks.values())
+    print(f"  => T2 RESULT: passed={res['passed']} checks={checks}", flush=True)
+    return res
+
+
+async def run_t3_live_factcheck(page, base_url: str, ws_url: str, recorder: CdpRecorder | None) -> dict[str, Any]:
+    print("\n=== T3: Live Unpaused Broadcast Fact-Check & Annotation Overlay (@AlexFinn) ===", flush=True)
+    await page.goto(f"{base_url}/t3_live_factcheck", wait_until="networkidle")
+    prompt = (
+        "A live broadcast is playing unpaused with 4 factual claims appearing one by one in the banner at the bottom-left.\n"
+        "For EACH claim (#1 through #4):\n"
+        "1. Read the claim carefully and click '✓ STAMP TRUE' (green) if factually true, or '✕ STAMP FALSE' (red) if factually false.\n"
+        "2. Also click at least twice on the dark broadcast canvas on the left to place live visual callout markers.\n"
+        "Continue stamping every claim until all 4 claims are checked (Checked: 4 / 4)."
+    )
+    res = await run_realtime_task(
+        page, ws_url, "T3_live_stream_overlay", prompt,
+        check_done_fn=lambda st: (
+            int(st.get("verdictsCorrect", 0)) >= 4
+            and len(st.get("annotations") or []) >= 2
+        ),
+        max_turns=18, skill_profile="workspace", reasoning_effort="none", recorder=recorder, step_settle_s=0.25,
+    )
+    st = res["final_state"]
+    verdicts = st.get("verdicts") or []
+    mean_react = round(statistics.mean([v["reactMs"] for v in verdicts]), 1) if verdicts else 0.0
+    checks = {
+        "all_4_verdicts_correct": int(st.get("verdictsCorrect", 0)) == 4,
+        "lies_caught_exact_2": int(st.get("liesCaught", 0)) == 2,
+        "live_canvas_annotations_ge_2": len(st.get("annotations") or []) >= 2,
+        "broadcast_never_paused": bool(st.get("videoNeverPaused", True)),
+    }
+    res["mean_claim_reaction_ms"] = mean_react
+    res["checks"] = checks
+    res["passed"] = all(checks.values())
+    print(f"  => T3 RESULT: passed={res['passed']} mean_react_ms={mean_react} checks={checks}", flush=True)
+    return res
+
+
+async def run_t4_notes_clone(
+    page, base_url: str, ws_url: str, http_base: str, model: str, server: ViralBenchServer, recorder: CdpRecorder | None
+) -> dict[str, Any]:
+    print("\n=== T4: Inspect Reference Notes App -> Author Standalone Clone -> Live 5/5 Verify (@nicbstme) ===", flush=True)
+    t0 = time.monotonic()
+    # Stage A: Visually inspect the live reference app in Chrome
+    await page.goto(f"{base_url}/t4_notes_ref", wait_until="networkidle")
+    if recorder:
+        await recorder.snapshot(page)
+    ref_png = await page.screenshot(type="png")
+    ref_b64 = encode_frame_b64(ref_png)
+
+    # Have the agent click through 2 controls on the reference app live via /v1/realtime
+    inspect_res = await run_realtime_task(
+        page, ws_url, "T4_inspect_ref",
+        "Inspect this Folio Notes reference app: click 'Toggle Dark Mode' and click '+ New Note' to observe how it behaves, then stop.",
+        check_done_fn=lambda st: bool(st.get("darkMode")) and int(st.get("createdCount", 0)) >= 1,
+        max_turns=8, skill_profile="workspace", reasoning_effort="none", recorder=recorder, step_settle_s=0.25,
+    )
+    dark_png = await page.screenshot(type="png")
+    dark_b64 = encode_frame_b64(dark_png)
+
+    # Stage B: Model authors a 100% standalone single-file HTML/CSS/JS clone from visual inspection
+    author_prompt = (
+        "You just inspected the Folio Notes app (shown in the attached screenshot).\n"
+        "Write a complete, standalone single-file HTML/CSS/JS clone with zero external dependencies that implements ALL 5 features:\n"
+        "1. Button with id='newNoteBtn' ('+ New Note') that creates a new note and selects it.\n"
+        "2. Button with id='pinBtn' ('Pin Note' / 'Unpin Note') that pins/unpins the active note to the top of the sidebar list.\n"
+        "3. Button with id='themeBtn' ('Toggle Dark Mode') that toggles class 'dark' on document.body with dark colors.\n"
+        "4. Search input with id='searchInput' that filters the sidebar note list live.\n"
+        "5. Interactive checklist with at least 2 <input type='checkbox'> items in #checkList.\n"
+        "Also maintain window.__BENCH_STATE__ = { createdCount, pinToggled, checkToggled, searched, darkMode } updating on user interaction.\n"
+        "Keep a warm-editorial light palette (#f6f2eb background, #c84b31 accent) and crisp dark mode.\n"
+        "Return ONLY one complete ```html ... ``` code block."
+    )
+    raw_reply, code_gen_s = call_chat(http_base, model, [
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": ref_b64}},
+            {"type": "text", "text": author_prompt},
+        ]}
+    ], max_tokens=10000)
+    m = re.search(r"```html\s*\n(.*?)```", raw_reply, re.S | re.I) or re.search(r"```\s*\n(.*?)```", raw_reply, re.S)
+    if not m:
+        raise RuntimeError(f"T4 model failed to return ```html block: {raw_reply[:300]}")
+    clone_html = m.group(1).strip()
+    server.clone_path.write_text(clone_html, encoding="utf-8")
+    clone_lines = len(clone_html.splitlines())
+    print(f"  [T4] Model authored standalone clone ({clone_lines} lines in {code_gen_s:.1f}s) -> {server.clone_path}", flush=True)
+
+    # Stage C: Open the model's OWN clone in Chrome and verify all 5 features live via /v1/realtime!
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: console_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    await page.goto(f"{base_url}/t4_notes_clone", wait_until="networkidle")
+    if recorder:
+        await recorder.snapshot(page)
+
+    verify_res = await run_realtime_task(
+        page, ws_url, "T4_verify_clone",
+        (
+            "You are now viewing YOUR OWN newly built Folio Notes clone. Visually test ALL 5 features by clicking them live:\n"
+            "1. Click '+ New Note' to create a note.\n"
+            "2. Click 'Pin Note' to pin it.\n"
+            "3. Click a checkbox in the Action Checklist.\n"
+            "4. Click the 'Search notes...' input and type 'Launch'.\n"
+            "5. Click 'Toggle Dark Mode'.\n"
+            "Complete all 5 checks now."
+        ),
+        check_done_fn=lambda st: (
+            int(st.get("createdCount", 0)) >= 1
+            and bool(st.get("pinToggled"))
+            and bool(st.get("checkToggled"))
+            and bool(st.get("searched"))
+            and bool(st.get("darkMode"))
+        ),
+        max_turns=16, skill_profile="workspace", reasoning_effort="none", recorder=recorder, step_settle_s=0.25,
+    )
+    st = verify_res["final_state"]
+    checks = {
+        "clone_authored_ge_80_lines": clone_lines >= 80,
+        "zero_console_errors": len(console_errors) == 0,
+        "parity_new_note": int(st.get("createdCount", 0)) >= 1,
+        "parity_pin_note": bool(st.get("pinToggled")),
+        "parity_checklist": bool(st.get("checkToggled")),
+        "parity_search": bool(st.get("searched")),
+        "parity_dark_mode": bool(st.get("darkMode")),
+    }
+    res = {
+        "task_id": "T4_notes_spec_clone",
+        "clone_lines": clone_lines,
+        "code_gen_s": round(code_gen_s, 2),
+        "console_errors": console_errors,
+        "turns": inspect_res["turns"] + verify_res["turns"],
+        "frames_sent": inspect_res["frames_sent"] + verify_res["frames_sent"],
+        "decision_p50_ms": verify_res["decision_p50_ms"],
+        "wall_s": round(time.monotonic() - t0, 2),
+        "checks": checks,
+        "passed": all(checks.values()),
+        "clone_path": str(server.clone_path),
+    }
+    print(f"  => T4 RESULT: passed={res['passed']} lines={clone_lines} errs={len(console_errors)} checks={checks}", flush=True)
+    return res
+
+
+async def run_t5_daw_mix(page, base_url: str, ws_url: str, recorder: CdpRecorder | None) -> dict[str, Any]:
+    print("\n=== T5: Zero-Plugin 4-Track DAW Sequencer & Live Voice Mix (@alicejchang + @jadenarthurgray) ===", flush=True)
+    await page.goto(f"{base_url}/t5_daw_mix", wait_until="networkidle")
+    prompt = (
+        "Program a beat and start playback in Atelier DAW (pixels only, zero plugins):\n"
+        "1. On the Kick row, click step pads 1, 5, 9, and 13 (four-on-the-floor).\n"
+        "2. On the Snare row, click step pads 5 and 13.\n"
+        "3. Click '▶ PLAY (120 BPM)' at the top right."
+    )
+    mid_voice = (
+        "LIVE MIX VOICE STEER: Great groove! Now:\n"
+        "1. Click the MUTE button under the Lead channel strip to mute Lead.\n"
+        "2. Click near the top of the Bass fader track (above 80%) to boost Bass >= 80%.\n"
+        "3. Click around 72% height on the Master fader track (between 60% and 82%) to tame Master.\n"
+        "4. Click 'Reverb: OFF' at the top right to turn Reverb ON."
+    )
+    res = await run_realtime_task(
+        page, ws_url, "T5_daw_live_mix", prompt,
+        check_done_fn=lambda st: (
+            bool(st.get("playing"))
+            and all((st.get("steps") or {}).get("Kick", [False]*16)[i] for i in (0, 4, 8, 12))
+            and all((st.get("steps") or {}).get("Snare", [False]*16)[i] for i in (4, 12))
+            and bool((st.get("muted") or {}).get("Lead"))
+            and int((st.get("faders") or {}).get("Bass", 0)) >= 80
+            and 58 <= int((st.get("faders") or {}).get("Master", 100)) <= 84
+            and bool(st.get("reverbOn"))
+        ),
+        max_turns=24,
+        mid_voice_trigger_fn=lambda st, turns: bool(st.get("playing")) or turns >= 4,
+        mid_voice_text=mid_voice,
+        skill_profile="workspace",
+        reasoning_effort="none",
+        recorder=recorder,
+        step_settle_s=0.22,
+    )
+    st = res["final_state"]
+    kick = (st.get("steps") or {}).get("Kick", [False]*16)
+    snare = (st.get("steps") or {}).get("Snare", [False]*16)
+    faders = st.get("faders") or {}
+    muted = st.get("muted") or {}
+    checks = {
+        "kick_4_on_floor": all(kick[i] for i in (0, 4, 8, 12)),
+        "snare_backbeat": all(snare[i] for i in (4, 12)),
+        "transport_playing": bool(st.get("playing")),
+        "voice_muted_lead": bool(muted.get("Lead")),
+        "voice_boosted_bass_ge_80": int(faders.get("Bass", 0)) >= 80,
+        "voice_master_tamed": 58 <= int(faders.get("Master", 100)) <= 84,
+        "voice_reverb_on": bool(st.get("reverbOn")),
+    }
+    res["checks"] = checks
+    res["passed"] = all(checks.values())
+    print(f"  => T5 RESULT: passed={res['passed']} faders={faders} checks={checks}", flush=True)
+    return res
+
+
+async def run_t6_folder_swiss_clock(page, base_url: str, ws_url: str, recorder: CdpRecorder | None) -> dict[str, Any]:
+    print("\n=== T6: Drag 4 Apps to Folder + Vector Swiss Railway Clock Live Redesign (@heystefan_ + @OpenAI) ===", flush=True)
+    await page.goto(f"{base_url}/t6_folder_swiss_clock", wait_until="networkidle")
+    prompt = (
+        "Complete both panels:\n"
+        "Part A (Left): Drag the 4 messaging apps (Chat, Mail, Voice, Meet) one by one into the green 'Comms Folder' box at the bottom-left. Do NOT drag Settings or Photos.\n"
+        "Part B (Right): Using the Black color swatch and '◯ Circle' tool, drag from the center of the white canvas outward to draw a large black clock face circle, then switch to '／ Line' and draw two black clock hands from the center."
+    )
+    mid_voice = (
+        "LIVE REDESIGN VOICE PIVOT: Turn it into an iconic Swiss Railway Clock! "
+        "Click the Crimson Red color swatch, make sure '／ Line' tool is selected, and drag a bold red second hand from the clock center outward!"
+    )
+    res = await run_realtime_task(
+        page, ws_url, "T6_icon_folder_clock", prompt,
+        check_done_fn=lambda st: (
+            set(st.get("folderApps") or []) == {"Chat", "Mail", "Voice", "Meet"}
+            and int(st.get("decoysMoved", 0)) == 0
+            and int(st.get("blackPixels", 0)) >= 1200
+            and int(st.get("redPixels", 0)) >= 400
+        ),
+        max_turns=24,
+        mid_voice_trigger_fn=lambda st, turns: int(st.get("blackPixels", 0)) >= 1000 or turns >= 6,
+        mid_voice_text=mid_voice,
+        skill_profile="workspace",
+        reasoning_effort="none",
+        recorder=recorder,
+        step_settle_s=0.22,
+    )
+    st = res["final_state"]
+    checks = {
+        "exact_4_comms_apps": set(st.get("folderApps") or []) == {"Chat", "Mail", "Voice", "Meet"},
+        "zero_decoys_moved": int(st.get("decoysMoved", 0)) == 0,
+        "clock_face_and_hands_drawn": int(st.get("blackPixels", 0)) >= 1200,
+        "swiss_red_second_hand_drawn": int(st.get("redPixels", 0)) >= 400,
+    }
+    res["checks"] = checks
+    res["passed"] = all(checks.values())
+    print(f"  => T6 RESULT: passed={res['passed']} black_px={st.get('blackPixels')} red_px={st.get('redPixels')} checks={checks}", flush=True)
+    return res
+
+
+def compose_highlight_video(frames_root: Path, out_mp4: Path, out_poster: Path):
+    """Compose crisp 1920x1080 30 FPS highlight reel from recorded per-task CDP frames."""
+    all_imgs = sorted(frames_root.glob("T*/cdp_frames/f_*.jpg"))
+    if not all_imgs:
+        return
+    # Sample evenly to keep reel crisp (~40-50s @ 30fps or ~6 fps slideshow/timelapse depending on count)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    concat_file = frames_root / "_reel_concat.txt"
+    lines = []
+    # Also save poster from a vibrant T1/T5/T6 frame
+    mid_im = Image.open(all_imgs[len(all_imgs) // 2]).convert("RGB")
+    mid_im.save(out_poster)
+    for img in all_imgs:
+        lines.append(f"file '{img}'")
+        lines.append("duration 0.08")
+    lines.append(f"file '{all_imgs[-1]}'")
+    concat_file.write_text("\n".join(lines), encoding="utf-8")
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+        "-i", str(concat_file),
+        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x161412,fps=30",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(out_mp4),
+    ], check=True)
+    print(f"\nComposed highlight reel -> {out_mp4} ({out_mp4.stat().st_size / (1024*1024):.2f} MB)", flush=True)
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="SkyDive-Bench: Single-Computer Viral X Showcase Benchmark")
+    ap.add_argument("--http-url", default=DEFAULT_HTTP)
+    ap.add_argument("--ws-url", default=DEFAULT_WS)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--tasks", default="T1,T2,T3,T4,T5,T6", help="Comma-separated subset of T1..T6")
+    ap.add_argument("--record", action="store_true", help="Record CDP frames & compose 1080p highlight MP4")
+    ap.add_argument("--headless", action="store_true", help="Run Chrome headless")
+    args = ap.parse_args()
+
+    wanted = [x.strip().upper() for x in args.tasks.split(",") if x.strip()]
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    rec_root = RESULTS_DIR / "recordings"
+
+    server = ViralBenchServer(RESULTS_DIR)
+    base_url = server.start()
+    print(f"SkyDive-Bench local server started at {base_url} (tasks={wanted})", flush=True)
+
+    task_results: list[dict[str, Any]] = []
+    t_all = time.monotonic()
+
+    try:
+        async with async_playwright() as p:
+            launch_kwargs: dict[str, Any] = {
+                "headless": args.headless,
+                "args": [f"--window-size={VIEW_W},{VIEW_H+90}", "--disable-gpu-sandbox"],
+            }
+            if Path(CHROME_PATH).exists():
+                launch_kwargs["executable_path"] = CHROME_PATH
+            browser = await p.chromium.launch(**launch_kwargs)
+            context = await browser.new_context(viewport={"width": VIEW_W, "height": VIEW_H})
+            page = await context.new_page()
+
+            async def _run_with_rec(code: str, fn):
+                rec = CdpRecorder(rec_root / code, quality=88, target_size=(VIEW_W, VIEW_H)) if args.record else None
+                if rec:
+                    await rec.start(page)
+                try:
+                    return await fn(rec)
+                finally:
+                    if rec:
+                        await rec.stop()
+
+            if "T1" in wanted:
+                task_results.append(await _run_with_rec("T1", lambda r: run_t1_lava_clutch(page, base_url, args.ws_url, r)))
+            if "T2" in wanted:
+                task_results.append(await _run_with_rec("T2", lambda r: run_t2_timeline_edit(page, base_url, args.ws_url, r)))
+            if "T3" in wanted:
+                task_results.append(await _run_with_rec("T3", lambda r: run_t3_live_factcheck(page, base_url, args.ws_url, r)))
+            if "T4" in wanted:
+                task_results.append(await _run_with_rec("T4", lambda r: run_t4_notes_clone(page, base_url, args.ws_url, args.http_url, args.model, server, r)))
+            if "T5" in wanted:
+                task_results.append(await _run_with_rec("T5", lambda r: run_t5_daw_mix(page, base_url, args.ws_url, r)))
+            if "T6" in wanted:
+                task_results.append(await _run_with_rec("T6", lambda r: run_t6_folder_swiss_clock(page, base_url, args.ws_url, r)))
+
+            await browser.close()
+    finally:
+        server.stop()
+
+    total_passed = sum(1 for r in task_results if r.get("passed"))
+    total_checks = sum(len(r.get("checks", {})) for r in task_results)
+    passed_checks = sum(sum(1 for v in r.get("checks", {}).values() if v) for r in task_results)
+    all_p50s = [r["decision_p50_ms"] for r in task_results if r.get("decision_p50_ms", 0) > 0]
+
+    report = {
+        "benchmark": "SkyDive-Bench (Single-Computer Viral X Showcase Suite)",
+        "version": "1.0",
+        "model": args.model,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "summary": {
+            "tasks_passed": f"{total_passed}/{len(task_results)}",
+            "all_passed": total_passed == len(task_results),
+            "objective_checks_passed": f"{passed_checks}/{total_checks}",
+            "median_decision_ms": round(statistics.median(all_p50s), 1) if all_p50s else 0.0,
+            "total_turns": sum(int(r.get("turns", 0)) for r in task_results),
+            "total_frames_sent": sum(int(r.get("frames_sent", 0)) for r in task_results),
+            "total_wall_s": round(time.monotonic() - t_all, 2),
+        },
+        "tasks": task_results,
+    }
+    report_path = RESULTS_DIR / "viral_bench_report.json"
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if args.record:
+        compose_highlight_video(
+            rec_root,
+            ROOT / "docs" / "media" / "showcase_skydive_viral_bench.mp4",
+            ROOT / "docs" / "media" / "showcase_skydive_viral_bench_poster.png",
+        )
+
+    print("\n================ SKYDIVE-BENCH SUMMARY ================")
+    print(json.dumps(report["summary"], indent=2, ensure_ascii=False))
+    print(f"Saved report -> {report_path}")
+    if not report["summary"]["all_passed"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -18,6 +18,7 @@ Every number below is measured end-to-end on real models and real applications, 
 | **4. Brutal `1×` Live RTS (`18/18` Nod Fortress Assault, `30 FPS`)** | **MISSION ACCOMPLISHED (`18/18` Brutal Nod targets destroyed: `4` buildings + `6` heavy gun turrets + `8` patrol tanks → `0B/0T/0U`)** in **`326` unpaused turns (`1,035.7 s`, `18,933` frames @ `30 FPS`, `118` overlapping `io`+`motor` turns, max `3` concurrent, `25` preemptions, `32` invalidations)** · Fast reflex ablation: `328.9–394.7 ms` p50 | [Brutal RTS Victory (MP4)](docs/media/showcase_cnc_rts_async.mp4) · [4-Arm Cancel Study](benchmarks/sky_showcases/results/rts_cancel_ablation_4arm.json) |
 | **5. Autonomous 3D WebGL Game (`V1→V2→V3`) → Boss Victory & 2D Clear** | **3D Action (*Solstice Vanguard 3D*)**: authors `854L` Three.js WebGL2 game → 3 live playtest & visual-debug rounds (`+192L`, `+168L`, `0` errors, `60 fps`) → **BOSS DEFEATED (`0` deaths, `9` kills, `427.5 ms` p50 @ `30 FPS`)** · **2D (*Terracotta Bastion*)**: Wave 1 **`21/21` CLEARED** (`241` turns, `336.4 ms` p50) | [3D Boss Victory (MP4)](docs/media/showcase_3d_action_dev_play.mp4) · [3D V1→V3 Diffs](benchmarks/sky_showcases/results/showcase_3d_action_artifacts/v1_to_v2.diff) · [2D Clear (MP4)](docs/media/showcase_c_code_debug_play.mp4) |
 | **6. Million-Token Memory & Sub-Pixel Precision** | **`10/10` acts**, **`926` continuous steps** (`1.79M` logical tokens, `2,041` rolling compactions, `0` budget violations), **`0.40 → 0.94 px`** click accuracy | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
+| **7. SkyDive-Bench (6 Viral X Cases on 1 Computer)** | **`6 / 6` tasks · `30 / 30` objective checks PASSED** (`128.99 s`, `858 ms` median, zero external SaaS/hardware): Lava Water-Bucket Clutch + Egg Golem Lure, `1×` NLE Video Edit + Voice Pivot + `ffmpeg` MP4, Live Unpaused Fact-Check Overlay, Inspect → `553L` Notes Clone (`0` errs), Zero-Plugin 4-Track DAW Voice Mix, App Folder + Swiss Railway Clock Redesign | [SkyDive-Bench Suite](benchmarks/sky_viral_bench/README.md) · [Highlight Reel (MP4)](docs/media/showcase_skydive_viral_bench.mp4) · [Raw Log](benchmarks/sky_viral_bench/results/viral_bench_report.json) |
 
 ---
 
@@ -228,6 +229,7 @@ docs/                      Architecture notes, supported models, and deployment 
 
 ## Further Reading
 
+- **SkyDive-Bench (6 Viral X Showcases on 1 Computer)**: [benchmarks/sky_viral_bench/README.md](benchmarks/sky_viral_bench/README.md)
 - **Unified 6-Axis Hard Benchmark Suite**: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md)
 - **Real-World Office & Productivity Workflows**: [benchmarks/sky_office_workflows/README.md](benchmarks/sky_office_workflows/README.md)
 - **Live Demos & Raw Logs**: [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md)
