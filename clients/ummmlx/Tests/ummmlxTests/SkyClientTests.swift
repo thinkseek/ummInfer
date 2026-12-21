@@ -1134,4 +1134,31 @@ struct SkyLiveTests {
         #expect(SkyLiveController.parseGuardianDecision("deny") == false)
         #expect(SkyLiveController.parseGuardianDecision("打开浏览器查天气") == nil)
     }
+
+    @Test("Casual Chinese/English stop commands and post-action settle profiles match visual sync contract")
+    func stopCommandsAndSettleClassifier() {
+        #expect(SkyLiveController.isExplicitStopCommand("行了 ok 了") == true)
+        #expect(SkyLiveController.isExplicitStopCommand("好了。") == true)
+        #expect(SkyLiveController.isExplicitStopCommand("不用了") == true)
+        #expect(SkyLiveController.isExplicitStopCommand("不玩了") == true)
+        #expect(SkyLiveController.isExplicitStopCommand("停手") == true)
+        #expect(SkyLiveController.isExplicitStopCommand("打开 Chrome 玩游戏") == false)
+
+        let openApp = SkyParsedCommand.parse(from: ["kind": "open_app", "app": "Lark"])!
+        let cmdShift5 = SkyParsedCommand.parse(from: ["kind": "hotkey", "keys": "cmd+shift+5"])!
+        let cmdW = SkyParsedCommand.parse(from: ["kind": "hotkey", "keys": "cmd+w"])!
+        let typeURL = SkyParsedCommand.parse(from: ["kind": "type", "text": "https://example.com"])!
+        let pressRet = SkyParsedCommand.parse(from: ["kind": "press", "key": "return"])!
+        let clickCmd = SkyParsedCommand.parse(from: ["kind": "click", "x": 500, "y": 400])!
+        let arrowRight = SkyParsedCommand.parse(from: ["kind": "press", "key": "right"])!
+        let dragCmd = SkyParsedCommand.parse(from: ["kind": "drag", "x": 100, "y": 100, "x2": 200, "y2": 200])!
+
+        #expect(SkyLiveController.classifyPostActionSettle([openApp]) == .launch)
+        #expect(SkyLiveController.classifyPostActionSettle([cmdShift5]) == .transition)
+        #expect(SkyLiveController.classifyPostActionSettle([cmdW]) == .transition)
+        #expect(SkyLiveController.classifyPostActionSettle([typeURL, pressRet]) == .transition)
+        #expect(SkyLiveController.classifyPostActionSettle([clickCmd]) == .interactive)
+        #expect(SkyLiveController.classifyPostActionSettle([arrowRight]) == .fast)
+        #expect(SkyLiveController.classifyPostActionSettle([dragCmd]) == .fast)
+    }
 }

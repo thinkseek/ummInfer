@@ -473,8 +473,12 @@ final class SkyLiveController: ObservableObject {
     }
 
     private nonisolated static let explicitStopWords: Set<String> = [
-        "停", "停下", "停止", "别画了", "取消",
-        "stop", "cancel", "pause", "halt",
+        "停", "停下", "停一下", "停一停", "停止", "先停", "停手", "打住",
+        "别画了", "不要画了", "别动", "不要动", "别点了", "不要点了",
+        "别关了", "不要关了", "别玩了", "不要玩了", "不玩了", "取消", "暂停",
+        "结束吧", "行了", "好了", "够了", "可以了", "不用了", "算了",
+        "ok了", "ok 了", "行了 ok 了", "行了ok了", "好了好了", "行了行了",
+        "stop", "cancel", "pause", "halt", "abort", "freeze", "never mind",
     ]
 
     nonisolated static func isExplicitStopCommand(_ text: String) -> Bool {
@@ -483,6 +487,40 @@ final class SkyLiveController: ObservableObject {
             .trimmingCharacters(in: CharacterSet(charactersIn: "。！!.，,？?"))
             .lowercased()
         return explicitStopWords.contains(cleaned)
+    }
+
+    nonisolated static func classifyPostActionSettle(_ commands: [SkyParsedCommand]) -> SkyPostActionSettleProfile {
+        if commands.contains(where: { $0.kind == "open_url" || $0.kind == "open_app" }) {
+            return .launch
+        }
+        let hasType = commands.contains(where: { $0.kind == "type" })
+        let hasReturn = commands.contains(where: {
+            $0.kind == "press" && ["return", "enter"].contains(($0.key ?? "").lowercased())
+        })
+        if hasType && hasReturn {
+            return .transition
+        }
+        for cmd in commands where cmd.kind == "hotkey" {
+            let norm = (cmd.keys ?? "").lowercased().replacingOccurrences(of: " ", with: "")
+            if norm == "cmd+shift+5" || norm == "command+shift+5" ||
+               norm == "cmd+t" || norm == "cmd+w" || norm == "cmd+shift+t" ||
+               norm == "cmd+n" || norm == "cmd+tab" || norm == "cmd+space" ||
+               norm == "cmd+[" || norm == "cmd+]" {
+                return .transition
+            }
+        }
+        if commands.contains(where: {
+            $0.kind == "click" || $0.kind == "double_click" || $0.kind == "right_click" ||
+            $0.kind == "hotkey" || $0.kind == "press"
+        }) {
+            // Pure arrow/WASD rapid game keystrokes stay ultra-fast (85 ms).
+            let rapidKeys: Set<String> = ["up", "down", "left", "right", "w", "a", "s", "d"]
+            let allRapid = commands.allSatisfy {
+                $0.kind == "press" && rapidKeys.contains(($0.key ?? "").lowercased())
+            }
+            return allRapid ? .fast : .interactive
+        }
+        return .fast
     }
 
     var reasoningEffortShortLabel: String {
@@ -914,13 +952,13 @@ final class SkyLiveController: ObservableObject {
 
     private func startScreenWatcher() {
         screenCapture.start(
-            intervalSeconds: 1.0,
+            intervalSeconds: 0.5,
             maxWidth: nil,
             jpegQuality: 0.78,
             onFrame: { [weak self] frame in
                 guard let self else { return }
                 // Pause passive background polling while Sky is actively
-                // thinking or executing a batch — typed prompts, speech_started,
+                // thinking or executing a batch — typed prompts, speech start/stop,
                 // and post-action settle already sync the exact freshest frame.
                 if self.isBusy {
                     return
@@ -1742,13 +1780,16 @@ final class SkyLiveController: ObservableObject {
                     pendingAutoResumeAfterReconnect = false
                 }
                 status = "Listening…"
-                // Sync any recent screen change PASSIVELY when the user starts
-                // speaking so the upcoming voice command sees the exact screen
-                // WITHOUT hijacking an in-flight thinking/tool generation!
+                // Sync the exact current screen immediately on speech onset
+                // (bypassing the passive cooldown so recent tab/window switches
+                // are NEVER missed by voice commands!).
                 if hasScreenPermission && !wasThinkingOrActing {
                     Task { [weak self] in
                         guard let self, self.isActive else { return }
-                        if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: true) {
+                        if let fresh = try? await self.screenCapture.captureSingleFrame(
+                            skipIfUnchanged: true,
+                            ignoreCooldown: true
+                        ) {
                             await self.sendScreenFrameNow(fresh, passive: true)
                         }
                     }
@@ -1767,6 +1808,17 @@ final class SkyLiveController: ObservableObject {
         case "input_audio_buffer.speech_stopped":
             isUserSpeaking = false
             scheduleHearingDecay()
+            // Capture a guaranteed fresh frame right at speech end (~18 ms)
+            // while FireRedASR2-LLM transcribes (~110-150 ms) so the VLM turn
+            // ALWAYS sees the exact post-utterance screen (not a 3s-old frame)!
+            if hasScreenPermission && !isExecutingActions {
+                Task { [weak self] in
+                    guard let self, self.isActive, !self.isExecutingActions else { return }
+                    if let fresh = try? await self.screenCapture.captureSingleFrame(skipIfUnchanged: false) {
+                        await self.sendScreenFrameNow(fresh, passive: true)
+                    }
+                }
+            }
             syncOverlay()
 
         case "audio.delta":
@@ -2015,7 +2067,7 @@ final class SkyLiveController: ObservableObject {
                     summary: "\(primaryKind) finished",
                     output: combinedOut,
                     error: combinedErr,
-                    triggerTurn: true,
+                    triggerTurn: !self.isExecutingActions || !allOK,
                     frame: freshFrame
                 ) {
                     try? await self.sendText(asyncMsg)
@@ -2116,14 +2168,18 @@ final class SkyLiveController: ObservableObject {
             let postFrame: SkyScreenFrame?
             let visualDiff: SkyActionVisualDiff?
             var zoomOutputOverride: String? = nil
+            var isZoomCropFrame = false
             if let zc = zoomCmd, !touchesDesktop, let zx = zc.x, let zy = zc.y,
-               let zRes = self.screenCapture.captureZoomRegionFrame(cx: zx, cy: zy, radius: zc.radius ?? 84.0) {
+               let zRes = await self.screenCapture.captureFreshZoomRegionFrame(cx: zx, cy: zy, radius: zc.radius ?? 84.0) {
                 postFrame = zRes.frame
                 visualDiff = nil
                 zoomOutputOverride = zRes.summary
+                isZoomCropFrame = true
             } else if touchesDesktop && self.hasScreenPermission {
+                let settleProfile = Self.classifyPostActionSettle(commands)
                 let res = await self.screenCapture.captureSettledFrameAfterAction(
                     launchedAppOrURL: launchedAppOrURL,
+                    settleProfile: settleProfile,
                     baseline: preBaseline,
                     lastClickPoint: lastClickPoint
                 )
@@ -2155,6 +2211,9 @@ final class SkyLiveController: ObservableObject {
                     return d
                 },
             ]
+            if isZoomCropFrame {
+                payload["is_zoom_crop"] = true
+            }
             if let vd = visualDiff {
                 payload["screen_changed"] = vd.screenChanged
                 payload["changed_cells"] = vd.changedCells
@@ -2165,7 +2224,7 @@ final class SkyLiveController: ObservableObject {
             }
             if let f = postFrame {
                 self.applyDisplayGeometry(f.geometry)
-                if let img = NSImage(data: f.jpegData) {
+                if !isZoomCropFrame, let img = NSImage(data: f.jpegData) {
                     self.latestPreviewImage = img
                 }
                 let safeJPEG = SkyRealtimeWire.shrinkJPEGIfNeeded(f.jpegData)

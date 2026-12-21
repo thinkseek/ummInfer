@@ -345,6 +345,18 @@ struct SkyActionBaseline: Sendable {
     let windowTitle: String
 }
 
+enum SkyPostActionSettleProfile: Equatable, Sendable {
+    /// Continuous motion / typing / game keystrokes: ultra-fast 85 ms settle.
+    case fast
+    /// Clicks, hotkeys, and single key presses: 120 ms initial + 1x 160 ms retry if zero pixel change.
+    case interactive
+    /// UI overlay / tab / navigation transitions (`cmd+shift+5`, `cmd+t/w`, `type + return`):
+    /// adaptive early-return poll up to ~590 ms + 80 ms settle once paint starts.
+    case transition
+    /// App or URL launch (`open_app`, `open_url`): adaptive poll up to ~840 ms.
+    case launch
+}
+
 /// Captures live macOS screen frames via ScreenCaptureKit (excluding ummmlx's
 /// own windows and Sky overlay) plus frontmost app, Accessibility focus role,
 /// cursor location, and Carbon Secure Input status.
@@ -355,6 +367,7 @@ final class SkyScreenCapture {
     private var lastLumaGrid: [UInt8] = []
     private var lastFineLumaGrid: [UInt8] = []
     private var lastRawCGImage: CGImage?
+    private var lastRawCapturedAt: Date = .distantPast
     private var lastGeometry: SkyDisplayGeometry = SkyDisplayGeometry.mainDisplay(spec: .default)
     private var lastFrontApp: String = ""
     private var lastWindowTitle: String = ""
@@ -429,6 +442,7 @@ final class SkyScreenCapture {
         maxWidth: Int? = nil,
         jpegQuality: CGFloat = 0.78,
         skipIfUnchanged: Bool = false,
+        ignoreCooldown: Bool = false,
         lastClickPoint: CGPoint? = nil
     ) async throws -> SkyScreenFrame? {
         let content: SCShareableContent
@@ -500,15 +514,15 @@ final class SkyScreenCapture {
             let contextChanged =
                 meta.frontApp != lastFrontApp ||
                 meta.windowTitle != lastWindowTitle
-            let minCooldown: TimeInterval = contextChanged ? 0.8 : 2.0
-            if now.timeIntervalSince(lastSentAt) < minCooldown {
+            let minCooldown: TimeInterval = ignoreCooldown ? 0.0 : (contextChanged ? 0.35 : 0.85)
+            if minCooldown > 0.0 && now.timeIntervalSince(lastSentAt) < minCooldown {
                 return nil
             }
             // Ignore single-tile cursor blinks / spinners / clock ticks (1-2 tiles);
             // emit immediately on app/window switch, broad visual change, or >= 3
             // changed tiles (dialog, canvas stroke, form edit, page navigation).
-            if !contextChanged && diff.globalMAD < 2.8 &&
-                !(diff.changedTiles >= 3 && diff.maxTileMAD >= 10.0) {
+            if !contextChanged && diff.globalMAD < 2.2 &&
+                !(diff.changedTiles >= 3 && diff.maxTileMAD >= 9.0) {
                 return nil
             }
         }
@@ -535,6 +549,7 @@ final class SkyScreenCapture {
         lastLumaGrid = luma
         lastFineLumaGrid = fineLuma
         lastRawCGImage = cgImage
+        lastRawCapturedAt = now
         lastGeometry = geometry
         lastFrontApp = meta.frontApp
         lastWindowTitle = meta.windowTitle
@@ -624,18 +639,22 @@ final class SkyScreenCapture {
         )
     }
 
-    /// Adaptive fast post-action capture: instead of a fixed 1.1 s blind sleep
-    /// after `open_app`/`open_url`, polls every 110 ms up to ~840 ms and
-    /// returns immediately as soon as the app/window or visual pixels settle,
-    /// along with exact ground-truth before-vs-after `SkyActionVisualDiff`!
+    /// Adaptive fast post-action capture: classifies actions into `.fast`
+    /// (85 ms for drag/scroll/game keys), `.interactive` (120 ms + 1x 160 ms
+    /// re-check if zero pixel change), `.transition` (early-exit poll up to
+    /// ~590 ms for `cmd+shift+5`, tab switches, or URL submit), and `.launch`
+    /// (`open_app`/`open_url` up to ~840 ms) so UI transitions NEVER send back
+    /// half-rendered or pre-action screenshots!
     func captureSettledFrameAfterAction(
         launchedAppOrURL: Bool,
+        settleProfile: SkyPostActionSettleProfile? = nil,
         baseline: SkyActionBaseline? = nil,
         lastClickPoint: CGPoint? = nil,
         maxWidth: Int? = nil,
         jpegQuality: CGFloat = 0.78
     ) async -> (frame: SkyScreenFrame?, diff: SkyActionVisualDiff?) {
         guard Self.hasScreenRecordingPermission() else { return (nil, nil) }
+        let profile: SkyPostActionSettleProfile = settleProfile ?? (launchedAppOrURL ? .launch : .interactive)
         let baseFine = baseline?.fineLuma ?? lastFineLumaGrid
         let baseCoarse = baseline?.coarseLuma ?? lastLumaGrid
         let baseApp = baseline?.frontApp ?? lastFrontApp
@@ -656,8 +675,9 @@ final class SkyScreenCapture {
             return (frame, diff)
         }
 
-        if !launchedAppOrURL {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        switch profile {
+        case .fast:
+            try? await Task.sleep(nanoseconds: 85_000_000)
             let frame = try? await captureSingleFrame(
                 maxWidth: maxWidth,
                 jpegQuality: jpegQuality,
@@ -665,49 +685,110 @@ final class SkyScreenCapture {
                 lastClickPoint: lastClickPoint
             )
             return wrap(frame)
-        }
-        // Poll up to 7 times (~840 ms max), returning immediately once the new
-        // window/page visibly renders!
-        for attempt in 0..<7 {
-            try? await Task.sleep(nanoseconds: attempt == 0 ? 180_000_000 : 110_000_000)
-            guard let frame = try? await captureSingleFrame(
+
+        case .interactive:
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            let first = try? await captureSingleFrame(
                 maxWidth: maxWidth,
                 jpegQuality: jpegQuality,
                 skipIfUnchanged: false,
                 lastClickPoint: lastClickPoint
-            ) else {
-                continue
+            )
+            let wrapped = wrap(first)
+            if let d = wrapped.1, d.screenChanged {
+                return wrapped
             }
-            if attempt >= 6 {
-                return wrap(frame)
-            }
-            let ctxChanged = frame.frontApp != baseApp || frame.windowTitle != baseTitle
-            let pxChanged: Bool
-            if !baseCoarse.isEmpty && baseCoarse.count == lastLumaGrid.count {
-                let d = Self.lumaChangeStats(baseCoarse, lastLumaGrid)
-                pxChanged = d.globalMAD >= 2.2 || (d.changedTiles >= 3 && d.maxTileMAD >= 10.0)
-            } else {
-                pxChanged = true
-            }
-            if ctxChanged || pxChanged {
-                // Brief 90 ms settle after first paint so web fonts/toolbars appear.
-                try? await Task.sleep(nanoseconds: 90_000_000)
-                let settled = (try? await captureSingleFrame(
+            // No visible pixel change yet after 120 ms (e.g. macOS menu, dialog,
+            // or web button transition still animating) -> wait 160 ms and re-check once!
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            let retry = (try? await captureSingleFrame(
+                maxWidth: maxWidth,
+                jpegQuality: jpegQuality,
+                skipIfUnchanged: false,
+                lastClickPoint: lastClickPoint
+            )) ?? first
+            return wrap(retry)
+
+        case .transition:
+            // Poll up to 4 times (~590 ms max) for `cmd+shift+5`, tab open/close,
+            // or `type + return` navigation; return early as soon as UI paints!
+            var latestFrame: SkyScreenFrame?
+            for attempt in 0..<4 {
+                try? await Task.sleep(nanoseconds: attempt == 0 ? 200_000_000 : 130_000_000)
+                guard let frame = try? await captureSingleFrame(
                     maxWidth: maxWidth,
                     jpegQuality: jpegQuality,
                     skipIfUnchanged: false,
                     lastClickPoint: lastClickPoint
-                )) ?? frame
-                return wrap(settled)
+                ) else {
+                    continue
+                }
+                latestFrame = frame
+                let ctxChanged = frame.frontApp != baseApp || frame.windowTitle != baseTitle
+                let pxChanged: Bool
+                if !baseCoarse.isEmpty && baseCoarse.count == lastLumaGrid.count {
+                    let d = Self.lumaChangeStats(baseCoarse, lastLumaGrid)
+                    pxChanged = d.globalMAD >= 1.6 || (d.changedTiles >= 2 && d.maxTileMAD >= 8.0)
+                } else {
+                    pxChanged = true
+                }
+                if ctxChanged || pxChanged {
+                    try? await Task.sleep(nanoseconds: 85_000_000)
+                    let settled = (try? await captureSingleFrame(
+                        maxWidth: maxWidth,
+                        jpegQuality: jpegQuality,
+                        skipIfUnchanged: false,
+                        lastClickPoint: lastClickPoint
+                    )) ?? frame
+                    return wrap(settled)
+                }
             }
+            return wrap(latestFrame)
+
+        case .launch:
+            // Poll up to 7 times (~840 ms max), returning immediately once the new
+            // window/page visibly renders!
+            for attempt in 0..<7 {
+                try? await Task.sleep(nanoseconds: attempt == 0 ? 180_000_000 : 110_000_000)
+                guard let frame = try? await captureSingleFrame(
+                    maxWidth: maxWidth,
+                    jpegQuality: jpegQuality,
+                    skipIfUnchanged: false,
+                    lastClickPoint: lastClickPoint
+                ) else {
+                    continue
+                }
+                if attempt >= 6 {
+                    return wrap(frame)
+                }
+                let ctxChanged = frame.frontApp != baseApp || frame.windowTitle != baseTitle
+                let pxChanged: Bool
+                if !baseCoarse.isEmpty && baseCoarse.count == lastLumaGrid.count {
+                    let d = Self.lumaChangeStats(baseCoarse, lastLumaGrid)
+                    pxChanged = d.globalMAD >= 2.2 || (d.changedTiles >= 3 && d.maxTileMAD >= 10.0)
+                } else {
+                    pxChanged = true
+                }
+                if ctxChanged || pxChanged {
+                    // Brief 90 ms settle after first paint so web fonts/toolbars appear.
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    let settled = (try? await captureSingleFrame(
+                        maxWidth: maxWidth,
+                        jpegQuality: jpegQuality,
+                        skipIfUnchanged: false,
+                        lastClickPoint: lastClickPoint
+                    )) ?? frame
+                    return wrap(settled)
+                }
+            }
+            let finalFrame = try? await captureSingleFrame(
+                maxWidth: maxWidth,
+                jpegQuality: jpegQuality,
+                skipIfUnchanged: false,
+                lastClickPoint: lastClickPoint
+            )
+            return wrap(finalFrame)
         }
-        let finalFrame = try? await captureSingleFrame(
-            maxWidth: maxWidth,
-            jpegQuality: jpegQuality,
-            skipIfUnchanged: false,
-            lastClickPoint: lastClickPoint
-        )
-        return wrap(finalFrame)
     }
 
     /// Backward-compatible wrapper stamping the coordinate grid & ruler without SoM boxes.
@@ -949,6 +1030,23 @@ final class SkyScreenCapture {
 
         NSGraphicsContext.restoreGraphicsState()
         return ctx.makeImage()
+    }
+
+    /// Async fresh-guaranteed vernier loupe crop for `zoom_region(x, y, radius)`:
+    /// refreshes the underlying full-screen capture if older than 0.5 s so
+    /// `zoom_region` NEVER crops an outdated frame!
+    func captureFreshZoomRegionFrame(
+        cx: Double,
+        cy: Double,
+        radius: Double = 84.0,
+        jpegQuality: CGFloat = 0.84
+    ) async -> (frame: SkyScreenFrame, summary: String)? {
+        if lastRawCGImage == nil || Date().timeIntervalSince(lastRawCapturedAt) > 0.5 {
+            if Self.hasScreenRecordingPermission() {
+                _ = try? await captureSingleFrame(skipIfUnchanged: false)
+            }
+        }
+        return captureZoomRegionFrame(cx: cx, cy: cy, radius: radius, jpegQuality: jpegQuality)
     }
 
     /// Coarse-to-fine sub-1px vernier loupe crop for `zoom_region(x, y, radius)`.
