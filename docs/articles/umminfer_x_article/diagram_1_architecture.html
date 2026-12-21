@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Diagram 1 — ummInfer Pure C++/CUDA Full-Duplex Architecture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1200px; height: 680px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    color: #0f172a; overflow: hidden;
+  }
+  .canvas {
+    width: 1200px; height: 680px; background: #ffffff;
+    padding: 40px 48px 36px 48px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #e2e8f0; padding-bottom: 14px; }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
+  .legend { display: flex; gap: 14px; align-items: center; font-size: 12px; font-weight: 600; color: #475569; flex-shrink: 0; }
+  .legend span { white-space: nowrap; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+
+  .board {
+    position: relative; flex: 1; margin-top: 22px; margin-bottom: 16px;
+    display: grid; grid-template-columns: 240px 44px 255px 44px 1fr; align-items: stretch;
+  }
+  .col { display: flex; flex-direction: column; gap: 14px; justify-content: center; }
+  .arrow-col { display: flex; flex-direction: column; justify-content: center; align-items: center; }
+
+  .box {
+    border-radius: 12px; padding: 15px 16px; border: 1.5px solid #cbd5e1; background: #f8fafc;
+  }
+  .box.core {
+    border: 2px solid #b5381f; background: #c84b31; color: #ffffff;
+    box-shadow: 0 8px 22px rgba(200, 75, 49, 0.18);
+  }
+  .box.active {
+    border: 2px solid #1d4ed8; background: #eff6ff; color: #0f172a;
+    box-shadow: 0 4px 14px rgba(29, 78, 216, 0.08);
+  }
+  .box.safe {
+    border: 1.5px solid #15803d; background: #f0fdf4; color: #14532d;
+  }
+  .kicker {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+    color: #64748b; margin-bottom: 5px;
+  }
+  .box.core .kicker { color: #fde6df; }
+  .box.active .kicker { color: #1d4ed8; }
+  .box.safe .kicker { color: #15803d; }
+
+  .btitle { font-size: 16px; font-weight: 800; letter-spacing: -0.015em; margin-bottom: 6px; }
+  .bdesc { font-size: 12.5px; line-height: 1.48; color: #334155; }
+  .box.core .bdesc { color: #fff5f2; }
+  .box.safe .bdesc { color: #166534; }
+
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .tag {
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+    background: #e2e8f0; color: #1e293b;
+  }
+  .box.core .tag { background: rgba(255,255,255,0.2); color: #ffffff; }
+  .box.active .tag { background: #dbeafe; color: #1e40af; }
+
+  .gpu-stack {
+    border: 2px solid #cbd5e1; border-radius: 14px; padding: 14px; background: #ffffff;
+    display: flex; flex-direction: column; gap: 12px; justify-content: space-between;
+  }
+  .stack-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11.5px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: #475569;
+  }
+  .ipc-strip {
+    background: #f1f5f9; border: 1px dashed #94a3b8; border-radius: 8px;
+    padding: 7px 12px; font-size: 11.5px; font-weight: 700; color: #334155;
+    display: flex; justify-content: space-between;
+  }
+  .vlm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .subcard {
+    background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28);
+    border-radius: 8px; padding: 9px 10px;
+  }
+  .subcard-t { font-size: 12.5px; font-weight: 800; color: #ffffff; margin-bottom: 3px; }
+  .subcard-d { font-size: 11.5px; line-height: 1.4; color: #ffede8; }
+
+  .footer {
+    display: flex; justify-content: space-between; align-items: center;
+    padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; font-weight: 600;
+  }
+  .metric-pill {
+    background: #f0fdf4; border: 1px solid #86efac; color: #15803d;
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div>
+      <div class="title">ummInfer: Pure C++/CUDA Full-Duplex Serving Architecture</div>
+      <div class="subtitle">Zero Python on the inference path — 30 FPS screen frames, voice, and cancellable actions in one loop</div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#c84b31;"></i>Core CUDA Engine</span>
+      <span><i class="dot" style="background:#1d4ed8;"></i>Realtime Control Plane</span>
+      <span><i class="dot" style="background:#15803d;"></i>Local Safety Boundary</span>
+    </div>
+  </div>
+
+  <div class="board">
+    <!-- Column 1: Thin Local Client -->
+    <div class="col">
+      <div class="box">
+        <div class="kicker">Client Capture (macOS / Web)</div>
+        <div class="btitle">Screen &amp; Voice Stream</div>
+        <div class="bdesc">Streams 30 FPS incremental screen frames with 1:1 display coordinates and 16 kHz mono PCM voice audio.</div>
+        <div class="tags">
+          <span class="tag">ScreenCaptureKit</span>
+          <span class="tag">AVCapture</span>
+        </div>
+      </div>
+
+      <div class="box safe">
+        <div class="kicker">Local Execution &amp; Guard</div>
+        <div class="btitle">CGEvent + Guardian</div>
+        <div class="bdesc">Executes mouse, keyboard, and async tools locally. Physical mouse movement or double-Esc overrides immediately; high-risk actions require local approval.</div>
+      </div>
+    </div>
+
+    <!-- Arrow 1 -->
+    <div class="arrow-col">
+      <svg width="44" height="220" viewBox="0 0 44 220">
+        <defs>
+          <marker id="ah-blue" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+            <path d="M0,1 L7,4 L0,7 Z" fill="#1d4ed8" />
+          </marker>
+          <marker id="ah-green" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+            <path d="M0,1 L7,4 L0,7 Z" fill="#15803d" />
+          </marker>
+        </defs>
+        <line x1="2" y1="68" x2="36" y2="68" stroke="#1d4ed8" stroke-width="2.6" marker-end="url(#ah-blue)" />
+        <text x="20" y="57" text-anchor="middle" font-size="10" font-weight="700" fill="#1d4ed8">WSS</text>
+        <line x1="42" y1="152" x2="8" y2="152" stroke="#15803d" stroke-width="2.6" marker-end="url(#ah-green)" />
+        <text x="24" y="172" text-anchor="middle" font-size="10" font-weight="700" fill="#15803d">Actions</text>
+      </svg>
+    </div>
+
+    <!-- Column 2: C++20 Realtime Server -->
+    <div class="col">
+      <div class="box active" style="height: 100%; display: flex; flex-direction: column; justify-content: flex-start; gap: 14px;">
+        <div>
+          <div class="kicker">C++20 Server (umm-infer serve)</div>
+          <div class="btitle">Unified Realtime Gateway</div>
+          <div class="bdesc">Single process exposing OpenAI HTTP chat and WebSocket <code>/v1/realtime</code>.</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+          <div style="background:#ffffff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;">
+            <div style="font-size:12px;font-weight:800;color:#1e40af;">Single-Pass Frame Fusion</div>
+            <div style="font-size:11px;color:#475569;margin-top:2px;">Attaches latest frame directly into query pass</div>
+          </div>
+          <div style="background:#ffffff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;">
+            <div style="font-size:12px;font-weight:800;color:#1e40af;">Orthogonal Action Channels</div>
+            <div style="font-size:11px;color:#475569;margin-top:2px;">Separates motor, async io, and control epochs</div>
+          </div>
+          <div style="background:#ffffff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;">
+            <div style="font-size:12px;font-weight:800;color:#1e40af;">N-Lane Interleaved Router</div>
+            <div style="font-size:11px;color:#475569;margin-top:2px;">Dispatches out-of-phase across 1–3 GPUs</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Arrow 2 -->
+    <div class="arrow-col">
+      <svg width="44" height="220" viewBox="0 0 44 220">
+        <defs>
+          <marker id="ah-red" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+            <path d="M0,1 L7,4 L0,7 Z" fill="#c84b31" />
+          </marker>
+          <marker id="ah-slate" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+            <path d="M0,1 L7,4 L0,7 Z" fill="#475569" />
+          </marker>
+        </defs>
+        <line x1="2" y1="90" x2="36" y2="90" stroke="#c84b31" stroke-width="2.8" marker-end="url(#ah-red)" />
+        <line x1="42" y1="130" x2="8" y2="130" stroke="#475569" stroke-width="2.2" marker-end="url(#ah-slate)" />
+        <text x="22" y="78" text-anchor="middle" font-size="10" font-weight="700" fill="#c84b31">IPC</text>
+      </svg>
+    </div>
+
+    <!-- Column 3: Pure CUDA GPU Workers -->
+    <div class="gpu-stack">
+      <div class="stack-hdr">
+        <span>Dedicated GPU Worker Processes (100% Native C++/CUDA)</span>
+        <span style="color:#c84b31;">Zero Python Runtime</span>
+      </div>
+
+      <div class="ipc-strip">
+        <span>ZeroMQ MessagePack Control Bus</span>
+        <span>POSIX Shared Memory Frame / Audio Payloads</span>
+        <span>0 ms Abort Channel</span>
+      </div>
+
+      <!-- Highlighted Core VLM Brain Pool -->
+      <div class="box core">
+        <div class="kicker">Primary Bottleneck &amp; Core Engine</div>
+        <div class="btitle">N-Lane Vision-Language Brain Pool + Rolling Visual KV</div>
+        <div class="vlm-grid" style="margin-top:8px;">
+          <div class="subcard">
+            <div class="subcard-t">DeepSeek-V4.1 (TP=4)</div>
+            <div class="subcard-d">Frontier coding, visual debugging, multi-step office &amp; RTS planning. Single-pass fused visual query.</div>
+          </div>
+          <div class="subcard">
+            <div class="subcard-t">1–3× Inkling-2-Mini (Single GPU)</div>
+            <div class="subcard-d">Shared-KV interleaved pool with 1-token atomic reflex. Hits 18.4 ms p50 under live 30 FPS video.</div>
+          </div>
+        </div>
+        <div class="tags">
+          <span class="tag">O(1) Rolling Visual Memory (1.79M logical tokens)</span>
+          <span class="tag">1-Pass Frame+Query Prefill</span>
+        </div>
+      </div>
+
+      <!-- Voice Front-End -->
+      <div class="box" style="padding: 12px 15px;">
+        <div class="kicker">CUDA Voice Front-End (Dedicated GPUs)</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <div class="btitle" style="font-size:14.5px;margin-bottom:3px;">FireRedASR2-LLM (8.3B W8A16) + ATD / CAM++</div>
+            <div class="bdesc" style="font-size:12px;">Semantic turn detection, optional 8 ms speaker lock, and 52–89 ms streaming transcription with instant barge-in abort.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>ummInfer Open Architecture · github.com/thinkseek/ummInfer</span>
+    <span class="metric-pill">Verified Live: 18.4 ms Peak Reflex · 18/18 Brutal RTS · 6/6 SkyDive-Bench (30/30)</span>
+  </div>
+</div>
+</body>
+</html>
