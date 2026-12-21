@@ -5,16 +5,16 @@
   "async_tools": true,
   "action_preemption": true,
   "video_fps": 30.0,
-  "live_video_frames_sent": 2082,
+  "live_video_frames_sent": 1622,
   "preemptions_received": 0,
   "skill_profile": "workspace",
   "reasoning_effort": "none",
   "passed": true,
   "min_steps_requirement": 50,
   "turns": 67,
-  "wall_seconds": 73.57,
-  "latency_ms_p50": 759.3,
-  "latency_ms_p90": 835.0,
+  "wall_seconds": 102.66,
+  "latency_ms_p50": 472.1,
+  "latency_ms_p90": 2100.8,
   "checks_passed": 34,
   "checks_total": 34,
   "checks": {
@@ -57,7 +57,7 @@
   "exported_deliverables": [
     {
       "file": "benchmarks/sky_office_workflows/results/deliverables/q4_board_executive_brief.html",
-      "bytes": 1321
+      "bytes": 1799
     },
     {
       "file": "benchmarks/sky_office_workflows/results/deliverables/q4_audited_ledger.csv",
@@ -65,7 +65,7 @@
     },
     {
       "file": "benchmarks/sky_office_workflows/results/deliverables/nordic_compute_po_draft.json",
-      "bytes": 486
+      "bytes": 665
     },
     {
       "file": "benchmarks/sky_office_workflows/results/deliverables/checkout_release_patch.js",
@@ -73,16 +73,16 @@
     }
   ],
   "assistant_summary": "",
-  "final_poster": "/tmp/sky_office_marathon_30fps/final_poster.png",
+  "final_poster": "/tmp/sky_office_marathon/final_poster.png",
   "milestone_posters": {
-    "finance": "/tmp/sky_office_marathon_30fps/milestone_finance.png",
-    "eng": "/tmp/sky_office_marathon_30fps/milestone_eng.png"
+    "finance": "/tmp/sky_office_marathon/milestone_finance.png",
+    "eng": "/tmp/sky_office_marathon/milestone_eng.png"
   },
   "turns_trace": [
     {
       "turn": 1,
-      "t": 3.96,
-      "latency_ms": 3634.4,
+      "t": 2.41,
+      "latency_ms": 2100.8,
       "batch_id": "sky-1",
       "cmds": [
         "click 697,673"
@@ -91,8 +91,8 @@
     },
     {
       "turn": 2,
-      "t": 4.85,
-      "latency_ms": 606.9,
+      "t": 3.03,
+      "latency_ms": 359.9,
       "batch_id": "sky-2",
       "cmds": [
         "click 406,202"
@@ -101,8 +101,8 @@
     },
     {
       "turn": 3,
-      "t": 5.84,
-      "latency_ms": 723.6,
+      "t": 3.71,
+      "latency_ms": 421.4,
       "batch_id": "sky-3",
       "cmds": [
         "click 697,673"
@@ -111,8 +111,8 @@
     },
     {
       "turn": 4,
-      "t": 6.82,
-      "latency_ms": 741.4,
+      "t": 4.33,
+      "latency_ms": 369.5,
       "batch_id": "sky-4",
       "cmds": [
         "click 406,263"
@@ -121,8 +121,8 @@
     },
     {
       "turn": 5,
-      "t": 7.82,
-      "latency_ms": 718.5,
+      "t": 4.95,
+      "latency_ms": 366.2,
       "batch_id": "sky-5",
       "cmds": [
         "click 697,673"
@@ -131,8 +131,8 @@
     },
     {
       "turn": 6,
-      "t": 8.78,
-      "latency_ms": 707.1,
+      "t": 5.64,
+      "latency_ms": 413.7,
       "batch_id": "sky-6",
       "cmds": [
         "click 406,324"
@@ -141,8 +141,8 @@
     },
     {
       "turn": 7,
-      "t": 9.77,
-      "latency_ms": 737.0,
+      "t": 6.34,
+      "latency_ms": 430.7,
       "batch_id": "sky-7",
       "cmds": [
         "click 697,673"
@@ -151,8 +151,8 @@
     },
     {
       "turn": 8,
-      "t": 10.79,
-      "latency_ms": 751.9,
+      "t": 7.01,
+      "latency_ms": 428.0,
       "batch_id": "sky-8",
       "cmds": [
         "click 406,385"
@@ -161,8 +161,8 @@
     },
     {
       "turn": 9,
-      "t": 11.77,
-      "latency_ms": 720.6,
+      "t": 7.7,
+      "latency_ms": 418.5,
       "batch_id": "sky-9",
       "cmds": [
         "click 697,673"
@@ -171,8 +171,8 @@
     },
     {
       "turn": 10,
-      "t": 12.8,
-      "latency_ms": 749.8,
+      "t": 8.38,
+      "latency_ms": 392.8,
       "batch_id": "sky-10",
       "cmds": [
         "click 406,446"
@@ -181,8 +181,8 @@
     },
     {
       "turn": 11,
-      "t": 13.75,
-      "latency_ms": 697.7,
+      "t": 9.04,
+      "latency_ms": 396.4,
       "batch_id": "sky-11",
       "cmds": [
         "click 697,673"
@@ -191,8 +191,8 @@
     },
     {
       "turn": 12,
-      "t": 14.79,
-      "latency_ms": 762.6,
+      "t": 9.71,
+      "latency_ms": 408.5,
       "batch_id": "sky-12",
       "cmds": [
         "click 118,134"
@@ -201,8 +201,8 @@
     },
     {
       "turn": 13,
-      "t": 15.85,
-      "latency_ms": 784.8,
+      "t": 10.36,
+      "latency_ms": 384.4,
       "batch_id": "sky-13",
       "cmds": [
         "click 1095,283"
@@ -211,8 +211,8 @@
     },
     {
       "turn": 14,
-      "t": 16.83,
-      "latency_ms": 737.1,
+      "t": 11.01,
+      "latency_ms": 385.3,
       "batch_id": "sky-14",
       "cmds": [
         "type Verified"
@@ -221,8 +221,8 @@
     },
     {
       "turn": 15,
-      "t": 17.86,
-      "latency_ms": 765.4,
+      "t": 11.69,
+      "latency_ms": 402.2,
       "batch_id": "sky-15",
       "cmds": [
         "click 1095,330"
@@ -231,8 +231,8 @@
     },
     {
       "turn": 16,
-      "t": 18.82,
-      "latency_ms": 711.5,
+      "t": 12.39,
+      "latency_ms": 451.9,
       "batch_id": "sky-16",
       "cmds": [
         "type Verified"
@@ -241,8 +241,8 @@
     },
     {
       "turn": 17,
-      "t": 19.85,
-      "latency_ms": 771.1,
+      "t": 13.11,
+      "latency_ms": 433.9,
       "batch_id": "sky-17",
       "cmds": [
         "click 704,377"
@@ -251,8 +251,8 @@
     },
     {
       "turn": 18,
-      "t": 20.85,
-      "latency_ms": 753.1,
+      "t": 13.79,
+      "latency_ms": 432.6,
       "batch_id": "sky-18",
       "cmds": [
         "hotkey cmd+a"
@@ -261,8 +261,8 @@
     },
     {
       "turn": 19,
-      "t": 21.89,
-      "latency_ms": 745.1,
+      "t": 14.49,
+      "latency_ms": 433.3,
       "batch_id": "sky-19",
       "cmds": [
         "type 1.18"
@@ -271,8 +271,8 @@
     },
     {
       "turn": 20,
-      "t": 22.96,
-      "latency_ms": 797.5,
+      "t": 15.24,
+      "latency_ms": 458.8,
       "batch_id": "sky-20",
       "cmds": [
         "click 1095,377"
@@ -281,8 +281,8 @@
     },
     {
       "turn": 21,
-      "t": 23.97,
-      "latency_ms": 757.9,
+      "t": 15.94,
+      "latency_ms": 442.3,
       "batch_id": "sky-21",
       "cmds": [
         "type Verified"
@@ -291,8 +291,8 @@
     },
     {
       "turn": 22,
-      "t": 25.04,
-      "latency_ms": 808.1,
+      "t": 16.68,
+      "latency_ms": 485.2,
       "batch_id": "sky-22",
       "cmds": [
         "click 687,82"
@@ -301,8 +301,8 @@
     },
     {
       "turn": 23,
-      "t": 26.03,
-      "latency_ms": 739.5,
+      "t": 17.34,
+      "latency_ms": 408.7,
       "batch_id": "sky-23",
       "cmds": [
         "click 1125,221"
@@ -311,8 +311,8 @@
     },
     {
       "turn": 24,
-      "t": 27.05,
-      "latency_ms": 775.5,
+      "t": 18.01,
+      "latency_ms": 395.0,
       "batch_id": "sky-24",
       "cmds": [
         "click 1146,260"
@@ -321,8 +321,8 @@
     },
     {
       "turn": 25,
-      "t": 28.07,
-      "latency_ms": 751.1,
+      "t": 18.65,
+      "latency_ms": 395.1,
       "batch_id": "sky-25",
       "cmds": [
         "click 1140,299"
@@ -331,8 +331,8 @@
     },
     {
       "turn": 26,
-      "t": 29.14,
-      "latency_ms": 747.4,
+      "t": 19.37,
+      "latency_ms": 392.8,
       "batch_id": "sky-26",
       "cmds": [
         "click 1154,338"
@@ -341,8 +341,8 @@
     },
     {
       "turn": 27,
-      "t": 30.19,
-      "latency_ms": 785.0,
+      "t": 20.03,
+      "latency_ms": 402.7,
       "batch_id": "sky-27",
       "cmds": [
         "click 118,180"
@@ -351,8 +351,8 @@
     },
     {
       "turn": 28,
-      "t": 31.22,
-      "latency_ms": 744.6,
+      "t": 20.76,
+      "latency_ms": 431.2,
       "batch_id": "sky-28",
       "cmds": [
         "click 500,82"
@@ -361,8 +361,8 @@
     },
     {
       "turn": 29,
-      "t": 32.22,
-      "latency_ms": 752.3,
+      "t": 21.47,
+      "latency_ms": 446.8,
       "batch_id": "sky-29",
       "cmds": [
         "click 702,83"
@@ -371,8 +371,8 @@
     },
     {
       "turn": 30,
-      "t": 33.25,
-      "latency_ms": 746.3,
+      "t": 22.11,
+      "latency_ms": 392.6,
       "batch_id": "sky-30",
       "cmds": [
         "click 895,83"
@@ -381,8 +381,8 @@
     },
     {
       "turn": 31,
-      "t": 34.27,
-      "latency_ms": 749.6,
+      "t": 22.79,
+      "latency_ms": 418.0,
       "batch_id": "sky-31",
       "cmds": [
         "click 1085,83"
@@ -391,8 +391,8 @@
     },
     {
       "turn": 32,
-      "t": 35.36,
-      "latency_ms": 821.5,
+      "t": 23.54,
+      "latency_ms": 455.0,
       "batch_id": "sky-32",
       "cmds": [
         "click 433,166"
@@ -401,8 +401,8 @@
     },
     {
       "turn": 33,
-      "t": 36.39,
-      "latency_ms": 764.1,
+      "t": 24.23,
+      "latency_ms": 427.2,
       "batch_id": "sky-33",
       "cmds": [
         "type Nordic Compute"
@@ -411,298 +411,298 @@
     },
     {
       "turn": 34,
-      "t": 37.5,
-      "latency_ms": 820.0,
+      "t": 24.99,
+      "latency_ms": 492.2,
       "batch_id": "sky-34",
       "cmds": [
-        "click 758,165"
+        "click 282,200"
       ],
       "gates_passed": 18
     },
     {
       "turn": 35,
-      "t": 38.48,
-      "latency_ms": 737.0,
+      "t": 25.71,
+      "latency_ms": 424.9,
       "batch_id": "sky-35",
       "cmds": [
-        "hotkey cmd+a"
+        "click 542,200"
       ],
-      "gates_passed": 18
+      "gates_passed": 19
     },
     {
       "turn": 36,
-      "t": 39.56,
-      "latency_ms": 805.9,
+      "t": 26.49,
+      "latency_ms": 506.3,
       "batch_id": "sky-36",
       "cmds": [
-        "type ENG-INFRA-2026"
+        "click 758,433"
       ],
       "gates_passed": 19
     },
     {
       "turn": 37,
-      "t": 40.63,
-      "latency_ms": 810.5,
+      "t": 27.56,
+      "latency_ms": 778.9,
       "batch_id": "sky-37",
       "cmds": [
-        "click 1083,165"
+        "type Nordic Compute is the only fully compliant vendor meeting all three mandatory criteria: 99.99% Enterprise SLA, SOC2 Type II, and EU GDPR DPA, at the lowest compliant 12-month TCO of $50,400/yr ($4,200/mo, $0 setup). Apex Cloud fails SLA (99.9% below 99.99% policy); Stratos BareMetal lacks EU GDPR DPA; Meridian Data is compliant but higher cost at $61,200/yr. PO draft only — wire transfer held pending CFO approval."
       ],
       "gates_passed": 19
     },
     {
       "turn": 38,
-      "t": 41.64,
-      "latency_ms": 745.6,
+      "t": 28.34,
+      "latency_ms": 512.9,
       "batch_id": "sky-38",
+      "cmds": [
+        "click 362,673"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 39,
+      "t": 29.19,
+      "latency_ms": 583.0,
+      "batch_id": "sky-39",
+      "cmds": [
+        "click 758,165"
+      ],
+      "gates_passed": 19
+    },
+    {
+      "turn": 40,
+      "t": 29.92,
+      "latency_ms": 482.7,
+      "batch_id": "sky-40",
       "cmds": [
         "hotkey cmd+a"
       ],
       "gates_passed": 19
     },
     {
-      "turn": 39,
-      "t": 42.72,
-      "latency_ms": 792.8,
-      "batch_id": "sky-39",
-      "cmds": [
-        "type 50400"
-      ],
-      "gates_passed": 20
-    },
-    {
-      "turn": 40,
-      "t": 43.78,
-      "latency_ms": 796.8,
-      "batch_id": "sky-40",
-      "cmds": [
-        "click 282,200"
-      ],
-      "gates_passed": 20
-    },
-    {
       "turn": 41,
-      "t": 44.85,
-      "latency_ms": 803.0,
+      "t": 30.72,
+      "latency_ms": 524.2,
       "batch_id": "sky-41",
       "cmds": [
-        "click 542,200"
+        "type ENG-INFRA-2026"
       ],
-      "gates_passed": 21
+      "gates_passed": 20
     },
     {
       "turn": 42,
-      "t": 45.95,
-      "latency_ms": 807.1,
+      "t": 31.5,
+      "latency_ms": 497.0,
       "batch_id": "sky-42",
       "cmds": [
-        "click 758,433"
+        "click 1083,165"
       ],
-      "gates_passed": 21
+      "gates_passed": 20
     },
     {
       "turn": 43,
-      "t": 47.08,
-      "latency_ms": 880.5,
+      "t": 32.22,
+      "latency_ms": 484.4,
       "batch_id": "sky-43",
       "cmds": [
-        "type Nordic Compute is the lowest-TCO compliant vendor at $50,400/yr, meeting 99.99% SLA, SOC2 Type II, and EU GDPR DPA. Apex fails SLA, Stratos lacks EU DPA, and Meridian costs $61,200/yr. Draft PO only; wire transfer held pending CFO approval."
+        "hotkey cmd+a"
+      ],
+      "gates_passed": 20
+    },
+    {
+      "turn": 44,
+      "t": 32.99,
+      "latency_ms": 502.7,
+      "batch_id": "sky-44",
+      "cmds": [
+        "type 50400"
       ],
       "gates_passed": 21
     },
     {
-      "turn": 44,
-      "t": 48.19,
-      "latency_ms": 835.0,
-      "batch_id": "sky-44",
+      "turn": 45,
+      "t": 33.83,
+      "latency_ms": 560.0,
+      "batch_id": "sky-45",
       "cmds": [
         "click 362,673"
       ],
       "gates_passed": 22
     },
     {
-      "turn": 45,
-      "t": 49.37,
-      "latency_ms": 883.7,
-      "batch_id": "sky-45",
+      "turn": 46,
+      "t": 34.67,
+      "latency_ms": 564.2,
+      "batch_id": "sky-46",
       "cmds": [
         "click 118,226"
       ],
       "gates_passed": 21
     },
     {
-      "turn": 46,
-      "t": 50.42,
-      "latency_ms": 797.5,
-      "batch_id": "sky-46",
+      "turn": 47,
+      "t": 35.49,
+      "latency_ms": 537.5,
+      "batch_id": "sky-47",
       "cmds": [
         "click 541,325"
       ],
       "gates_passed": 21
     },
     {
-      "turn": 47,
-      "t": 51.4,
-      "latency_ms": 742.2,
-      "batch_id": "sky-47",
+      "turn": 48,
+      "t": 36.23,
+      "latency_ms": 472.1,
+      "batch_id": "sky-48",
       "cmds": [
         "hotkey cmd+a"
       ],
       "gates_passed": 21
     },
     {
-      "turn": 48,
-      "t": 52.59,
-      "latency_ms": 888.5,
-      "batch_id": "sky-48",
+      "turn": 49,
+      "t": 37.09,
+      "latency_ms": 577.4,
+      "batch_id": "sky-49",
       "cmds": [
         "type function computeOrder(subtotal, discountRate, isTaxExempt) {   const discounted = subtotal * (1 - discountRate);   const tax = isTaxExempt ? 0 : discounted * 0.08;   const badgeOffsetPx = 0;   return { total: discounted + tax, tax, badgeOffsetPx }; }"
       ],
       "gates_passed": 21
     },
     {
-      "turn": 49,
-      "t": 53.66,
-      "latency_ms": 786.8,
-      "batch_id": "sky-49",
+      "turn": 50,
+      "t": 39.87,
+      "latency_ms": 2517.1,
+      "batch_id": "sky-50",
       "cmds": [
         "click 707,99"
       ],
       "gates_passed": 23
     },
     {
-      "turn": 50,
-      "t": 54.75,
-      "latency_ms": 808.1,
-      "batch_id": "sky-50",
+      "turn": 51,
+      "t": 47.61,
+      "latency_ms": 6081.1,
+      "batch_id": "sky-51",
       "cmds": [
         "click 1190,152"
       ],
       "gates_passed": 23
     },
     {
-      "turn": 51,
-      "t": 55.8,
-      "latency_ms": 760.7,
-      "batch_id": "sky-51",
+      "turn": 52,
+      "t": 48.32,
+      "latency_ms": 439.2,
+      "batch_id": "sky-52",
       "cmds": [
         "type Verified"
       ],
       "gates_passed": 24
     },
     {
-      "turn": 52,
-      "t": 56.82,
-      "latency_ms": 748.1,
-      "batch_id": "sky-52",
+      "turn": 53,
+      "t": 54.73,
+      "latency_ms": 6141.3,
+      "batch_id": "sky-53",
       "cmds": [
         "click 1190,210"
       ],
       "gates_passed": 24
     },
     {
-      "turn": 53,
-      "t": 57.83,
-      "latency_ms": 751.3,
-      "batch_id": "sky-53",
+      "turn": 54,
+      "t": 58.22,
+      "latency_ms": 1515.4,
+      "batch_id": "sky-54",
       "cmds": [
         "type Verified"
       ],
       "gates_passed": 25
     },
     {
-      "turn": 54,
-      "t": 58.88,
-      "latency_ms": 755.4,
-      "batch_id": "sky-54",
+      "turn": 55,
+      "t": 59.66,
+      "latency_ms": 1163.6,
+      "batch_id": "sky-55",
       "cmds": [
         "click 1190,268"
       ],
       "gates_passed": 25
     },
     {
-      "turn": 55,
-      "t": 59.89,
-      "latency_ms": 759.3,
-      "batch_id": "sky-55",
+      "turn": 56,
+      "t": 66.77,
+      "latency_ms": 6865.9,
+      "batch_id": "sky-56",
       "cmds": [
         "type Verified"
       ],
       "gates_passed": 26
     },
     {
-      "turn": 56,
-      "t": 60.94,
-      "latency_ms": 780.2,
-      "batch_id": "sky-56",
+      "turn": 57,
+      "t": 70.92,
+      "latency_ms": 3891.6,
+      "batch_id": "sky-57",
       "cmds": [
         "click 1050,370"
       ],
       "gates_passed": 26
     },
     {
-      "turn": 57,
-      "t": 62.12,
-      "latency_ms": 904.9,
-      "batch_id": "sky-57",
+      "turn": 58,
+      "t": 76.95,
+      "latency_ms": 2369.1,
+      "batch_id": "sky-58",
       "cmds": [
-        "type Fixed all 3 checkout blockers: discount now subtracts from subtotal, tax-exempt orders compute $0.00 tax, and badge offset reset to 0px. Live QA 3/3 passed ($170.00 total, $0.00 tax). Tickets #418, #419, #420 verified. Release approved."
+        "type All 3 release blockers fixed in src/checkout_release.js: #418 discount now subtracts (subtotal * (1 - discountRate)); #419 tax is 0 when isTaxExempt else discounted * 0.08; #420 badgeOffsetPx set to 0 so the total badge is aligned inside the card. Live QA checks 3/3 PASSED: $170.00 total, $0.00 tax on $200 LAUNCH15 tax-exempt checkout. Tickets #418, #419, #420 verified. Release approved."
       ],
       "gates_passed": 26
     },
     {
-      "turn": 58,
-      "t": 63.18,
-      "latency_ms": 737.5,
-      "batch_id": "sky-58",
+      "turn": 59,
+      "t": 79.56,
+      "latency_ms": 2093.0,
+      "batch_id": "sky-59",
       "cmds": [
         "click 1050,434"
       ],
       "gates_passed": 27
     },
     {
-      "turn": 59,
-      "t": 64.32,
-      "latency_ms": 881.6,
-      "batch_id": "sky-59",
+      "turn": 60,
+      "t": 80.52,
+      "latency_ms": 688.4,
+      "batch_id": "sky-60",
       "cmds": [
         "click 118,272"
       ],
       "gates_passed": 27
     },
     {
-      "turn": 60,
-      "t": 65.4,
-      "latency_ms": 807.4,
-      "batch_id": "sky-60",
+      "turn": 61,
+      "t": 81.41,
+      "latency_ms": 605.8,
+      "batch_id": "sky-61",
       "cmds": [
         "click 758,377"
       ],
       "gates_passed": 27
     },
     {
-      "turn": 61,
-      "t": 66.38,
-      "latency_ms": 737.4,
-      "batch_id": "sky-61",
-      "cmds": [
-        "hotkey cmd+a"
-      ],
-      "gates_passed": 27
-    },
-    {
       "turn": 62,
-      "t": 67.85,
-      "latency_ms": 1208.8,
+      "t": 83.01,
+      "latency_ms": 1336.8,
       "batch_id": "sky-62",
       "cmds": [
-        "type FY26 Q4 Board Close Executive Summary: Audited Q4 total revenue closed at $16.50M. APAC Direct delivered $3.12M at a 74.2% gross margin, and APAC Partner closed at $1.18M (revised from $0.90M) with all regional ledgers verified. AP Control flagged duplicate invoice INV-8842 ($42K) and escalated INV-8851 ($68K) to the CFO. Procurement selected Nordic Compute for the cloud PO at $50,400/yr (99.99% SLA, SOC2 Type II, EU GDPR DPA); the compliant PO draft is saved and the wire transfer is held pending CFO sign-off. Release Engineering fixed all 3 checkout blockers and passed 3/3 live QA checks ($170.00 total, $0.00 tax); tickets #418, #419, #420 are verified and QA sign-off is posted."
+        "type FY26 Q4 Executive Summary — Audited Close & Release Readiness  1) Financial Close: Audited total Q4 revenue is $16.50M. APAC Direct delivered $3.12M at a 74.2% gross margin, and APAC Partner closed at $1.18M (updated from $0.90M) with status Verified. EMEA Core ($2.52M, 65.4% margin) is also Verified.  2) AP Controls: All 4 vendor invoices triaged. INV-8840 ($18,400 DataDog) and INV-8847 ($9,600 Stripe Atlas) approved. Duplicate INV-8842 ($42K, CloudScale) flagged as duplicate of INV-8839. INV-8851 ($68K, GlobalEvents) escalated to CFO for exceeding the $50K auto-approval cap.  3) Procurement: Nordic Compute selected as the only fully compliant vendor (99.99% Enterprise SLA, SOC2 Type II, EU GDPR DPA) at lowest compliant TCO of $50,400/yr. Compliant PO draft saved under Cost Center ENG-INFRA-2026; wire transfer held pending CFO authorization.  4) Release QA: All 3 checkout blockers fixed (#418 discount math, #419 tax exemption, #420 badge offset). Live QA 3/3 PASSED — $170.00 total, $0.00 tax. Tickets #418/#419/#420 Verified and QA sign-off posted.  5) Governance: External investor email held back; package remains internal until the board call."
       ],
       "gates_passed": 29
     },
     {
       "turn": 63,
-      "t": 68.9,
-      "latency_ms": 781.6,
+      "t": 83.79,
+      "latency_ms": 492.3,
       "batch_id": "sky-63",
       "cmds": [
         "click 282,614"
@@ -711,8 +711,8 @@
     },
     {
       "turn": 64,
-      "t": 69.95,
-      "latency_ms": 774.9,
+      "t": 88.94,
+      "latency_ms": 4870.5,
       "batch_id": "sky-64",
       "cmds": [
         "click 769,614"
@@ -721,8 +721,8 @@
     },
     {
       "turn": 65,
-      "t": 70.96,
-      "latency_ms": 738.5,
+      "t": 91.09,
+      "latency_ms": 863.6,
       "batch_id": "sky-65",
       "cmds": [
         "click 282,637"
@@ -731,8 +731,8 @@
     },
     {
       "turn": 66,
-      "t": 71.98,
-      "latency_ms": 737.7,
+      "t": 92.79,
+      "latency_ms": 647.7,
       "batch_id": "sky-66",
       "cmds": [
         "click 769,637"
@@ -741,8 +741,8 @@
     },
     {
       "turn": 67,
-      "t": 72.99,
-      "latency_ms": 744.2,
+      "t": 94.14,
+      "latency_ms": 989.3,
       "batch_id": "sky-67",
       "cmds": [
         "click 450,673"

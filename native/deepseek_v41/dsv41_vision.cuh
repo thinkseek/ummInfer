@@ -76,15 +76,23 @@ struct VisionEncodeOutput {
 class Dsv41VisionEncoder {
  public:
   // Loads vision.*, aligner.*, and optional image_{start,newline,end} from model_dir.
+  // When tp_world > 1 (2 or 4), shards ViT heads/MLP and Aligner across GPUs;
+  // call link_tp_peers() after constructing all ranks before encoding.
   Dsv41VisionEncoder(const Dsv41Config& cfg, const std::string& model_dir,
-                     int device_id = 0);
+                     int device_id = 0, int tp_rank = 0, int tp_world = 1);
   // Overload reusing an already-opened Dsv41Safetensors handle.
   Dsv41VisionEncoder(const Dsv41Config& cfg, const Dsv41Safetensors& weights,
-                     int device_id = 0);
+                     int device_id = 0, int tp_rank = 0, int tp_world = 1);
   ~Dsv41VisionEncoder();
 
   Dsv41VisionEncoder(const Dsv41VisionEncoder&) = delete;
   Dsv41VisionEncoder& operator=(const Dsv41VisionEncoder&) = delete;
+
+  // Wire zero-NCCL NVLink P2P AllReduce buffers & barriers across all TP ranks.
+  static void link_tp_peers(const std::vector<Dsv41VisionEncoder*>& peers);
+
+  int tp_rank() const;
+  int tp_world() const;
 
   const Dsv41VisionConfig& vision_config() const;
   bool has_delimiter_embeddings() const;
@@ -95,6 +103,12 @@ class Dsv41VisionEncoder {
   // Returns device BF16 pointer [n_llm_h * n_llm_w, 5120].
   VisionEncodeOutput encode_patches_to_device_bf16(
       const uint16_t* patches_bf16_host, int n_vit_h, int n_vit_w,
+      void* cuda_stream = nullptr);
+
+  // Run ViT + Aligner + delimiter span build on pre-built host BF16 patches
+  // (avoids redundant CPU resize/patchify across TP ranks).
+  VisionEncodeOutput encode_patches_span_to_device_bf16(
+      const uint16_t* patches_bf16_host, const VisionImagePlan& plan,
       void* cuda_stream = nullptr);
 
   // End-to-end RGB uint8 HWC -> preprocess -> ViT + Aligner -> full image span
