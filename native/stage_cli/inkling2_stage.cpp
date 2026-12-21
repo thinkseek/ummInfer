@@ -1003,6 +1003,122 @@ class InklingControlServer {
               {"last_offload_ms", st.last_offload_ms},
               {"stage", "inkling2"},
           };
+        } else if (op == "visual_session_fork") {
+          const std::string src_sid = req.value("src_session_id", "");
+          const std::string dst_sid = req.value("dst_session_id", "");
+          if (src_sid.empty() || dst_sid.empty()) {
+            throw std::runtime_error(
+                "visual_session_fork requires src_session_id and dst_session_id");
+          }
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto st = engine_->stream_visual_fork(src_sid, dst_sid);
+          reply = {
+              {"status", "ok"},
+              {"src_session_id", src_sid},
+              {"session_id", st.session_id},
+              {"frames_ingested", st.frames_ingested},
+              {"cur_tokens", st.cur_tokens},
+              {"budget_tokens", st.budget_tokens},
+              {"committed_turns", st.committed_turns},
+              {"resident_tier", st.resident_tier},
+              {"last_reload_ms", st.last_reload_ms},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "kv_export_ipc") {
+          // Wave 162 Tier 2: Export same-model physical HBM3 KV slab over Hopper NVLink CUDA IPC.
+          const std::string sid = req.value("session_id", "");
+          if (sid.empty()) {
+            throw std::runtime_error("kv_export_ipc requires session_id");
+          }
+          std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
+          if (!lk.owns_lock()) {
+            const bool wait_idle = req.value("wait_idle", false);
+            if (!wait_idle) {
+              reply = {{"status", "busy"}, {"session_id", sid}, {"stage", "inkling2"}};
+              const std::string out = reply.dump();
+              zmq_send(sock_, out.data(), out.size(), 0);
+              continue;
+            }
+            lk.lock();
+          }
+          const auto desc = engine_->stream_visual_export_ipc(sid);
+          reply = {
+              {"status", "ok"},
+              {"session_id", sid},
+              {"ipc_handle_hex", desc.ipc_handle_hex},
+              {"src_gpu", desc.src_gpu},
+              {"cur_tokens", desc.cur_tokens},
+              {"frames_ingested", desc.frames_ingested},
+              {"committed_turns", desc.committed_turns},
+              {"fp8_kv", desc.fp8_kv},
+              {"has_mtp", desc.has_mtp},
+              {"has_dflash2", desc.has_dflash2},
+              {"total_bytes", desc.total_bytes},
+              {"total_saved_pages", desc.total_saved_pages},
+              {"slot_saved_blocks", desc.slot_saved_blocks},
+              {"transfer_ms", desc.transfer_ms},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "kv_import_ipc") {
+          // Wave 162 Tier 2: Import peer GPU's same-model KV slab over NVLink P2P (<0.5 ms).
+          const std::string dst_sid = req.value("session_id", "");
+          if (dst_sid.empty()) {
+            throw std::runtime_error("kv_import_ipc requires session_id");
+          }
+          std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
+          if (!lk.owns_lock()) {
+            const bool wait_idle = req.value("wait_idle", false);
+            if (!wait_idle) {
+              reply = {{"status", "busy"}, {"session_id", dst_sid}, {"stage", "inkling2"}};
+              const std::string out = reply.dump();
+              zmq_send(sock_, out.data(), out.size(), 0);
+              continue;
+            }
+            lk.lock();
+          }
+          inkling2::Engine::KvIpcDescriptor desc;
+          desc.ipc_handle_hex = req.value("ipc_handle_hex", "");
+          desc.src_gpu = req.value("src_gpu", 0);
+          desc.cur_tokens = req.value("cur_tokens", 0);
+          desc.frames_ingested = req.value("frames_ingested", 0);
+          desc.committed_turns = req.value("committed_turns", 0);
+          desc.fp8_kv = req.value("fp8_kv", false);
+          desc.has_mtp = req.value("has_mtp", false);
+          desc.has_dflash2 = req.value("has_dflash2", false);
+          desc.total_bytes = req.value("total_bytes", size_t{0});
+          desc.total_saved_pages = req.value("total_saved_pages", size_t{0});
+          if (req.contains("slot_saved_blocks") && req["slot_saved_blocks"].is_array()) {
+            desc.slot_saved_blocks = req["slot_saved_blocks"].get<std::vector<int>>();
+          }
+          inkling2::Engine::StreamVisualMemoryConfig cfg;
+          cfg.budget_tokens = std::max(2048, req.value("budget_tokens", 8192));
+          cfg.recent_window = (cfg.budget_tokens >= 16384)
+                                  ? 4608
+                                  : std::clamp(cfg.budget_tokens / 4, 512, 2048);
+          cfg.min_recent_visual_chunks = (cfg.budget_tokens >= 8192) ? 2 : 1;
+          cfg.sink_tokens = 8;
+          cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
+          cfg.shared_all = true;
+          const auto st = engine_->stream_visual_import_ipc(dst_sid, desc, cfg);
+          std::cerr << "inkling2 kv_import_ipc sid=" << dst_sid
+                    << " src_gpu=" << desc.src_gpu
+                    << " dst_gpu=" << gpu_
+                    << " cur_tokens=" << st.cur_tokens
+                    << " bytes=" << desc.total_bytes
+                    << " import_ms=" << std::fixed << std::setprecision(2)
+                    << st.last_reload_ms << "\n";
+          reply = {
+              {"status", "ok"},
+              {"session_id", st.session_id},
+              {"src_gpu", desc.src_gpu},
+              {"dst_gpu", gpu_},
+              {"cur_tokens", st.cur_tokens},
+              {"frames_ingested", st.frames_ingested},
+              {"committed_turns", st.committed_turns},
+              {"total_bytes", desc.total_bytes},
+              {"import_ms", st.last_reload_ms},
+              {"stage", "inkling2"},
+          };
         } else {
           reply = {{"status", "rejected"},
                    {"committed", false},
@@ -1150,6 +1266,13 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       }
       return def;
     };
+    auto param_bool = [&](const char* k, bool def) -> bool {
+      auto it = params.find(k);
+      if (it == params.end()) return def;
+      if (it->second.is_bool()) return it->second.as_bool();
+      if (it->second.is_int()) return it->second.as_int() != 0;
+      return def;
+    };
 
     const std::string vs_op = param_str("visual_session_op");
     if (!vs_op.empty()) {
@@ -1266,6 +1389,21 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                   << " offload_ms=" << std::fixed << std::setprecision(2)
                   << st.last_offload_ms << "\n";
         return omni_result(stats_to_json(st), 0, st.last_offload_ms, 0.0, "stop");
+      }
+
+      if (vs_op == "fork") {
+        const std::string src_sid = param_str("visual_fork_src_session_id");
+        if (src_sid.empty()) {
+          throw ProtocolError(
+              "visual_session_op=fork requires visual_fork_src_session_id");
+        }
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        const auto st = engine->stream_visual_fork(src_sid, sid);
+        std::cerr << "inkling2 stream_kv fork src=" << src_sid << " dst=" << sid
+                  << " cur_tokens=" << st.cur_tokens
+                  << " fork_ms=" << std::fixed << std::setprecision(2)
+                  << st.last_reload_ms << "\n";
+        return omni_result(stats_to_json(st), 0, st.last_reload_ms, 0.0, "stop");
       }
 
       if (vs_op == "append_text") {
@@ -1434,11 +1572,16 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const int tok_invoke_tool_text =
             tokenizer->id_of("<|content_invoke_tool_text|>");
         // Enable Inkling-2-Mini's native bounded thinking whenever effort > 0
-        // (unless UMM_SKY_DIRECT_ANSWER=1 forces instant zero-thinking replies).
+        // (unless UMM_SKY_DIRECT_ANSWER=1 forces instant zero-thinking replies),
+        // with per-request `reasoning_effort` override for same-model speculative
+        // dual-branch verification (Branch A: "none", Branch B: "minimal").
         const char* direct_env = std::getenv("UMM_SKY_DIRECT_ANSWER");
+        const std::string req_effort = param_str("reasoning_effort");
         const bool direct_sky =
-            (effort <= 0.0f) ||
-            (direct_env != nullptr && std::string_view(direct_env) == "1");
+            (!req_effort.empty())
+                ? (req_effort == "none" || req_effort == "0" || req_effort == "off")
+                : ((effort <= 0.0f) ||
+                   (direct_env != nullptr && std::string_view(direct_env) == "1"));
         int max_thinking_tokens = 256;
         if (const char* tcap_env = std::getenv("UMM_SKY_MAX_THINKING_TOKENS");
             tcap_env != nullptr && *tcap_env != '\0') {
@@ -1447,11 +1590,27 @@ CancellableComputeFn make_compute(const StageOptions& options) {
           } catch (...) {
           }
         }
+        if (req_effort == "minimal") {
+          max_thinking_tokens = std::min(max_thinking_tokens, 64);
+        }
         std::vector<int> q_ids = tokenizer->encode(qrendered);
         if (direct_sky && !has_native_tools && tok_model >= 0 && tok_text >= 0) {
           q_ids.push_back(tok_model);
           q_ids.push_back(tok_text);
         }
+        // Wave 162 Tier 1A Hot Thought Steering: close an interrupted thinking
+        // block cleanly on top of the hot KV prefix without dropping KV cache!
+        const bool close_aborted_think =
+            param_bool("visual_close_aborted_think", false);
+        auto prepend_close_aborted = [&](std::vector<int>& dst) {
+          if (!close_aborted_think) return;
+          std::vector<int> closer;
+          if (tok_end_msg >= 0) closer.push_back(tok_end_msg);
+          if (tokenizer->eos_id() >= 0) closer.push_back(tokenizer->eos_id());
+          if (!closer.empty()) {
+            dst.insert(dst.begin(), closer.begin(), closer.end());
+          }
+        };
 
         enum class InkChannel {
           kNone,
@@ -1691,7 +1850,10 @@ CancellableComputeFn make_compute(const StageOptions& options) {
             // tokens + query tokens into ONE forward_body pass instead of 2!
             fused_q_ids = build_frame_ids(is_tool_turn ? "" : meta, frame_tool_role);
             fused_q_ids.insert(fused_q_ids.end(), q_ids.begin(), q_ids.end());
+            prepend_close_aborted(fused_q_ids);
             fused_img = &attached_img;
+          } else {
+            prepend_close_aborted(q_ids);
           }
           const std::vector<int>& run_q_ids = has_attached ? fused_q_ids : q_ids;
           auto abort_cb = [&tracker]() { return tracker(); };

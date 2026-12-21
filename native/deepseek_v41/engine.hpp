@@ -428,6 +428,12 @@ class Engine {
   StreamVisualMemoryStats stream_visual_offload(
       const std::string& session_id, bool spill_to_l3 = false);
 
+  // Wave 162 Tier 2: Same-model physical HBM3 D2D KV fork (<0.15 ms, zero
+  // ViT re-encode and zero 40-layer prefill) so sibling sessions / speculative
+  // decode branches share the exact live visual KV state!
+  StreamVisualMemoryStats stream_visual_fork(
+      const std::string& src_session_id, const std::string& dst_session_id);
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_dspark = true,

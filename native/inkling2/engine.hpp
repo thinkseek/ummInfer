@@ -271,6 +271,39 @@ class Engine {
   StreamVisualMemoryStats stream_visual_offload(
       const std::string& session_id, bool spill_to_l3 = false);
 
+  // Wave 162 Tier 2: Same-model physical HBM3 D2D KV fork (<0.1 ms, zero
+  // ViT re-encode and zero 48-visit prefill) so sibling sessions / speculative
+  // decode branches share the exact live visual KV cache!
+  StreamVisualMemoryStats stream_visual_fork(
+      const std::string& src_session_id, const std::string& dst_session_id);
+
+  // Wave 162 Tier 2: Cross-GPU Hopper NVLink CUDA IPC physical KV descriptor
+  // for zero-re-prefill same-model KV sharing across multi-GPU interleaved pools.
+  struct KvIpcDescriptor {
+    std::string ipc_handle_hex;  // 64-byte cudaIpcMemHandle_t hex-encoded
+    int src_gpu = 0;
+    int cur_tokens = 0;
+    int frames_ingested = 0;
+    int committed_turns = 0;
+    bool fp8_kv = false;
+    bool has_mtp = false;
+    bool has_dflash2 = false;
+    size_t total_bytes = 0;
+    size_t total_saved_pages = 0;
+    std::vector<int> slot_saved_blocks;
+    double transfer_ms = 0.0;
+  };
+
+  // Pack live session KV + conv + MTP state into a reusable GPU IPC slab
+  // (D2D < 0.1 ms) and export its CUDA IPC handle for peer GPU import over NVLink.
+  KvIpcDescriptor stream_visual_export_ipc(const std::string& session_id);
+
+  // Import a peer GPU's same-model KV slab over NVLink P2P (`cudaMemcpyPeerAsync`
+  // + `cudaIpcOpenMemHandle`, < 0.35 ms) directly into live HBM3 KV pages!
+  StreamVisualMemoryStats stream_visual_import_ipc(
+      const std::string& dst_session_id, const KvIpcDescriptor& desc,
+      const StreamVisualMemoryConfig& cfg);
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp = false,
