@@ -109,8 +109,11 @@ inline void cpu_relax() {
 #endif
 }
 
-constexpr int kMaxPrefillChunk = 512;
-// Lamport mailbox capacity (tokens per generation). Sized to a full 512-token
+// Wave 163: Full-frame single-pass prefill chunk (1536 tokens covers full
+// 1280x720 [~618 tok] and 1722x966 Retina [~1,350 tok] desktop frames in ONE
+// 384-expert weight-read pass instead of 2-3 redundant passes!).
+constexpr int kMaxPrefillChunk = 1536;
+// Lamport mailbox capacity (tokens per generation). Sized to a full 1536-token
 // prefill chunk so plain BF16 all-reduce completes in ONE NVSwitch barrier;
 // the fused GEMM-publish decode/verify path stays restricted to m<=kDecodeMaxM.
 constexpr int kLamportCapM = kMaxPrefillChunk;
@@ -119,11 +122,10 @@ constexpr int kLamportCapM = kMaxPrefillChunk;
 // indexer is micro-batched in chunks of this size. topk_indices stays full M
 // because sparse attention consumes every row of the chunk.
 constexpr int kPrefillIdxBatch = 64;
-// Backbone SWA ring capacity: must exceed kMaxPrefillChunk (512) + kSwaWindow (128) = 640
-// so neither M=6 verify nor 512-token chunked prefill can ever overwrite live causal
-// SWA slots before sparse_mla reads them (40 * 1024 * 544B = 22.3 MB VRAM total,
-// and makes M=6 verify SWA backup/restore 100% unnecessary!).
-constexpr int kSwaRingSlots = 1024;
+// Backbone SWA ring capacity: power-of-2 > kMaxPrefillChunk (1536) + kSwaWindow (128) = 1664
+// so neither M=6 verify nor 1536-token single-pass prefill can ever overwrite live causal
+// SWA slots before sparse_mla reads them (40 * 2048 * 544B = 44.6 MB VRAM total).
+constexpr int kSwaRingSlots = 2048;
 constexpr int kSwaRingMask = kSwaRingSlots - 1;
 constexpr int kDsparkSwaSlots = kSwaWindow + kDsparkBlockSize;  // 133
 constexpr size_t kMaxPrefixEntries = 4;

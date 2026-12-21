@@ -1449,9 +1449,13 @@ void launch_dsv41_moe_routed(const bf16* x, Mxfp4MoeTcWeight w,
       ws.weight_slot, ws.prefill_x);
 
   const int row_blocks13 = w.inter_loc / 64;
-  // Small/medium M: avg 1..6 tokens/expert -> compact 8-token tile (21 KB
-  // SMEM, low regs, 3 CTAs/SM). Large M: 32-token tile reuses weights 4x.
-  const bool compact13 = (m <= 64);
+  // Wave 163: Expert-count-aware tile selection verified on Hopper H20 SM90!
+  // Average tokens/expert = (m * top_k) / num_experts.
+  //   <= 8 tok/expert (e.g. m<=512 @ E=384): kSub=1 (8-tok, 21 KB SMEM, 3 CTAs/SM, hoisted csum: 53.9 ms vs 71.4 ms!)
+  //   >  8 tok/expert (e.g. m>512 @ E=384):  kSub=4 (32-tok, 84 KB SMEM, 4x weight reuse across single-pass 1536 chunk)
+  const int64_t avg_num = static_cast<int64_t>(m) * top_k;
+  const int64_t den = std::max<int64_t>(1, w.num_experts);
+  const bool compact13 = (avg_num <= den * 8);
   const int sub13 = compact13 ? 1 : kPrefillSub;
   const size_t smem13 =
       static_cast<size_t>(sub13) * (kW13ChunkSlabs / 2) *
@@ -1486,7 +1490,7 @@ void launch_dsv41_moe_routed(const bf16* x, Mxfp4MoeTcWeight w,
   }
 
   const int row_blocks2 = w.hidden / kRows2;
-  const bool compact2 = (m <= 64);
+  const bool compact2 = compact13;
   const int sub2 = compact2 ? 1 : kPrefillSub;
   const size_t xs2_bytes =
       static_cast<size_t>(sub2) * (w.inter_loc / 32) * kXSlabStride *

@@ -894,9 +894,17 @@ VisionImagePlan plan_vision_image_grid(int width, int height,
       static_cast<double>(w) > static_cast<double>(h) * (*vc.max_wh_ratio)) {
     w = static_cast<int>(static_cast<double>(h) * (*vc.max_wh_ratio));
   }
-  if (static_cast<int64_t>(w) * static_cast<int64_t>(h) < vc.min_pixels) {
+  int eff_min_pixels = vc.min_pixels;
+  if (const char* env_mp = std::getenv("UMM_DSV41_MIN_PIXELS");
+      env_mp != nullptr && *env_mp != '\0') {
+    const int parsed = std::atoi(env_mp);
+    if (parsed >= p * r * p * r && parsed <= vc.min_pixels) {
+      eff_min_pixels = parsed;
+    }
+  }
+  if (static_cast<int64_t>(w) * static_cast<int64_t>(h) < eff_min_pixels) {
     const double ratio =
-        std::sqrt(static_cast<double>(vc.min_pixels) /
+        std::sqrt(static_cast<double>(eff_min_pixels) /
                   (static_cast<double>(w) * static_cast<double>(h)));
     w = static_cast<int>(static_cast<double>(w) * ratio);
     h = static_cast<int>(static_cast<double>(h) * ratio);
