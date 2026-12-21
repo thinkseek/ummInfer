@@ -182,11 +182,11 @@ zig-out/bin/umm-infer serve --host 127.0.0.1 --port 43500 --realtime-port 43501 
   --completion ipc:///tmp/umm/done --abort ipc:///tmp/umm/abort
 ```
 
-*(See [docs/native-service.md](docs/native-service.md) for supervised multi-worker startup and optional voice/video generation.)*
+*(See [docs/production-deployment.md](docs/production-deployment.md) for single-domain HTTPS/WSS `:443` edge proxies (`deploy/Caddyfile.example`, `deploy/nginx-umminfer.conf.example`), `systemd` supervision, Tailscale private networking, and multi-user session-sticky scaling; see [docs/native-service.md](docs/native-service.md) for legacy multi-stage topology.)*
 
 ### 3. Use It (Desktop App, Browser Studio & API)
 
-- **macOS Native Desktop App**: Build and install with `clients/ummmlx/Scripts/build.sh release` — ships with single-pass fused screen control, non-blocking async tools, `Workspace / General / Reflex` profiles, floating overlay, and full-duplex voice steering.
+- **macOS Native Desktop App**: Build and install with `clients/ummmlx/Scripts/build.sh release --install` (preserves persistent certificate signing so macOS Screen Recording & Accessibility grants survive rebuilds) — zero-config Sky Live out of the box with auto gateway discovery, single-pass fused screen control, non-blocking async tools, one-click mic mute (`⌘⇧M`), floating overlay, and full-duplex voice steering.
 - **Browser Realtime Studio**: Visit `http://127.0.0.1:43500/live.html` for live voice, screen/camera sharing, fused async tool cards, and Guardian safety approvals.
 - **OpenAI-Compatible API**: Call `http://127.0.0.1:43500/v1/chat/completions` for chat/coding/multimodal reasoning or connect to `ws://127.0.0.1:43501/v1/realtime`.
 
@@ -234,7 +234,7 @@ docs/                      Architecture notes, supported models, and deployment 
 - **`2048` Speed & Pure-Vision Clear Benchmark**: [benchmarks/bench_2048_time/README.md](benchmarks/bench_2048_time/README.md)
 - **Long-Horizon Memory Benchmark**: [benchmarks/sky_longbench/README.md](benchmarks/sky_longbench/README.md)
 - **Architecture & Supported Models**: [docs/architecture.md](docs/architecture.md) · [docs/model-support.md](docs/model-support.md) · [docs/full-duplex.md](docs/full-duplex.md)
-- **Deployment & Clients**: [docs/native-service.md](docs/native-service.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
+- **Production Deployment & Clients**: [docs/production-deployment.md](docs/production-deployment.md) · [docs/native-service.md](docs/native-service.md) · [web/README.md](web/README.md) · [clients/ummmlx/README.md](clients/ummmlx/README.md)
 
 ## License
 

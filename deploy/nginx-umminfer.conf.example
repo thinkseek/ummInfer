@@ -1,0 +1,58 @@
+# ummInfer Production Edge Proxy (Nginx — HTTPS + WSS + Session-Sticky Upstream)
+#
+# Install into /etc/nginx/sites-available/umminfer.conf, replace sky.example.com
+# and TLS certificate paths, then reload nginx.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# Stateful Rolling Visual KV Cache requires session-sticky routing across replicas.
+upstream umminfer_http {
+    hash $http_x_session_id$remote_addr consistent;
+    server 127.0.0.1:43500 max_fails=3 fail_timeout=15s;
+    keepalive 64;
+}
+
+upstream umminfer_realtime {
+    hash $arg_session_id$http_x_session_id$remote_addr consistent;
+    server 127.0.0.1:43501 max_fails=3 fail_timeout=15s;
+    keepalive 64;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name sky.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/sky.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sky.example.com/privkey.pem;
+
+    client_max_body_size 64m;
+
+    # Full-duplex WebSocket realtime endpoint
+    location /v1/realtime {
+        proxy_pass http://umminfer_realtime;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # OpenAI-compatible HTTP + SSE endpoints and Browser Studio
+    location / {
+        proxy_pass http://umminfer_http;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+    }
+}

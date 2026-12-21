@@ -21,6 +21,18 @@ struct SkyLiveTests {
             model: "omni"
         )
         #expect(u2?.absoluteString == "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=omni")
+
+        let u3 = SkyRealtimeWire.buildWebSocketURL(
+            baseEndpoint: "http://127.0.0.1:43510/v1",
+            model: "inkling2-native"
+        )
+        #expect(u3?.absoluteString == "ws://127.0.0.1:43511/v1/realtime?intent=transcription&model=inkling2-native")
+
+        let uProd = SkyRealtimeWire.buildWebSocketURL(
+            baseEndpoint: "https://sky.example.com/v1",
+            model: "deepseek-v41-native"
+        )
+        #expect(uProd?.absoluteString == "wss://sky.example.com/v1/realtime?intent=transcription&model=deepseek-v41-native")
     }
 
     @Test("Session update sets text-only audio_output=null and computer_use visual_shared budget")
