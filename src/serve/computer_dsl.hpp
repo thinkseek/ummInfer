@@ -2912,9 +2912,28 @@ class SkyTagStreamFilter {
     thinking_need_sep_ = false;
     last_ref_label_.clear();
     commands_.clear();
+    dispatched_count_ = 0;
     groundings_.clear();
     parse_errors_.clear();
   }
+
+  // True while actively streaming inside a `<think>...</think>` reasoning block.
+  bool in_thinking_tag() const noexcept { return in_tag_ == TagKind::kThink; }
+
+  // Drains newly closed commands parsed since the last drain call so the
+  // realtime gateway can emit safe desktop actions mid-stream BEFORE EOS!
+  // Keeps `commands()` intact for full-turn history & accounting.
+  std::vector<SkyCommand> drain_new_commands() {
+    std::vector<SkyCommand> out;
+    if (dispatched_count_ < commands_.size()) {
+      out.assign(commands_.begin() + static_cast<std::ptrdiff_t>(dispatched_count_),
+                 commands_.end());
+      dispatched_count_ = commands_.size();
+    }
+    return out;
+  }
+
+  size_t dispatched_command_count() const noexcept { return dispatched_count_; }
 
   // Call when the prompt already opened `<think>` (DeepSeek-V4.1 thinking mode)
   // so streamed completion bytes start inside `<think>` until `</think>`.
@@ -3298,6 +3317,7 @@ class SkyTagStreamFilter {
   bool thinking_need_sep_ = false;
   std::string last_ref_label_;
   std::vector<SkyCommand> commands_;
+  size_t dispatched_count_ = 0;
   std::vector<SkyGroundingHit> groundings_;
   std::vector<std::string> parse_errors_;
 };

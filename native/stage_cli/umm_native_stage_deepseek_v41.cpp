@@ -998,6 +998,16 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         return omni_result(visual_stats_to_json(st).dump(), 0,
                            st.last_offload_ms, 0.0, "stop");
       }
+      if (vs_op == "fork") {
+        const std::string src_sid = param_str("visual_src_session_id");
+        if (src_sid.empty()) {
+          throw ProtocolError("visual_session_op=fork requires visual_src_session_id");
+        }
+        std::lock_guard<std::mutex> lock(*engine_mu);
+        const auto st = engine->stream_visual_fork(src_sid, sid);
+        return omni_result(visual_stats_to_json(st).dump(), 0,
+                           st.last_prefill_ms, 0.0, "stop");
+      }
       if (vs_op == "reset") {
         const auto sys_ids = build_sys_ids();
         const auto vcfg = make_vs_cfg();
@@ -1074,6 +1084,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         const bool stream_commit = param_bool("visual_stream_commit", true);
         const bool close_aborted_tool =
             param_bool("visual_close_aborted_tool", false);
+        const bool close_aborted_think =
+            param_bool("visual_close_aborted_think", false);
         const std::string vs_meta = param_str("visual_frame_meta");
         const std::string vs_tools = param_str("visual_tools_json");
         const std::string vs_tool_name = param_str("visual_tool_name");
@@ -1308,6 +1320,12 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             // [obs + <image> + <|Assistant|> + </think>] into ONE single
             // 40-layer prefill pass instead of two separate weight-read passes!
             if (prepend_eos) q_ids.push_back(dsv::kEosTokenId);
+            if (close_aborted_think && prev_committed > 0 && !prepend_eos) {
+              // Hot Thought Steering: close aborted `<think>` cleanly on the
+              // existing hot KV cache (zero re-prefill!) before pivoting.
+              q_ids.push_back(dsv::kThinkEndId);
+              q_ids.push_back(dsv::kEosTokenId);
+            }
             if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
               append_aborted_tool_closure(q_ids);
             }
@@ -1334,6 +1352,10 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
             fused_img = &attached_img;
           } else {
             if (prepend_eos) q_ids.push_back(dsv::kEosTokenId);
+            if (close_aborted_think && prev_committed > 0 && !prepend_eos) {
+              q_ids.push_back(dsv::kThinkEndId);
+              q_ids.push_back(dsv::kEosTokenId);
+            }
             if (!last_is_tool && close_aborted_tool && prev_committed > 0) {
               append_aborted_tool_closure(q_ids);
             }

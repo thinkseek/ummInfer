@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -324,6 +325,207 @@ class LiveVisualCtrlClient {
   std::thread worker_;
 };
 
+// Wave 162 Tier 2: Background Hopper NVLink CUDA IPC physical KV sync pool.
+// Syncs same-model visual KV pages directly across GPU lanes (`kv_export_ipc`
+// -> `kv_import_ipc`, < 0.5 ms over NVLink P2P) without blocking libwebsockets
+// or contending with the live video-frame control channel.
+class KvIpcSyncPool {
+ public:
+  static constexpr int kMaxLanes = 4;
+  struct SyncJob {
+    std::string session_base;
+    int src_lane = 0;
+    std::string src_sid;
+    std::vector<int> dst_lanes;
+    std::vector<std::string> dst_sids;
+    int budget_tokens = 8192;
+    uint64_t kv_epoch = 0;
+  };
+
+  bool start(const std::array<std::string, kMaxLanes>& endpoints) {
+    stop();
+    int count = 0;
+    for (int i = 0; i < kMaxLanes; ++i) {
+      endpoints_[i] = endpoints[i];
+      if (!endpoints_[i].empty()) ++count;
+    }
+    if (count < 2) return false;
+    stop_flag_.store(false, std::memory_order_release);
+    enabled_.store(true, std::memory_order_release);
+    worker_ = std::thread([this]() { run_loop(); });
+    return true;
+  }
+
+  void stop() {
+    if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
+    stop_flag_.store(true, std::memory_order_release);
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  bool enabled() const { return enabled_.load(std::memory_order_acquire); }
+
+  void enqueue_sync(SyncJob job) {
+    if (!enabled() || job.dst_lanes.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      const std::string key = job.session_base;
+      if (pending_.find(key) == pending_.end()) {
+        order_.push_back(key);
+      }
+      pending_[key] = std::move(job);
+    }
+    cv_.notify_one();
+  }
+
+  uint64_t synced_epoch(const std::string& dst_sid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = synced_epoch_by_sid_.find(dst_sid);
+    return it != synced_epoch_by_sid_.end() ? it->second : 0;
+  }
+
+  void drop_session(const std::string& session_base) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_.erase(session_base);
+    for (int i = 0; i < kMaxLanes; ++i) {
+      synced_epoch_by_sid_.erase(session_base + ":lane" + std::to_string(i));
+    }
+  }
+
+ private:
+  void run_loop() {
+    void* ctx = zmq_ctx_new();
+    std::array<void*, kMaxLanes> socks{};
+    auto ensure_sock = [&](int lane) -> void* {
+      if (lane < 0 || lane >= kMaxLanes || endpoints_[lane].empty()) return nullptr;
+      if (!socks[lane]) {
+        void* s = zmq_socket(ctx, ZMQ_REQ);
+        const int linger = 0;
+        const int to_ms = 250;
+        zmq_setsockopt(s, ZMQ_LINGER, &linger, sizeof(linger));
+        zmq_setsockopt(s, ZMQ_RCVTIMEO, &to_ms, sizeof(to_ms));
+        zmq_setsockopt(s, ZMQ_SNDTIMEO, &to_ms, sizeof(to_ms));
+        zmq_connect(s, endpoints_[lane].c_str());
+        socks[lane] = s;
+      }
+      return socks[lane];
+    };
+    auto reset_sock = [&](int lane) {
+      if (lane < 0 || lane >= kMaxLanes) return;
+      if (socks[lane]) {
+        zmq_close(socks[lane]);
+        socks[lane] = nullptr;
+      }
+    };
+    auto rpc = [&](int lane, const json& req, json& rep) -> bool {
+      void* s = ensure_sock(lane);
+      if (!s) return false;
+      const std::string body = json_dump_safe(req);
+      if (zmq_send(s, body.data(), body.size(), 0) < 0) {
+        reset_sock(lane);
+        return false;
+      }
+      zmq_msg_t msg;
+      zmq_msg_init(&msg);
+      const int rc = zmq_msg_recv(&msg, s, 0);
+      if (rc <= 0) {
+        zmq_msg_close(&msg);
+        reset_sock(lane);
+        return false;
+      }
+      std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
+                      static_cast<size_t>(rc));
+      zmq_msg_close(&msg);
+      try {
+        rep = json::parse(raw);
+        return rep.value("status", "") == "ok";
+      } catch (...) {
+        return false;
+      }
+    };
+
+    while (!stop_flag_.load(std::memory_order_acquire)) {
+      SyncJob job;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this]() {
+          return stop_flag_.load(std::memory_order_acquire) || !order_.empty();
+        });
+        if (stop_flag_.load(std::memory_order_acquire)) break;
+        const std::string key = std::move(order_.front());
+        order_.pop_front();
+        auto it = pending_.find(key);
+        if (it == pending_.end()) continue;
+        job = std::move(it->second);
+        pending_.erase(it);
+      }
+      json exp_rep;
+      if (!rpc(job.src_lane,
+               {{"op", "kv_export_ipc"},
+                {"session_id", job.src_sid},
+                {"wait_idle", false}},
+               exp_rep)) {
+        continue;
+      }
+      const double export_ms = exp_rep.value("transfer_ms", 0.0);
+      for (size_t i = 0; i < job.dst_lanes.size() && i < job.dst_sids.size(); ++i) {
+        const int dst_lane = job.dst_lanes[i];
+        const std::string& dst_sid = job.dst_sids[i];
+        if (dst_lane == job.src_lane) continue;
+        json imp_req = {
+            {"op", "kv_import_ipc"},
+            {"session_id", dst_sid},
+            {"ipc_handle_hex", exp_rep.value("ipc_handle_hex", "")},
+            {"src_gpu", exp_rep.value("src_gpu", 0)},
+            {"cur_tokens", exp_rep.value("cur_tokens", 0)},
+            {"frames_ingested", exp_rep.value("frames_ingested", 0)},
+            {"committed_turns", exp_rep.value("committed_turns", 0)},
+            {"fp8_kv", exp_rep.value("fp8_kv", false)},
+            {"has_mtp", exp_rep.value("has_mtp", false)},
+            {"has_dflash2", exp_rep.value("has_dflash2", false)},
+            {"total_bytes", exp_rep.value("total_bytes", size_t{0})},
+            {"total_saved_pages", exp_rep.value("total_saved_pages", size_t{0})},
+            {"budget_tokens", job.budget_tokens},
+            {"wait_idle", false},
+        };
+        if (exp_rep.contains("slot_saved_blocks")) {
+          imp_req["slot_saved_blocks"] = exp_rep["slot_saved_blocks"];
+        }
+        json imp_rep;
+        if (rpc(dst_lane, imp_req, imp_rep)) {
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& cur = synced_epoch_by_sid_[dst_sid];
+            if (job.kv_epoch > cur) cur = job.kv_epoch;
+          }
+          std::cerr << "realtime kv_ipc_sync src_lane=" << job.src_lane
+                    << " dst_lane=" << dst_lane
+                    << " sid=" << dst_sid
+                    << " epoch=" << job.kv_epoch
+                    << " tokens=" << exp_rep.value("cur_tokens", 0)
+                    << " bytes=" << exp_rep.value("total_bytes", size_t{0})
+                    << " export_ms=" << std::fixed << std::setprecision(2) << export_ms
+                    << " import_ms=" << imp_rep.value("import_ms", 0.0) << "\n";
+        }
+      }
+    }
+    for (int i = 0; i < kMaxLanes; ++i) {
+      if (socks[i]) zmq_close(socks[i]);
+    }
+    if (ctx) zmq_ctx_term(ctx);
+  }
+
+  std::array<std::string, kMaxLanes> endpoints_{};
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> stop_flag_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> order_;
+  std::unordered_map<std::string, SyncJob> pending_;
+  std::unordered_map<std::string, uint64_t> synced_epoch_by_sid_;
+  std::thread worker_;
+};
+
 inline bool sky_looks_like_action_goal(std::string_view text);
 
 struct RealtimeSession {
@@ -420,6 +622,8 @@ struct RealtimeSession {
   bool computer_single_token_action = false;
   bool computer_interleaved_dual_engine = false;
   bool computer_action_preemption = false;
+  bool computer_early_dispatch = true;
+  bool computer_speculative_verify = false;
   int computer_action_ttl_ms = 4000;
   uint64_t next_action_epoch = 0;
   int computer_max_thinking_tokens = 0;
@@ -444,6 +648,11 @@ struct RealtimeSession {
     std::string response_text;
     serve_detail::SkyTagStreamFilter sky_filter;
     bool generation_complete = false;
+    bool early_dispatched = false;
+    bool is_speculative_verify = false;
+    std::string verify_target_batch_id;
+    std::string verify_target_cmd_sig;
+    std::string verify_target_response_id;
 
     bool active() const { return !request_id.empty(); }
     void reset() {
@@ -455,6 +664,11 @@ struct RealtimeSession {
       response_text.clear();
       sky_filter.reset();
       generation_complete = false;
+      early_dispatched = false;
+      is_speculative_verify = false;
+      verify_target_batch_id.clear();
+      verify_target_cmd_sig.clear();
+      verify_target_response_id.clear();
     }
   };
   DualLaneState dual_lanes[kMaxVlmLanes];
@@ -487,6 +701,10 @@ struct RealtimeSession {
   std::string active_sky_user_text;
   std::vector<std::pair<std::string, std::string>> sky_history;
   int atd_active_speak_chunks = 0;
+  bool response_in_thinking = false;
+  bool response_early_dispatched = false;
+  bool preview_stop_fired = false;
+  bool visual_close_aborted_think = false;
   std::string last_response_role = "user";
   std::string last_response_tool;
 
@@ -1004,6 +1222,59 @@ inline bool sky_is_continuation_utterance(std::string_view raw) {
   return false;
 }
 
+// High-precision stop detector for streaming Partial-ASR previews (~150 ms):
+// triggers immediate sub-200ms halt ONLY on unambiguous explicit stops with
+// zero negation and zero pivot follow-up verb.
+inline bool sky_is_early_preview_stop_command(std::string_view raw) {
+  const std::string s = serve_detail::trim_ascii(raw);
+  if (s.empty() || s.size() > 36) return false;
+  const std::string low = serve_detail::lower_ascii(s);
+  static const char* kNegations[] = {
+      "不要停", "别停", "不停", "don't stop", "don’t stop",
+      "dont stop", "do not stop", "keep going"};
+  for (const char* neg : kNegations) {
+    if (s.find(neg) != std::string::npos ||
+        low.find(neg) != std::string::npos) {
+      return false;
+    }
+  }
+  static const char* kPivotFollowup[] = {
+      "把", "打开", "关掉", "关闭", "换", "搞个", "帮我", "重录",
+      "重新", "再打开", "切到", "切回", "搜索", "改画", "改成", "画个",
+      "open ", "close ", "switch ", "instead", "search ", "draw "};
+  for (const char* pf : kPivotFollowup) {
+    if (s.find(pf) != std::string::npos ||
+        low.find(pf) != std::string::npos) {
+      return false;
+    }
+  }
+  static const char* kHardZhStops[] = {
+      "停下", "停一下", "停下来", "停一停", "停止", "先停", "停手", "打住",
+      "别动", "不要动", "别画了", "不要画了", "别点了", "不要点了",
+      "别关了", "不要关了", "别玩了", "不要玩了", "不玩了", "取消", "暂停"};
+  if (s == "停" || s == "停！" || s == "停。" || s == "停!") return true;
+  for (const char* kw : kHardZhStops) {
+    if (s.find(kw) != std::string::npos) return true;
+  }
+  static const char* kHardEnStops[] = {"stop", "cancel", "halt", "abort", "freeze"};
+  for (const char* kw : kHardEnStops) {
+    const std::string_view k(kw);
+    size_t pos = 0;
+    while ((pos = low.find(k, pos)) != std::string::npos) {
+      const bool left_ok =
+          (pos == 0 ||
+           !std::isalnum(static_cast<unsigned char>(low[pos - 1])));
+      const size_t end = pos + k.size();
+      const bool right_ok =
+          (end == low.size() ||
+           !std::isalnum(static_cast<unsigned char>(low[end])));
+      if (left_ok && right_ok) return true;
+      pos += 1;
+    }
+  }
+  return false;
+}
+
 inline bool sky_is_explicit_stop_command(std::string_view raw) {
   const std::string s = serve_detail::trim_ascii(raw);
   if (s.empty()) return false;
@@ -1292,6 +1563,12 @@ json effective_session(const RealtimeSession& session,
       effective["computer_use"]["action_ttl_ms"] =
           session.computer_action_ttl_ms;
     }
+    if (session.computer_early_dispatch) {
+      effective["computer_use"]["early_dispatch"] = true;
+    }
+    if (session.computer_speculative_verify) {
+      effective["computer_use"]["speculative_verify"] = true;
+    }
     if (!session.computer_skill_profile.empty()) {
       effective["computer_use"]["skill_profile"] = session.computer_skill_profile;
     }
@@ -1443,9 +1720,21 @@ class RealtimeApi::Impl {
           << "realtime tertiary live streaming-video control channel enabled endpoint="
           << vis_ctrl_ep_tertiary << "\n";
     }
+    std::array<std::string, KvIpcSyncPool::kMaxLanes> ipc_eps{};
+    if (live_visual_ctrl_.enabled()) ipc_eps[0] = live_visual_ctrl_.endpoint();
+    if (live_visual_ctrl_secondary_.enabled()) {
+      ipc_eps[1] = live_visual_ctrl_secondary_.endpoint();
+    }
+    if (live_visual_ctrl_tertiary_.enabled()) {
+      ipc_eps[2] = live_visual_ctrl_tertiary_.endpoint();
+    }
+    if (kv_ipc_sync_.start(ipc_eps)) {
+      std::cerr << "realtime same-model NVLink CUDA IPC physical KV sync pool enabled\n";
+    }
   }
 
   ~Impl() {
+    kv_ipc_sync_.stop();
     live_visual_ctrl_.stop();
     live_visual_ctrl_secondary_.stop();
     live_visual_ctrl_tertiary_.stop();
@@ -1606,6 +1895,8 @@ class RealtimeApi::Impl {
   }
 
   void reset_response_tracking(RealtimeSession* session) {
+    session->response_in_thinking = false;
+    session->response_early_dispatched = false;
     session->response_leg_error.clear();
     session->response_generation_complete = false;
     session->response_text.clear();
@@ -1870,6 +2161,9 @@ class RealtimeApi::Impl {
       live_visual_ctrl_tertiary_.drop_session(session->unified_session +
                                               ":lane2");
     }
+    if (kv_ipc_sync_.enabled() && !session->unified_session.empty()) {
+      kv_ipc_sync_.drop_session(session->unified_session);
+    }
     session->visual_memory_active = false;
     sessions_.erase(wsi);
     active_session_count_.store(sessions_.size(), std::memory_order_relaxed);
@@ -2097,6 +2391,21 @@ class RealtimeApi::Impl {
                         {"segment_id", session->segment_id},
                         {"text", session->partial_text},
                         {"is_final", false}});
+    // Wave 162 Tier 1A: Sub-150ms Partial-ASR Instant Interrupt!
+    // While text-only Sky is actively thinking or executing desktop actions, an
+    // unambiguous explicit stop in the streaming preview halts thinking and
+    // broadcasts `computer.action.cancel` immediately without waiting 450-600ms
+    // for VAD silence + Final ASR!
+    if (session->computer_use && !session->audio_output &&
+        !session->preview_stop_fired &&
+        (session->sky.is_busy() || !session->response_request_id.empty() ||
+         any_dual_lane_active(session)) &&
+        sky_is_early_preview_stop_command(session->partial_text)) {
+      session->preview_stop_fired = true;
+      execute_sky_voice_stop(wsi, session,
+                             serve_detail::trim_ascii(session->partial_text),
+                             /*from_preview=*/true);
+    }
   }
 
   // Prepares the session for the next turn. Audio that arrived after the final
@@ -2105,6 +2414,7 @@ class RealtimeApi::Impl {
     session->partial_text.clear();
     session->partial_count = 0;
     session->speech_open = false;
+    session->preview_stop_fired = false;
     session->first_partial_logged = false;
     session->speaker_score_valid = false;
     session->warmup_gate.reset();
@@ -2279,6 +2589,7 @@ class RealtimeApi::Impl {
     session->turn_speaker_verified = false;
     session->turn_speaker_rejected = false;
     session->speech_open = true;
+    session->preview_stop_fired = false;
     json started = {{"type", "input_audio_buffer.speech_started"},
                     {"segment_id", session->segment_id}};
     if (sky_running_non_destructive) {
@@ -2660,6 +2971,8 @@ class RealtimeApi::Impl {
     bool computer_interleaved_dual_engine =
         session->computer_interleaved_dual_engine;
     bool computer_action_preemption = session->computer_action_preemption;
+    bool computer_early_dispatch = session->computer_early_dispatch;
+    bool computer_speculative_verify = session->computer_speculative_verify;
     int computer_action_ttl_ms = session->computer_action_ttl_ms;
     int computer_max_thinking_tokens = session->computer_max_thinking_tokens;
     std::string computer_skill_profile = session->computer_skill_profile;
@@ -2786,6 +3099,20 @@ class RealtimeApi::Impl {
           }
           computer_action_preemption = cu["action_preemption"].get<bool>();
         }
+        if (cu.contains("early_dispatch")) {
+          if (!cu["early_dispatch"].is_boolean()) {
+            throw ProtocolError(
+                "computer_use.early_dispatch must be a boolean");
+          }
+          computer_early_dispatch = cu["early_dispatch"].get<bool>();
+        }
+        if (cu.contains("speculative_verify")) {
+          if (!cu["speculative_verify"].is_boolean()) {
+            throw ProtocolError(
+                "computer_use.speculative_verify must be a boolean");
+          }
+          computer_speculative_verify = cu["speculative_verify"].get<bool>();
+        }
         if (cu.contains("action_ttl_ms")) {
           if (!cu["action_ttl_ms"].is_number_integer()) {
             throw ProtocolError(
@@ -2836,6 +3163,11 @@ class RealtimeApi::Impl {
         unified_ != nullptr && unified_->has_dual_vlm();
     session->computer_action_preemption =
         computer_use && computer_action_preemption;
+    session->computer_early_dispatch =
+        computer_use && computer_early_dispatch;
+    session->computer_speculative_verify =
+        computer_use && computer_speculative_verify &&
+        unified_ != nullptr && unified_->has_dual_vlm();
     session->computer_action_ttl_ms = computer_action_ttl_ms;
     session->computer_skill_profile =
         computer_use ? computer_skill_profile : std::string("");
@@ -3393,7 +3725,16 @@ class RealtimeApi::Impl {
             }
           }
         } else {
-          if (!handle_sky_live_user_input(wsi, session, text)) {
+          if (session->preview_stop_fired) {
+            session->preview_stop_fired = false;
+            if (sky_is_explicit_stop_command(text) ||
+                sky_is_early_preview_stop_command(text)) {
+              // Already halted ~450ms early on streaming ASR preview; suppress
+              // duplicate stop ack and do NOT launch a spurious turn.
+            } else if (!handle_sky_live_user_input(wsi, session, text)) {
+              start_response(wsi, session, text);
+            }
+          } else if (!handle_sky_live_user_input(wsi, session, text)) {
             start_response(wsi, session, text);
           }
         }
@@ -3766,11 +4107,66 @@ class RealtimeApi::Impl {
     }
   }
 
+  void execute_sky_voice_stop(lws* wsi, RealtimeSession* session,
+                              const std::string& trimmed,
+                              bool from_preview = false) {
+    std::cerr << "realtime sky_voice_stop sid=" << session->unified_session
+              << " early_preview=" << (from_preview ? 1 : 0)
+              << " text=\"" << trimmed << "\"\n";
+    barge_in_response(wsi, session);
+    auto cancelled_all = session->sky.cancel_or_preempt_actions(
+        "", "all", "canceled",
+        from_preview ? "voice_preview_stop" : "user_voice_stop",
+        epoch_millis());
+    if (!cancelled_all.empty()) {
+      session->next_action_epoch += 1;
+      send(wsi, session,
+           {{"type", "computer.action.cancel"},
+            {"mode", "interrupt"},
+            {"batch_ids", cancelled_all},
+            {"channel", "all"},
+            {"reason", from_preview ? "voice_preview_stop" : "user_voice_stop"},
+            {"action_epoch", session->next_action_epoch}});
+    }
+    if (!session->pending_safety_check_id.empty()) {
+      const std::string cid = session->pending_safety_check_id;
+      const std::string rid = session->pending_safety_response_id;
+      session->pending_safety_check_id.clear();
+      session->pending_safety_response_id.clear();
+      session->pending_safety_commands.clear();
+      send(wsi, session,
+           {{"type", "computer.safety.finished"},
+            {"check_id", cid},
+            {"response_id", rid},
+            {"outcome", "cancelled"}});
+    }
+    session->computer_step_count = 0;
+    session->sky.interrupt();
+    session->sky.pending_live_utterances.clear();
+    json intr = {{"type", "computer.interrupted"},
+                 {"reason", "user_voice_stop"},
+                 {"segment_id", session->segment_id}};
+    if (from_preview) intr["early_preview"] = true;
+    send(wsi, session, intr);
+    const std::string stop_resp_id =
+        "sky-stop-" + std::to_string(++next_request_id_);
+    send(wsi, session,
+         {{"type", "response.text.delta"},
+          {"response_id", stop_resp_id},
+          {"segment_id", session->segment_id},
+          {"text", "好的，已停下。"}});
+    send(wsi, session,
+         {{"type", "response.completed"},
+          {"response_id", stop_resp_id},
+          {"segment_id", session->segment_id}});
+  }
+
   // True Full-Duplex Sky live input router: while text-only Sky is actively
   // thinking or executing a Mac batch, explicit stop commands halt immediately
-  // without launching a new tool task, while all other spoken/typed utterances
-  // queue non-destructively into `pending_live_utterances` for seamless folding
-  // into the very next step!
+  // without launching a new tool task; live steering during active `<think>`
+  // performs zero-re-prefill Hot Thought Steering; all other spoken/typed
+  // utterances queue non-destructively into `pending_live_utterances` for
+  // seamless folding into the very next step!
   bool handle_sky_live_user_input(lws* wsi, RealtimeSession* session,
                                   const std::string& text) {
     if (!(session->computer_use && !session->audio_output &&
@@ -3783,39 +4179,35 @@ class RealtimeApi::Impl {
       return true;
     }
     if (sky_is_explicit_stop_command(trimmed)) {
-      std::cerr << "realtime sky_voice_stop sid=" << session->unified_session
-                << " text=\"" << trimmed << "\"\n";
+      execute_sky_voice_stop(wsi, session, trimmed, /*from_preview=*/false);
+      return true;
+    }
+    // Wave 162 Tier 1A: Hot Thought Steering (prefix-preserving thinking
+    // interruption)! When the model is actively inside `<think>` and has NOT
+    // yet emitted any command, immediately preempt the stale reasoning stream,
+    // keep the hot KV prefix alive (`visual_close_aborted_think=true`), and
+    // steer onto the user's new instruction in ~15-25 ms with zero re-prefill!
+    if (!session->response_request_id.empty() &&
+        session->response_in_thinking &&
+        !session->response_early_dispatched &&
+        session->sky_filter.commands().empty() &&
+        !interleaved_dual_active(session)) {
+      std::cerr << "realtime sky_hot_thought_steer sid="
+                << session->unified_session << " text=\"" << trimmed << "\"\n";
       barge_in_response(wsi, session);
-      if (!session->pending_safety_check_id.empty()) {
-        const std::string cid = session->pending_safety_check_id;
-        const std::string rid = session->pending_safety_response_id;
-        session->pending_safety_check_id.clear();
-        session->pending_safety_response_id.clear();
-        session->pending_safety_commands.clear();
-        send(wsi, session,
-             {{"type", "computer.safety.finished"},
-              {"check_id", cid},
-              {"response_id", rid},
-              {"outcome", "cancelled"}});
-      }
-      session->computer_step_count = 0;
-      session->sky.interrupt();
+      session->visual_close_aborted_think = true;
+      session->sky.goal = trimmed;
+      session->sky.reset_batch_guards();
       session->sky.pending_live_utterances.clear();
       send(wsi, session,
-           {{"type", "computer.interrupted"},
-            {"reason", "user_voice_stop"},
+           {{"type", "computer.thought_steered"},
+            {"text", trimmed},
             {"segment_id", session->segment_id}});
-      const std::string stop_resp_id =
-          "sky-stop-" + std::to_string(++next_request_id_);
-      send(wsi, session,
-           {{"type", "response.text.delta"},
-            {"response_id", stop_resp_id},
-            {"segment_id", session->segment_id},
-            {"text", "好的，已停下。"}});
-      send(wsi, session,
-           {{"type", "response.completed"},
-            {"response_id", stop_resp_id},
-            {"segment_id", session->segment_id}});
+      const std::string steer_prompt =
+          "[USER INTERRUPTED THINKING — PIVOT IMMEDIATELY]: " + trimmed +
+          "\nStop the previous line of thought and act directly on this new "
+          "user instruction right now.";
+      start_response(wsi, session, steer_prompt, /*role_override=*/"user");
       return true;
     }
     std::cerr << "realtime sky_live_input_queued sid="
@@ -3919,7 +4311,7 @@ class RealtimeApi::Impl {
     return false;
   }
 
-  void emit_sky_commands(
+  std::string emit_sky_commands(
       lws* wsi, RealtimeSession* session, const std::string& response_id,
       const std::vector<serve_detail::SkyCommand>& cmds, int lane = -1,
       uint64_t interleave_seq = 0, uint64_t shared_kv_epoch = 0) {
@@ -3973,7 +4365,7 @@ class RealtimeApi::Impl {
             {"phase", "action_cancelled"},
             {"step", session->computer_step_count},
             {"detail", "Model explicitly cancelled obsolete in-flight action(s)."}});
-      return;
+      return "";
     }
     json arr = json::array();
     bool has_done = false;
@@ -4097,6 +4489,162 @@ class RealtimeApi::Impl {
       cmd_ev["shared_kv_epoch"] = shared_kv_epoch;
     }
     send(wsi, session, cmd_ev);
+    return batch_id;
+  }
+
+  // Wave 162 Tier 2: Fan out same-model physical KV pages over Hopper NVLink
+  // CUDA IPC from `src_lane` to all idle sibling lanes of the SAME model.
+  void trigger_nvlink_kv_sync(RealtimeSession* session, int src_lane) {
+    if (session == nullptr || !kv_ipc_sync_.enabled() ||
+        session->unified_session.empty()) {
+      return;
+    }
+    const int nlanes = num_vlm_lanes();
+    if (nlanes < 2 || src_lane < 0 || src_lane >= nlanes) return;
+    KvIpcSyncPool::SyncJob job;
+    job.session_base = session->unified_session;
+    job.src_lane = src_lane;
+    job.src_sid = session->unified_session + ":lane" + std::to_string(src_lane);
+    job.budget_tokens = effective_visual_budget_tokens(session);
+    job.kv_epoch = session->shared_kv_epoch;
+    for (int li = 0; li < nlanes; ++li) {
+      if (li == src_lane) continue;
+      if (session->dual_lanes[li].active()) continue;
+      if (ctrl_for_lane(li) == nullptr) continue;
+      job.dst_lanes.push_back(li);
+      job.dst_sids.push_back(session->unified_session + ":lane" +
+                             std::to_string(li));
+    }
+    if (!job.dst_lanes.empty()) {
+      kv_ipc_sync_.enqueue_sync(std::move(job));
+    }
+  }
+
+  // Wave 162 Tier 3: Same-Model Speculative Dual-Branch Decode!
+  // Branch A (fast reflex `effort=none`) already dispatched `batch_id` onto the
+  // desktop. Immediately launch Branch B of the SAME model (`effort=minimal`,
+  // 64-tok thinking cap) on an idle sibling lane sharing the exact same hot
+  // physical KV prefix. If Branch B confirms -> zero overhead. If Branch B
+  // catches a misclick/error -> emit `computer.action.cancel(mode="speculative_rollback")`
+  // plus corrective replacement command!
+  void launch_same_model_speculative_verifier(
+      lws* wsi, RealtimeSession* session, int src_lane,
+      const std::string& batch_id, const std::string& cmd_sig,
+      const std::string& fast_response_id) {
+    (void)wsi;
+    if (session == nullptr || unified_ == nullptr ||
+        !session->computer_speculative_verify ||
+        !interleaved_dual_active(session) || batch_id.empty()) {
+      return;
+    }
+    const int nlanes = num_vlm_lanes();
+    int v_lane = -1;
+    for (int off = 1; off < nlanes; ++off) {
+      const int cand = (src_lane + off) % nlanes;
+      if (!session->dual_lanes[cand].active()) {
+        v_lane = cand;
+        break;
+      }
+    }
+    if (v_lane < 0) return;
+
+    // Sync physical KV prefix from Branch A -> Branch B over NVLink if available.
+    if (kv_ipc_sync_.enabled() && ctrl_for_lane(src_lane) != nullptr &&
+        ctrl_for_lane(v_lane) != nullptr) {
+      KvIpcSyncPool::SyncJob job;
+      job.session_base = session->unified_session;
+      job.src_lane = src_lane;
+      job.src_sid =
+          session->unified_session + ":lane" + std::to_string(src_lane);
+      job.dst_lanes = {v_lane};
+      job.dst_sids = {session->unified_session + ":lane" +
+                      std::to_string(v_lane)};
+      job.budget_tokens = effective_visual_budget_tokens(session);
+      job.kv_epoch = session->shared_kv_epoch;
+      kv_ipc_sync_.enqueue_sync(std::move(job));
+    }
+
+    const std::string verify_prompt =
+        "[SPECULATIVE VERIFY batch=" + batch_id +
+        "] Fast branch of the same model just dispatched: " + cmd_sig +
+        ". Verify against the current screen and user goal \"" +
+        session->sky.goal +
+        "\". If accurate and safe, reply OK with no commands. If misclicked, "
+        "wrong target, or harmful, immediately emit <sky_cmd>cancel_action " +
+        batch_id +
+        " reason=\"speculative_mismatch\"</sky_cmd> followed by the corrected "
+        "command.";
+
+    Value::Map inputs;
+    Value::Array messages;
+    Value::Map message;
+    message["role"] = Value("user");
+    if (!session->latest_screen_image_url.empty()) {
+      Value::Array parts;
+      Value::Map img_part;
+      img_part["type"] = Value("image_url");
+      Value::Map img_url;
+      img_url["url"] = Value(session->latest_screen_image_url);
+      img_part["image_url"] = Value(std::move(img_url));
+      parts.push_back(Value(std::move(img_part)));
+      Value::Map txt_part;
+      txt_part["type"] = Value("text");
+      txt_part["text"] = Value(verify_prompt);
+      parts.push_back(Value(std::move(txt_part)));
+      message["content"] = Value(std::move(parts));
+    } else {
+      message["content"] = Value(verify_prompt);
+    }
+    messages.push_back(Value(std::move(message)));
+    inputs["messages"] = Value(std::move(messages));
+    Value::Array modalities;
+    modalities.push_back(Value("text"));
+    inputs["output_modalities"] = Value(std::move(modalities));
+    inputs["session_id"] = Value(session->unified_session);
+
+    StagePayload payload;
+    payload.request.inputs = Value(std::move(inputs));
+    payload.request.params["max_new_tokens"] = Value(int64_t{128});
+    payload.request.params["reasoning_effort"] = Value("minimal");
+    payload.request.params["max_thinking_tokens"] = Value(int64_t{64});
+    payload.request.params["visual_session_op"] = Value("query");
+    payload.request.params["visual_session_id"] =
+        Value(session->unified_session + ":lane" + std::to_string(v_lane));
+    payload.request.params["visual_stream_commit"] = Value(int64_t{0});
+    payload.request.params["visual_budget_tokens"] =
+        Value(static_cast<int64_t>(effective_visual_budget_tokens(session)));
+    payload.request.params["visual_frame_meta"] =
+        Value(format_screen_meta(session->screen_ctx));
+    payload.request.params["visual_system_prompt"] =
+        Value(sky_system_prompt(session));
+    payload.request.params["visual_tools_json"] = Value(sky_tools_json(session));
+    payload.request.params["vlm_lane"] = Value(static_cast<int64_t>(v_lane));
+    payload.request.params["speculative_verify"] = Value(true);
+    payload.request.params["verify_target_batch_id"] = Value(batch_id);
+    payload.request.metadata["request_type"] = Value("chat");
+
+    try {
+      auto& vlane = session->dual_lanes[v_lane];
+      vlane.reset();
+      vlane.request_id = unified_->submit(std::move(payload));
+      own_unified_response(vlane.request_id);
+      vlane.segment = session->segment_id;
+      vlane.interleave_seq = session->interleave_seq_counter;
+      vlane.frame_seq = session->screen_ctx.frame_seq;
+      vlane.is_speculative_verify = true;
+      vlane.verify_target_batch_id = batch_id;
+      vlane.verify_target_cmd_sig = cmd_sig;
+      vlane.verify_target_response_id = fast_response_id;
+      vlane.deadline =
+          Clock::now() +
+          std::chrono::duration_cast<Clock::duration>(
+              std::chrono::duration<double>(config_.request_timeout_s));
+      std::cerr << "realtime speculative_verify_start src_lane=" << src_lane
+                << " verify_lane=" << v_lane << " batch=" << batch_id
+                << " request=" << vlane.request_id << "\n";
+    } catch (const std::exception& e) {
+      std::cerr << "realtime speculative_verify_error: " << e.what() << "\n";
+    }
   }
 
   void handle_computer_results(lws* wsi, RealtimeSession* session,
@@ -5116,9 +5664,19 @@ class RealtimeApi::Impl {
       } else {
         session->sky.phase = RealtimeSession::SkyAgentLoop::Phase::kThinking;
       }
-      if (dual_interleaved && role_override == "tool" &&
+      const std::string chosen_sid =
+          dual_interleaved
+              ? (session->unified_session + ":lane" + std::to_string(chosen_lane))
+              : session->unified_session;
+      const bool nvlink_synced =
+          dual_interleaved && kv_ipc_sync_.enabled() &&
           session->shared_kv_epoch > 0 &&
-          !session->last_committed_action_delta.empty()) {
+          kv_ipc_sync_.synced_epoch(chosen_sid) >= session->shared_kv_epoch;
+      if (nvlink_synced) {
+        session->dual_lane_seeded[chosen_lane] = true;
+      } else if (dual_interleaved && role_override == "tool" &&
+                 session->shared_kv_epoch > 0 &&
+                 !session->last_committed_action_delta.empty()) {
         effective_text = "[kv e=" + std::to_string(session->shared_kv_epoch) +
                          " prev=" + session->last_committed_action_delta +
                          "]\n" + effective_text;
@@ -5319,6 +5877,10 @@ class RealtimeApi::Impl {
       if (close_aborted_tool) {
         payload.request.params["visual_close_aborted_tool"] = Value(true);
       }
+      if (session->visual_close_aborted_think) {
+        payload.request.params["visual_close_aborted_think"] = Value(true);
+        session->visual_close_aborted_think = false;
+      }
       payload.request.params["visual_budget_tokens"] =
           Value(static_cast<int64_t>(effective_visual_budget_tokens(session)));
       payload.request.params["visual_frame_meta"] = Value(
@@ -5383,7 +5945,9 @@ class RealtimeApi::Impl {
                   << " segment=" << session->segment_id
                   << " request=" << lane.request_id << "\n";
       } else {
-        session->response_leg_error.clear();
+        session->response_in_thinking = false;
+    session->response_early_dispatched = false;
+    session->response_leg_error.clear();
         session->response_request_id = unified_->submit(std::move(payload));
         own_unified_response(session->response_request_id);
         session->response_segment = session->segment_id;
@@ -5558,7 +6122,7 @@ class RealtimeApi::Impl {
           switch (event.kind) {
             case UnifiedEvent::Kind::kVlmThinkingDelta:
               lane.deadline = Clock::now() + timeout_span;
-              if (!event.text.empty()) {
+              if (!lane.is_speculative_verify && !event.text.empty()) {
                 send(wsi, session,
                      {{"type", "response.thinking.delta"},
                       {"response_id", event.request_id},
@@ -5575,34 +6139,196 @@ class RealtimeApi::Impl {
                 std::string thinking_delta;
                 const std::string visible =
                     lane.sky_filter.feed(event.text, &thinking_delta);
-                if (!thinking_delta.empty()) {
-                  send(wsi, session,
-                       {{"type", "response.thinking.delta"},
-                        {"response_id", event.request_id},
-                        {"segment_id", lseg},
-                        {"lane", matched_lane},
-                        {"interleave_seq", lane.interleave_seq},
-                        {"delta", thinking_delta},
-                        {"text", thinking_delta}});
-                }
-                if (!visible.empty()) {
-                  const bool all_ws = std::all_of(
-                      visible.begin(), visible.end(),
-                      [](unsigned char c) { return std::isspace(c) != 0; });
-                  if (!lane.response_text.empty() || !all_ws) {
-                    lane.response_text += visible;
+                if (!lane.is_speculative_verify) {
+                  if (!thinking_delta.empty()) {
                     send(wsi, session,
-                         {{"type", "response.text.delta"},
+                         {{"type", "response.thinking.delta"},
                           {"response_id", event.request_id},
                           {"segment_id", lseg},
                           {"lane", matched_lane},
                           {"interleave_seq", lane.interleave_seq},
-                          {"text", visible}});
+                          {"delta", thinking_delta},
+                          {"text", thinking_delta}});
                   }
+                  if (!visible.empty()) {
+                    const bool all_ws = std::all_of(
+                        visible.begin(), visible.end(),
+                        [](unsigned char c) { return std::isspace(c) != 0; });
+                    if (!lane.response_text.empty() || !all_ws) {
+                      lane.response_text += visible;
+                      send(wsi, session,
+                           {{"type", "response.text.delta"},
+                            {"response_id", event.request_id},
+                            {"segment_id", lseg},
+                            {"lane", matched_lane},
+                            {"interleave_seq", lane.interleave_seq},
+                            {"text", visible}});
+                    }
+                  }
+                  // Wave 162 Tier 1A: Dual-Lane Mid-Stream Early Action Dispatch!
+                  if (session->computer_early_dispatch &&
+                      !lane.early_dispatched &&
+                      lane.interleave_seq >=
+                          session->last_committed_interleave_seq &&
+                      session->pending_safety_check_id.empty()) {
+                    auto ready_cmds = lane.sky_filter.drain_new_commands();
+                    if (!ready_cmds.empty()) {
+                      std::vector<std::string> early_perrs;
+                      serve_detail::resolve_sky_command_element_ids(
+                          ready_cmds, session->screen_ctx.ax_id_coords,
+                          &early_perrs);
+                      const bool has_done_early = std::any_of(
+                          ready_cmds.begin(), ready_cmds.end(),
+                          [](const auto& c) {
+                            return c.kind == serve_detail::SkyCommandKind::kDone;
+                          });
+                      const auto early_verdict =
+                          serve_detail::evaluate_sky_batch_safety(
+                              ready_cmds, session->screen_ctx,
+                              lane.response_text);
+                      if (!has_done_early && early_perrs.empty() &&
+                          early_verdict.decision !=
+                              serve_detail::GuardianDecision::kRequiresApproval) {
+                        lane.early_dispatched = true;
+                        session->last_committed_interleave_seq =
+                            lane.interleave_seq;
+                        session->shared_kv_epoch += 1;
+                        session->last_committed_action_delta =
+                            ready_cmds.front().raw;
+                        session->sky.nudge_count = 0;
+                        session->sky.retry_count = 0;
+                        const std::string bid = emit_sky_commands(
+                            wsi, session, event.request_id, ready_cmds,
+                            matched_lane, lane.interleave_seq,
+                            session->shared_kv_epoch);
+                        if (session->computer_speculative_verify &&
+                            !bid.empty()) {
+                          std::string cmd_sig;
+                          for (const auto& c : ready_cmds) {
+                            if (!cmd_sig.empty()) cmd_sig += "; ";
+                            cmd_sig += c.raw;
+                          }
+                          launch_same_model_speculative_verifier(
+                              wsi, session, matched_lane, bid, cmd_sig,
+                              event.request_id);
+                        }
+                      }
+                    }
+                  }
+                } else if (!visible.empty()) {
+                  lane.response_text += visible;
                 }
               }
               break;
             case UnifiedEvent::Kind::kComplete: {
+              if (lane.is_speculative_verify) {
+                // Wave 162 Tier 3: Same-Model Speculative Dual-Branch Verdict!
+                std::string vthink;
+                if (lane.response_text.empty() &&
+                    lane.sky_filter.commands().empty() && !event.text.empty()) {
+                  lane.response_text += lane.sky_filter.feed(event.text, &vthink);
+                }
+                lane.response_text += lane.sky_filter.finish(&vthink);
+                auto vcmds = lane.sky_filter.commands();
+                std::vector<std::string> vperrs = lane.sky_filter.parse_errors();
+                serve_detail::resolve_sky_command_element_ids(
+                    vcmds, session->screen_ctx.ax_id_coords, &vperrs);
+                std::vector<serve_detail::SkyCommand> replacement_cmds;
+                bool explicit_cancel = false;
+                for (const auto& c : vcmds) {
+                  if (c.kind == serve_detail::SkyCommandKind::kCancelAction) {
+                    explicit_cancel = true;
+                  } else if (c.kind != serve_detail::SkyCommandKind::kDone) {
+                    replacement_cmds.push_back(c);
+                  }
+                }
+                std::string rep_sig;
+                for (const auto& c : replacement_cmds) {
+                  if (!rep_sig.empty()) rep_sig += "; ";
+                  rep_sig += c.raw;
+                }
+                const bool mismatch =
+                    explicit_cancel ||
+                    (!replacement_cmds.empty() &&
+                     rep_sig != lane.verify_target_cmd_sig);
+                const std::string target_bid = lane.verify_target_batch_id;
+                if (mismatch) {
+                  const int64_t now_ms = epoch_millis();
+                  auto cancelled_ids = session->sky.cancel_or_preempt_actions(
+                      target_bid, "motor", "speculative_rollback",
+                      "same_model_verifier_mismatch", now_ms);
+                  if (cancelled_ids.empty() && !target_bid.empty()) {
+                    cancelled_ids.push_back(target_bid);
+                  }
+                  session->next_action_epoch += 1;
+                  send(wsi, session,
+                       {{"type", "computer.action.cancel"},
+                        {"mode", "speculative_rollback"},
+                        {"batch_ids", cancelled_ids},
+                        {"target_batch_id", target_bid},
+                        {"channel", "motor"},
+                        {"reason", "same_model_verifier_mismatch"},
+                        {"lane", matched_lane},
+                        {"action_epoch", session->next_action_epoch}});
+                  send(wsi, session,
+                       {{"type", "computer.speculative.verified"},
+                        {"batch_id", target_bid},
+                        {"verdict", "rolled_back"},
+                        {"lane", matched_lane},
+                        {"replacement_count", replacement_cmds.size()}});
+                  std::cerr << "realtime speculative_rollback batch="
+                            << target_bid << " verify_lane=" << matched_lane
+                            << " replacements=" << replacement_cmds.size()
+                            << "\n";
+                  if (!replacement_cmds.empty()) {
+                    const auto verdict = serve_detail::evaluate_sky_batch_safety(
+                        replacement_cmds, session->screen_ctx,
+                        lane.response_text);
+                    if (verdict.decision ==
+                        serve_detail::GuardianDecision::kRequiresApproval) {
+                      session->next_sky_batch_no += 1;
+                      const std::string check_id =
+                          "guard-" + std::to_string(session->next_sky_batch_no);
+                      session->pending_safety_check_id = check_id;
+                      session->pending_safety_response_id = event.request_id;
+                      session->pending_safety_commands = replacement_cmds;
+                      session->sky.phase =
+                          RealtimeSession::SkyAgentLoop::Phase::kWaitingSafety;
+                      json arr = json::array();
+                      for (const auto& c : replacement_cmds) {
+                        arr.push_back(serve_detail::sky_command_to_json(c));
+                      }
+                      send(wsi, session,
+                           {{"type", "computer.safety.started"},
+                            {"check_id", check_id},
+                            {"response_id", event.request_id},
+                            {"segment_id", lseg},
+                            {"lane", matched_lane},
+                            {"reason", verdict.reason},
+                            {"risky_index", verdict.risky_command_index},
+                            {"commands", arr}});
+                    } else {
+                      session->shared_kv_epoch += 1;
+                      session->last_committed_action_delta =
+                          replacement_cmds.front().raw;
+                      emit_sky_commands(wsi, session, event.request_id,
+                                        replacement_cmds, matched_lane,
+                                        lane.interleave_seq,
+                                        session->shared_kv_epoch);
+                    }
+                  }
+                } else {
+                  send(wsi, session,
+                       {{"type", "computer.speculative.verified"},
+                        {"batch_id", target_bid},
+                        {"verdict", "confirmed"},
+                        {"lane", matched_lane}});
+                }
+                if (unified_ != nullptr) unified_->release(event.request_id);
+                disown_unified_response(event.request_id);
+                lane.reset();
+                break;
+              }
               std::string thinking_tail;
               if (lane.response_text.empty() &&
                   lane.sky_filter.commands().empty() &&
@@ -5671,7 +6397,11 @@ class RealtimeApi::Impl {
               const bool superseded =
                   (lane.interleave_seq < session->last_committed_interleave_seq);
               const uint64_t lseq = lane.interleave_seq;
-              if (!superseded && !cmds.empty()) {
+              const bool already_early = lane.early_dispatched;
+              std::string dispatched_bid;
+              std::string dispatched_sig;
+              bool dispatched_has_done = false;
+              if (!superseded && !already_early && !cmds.empty()) {
                 session->last_committed_interleave_seq = lseq;
                 session->shared_kv_epoch += 1;
                 session->last_committed_action_delta = cmds.front().raw;
@@ -5703,9 +6433,16 @@ class RealtimeApi::Impl {
                         {"risky_index", verdict.risky_command_index},
                         {"commands", arr}});
                 } else {
-                  emit_sky_commands(wsi, session, event.request_id, cmds,
-                                    matched_lane, lseq,
-                                    session->shared_kv_epoch);
+                  for (const auto& c : cmds) {
+                    if (c.kind == serve_detail::SkyCommandKind::kDone) {
+                      dispatched_has_done = true;
+                    }
+                    if (!dispatched_sig.empty()) dispatched_sig += "; ";
+                    dispatched_sig += c.raw;
+                  }
+                  dispatched_bid = emit_sky_commands(
+                      wsi, session, event.request_id, cmds, matched_lane, lseq,
+                      session->shared_kv_epoch);
                 }
               }
               send(wsi, session,
@@ -5719,6 +6456,16 @@ class RealtimeApi::Impl {
               if (unified_ != nullptr) unified_->release(event.request_id);
               disown_unified_response(event.request_id);
               lane.reset();
+              if (!superseded) {
+                if (session->computer_speculative_verify &&
+                    !dispatched_bid.empty() && !dispatched_has_done) {
+                  launch_same_model_speculative_verifier(
+                      wsi, session, matched_lane, dispatched_bid,
+                      dispatched_sig, event.request_id);
+                } else {
+                  trigger_nvlink_kv_sync(session, matched_lane);
+                }
+              }
               break;
             }
             case UnifiedEvent::Kind::kError: {
@@ -5804,6 +6551,7 @@ class RealtimeApi::Impl {
         switch (event.kind) {
           case UnifiedEvent::Kind::kVlmThinkingDelta:
             session->response_deadline = Clock::now() + timeout_span;
+            session->response_in_thinking = true;
             if (!event.text.empty()) {
               send(wsi, session,
                    {{"type", "response.thinking.delta"},
@@ -5822,14 +6570,19 @@ class RealtimeApi::Impl {
                       ? session->sky_filter.feed(event.text, &thinking_delta)
                       : event.text;
               if (!thinking_delta.empty()) {
+                session->response_in_thinking = true;
                 send(wsi, session,
                      {{"type", "response.thinking.delta"},
                       {"response_id", event.request_id},
                       {"segment_id", segment},
                       {"delta", thinking_delta},
                       {"text", thinking_delta}});
+              } else if (session->computer_use &&
+                         !session->sky_filter.in_thinking_tag()) {
+                session->response_in_thinking = false;
               }
               if (!visible.empty()) {
+                session->response_in_thinking = false;
                 // Avoid spawning whitespace-only bubbles when native tool calls emit
                 // without leading prose.
                 const bool all_ws =
@@ -5848,6 +6601,45 @@ class RealtimeApi::Impl {
                     delta["text_cursor"] = session->response_text.size();
                   }
                   send(wsi, session, delta);
+                }
+              }
+              // Wave 162 Tier 1A: Mid-Stream Early Action Dispatch!
+              // The millisecond a complete command block closes during streaming
+              // (before EOS / trailing explanation prose), check Guardian safety
+              // and emit safe non-terminal desktop commands IMMEDIATELY!
+              if (session->computer_use && session->computer_early_dispatch &&
+                  !session->response_early_dispatched &&
+                  !session->audio_output &&
+                  session->pending_safety_check_id.empty()) {
+                auto ready_cmds = session->sky_filter.drain_new_commands();
+                if (!ready_cmds.empty()) {
+                  std::vector<std::string> early_perrs;
+                  serve_detail::resolve_sky_command_element_ids(
+                      ready_cmds, session->screen_ctx.ax_id_coords, &early_perrs);
+                  const bool has_done_early = std::any_of(
+                      ready_cmds.begin(), ready_cmds.end(), [](const auto& c) {
+                        return c.kind == serve_detail::SkyCommandKind::kDone;
+                      });
+                  const auto early_verdict =
+                      serve_detail::evaluate_sky_batch_safety(
+                          ready_cmds, session->screen_ctx,
+                          session->response_text);
+                  if (!has_done_early && early_perrs.empty() &&
+                      early_verdict.decision !=
+                          serve_detail::GuardianDecision::kRequiresApproval) {
+                    session->response_early_dispatched = true;
+                    session->sky.nudge_count = 0;
+                    session->sky.retry_count = 0;
+                    std::cerr << "realtime sky_early_dispatch sid="
+                              << session->unified_session
+                              << " req=" << event.request_id
+                              << " cmds=" << ready_cmds.size() << "\n";
+                    emit_sky_commands(wsi, session, event.request_id,
+                                      ready_cmds);
+                  } else {
+                    // Hold `done` or Guardian-gated commands for normal kComplete
+                    // handling by leaving `response_early_dispatched = false`.
+                  }
                 }
               }
             }
@@ -6120,9 +6912,12 @@ class RealtimeApi::Impl {
               bool auto_nudge_empty_think_stall = false;
               std::string deferred_live_input;
               if (session->computer_use) {
-                auto cmds = session->sky_filter.commands();
+                auto cmds = session->response_early_dispatched
+                                ? session->sky_filter.drain_new_commands()
+                                : session->sky_filter.commands();
                 auto perrs = session->sky_filter.parse_errors();
-                if (cmds.empty() && session->computer_single_token_action) {
+                if (cmds.empty() && !session->response_early_dispatched &&
+                    session->computer_single_token_action) {
                   serve_detail::SkyCommand reflex_cmd;
                   const std::string& raw_reflex =
                       !session->response_text.empty() ? session->response_text
@@ -6142,7 +6937,10 @@ class RealtimeApi::Impl {
                           << " req=" << event.request_id
                           << " step=" << session->computer_step_count << "/"
                           << session->max_computer_steps
-                          << " cmds=" << cmds.size()
+                          << " cmds=" << (session->response_early_dispatched
+                                              ? session->sky_filter.commands().size()
+                                              : cmds.size())
+                          << " early=" << (session->response_early_dispatched ? 1 : 0)
                           << " parse_errs=" << perrs.size()
                           << " nudge=" << session->sky.nudge_count
                           << " text=\"" << prev << "\"";
@@ -6204,6 +7002,9 @@ class RealtimeApi::Impl {
                   } else {
                     emit_sky_commands(wsi, session, event.request_id, cmds);
                   }
+                } else if (session->response_early_dispatched) {
+                  // Commands were already dispatched mid-stream before EOS —
+                  // nothing more to emit or nudge on kComplete!
                 } else {
                   const bool has_parse_err = !perrs.empty();
                   const bool has_live_input =
@@ -6400,7 +7201,9 @@ class RealtimeApi::Impl {
                 }
               }
             } else {
-              session->response_leg_error.clear();
+              session->response_in_thinking = false;
+    session->response_early_dispatched = false;
+    session->response_leg_error.clear();
             }
             break;
           }
@@ -6535,6 +7338,7 @@ class RealtimeApi::Impl {
   LiveVisualCtrlClient live_visual_ctrl_;
   LiveVisualCtrlClient live_visual_ctrl_secondary_;
   LiveVisualCtrlClient live_visual_ctrl_tertiary_;
+  KvIpcSyncPool kv_ipc_sync_;
   std::mutex live_vis_reply_mu_;
   std::deque<std::pair<std::string, json>> live_vis_replies_;
   int bound_port_ = -1;

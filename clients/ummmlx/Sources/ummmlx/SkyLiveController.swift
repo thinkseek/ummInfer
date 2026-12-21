@@ -1710,8 +1710,21 @@ final class SkyLiveController: ObservableObject {
             if mode == "explicit" {
                 let reason = (root["reason"] as? String) ?? "model_cancelled"
                 showNotice("已取消过期动作（\(reason)）")
+            } else if mode == "speculative_rollback" {
+                showNotice("同模型校验已自动纠偏")
             }
             syncOverlay()
+
+        case "computer.thought_steered":
+            status = "Steering thought..."
+            showNotice("已即时转向思考")
+            syncOverlay()
+
+        case "computer.speculative.verified":
+            let verdict = (root["verdict"] as? String) ?? ""
+            if verdict == "rolled_back" {
+                appendLog(.system, "同模型双分支校验：已回滚并替换快分支动作")
+            }
 
         case "computer.commands":
             let batchID = (root["batch_id"] as? String) ?? ""

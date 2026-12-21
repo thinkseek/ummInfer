@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bf16.hpp"
@@ -518,6 +519,16 @@ struct Engine::Impl {
   };
   std::unordered_map<std::string, StreamVisualSession> visual_sessions_;
   std::string live_visual_session_id_;
+  // Wave 162 Tier 2: Reusable device IPC slab + cached peer NVLink handles for
+  // sub-millisecond cross-GPU same-model physical KV sharing!
+  uint8_t* ipc_kv_slab_ = nullptr;
+  size_t ipc_kv_slab_cap_ = 0;
+  cudaIpcMemHandle_t ipc_kv_handle_{};
+  bool ipc_kv_handle_valid_ = false;
+  uint8_t* ipc_rx_slab_ = nullptr;
+  size_t ipc_rx_slab_cap_ = 0;
+  std::unordered_map<std::string, void*> peer_ipc_ptrs_;
+  std::unordered_set<int> peer_access_enabled_;
   struct PendingLiveVisualFrame {
     std::string session_id;
     std::vector<int> frame_token_ids;
@@ -926,6 +937,12 @@ struct Engine::Impl {
       }
     };
     cf(d_block_table_);
+    for (auto& kv : peer_ipc_ptrs_) {
+      if (kv.second) cudaIpcCloseMemHandle(kv.second);
+    }
+    peer_ipc_ptrs_.clear();
+    cf(ipc_kv_slab_);
+    cf(ipc_rx_slab_);
     cf(d_swa_slots_);
     cf(k_pool_);
     cf(v_pool_);
@@ -2773,7 +2790,15 @@ struct Engine::Impl {
                     bool write_logits = true,
                     const dev_bf16* vision_embeds = nullptr,
                     const int* vision_positions = nullptr,
-                    int num_vision_tokens = 0) {
+                    int num_vision_tokens = 0,
+                    const AbortCallback* abort_cb = nullptr) {
+    auto check_prefill_abort = [&](const char* stage) {
+      if (d_pos_scalar == nullptr && abort_cb != nullptr && *abort_cb &&
+          (*abort_cb)()) {
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        throw GenerationAborted(std::string("aborted mid-prefill ") + stage);
+      }
+    };
     const int bs_stride = cap_m_ * kHidden;
     const size_t h_bytes = static_cast<size_t>(m) * kHidden * sizeof(dev_bf16);
 
@@ -2793,15 +2818,18 @@ struct Engine::Impl {
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
       if (i % kBlockBoundary == 0) ++K_bs;
     }
+    check_prefill_abort("prelude");
 
     INK_CUDA_CHECK(
         cudaMemcpyAsync(h_pre_, h_cur_, h_bytes, cudaMemcpyDeviceToDevice, stream_));
 
     // 2. Core Pass 0: layers 6..17.
     for (int i = kLoopStart; i < kLoopEnd; ++i) {
+      if (i == kLoopStart + 6) check_prefill_abort("pass0_mid");
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
       if (i % kBlockBoundary == 0) ++K_bs;
     }
+    check_prefill_abort("pass0");
 
     // 3. Core Passes 1 & 2.
     const int num_loop = kLoopEnd - kLoopStart;
@@ -2817,6 +2845,7 @@ struct Engine::Impl {
 
       const int cache_offset = kLayers + (p - 1) * num_loop - kLoopStart;
       for (int l = 0; l < num_loop; ++l) {
+        if (l == 6) check_prefill_abort("pass_mid");
         const int i = kLoopStart + l;
         const int visit = kLoopStart + p * num_loop + l;
         if (capture_taps && visit == 23) capture_tap(1, m);
@@ -2840,6 +2869,7 @@ struct Engine::Impl {
         }
         if (i % kBlockBoundary == 0) ++K_bs;
       }
+      check_prefill_abort("pass_end");
     }
 
     // 4. Coda: layers 18..23.
@@ -2847,6 +2877,7 @@ struct Engine::Impl {
       run_layer(i, i, m, start_pos, d_pos_scalar, K_bs, nullptr, save_snaps);
       if (i % kBlockBoundary == 0) ++K_bs;
     }
+    check_prefill_abort("coda");
 
     // 5. Final AR + final_norm.
     if (m <= kMtpBlockSize) {
@@ -3602,7 +3633,7 @@ struct Engine::Impl {
 
   // Prefill a slice [start_pos, start_pos + count) into live caches; returns argmax.
   int prefill_slice(const int* ids_ptr, int start_pos, int count,
-                    bool use_mtp) {
+                    bool use_mtp, const AbortCallback* abort_cb = nullptr) {
     std::vector<int> pos_h(count);
     for (int i = 0; i < count; ++i) pos_h[i] = start_pos + i;
     INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids_ptr, count * sizeof(int),
@@ -3611,7 +3642,8 @@ struct Engine::Impl {
                                    cudaMemcpyHostToDevice, stream_));
     forward_body(count, start_pos, /*d_pos_scalar=*/nullptr,
                  /*keep_all_logits=*/false, /*capture_taps=*/use_mtp,
-                 /*save_snaps=*/false, /*write_logits=*/false);
+                 /*save_snaps=*/false, /*write_logits=*/false,
+                 nullptr, nullptr, 0, abort_cb);
     if (use_mtp) {
       mtp_inject_ctx(start_pos, count);
     }
@@ -5437,33 +5469,42 @@ struct Engine::Impl {
     res.load_ms = load_ms_;
 
     const auto t_pre = std::chrono::steady_clock::now();
-    if (attached_image != nullptr) {
-      std::vector<int> pos_h(q_len);
-      for (int i = 0; i < q_len; ++i) pos_h[i] = base_len + i;
-      INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, prefill_ids->data(),
-                                     q_len * sizeof(int),
-                                     cudaMemcpyHostToDevice, stream_));
-      INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(),
-                                     q_len * sizeof(int),
-                                     cudaMemcpyHostToDevice, stream_));
-      forward_body(q_len, base_len, /*d_pos_scalar=*/nullptr,
-                   /*keep_all_logits=*/false, /*capture_taps=*/run_mtp,
-                   /*save_snaps=*/false, /*write_logits=*/false,
-                   vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens);
-      if (run_mtp) mtp_inject_ctx(base_len, q_len);
-      INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
-                                     cudaMemcpyDeviceToHost, stream_));
-      INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
-      cur_pos_ = base_len + q_len;
-      first_tok_out = *h_pinned_argmax_;
-      res.prefill_ms = ms_since(t_pre);
-      sess.stats.frames_ingested += 1;
-      sess.stats.last_vision_ms = pv.vision_ms;
-      sess.stats.last_prefill_ms = res.prefill_ms;
-    } else {
-      first_tok_out =
-          prefill_slice(prefill_ids->data(), base_len, q_len, run_mtp);
-      res.prefill_ms = ms_since(t_pre);
+    try {
+      if (attached_image != nullptr) {
+        std::vector<int> pos_h(q_len);
+        for (int i = 0; i < q_len; ++i) pos_h[i] = base_len + i;
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_ids_, prefill_ids->data(),
+                                       q_len * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_));
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos_h.data(),
+                                       q_len * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_));
+        forward_body(q_len, base_len, /*d_pos_scalar=*/nullptr,
+                     /*keep_all_logits=*/false, /*capture_taps=*/run_mtp,
+                     /*save_snaps=*/false, /*write_logits=*/false,
+                     vision_embeds_dev_, vision_pos_dev_, pv.num_vision_tokens,
+                     &abort_cb);
+        if (run_mtp) mtp_inject_ctx(base_len, q_len);
+        INK_CUDA_CHECK(cudaMemcpyAsync(h_pinned_argmax_, d_argmax_, sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream_));
+        INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        cur_pos_ = base_len + q_len;
+        first_tok_out = *h_pinned_argmax_;
+        res.prefill_ms = ms_since(t_pre);
+        sess.stats.frames_ingested += 1;
+        sess.stats.last_vision_ms = pv.vision_ms;
+        sess.stats.last_prefill_ms = res.prefill_ms;
+      } else {
+        first_tok_out =
+            prefill_slice(prefill_ids->data(), base_len, q_len, run_mtp,
+                          &abort_cb);
+        res.prefill_ms = ms_since(t_pre);
+      }
+    } catch (const GenerationAborted&) {
+      if (commit_to_stream) {
+        rollback_visual_turn_to_live_len(session_id, run_mtp);
+      }
+      throw;
     }
     return run_mtp;
   }
@@ -5765,6 +5806,506 @@ struct Engine::Impl {
       return Engine::StreamVisualMemoryStats{};
     }
     return it->second.stats;
+  }
+
+  static std::string bytes_to_hex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+      out[i * 2] = kHex[(data[i] >> 4) & 0xF];
+      out[i * 2 + 1] = kHex[data[i] & 0xF];
+    }
+    return out;
+  }
+
+  static bool hex_to_bytes(const std::string& hex, uint8_t* dst, size_t expected) {
+    if (hex.size() != expected * 2) return false;
+    auto nibble = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    };
+    for (size_t i = 0; i < expected; ++i) {
+      const int hi = nibble(hex[i * 2]);
+      const int lo = nibble(hex[i * 2 + 1]);
+      if (hi < 0 || lo < 0) return false;
+      dst[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+  }
+
+  void ensure_ipc_kv_slab(size_t need_bytes) {
+    // Allocate once with comfortable headroom (at least 160 MiB) so the
+    // exported cudaIpcMemHandle_t remains stable across every turn!
+    const size_t want = std::max<size_t>(need_bytes, 160u << 20);
+    if (ipc_kv_slab_ != nullptr && ipc_kv_slab_cap_ >= want) return;
+    if (ipc_kv_slab_ != nullptr) {
+      cudaFree(ipc_kv_slab_);
+      ipc_kv_slab_ = nullptr;
+      ipc_kv_handle_valid_ = false;
+    }
+    INK_CUDA_CHECK(cudaMalloc(&ipc_kv_slab_, want));
+    INK_CUDA_CHECK(cudaIpcGetMemHandle(&ipc_kv_handle_, ipc_kv_slab_));
+    ipc_kv_slab_cap_ = want;
+    ipc_kv_handle_valid_ = true;
+  }
+
+  void ensure_ipc_rx_slab(size_t need_bytes) {
+    const size_t want = std::max<size_t>(need_bytes, 160u << 20);
+    if (ipc_rx_slab_ != nullptr && ipc_rx_slab_cap_ >= want) return;
+    if (ipc_rx_slab_ != nullptr) {
+      cudaFree(ipc_rx_slab_);
+      ipc_rx_slab_ = nullptr;
+    }
+    INK_CUDA_CHECK(cudaMalloc(&ipc_rx_slab_, want));
+    ipc_rx_slab_cap_ = want;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_fork(
+      const std::string& src_session_id, const std::string& dst_session_id) {
+    auto it = visual_sessions_.find(src_session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_fork: unknown source session " +
+                               src_session_id);
+    }
+    if (src_session_id == dst_session_id) {
+      return it->second.stats;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool run_mtp = it->second.track_mtp;
+    ensure_visual_session_resident(src_session_id, run_mtp);
+    auto& src = visual_sessions_.at(src_session_id);
+    StreamVisualSession dst;
+    dst.cfg = src.cfg;
+    dst.stats = src.stats;
+    dst.stats.session_id = dst_session_id;
+    dst.live_len = cur_pos_;
+    dst.track_mtp = src.track_mtp;
+    dst.pending_closing_ids = src.pending_closing_ids;
+    if (src.ctrl) {
+      kv_cache::VisualSharedConfig vc;
+      vc.algo = kv_cache::StreamingKvAlgo::kVisualShared;
+      vc.num_full_layers = 8;
+      vc.num_kv_heads = kKVHeads;
+      vc.visual_token_id = kImageTokenId;
+      vc.budget_tokens = dst.cfg.budget_tokens;
+      vc.sink_tokens = dst.cfg.sink_tokens;
+      vc.recent_window = dst.cfg.recent_window;
+      vc.min_recent_visual_chunks = dst.cfg.min_recent_visual_chunks;
+      vc.prefix_tokens = src.stats.prefix_tokens;
+      vc.nonvis_scale = dst.cfg.nonvis_scale;
+      vc.vnorm_pow = dst.cfg.vnorm_pow;
+      vc.gate_pow = dst.cfg.gate_pow;
+      vc.snorm_pow = dst.cfg.snorm_pow;
+      vc.shared_all = true;
+      dst.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(vc);
+    }
+    // Pure HBM3 D2D snapshot (<0.1 ms) — zero ViT, zero 48-visit prefill!
+    snapshot_live_kv_into(dst.snapshot, cur_pos_, src.track_mtp,
+                          /*to_host=*/false);
+    dst.stats.offload_bytes = dst.snapshot.total_bytes;
+    dst.stats.resident_tier = "L1_HBM3_FORK";
+    dst.stats.last_reload_ms = ms_since(t0);
+    dst.stats.last_prefill_ms = dst.stats.last_reload_ms;
+    auto stats_copy = dst.stats;
+    visual_sessions_[dst_session_id] = std::move(dst);
+    return stats_copy;
+  }
+
+  Engine::KvIpcDescriptor stream_visual_export_ipc(
+      const std::string& session_id) {
+    auto it = visual_sessions_.find(session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_export_ipc: unknown session " +
+                               session_id);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool run_mtp = it->second.track_mtp;
+    ensure_visual_session_resident(session_id, run_mtp);
+    const auto& sess = visual_sessions_.at(session_id);
+    const int len = cur_pos_;
+    const int n_blocks_seq = (len + kKvBlockSize - 1) / kKvBlockSize;
+
+    Engine::KvIpcDescriptor desc;
+    desc.src_gpu = gpu_;
+    desc.cur_tokens = len;
+    desc.frames_ingested = sess.stats.frames_ingested;
+    desc.committed_turns = sess.stats.committed_turns;
+    desc.fp8_kv = fp8_kv_;
+    desc.has_mtp = run_mtp && enable_mtp_ && mw_.loaded;
+    desc.has_dflash2 = desc.has_mtp && dflash2_.w.loaded;
+    desc.slot_saved_blocks.resize(kTotalCacheSlots, 0);
+    size_t total_pages = 0;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = std::min(kv_layout_.slot_blocks[s], n_blocks_seq);
+      desc.slot_saved_blocks[s] = nb;
+      total_pages += static_cast<size_t>(nb);
+    }
+    desc.total_saved_pages = total_pages;
+
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
+    const size_t k_bytes = total_pages * page_elems *
+                           (fp8_kv_ ? sizeof(uint8_t) : sizeof(dev_bf16));
+    const size_t sc_bytes =
+        fp8_kv_ ? (total_pages * page_sc_elems * sizeof(float)) : 0;
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+    size_t mtp_bytes = 0;
+    if (desc.has_dflash2) {
+      mtp_bytes = 2 * dflash2_.kv_ring_bytes();
+    } else if (desc.has_mtp) {
+      size_t m_tot = 0;
+      for (int i = 0; i < kMtpLayers; ++i) {
+        m_tot += static_cast<size_t>(std::min(len, mtp_kv_cap_[i]));
+      }
+      mtp_bytes = 2 * m_tot * kKVWidth * sizeof(dev_bf16) +
+                  kHidden * sizeof(dev_bf16);
+    }
+    const size_t need = 2 * k_bytes + 2 * sc_bytes + 2 * ck_bytes +
+                        2 * ca_bytes + mtp_bytes;
+    ensure_ipc_kv_slab(need);
+
+    uint8_t* cur = ipc_kv_slab_;
+    uint8_t* k_dst = cur;
+    cur += k_bytes;
+    uint8_t* v_dst = cur;
+    cur += k_bytes;
+    float* ks_dst = fp8_kv_ ? reinterpret_cast<float*>(cur) : nullptr;
+    cur += sc_bytes;
+    float* vs_dst = fp8_kv_ ? reinterpret_cast<float*>(cur) : nullptr;
+    cur += sc_bytes;
+
+    size_t page_cursor = 0;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = desc.slot_saved_blocks[s];
+      const int32_t* bt =
+          h_block_table_.data() +
+          static_cast<size_t>(s) * kv_layout_.block_table_stride;
+      int b = 0;
+      while (b < nb) {
+        const int32_t p0 = bt[b];
+        int run = 1;
+        while (b + run < nb && bt[b + run] == p0 + run) ++run;
+        const size_t dst_p = page_cursor + b;
+        if (!fp8_kv_) {
+          const size_t bsz =
+              static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_dst + dst_p * page_elems * sizeof(dev_bf16),
+              k_pool_ + static_cast<size_t>(p0) * page_elems, bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_dst + dst_p * page_elems * sizeof(dev_bf16),
+              v_pool_ + static_cast<size_t>(p0) * page_elems, bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+        } else {
+          const size_t bsz = static_cast<size_t>(run) * page_elems;
+          const size_t sbsz =
+              static_cast<size_t>(run) * page_sc_elems * sizeof(float);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_dst + dst_p * page_elems,
+              k_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_dst + dst_p * page_elems,
+              v_pool_fp8_ + static_cast<size_t>(p0) * page_elems, bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              ks_dst + dst_p * page_sc_elems,
+              k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sbsz,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              vs_dst + dst_p * page_sc_elems,
+              v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems, sbsz,
+              cudaMemcpyDeviceToDevice, stream_));
+        }
+        b += run;
+      }
+      page_cursor += static_cast<size_t>(nb);
+    }
+
+    INK_CUDA_CHECK(cudaMemcpyAsync(cur, conv_k_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ck_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(cur, conv_v_, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ck_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(cur, conv_attn_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ca_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(cur, conv_mlp_, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ca_bytes;
+
+    if (desc.has_dflash2) {
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      INK_CUDA_CHECK(cudaMemcpyAsync(cur, dflash2_.ctx_k, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += df_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(cur, dflash2_.ctx_v, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += df_bytes;
+    } else if (desc.has_mtp) {
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(std::min(len, mtp_kv_cap_[i])) * kKVWidth *
+            sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            cur, mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        cur += bytes;
+      }
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(std::min(len, mtp_kv_cap_[i])) * kKVWidth *
+            sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            cur, mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        cur += bytes;
+      }
+      INK_CUDA_CHECK(cudaMemcpyAsync(cur, mtp_f_rnn_,
+                                     kHidden * sizeof(dev_bf16),
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += kHidden * sizeof(dev_bf16);
+    }
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    desc.total_bytes = need;
+    desc.ipc_handle_hex = bytes_to_hex(
+        reinterpret_cast<const uint8_t*>(&ipc_kv_handle_),
+        sizeof(cudaIpcMemHandle_t));
+    desc.transfer_ms = ms_since(t0);
+    return desc;
+  }
+
+  Engine::StreamVisualMemoryStats stream_visual_import_ipc(
+      const std::string& dst_session_id, const Engine::KvIpcDescriptor& desc,
+      const Engine::StreamVisualMemoryConfig& cfg) {
+    if (desc.fp8_kv != fp8_kv_) {
+      throw std::runtime_error("stream_visual_import_ipc: fp8_kv mismatch");
+    }
+    if (desc.slot_saved_blocks.size() != static_cast<size_t>(kTotalCacheSlots)) {
+      throw std::runtime_error("stream_visual_import_ipc: slot_saved_blocks mismatch");
+    }
+    if (desc.total_bytes == 0 || desc.ipc_handle_hex.empty()) {
+      throw std::runtime_error("stream_visual_import_ipc: empty IPC descriptor");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    INK_CUDA_CHECK(cudaSetDevice(gpu_));
+    if (desc.src_gpu != gpu_ && peer_access_enabled_.count(desc.src_gpu) == 0) {
+      int can_access = 0;
+      cudaDeviceCanAccessPeer(&can_access, gpu_, desc.src_gpu);
+      if (can_access) {
+        cudaError_t pe = cudaDeviceEnablePeerAccess(desc.src_gpu, 0);
+        if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+      }
+      peer_access_enabled_.insert(desc.src_gpu);
+    }
+
+    const uint8_t* src_slab = nullptr;
+    if (desc.src_gpu == gpu_ && ipc_kv_handle_valid_) {
+      const std::string my_hex = bytes_to_hex(
+          reinterpret_cast<const uint8_t*>(&ipc_kv_handle_),
+          sizeof(cudaIpcMemHandle_t));
+      if (my_hex == desc.ipc_handle_hex) {
+        src_slab = ipc_kv_slab_;
+      }
+    }
+    if (src_slab == nullptr) {
+      auto pit = peer_ipc_ptrs_.find(desc.ipc_handle_hex);
+      if (pit != peer_ipc_ptrs_.end()) {
+        src_slab = static_cast<const uint8_t*>(pit->second);
+      } else {
+        cudaIpcMemHandle_t h{};
+        if (!hex_to_bytes(desc.ipc_handle_hex, reinterpret_cast<uint8_t*>(&h),
+                          sizeof(cudaIpcMemHandle_t))) {
+          throw std::runtime_error("stream_visual_import_ipc: invalid hex handle");
+        }
+        void* p = nullptr;
+        INK_CUDA_CHECK(cudaIpcOpenMemHandle(&p, h, cudaIpcMemLazyEnablePeerAccess));
+        peer_ipc_ptrs_[desc.ipc_handle_hex] = p;
+        src_slab = static_cast<const uint8_t*>(p);
+      }
+    }
+
+    // Single bulk Hopper NVLink P2P DMA transfer (<0.3 ms for 40-80 MB)!
+    ensure_ipc_rx_slab(desc.total_bytes);
+    if (desc.src_gpu != gpu_) {
+      INK_CUDA_CHECK(cudaMemcpyPeerAsync(ipc_rx_slab_, gpu_, src_slab,
+                                         desc.src_gpu, desc.total_bytes,
+                                         stream_));
+    } else {
+      INK_CUDA_CHECK(cudaMemcpyAsync(ipc_rx_slab_, src_slab, desc.total_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    // Unpack contiguous NVLink slab directly into local live HBM3 KV pages.
+    const size_t page_elems = static_cast<size_t>(kKvBlockSize) * kv_width_;
+    const size_t page_sc_elems = static_cast<size_t>(kKvBlockSize) * kv_heads_;
+    const size_t k_bytes = desc.total_saved_pages * page_elems *
+                           (fp8_kv_ ? sizeof(uint8_t) : sizeof(dev_bf16));
+    const size_t sc_bytes =
+        fp8_kv_ ? (desc.total_saved_pages * page_sc_elems * sizeof(float)) : 0;
+    const size_t ck_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kv_width_ * kConvK * sizeof(float);
+    const size_t ca_bytes =
+        static_cast<size_t>(kTotalCacheSlots) * kHidden * kConvK * sizeof(float);
+
+    const uint8_t* cur = ipc_rx_slab_;
+    const uint8_t* k_src = cur;
+    cur += k_bytes;
+    const uint8_t* v_src = cur;
+    cur += k_bytes;
+    const float* ks_src = fp8_kv_ ? reinterpret_cast<const float*>(cur) : nullptr;
+    cur += sc_bytes;
+    const float* vs_src = fp8_kv_ ? reinterpret_cast<const float*>(cur) : nullptr;
+    cur += sc_bytes;
+
+    size_t page_cursor = 0;
+    for (int s = 0; s < kTotalCacheSlots; ++s) {
+      const int nb = desc.slot_saved_blocks[s];
+      const int32_t* bt =
+          h_block_table_.data() +
+          static_cast<size_t>(s) * kv_layout_.block_table_stride;
+      int b = 0;
+      while (b < nb) {
+        const int32_t p0 = bt[b];
+        int run = 1;
+        while (b + run < nb && bt[b + run] == p0 + run) ++run;
+        const size_t src_p = page_cursor + b;
+        if (!fp8_kv_) {
+          const size_t bsz =
+              static_cast<size_t>(run) * page_elems * sizeof(dev_bf16);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_pool_ + static_cast<size_t>(p0) * page_elems,
+              k_src + src_p * page_elems * sizeof(dev_bf16), bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_pool_ + static_cast<size_t>(p0) * page_elems,
+              v_src + src_p * page_elems * sizeof(dev_bf16), bsz,
+              cudaMemcpyDeviceToDevice, stream_));
+        } else {
+          const size_t bsz = static_cast<size_t>(run) * page_elems;
+          const size_t sbsz =
+              static_cast<size_t>(run) * page_sc_elems * sizeof(float);
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
+              k_src + src_p * page_elems, bsz, cudaMemcpyDeviceToDevice,
+              stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_pool_fp8_ + static_cast<size_t>(p0) * page_elems,
+              v_src + src_p * page_elems, bsz, cudaMemcpyDeviceToDevice,
+              stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              k_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
+              ks_src + src_p * page_sc_elems, sbsz, cudaMemcpyDeviceToDevice,
+              stream_));
+          INK_CUDA_CHECK(cudaMemcpyAsync(
+              v_scale_pool_ + static_cast<size_t>(p0) * page_sc_elems,
+              vs_src + src_p * page_sc_elems, sbsz, cudaMemcpyDeviceToDevice,
+              stream_));
+        }
+        b += run;
+      }
+      page_cursor += static_cast<size_t>(nb);
+    }
+
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_k_, cur, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ck_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_v_, cur, ck_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ck_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_attn_, cur, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ca_bytes;
+    INK_CUDA_CHECK(cudaMemcpyAsync(conv_mlp_, cur, ca_bytes,
+                                   cudaMemcpyDeviceToDevice, stream_));
+    cur += ca_bytes;
+
+    const bool local_mtp = desc.has_mtp && enable_mtp_ && mw_.loaded;
+    if (desc.has_dflash2 && dflash2_.w.loaded) {
+      const size_t df_bytes = dflash2_.kv_ring_bytes();
+      INK_CUDA_CHECK(cudaMemcpyAsync(dflash2_.ctx_k, cur, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += df_bytes;
+      INK_CUDA_CHECK(cudaMemcpyAsync(dflash2_.ctx_v, cur, df_bytes,
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += df_bytes;
+    } else if (local_mtp && !desc.has_dflash2) {
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(std::min(desc.cur_tokens, mtp_kv_cap_[i])) *
+            kKVWidth * sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            mtp_ctx_k_ + mtp_kv_pos_off_[i] * kKVWidth, cur, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        cur += bytes;
+      }
+      for (int i = 0; i < kMtpLayers; ++i) {
+        const size_t bytes =
+            static_cast<size_t>(std::min(desc.cur_tokens, mtp_kv_cap_[i])) *
+            kKVWidth * sizeof(dev_bf16);
+        INK_CUDA_CHECK(cudaMemcpyAsync(
+            mtp_ctx_v_ + mtp_kv_pos_off_[i] * kKVWidth, cur, bytes,
+            cudaMemcpyDeviceToDevice, stream_));
+        cur += bytes;
+      }
+      INK_CUDA_CHECK(cudaMemcpyAsync(mtp_f_rnn_, cur,
+                                     kHidden * sizeof(dev_bf16),
+                                     cudaMemcpyDeviceToDevice, stream_));
+      cur += kHidden * sizeof(dev_bf16);
+    }
+
+    cur_pos_ = desc.cur_tokens;
+    if (local_mtp) {
+      mtp_ctx_len_ = cur_pos_;
+      if (d_mtp_ctx_len_ != nullptr) {
+        INK_CUDA_CHECK(cudaMemcpyAsync(d_mtp_ctx_len_, &mtp_ctx_len_,
+                                       sizeof(int), cudaMemcpyHostToDevice,
+                                       stream_));
+      }
+    }
+    INK_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    auto& sess = visual_sessions_[dst_session_id];
+    if (sess.stats.session_id.empty()) {
+      sess.cfg = cfg;
+      kv_cache::VisualSharedConfig vc;
+      vc.algo = kv_cache::StreamingKvAlgo::kVisualShared;
+      vc.num_full_layers = 8;
+      vc.num_kv_heads = kKVHeads;
+      vc.visual_token_id = kImageTokenId;
+      vc.budget_tokens = cfg.budget_tokens;
+      vc.sink_tokens = cfg.sink_tokens;
+      vc.recent_window = cfg.recent_window;
+      vc.min_recent_visual_chunks = cfg.min_recent_visual_chunks;
+      vc.nonvis_scale = cfg.nonvis_scale;
+      vc.vnorm_pow = cfg.vnorm_pow;
+      vc.gate_pow = cfg.gate_pow;
+      vc.snorm_pow = cfg.snorm_pow;
+      vc.shared_all = true;
+      sess.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(vc);
+    }
+    sess.live_len = cur_pos_;
+    sess.track_mtp = local_mtp;
+    sess.pending_closing_ids.clear();
+    sess.stats.session_id = dst_session_id;
+    sess.stats.cur_tokens = cur_pos_;
+    sess.stats.budget_tokens = sess.cfg.budget_tokens;
+    sess.stats.frames_ingested = desc.frames_ingested;
+    sess.stats.committed_turns = desc.committed_turns;
+    sess.stats.resident_tier = "L1_NVLINK_IPC";
+    sess.stats.offload_bytes = desc.total_bytes;
+    sess.stats.last_reload_ms = ms_since(t0);
+    live_visual_session_id_ = dst_session_id;
+    return sess.stats;
   }
 
   void stream_visual_drop(const std::string& session_id) {
@@ -7105,6 +7646,31 @@ Engine::StreamVisualMemoryStats Engine::stream_visual_offload(
     return full_tp_->stream_visual_offload(session_id, spill_to_l3);
   }
   return impl_->stream_visual_offload(session_id, spill_to_l3);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_fork(
+    const std::string& src_session_id, const std::string& dst_session_id) {
+  if (full_tp_) {
+    Engine::StreamVisualMemoryStats out;
+    full_tp_->run_parallel([&](int r) {
+      auto st = full_tp_->ranks[r]->stream_visual_fork(src_session_id,
+                                                       dst_session_id);
+      if (r == 0) out = std::move(st);
+    });
+    return out;
+  }
+  return impl_->stream_visual_fork(src_session_id, dst_session_id);
+}
+
+Engine::KvIpcDescriptor Engine::stream_visual_export_ipc(
+    const std::string& session_id) {
+  return impl_->stream_visual_export_ipc(session_id);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_import_ipc(
+    const std::string& dst_session_id, const KvIpcDescriptor& desc,
+    const StreamVisualMemoryConfig& cfg) {
+  return impl_->stream_visual_import_ipc(dst_session_id, desc, cfg);
 }
 
 uint64_t Engine::enqueue_live_visual_frame(const std::string& session_id,

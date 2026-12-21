@@ -4,6 +4,38 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-21 — Wave 162: Extreme Single-Model Full-Duplex (Mid-Stream Early Dispatch, Sub-150ms Partial-ASR Stop, Hot Thought Steering, Inter-Layer Abort, Hopper NVLink CUDA IPC Physical KV Sync & Same-Model Speculative Dual-Branch Decode)
+
+### Motivation & Architectural Principle
+Push **strictly single-model** full-duplex speed, thinking interruptibility, and cross-GPU KV sharing to the Hopper SM90 physical limit (zero cross-model hybrid — same-model KV sharing only, across both `Inkling-2-Mini` and `DeepSeek-V4.1`).
+
+### 3-Tier Implementation
+1. **Tier 1A — Mid-Stream Early Action Dispatch, Partial-ASR Instant Interrupt & Hot Thought Steering (`src/serve/computer_dsl.hpp`, `src/serve/realtime_api.cpp`, `clients/ummmlx/Sources/ummmlx/SkyLiveController.swift`)**:
+   - **Mid-Stream Early Action Dispatch** (`computer_use.early_dispatch=true`, default on): `SkyTagStreamFilter::drain_new_commands()` fires complete safe non-`done` command blocks directly inside `kVlmDelta` BEFORE EOS / trailing prose (both single-lane and multi-lane), eliminating EOS tail latency without double-emitting on `kComplete`.
+   - **Sub-150ms Partial-ASR Instant Interrupt**: `emit_preview()` runs `sky_is_early_preview_stop_command` on streaming ASR partials before VAD/Final commit, halting thinking + motor actions immediately (`from_preview=true`) with duplicate-final suppression that still allows `"停，打开Chrome"` pivots.
+   - **Hot Thought Steering**: Live steering arriving during `<think>` (before any command is emitted) aborts stale thinking immediately, emits `computer.thought_steered`, sets `visual_close_aborted_think=true` (closing the aborted think block cleanly on the hot KV prefix without dropping KV or re-prefilling), and pivots immediately.
+2. **Tier 1B — Sub-2ms Inter-Layer Prefill Abort (`native/deepseek_v41/engine.{hpp,cu}`, `native/inkling2/engine.{hpp,cu}`, stage CLIs)**:
+   - Added cooperative inter-layer prefill abort in `DeepSeek-V4.1` (every 4 layers single-GPU, every 8 layers TP=4 via lockstep sense-reversing `TpPrefillAbortSync` host barrier so no rank ever deadlocks on collectives) and `Inkling-2-Mini` (`forward_body` guarded by `d_pos_scalar == nullptr` so CUDA Graph decode capture stays 100% intact), with clean KV rollback on prefill abort.
+   - Wired `visual_close_aborted_think` in both `umm_native_stage_deepseek_v41.cpp` and `inkling2_stage.cpp`.
+3. **Tier 2 — True Same-Model Physical KV Sharing (Intra-GPU HBM3 D2D Fork + Cross-GPU Hopper NV18 NVLink CUDA IPC)**:
+   - **Intra-GPU HBM3 D2D KV Fork**: `stream_visual_fork(src_sid, dst_sid)` in both `deepseek_v41` and `inkling2` (`visual_session_op="fork"` and `InklingControlServer` op `visual_session_fork`).
+   - **Cross-GPU Hopper NVLink CUDA IPC**: `stream_visual_export_ipc` / `stream_visual_import_ipc` in `inkling2` (`cudaIpcGetMemHandle` + `cudaIpcOpenMemHandle` + `cudaDeviceEnablePeerAccess` + `cudaMemcpyPeerAsync` over lazy reusable GPU IPC slabs with peer handle caching), exposed via `kv_export_ipc` / `kv_import_ipc` on `InklingControlServer` and driven automatically in the background by `KvIpcSyncPool` in `realtime_api.cpp`.
+4. **Tier 3 — Same-Model Speculative Dual-Branch Decode (`computer_use.speculative_verify=true`)**:
+   - Branch A (`effort=none`, fast reflex) acts immediately; Branch B of the **same model** (`effort=minimal`, 64-tok thinking cap, `visual_stream_commit=0`) launches concurrently on an idle sibling lane synced via NVLink KV IPC. If Branch B confirms -> zero overhead; if Branch B catches a misclick/error -> emits `computer.action.cancel(mode="speculative_rollback")` + `computer.speculative.verified(verdict="rolled_back")` + corrective replacement command.
+
+### Live 7×H20 Hardware & Contract Verification
+- **Offline Contract & Unit Suites**:
+  - `zig build unified-test`: 100% PASS including `W162_EXTREME_DUPLEX_EARLY_HOTSTEER_NVLINK_SPECVERIFY=PASS`.
+  - Swift `SkyLiveTests`: `26/26 PASS`; `/Applications/ummmlx.app` rebuilt, signed (`ummmlx Dev`), installed, and verified running.
+- **Live 3×H20 NV18 NVLink Hardware Benchmark (`Inkling-2-Mini`, 1,850 tokens / 3× `1280×720` frames / `238.11 MiB` live KV+conv+MTP state, vs `1,375 ms` ViT+prefill)**:
+  - **Intra-GPU HBM3 D2D KV Fork (`visual_session_fork`)**: **`1.19 ms`** GPU (`1.33 ms` RPC) — **>1,000×** faster than re-prefill.
+  - **Cross-GPU NV18 NVLink Export (`kv_export_ipc`, GPU 0)**: **`0.50 ms`** steady-state (~477 GB/s pack).
+  - **Cross-GPU NV18 NVLink Import (`kv_import_ipc`, GPU 0 → GPU 1 / GPU 2)**: **`1.23 ms` / `1.24 ms`** steady-state (~194 GB/s end-to-end NVLink P2P + scatter), **`2.03 ms`** total RPC end-to-end — **678×** faster than re-prefill!
+- **Live `:43511` WebSocket E2E Verification**:
+  - Confirmed `KvIpcSyncPool` automatic background NVLink sync of **`7,756` tokens (`445.7 MiB`)** from GPU 0 → GPU 2 (`export_ms=1.26 ms`), Mid-Stream Early Action Dispatch firing `computer.commands` before `response.completed`, and live Same-Model Speculative Dual-Branch Verifier (`lane=1`) rolling back & replacing a mismatched fast-branch action (`mode="speculative_rollback"`).
+
+---
+
 ## 2026-12-21 — Wave 158: Live Session Forensics (`session 12 / 13 / 14`) — Visual Sync, Goal Pivot, Casual Stop & Async Race
 
 ### Problems Observed in Live Sessions

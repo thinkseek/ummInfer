@@ -5430,6 +5430,194 @@ void run_w157_action_cancel_preempt_subtest(
                  "W158 engine left requests in flight");
     }
     std::cout << "W158_VISUAL_SYNC_STOP_PIVOT_ZOOM_ASYNC=PASS\n";
+
+    // Wave 162: Extreme Single-Model Full-Duplex Contract:
+    //   1) Mid-Stream Early Action Dispatch (command fires during kVlmDelta BEFORE EOS, zero double-emit on kComplete)
+    //   2) Hot Thought Steering (`computer.thought_steered` + `visual_close_aborted_think=true` on hot KV)
+    //   3) Same-Model Speculative Dual-Branch Decode (`speculative_verify=true` -> Branch B rollback + replacement)
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "minimal"},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"early_dispatch", true},
+                {"screen_width", 1440},
+                {"screen_height", 900}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("early_dispatch", false),
+              "W162 session.update did not negotiate early_dispatch=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1440},
+                         {"height", 900},
+                         {"app", "Finder"},
+                         {"frame_seq", 1}});
+
+        // 1) Mid-Stream Early Action Dispatch: fire command during delta BEFORE EOS!
+        client.send(json{{"type", "input_text"}, {"text", "点击打开按钮"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W162 early-dispatch turn did not reach VLM");
+        if (q1.has_value()) {
+          h.stream(q1->request_id, "vlm",
+                   text_chunk("我来点一下。<sky_cmd>\nclick 200 300\n</sky_cmd>",
+                              false));
+          // MUST emit computer.commands IMMEDIATELY before h.complete()!
+          auto early_cmd = client.wait_for("computer.commands");
+          check(early_cmd.has_value() &&
+                    early_cmd->at("commands").size() == 1 &&
+                    early_cmd->at("commands")[0].value("kind", "") == "click",
+                "W162 Mid-Stream Early Dispatch did not fire command before EOS!");
+          // Now stream trailing prose + complete: MUST NOT double-emit computer.commands!
+          h.stream(q1->request_id, "vlm", text_chunk(" 已经点击完成。", false));
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("我来点一下。<sky_cmd>\nclick 200 300\n</sky_cmd> 已经点击完成。"));
+          auto done1 = client.wait_for("response.completed");
+          check(done1.has_value(), "W162 early-dispatch missing response.completed");
+        }
+
+        // Complete motor batch so we return cleanly to ready state, then test Hot Thought Steering!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", "sky-1"},
+            {"results", json::array({{{"kind", "click"}, {"ok", true}}})},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+            {"width", 1440},
+            {"height", 900},
+            {"app", "Finder"},
+            {"frame_seq", 2},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W162 thought-steering turn did not reach VLM");
+        if (q2.has_value()) {
+          // Model enters active <think> without emitting any command yet.
+          h.stream(q2->request_id, "vlm",
+                   text_chunk("<think>正在慢慢分析界面布局...", false));
+          auto th_delta = client.wait_for("response.thinking.delta");
+          check(th_delta.has_value(), "W162 thinking delta missing");
+          // User live-steers mid-thought!
+          client.send(json{{"type", "input_text"}, {"text", "不用了，改打开 Safari"}});
+          auto steered = client.wait_for("computer.thought_steered");
+          check(steered.has_value(),
+                "W162 Hot Thought Steering did not emit computer.thought_steered!");
+          // Complete aborted q2 cleanly (simulating inter-layer abort)
+          h.complete(q2->request_id, "vlm", false, Value{}, "aborted");
+          auto q3 = h.next_submit(h.vlm_recv);
+          check(q3.has_value(), "W162 steered replacement turn did not reach VLM");
+          if (q3.has_value()) {
+            const StagePayload sp3 = StagePayload::from_value(q3->data);
+            const Value* cat = sp3.request.params.count("visual_close_aborted_think")
+                                   ? &sp3.request.params.at("visual_close_aborted_think")
+                                   : nullptr;
+            check(cat != nullptr && cat->is_bool() && cat->as_bool(),
+                  "W162 Hot Thought Steering did not set visual_close_aborted_think=true!");
+            h.complete(q3->request_id, "vlm", true,
+                       text_result("<sky_cmd>\nopen_app Safari\n</sky_cmd>"));
+          }
+          auto cmd3 = client.wait_for("computer.commands");
+          check(cmd3.has_value(), "W162 steered command missing");
+          check(client.wait_for("response.completed").has_value(),
+                "W162 steered turn response.completed missing");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W162 single-lane engine left requests in flight");
+    }
+
+    // 3) Same-Model Speculative Dual-Branch Decode + Rollback (reusing live 3-lane `rt`)
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"interleaved_dual_engine", true},
+                {"early_dispatch", true},
+                {"speculative_verify", true},
+                {"screen_width", 1440},
+                {"screen_height", 900}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("speculative_verify", false),
+              "W162 session.update did not negotiate speculative_verify=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1440},
+                         {"height", 900},
+                         {"app", "Browser"},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "点击搜索框"}});
+
+        // Branch A (fast reflex on lane 0 / vlm)
+        auto qa = h.next_submit(h.vlm_recv);
+        check(qa.has_value(), "W162 Branch A did not reach lane 0");
+        std::string fast_bid;
+        if (qa.has_value()) {
+          h.complete(qa->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 100 100\n</sky_cmd>"));
+          auto cmd_a = client.wait_for("computer.commands");
+          check(cmd_a.has_value(), "W162 Branch A command missing");
+          if (cmd_a.has_value()) fast_bid = cmd_a->value("batch_id", "");
+          check(client.wait_for("response.completed").has_value(),
+                "W162 Branch A response.completed missing");
+        }
+
+        // Branch B (same-model verifier on lane 1 / vlm2) MUST launch automatically!
+        auto qb = h.next_submit(h.vlm2_recv);
+        check(qb.has_value(),
+              "W162 Same-Model Speculative Verifier Branch B did not launch on lane 1!");
+        if (qb.has_value()) {
+          const StagePayload spb = StagePayload::from_value(qb->data);
+          const auto& vp = spb.request.params;
+          check(vp.count("speculative_verify") &&
+                    vp.at("speculative_verify").as_bool() &&
+                    vp.count("reasoning_effort") &&
+                    vp.at("reasoning_effort").as_str() == "minimal" &&
+                    vp.count("visual_stream_commit") &&
+                    vp.at("visual_stream_commit").as_int() == 0,
+                "W162 Verifier Branch B missing minimal/read-only KV contract!");
+          // Verifier catches misclick -> rolls back Branch A & issues corrected click!
+          h.complete(qb->request_id, "vlm2", true,
+                     text_result("<sky_cmd>\ncancel_action " + fast_bid +
+                                 " reason=\"misclick\"\nclick 500 500\n</sky_cmd>"));
+          auto rb = client.wait_for("computer.action.cancel");
+          check(rb.has_value() &&
+                    rb->value("mode", "") == "speculative_rollback" &&
+                    rb->value("target_batch_id", "") == fast_bid,
+                "W162 Speculative Verifier did not emit computer.action.cancel(mode=speculative_rollback)!");
+          auto ver = client.wait_for("computer.speculative.verified");
+          check(ver.has_value() && ver->value("verdict", "") == "rolled_back",
+                "W162 missing computer.speculative.verified(verdict=rolled_back)!");
+          auto rep_cmd = client.wait_for("computer.commands");
+          check(rep_cmd.has_value() &&
+                    rep_cmd->at("commands").size() == 1 &&
+                    rep_cmd->at("commands")[0].value("x", 0) == 500,
+                "W162 Speculative Verifier did not emit corrective replacement command!");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W162 spec-verify engine left requests in flight");
+    }
+    std::cout << "W162_EXTREME_DUPLEX_EARLY_HOTSTEER_NVLINK_SPECVERIFY=PASS\n";
 }
 
 

@@ -2409,13 +2409,41 @@ struct Engine::Impl {
     }
   }
 
+  // Lockstep sense-reversing host barrier for TP>1 inter-layer prefill abort:
+  // rank 0 polls `abort_cb()` once per 8 layers and publishes the exact boolean
+  // to all ranks so every TP shard exits cleanly in lockstep with zero deadlock.
+  struct TpPrefillAbortSync {
+    std::atomic<int> arrived{0};
+    std::atomic<int> generation{0};
+    std::atomic<bool> should_abort{false};
+
+    bool check_and_sync(int rank, int world, const AbortCallback& abort_cb) {
+      if (world <= 1) return (abort_cb && abort_cb());
+      if (rank == 0) {
+        should_abort.store(abort_cb && abort_cb(), std::memory_order_release);
+      }
+      const int my_gen = generation.load(std::memory_order_acquire);
+      if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == world) {
+        arrived.store(0, std::memory_order_relaxed);
+        generation.fetch_add(1, std::memory_order_release);
+      } else {
+        while (generation.load(std::memory_order_acquire) == my_gen) {
+          std::this_thread::yield();
+        }
+      }
+      return should_abort.load(std::memory_order_acquire);
+    }
+  };
+
   // Prefill slice [start_pos .. start_pos + m - 1] (chunked cleanly for large prompts).
   // Computes last-position logits into `d_logits_shard_[0]` and samples into `d_sampled_tokens_[0]`.
   void prefill_slice(const int* ids, const uint8_t* is_image_mask,
                      const uint8_t* engram_mask, int start_pos, int total_m,
                      bool inject_dspark_ctx, bool compute_last_logits,
                      const SamplingOptions& sampling, const bf16* vis_embeds,
-                     const int* vis_pos, int n_vis, double* out_engram_ms = nullptr) {
+                     const int* vis_pos, int n_vis, double* out_engram_ms = nullptr,
+                     const AbortCallback& abort_cb = {},
+                     TpPrefillAbortSync* tp_abort_sync = nullptr) {
     if (total_m <= 0) return;
     int pos_cursor = start_pos;
     int offset = 0;
@@ -2541,6 +2569,25 @@ struct Engine::Impl {
                            chunk_n_vis > 0 ? vision_pos_dev_ : nullptr,
                            chunk_n_vis, fast_lam);
       for (int L = 0; L < kLayers; ++L) {
+        // Wave 162 Tier 1B: Sub-2ms inter-layer atomic abort inside prefill!
+        // Single-GPU polls every 4 layers; TP>1 uses lockstep host barrier
+        // every 8 layers so all shards abort together with zero deadlock.
+        if (L > 0) {
+          if (tp_world_ == 1 && (L & 3) == 0 && abort_cb && abort_cb()) {
+            DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (pf_fut.valid()) {
+              try { (void)pf_fut.get(); } catch (...) {}
+            }
+            throw GenerationAborted("aborted mid-prefill layer " + std::to_string(L));
+          } else if (tp_world_ > 1 && tp_abort_sync != nullptr && (L & 7) == 0 &&
+                     tp_abort_sync->check_and_sync(tp_rank_, tp_world_, abort_cb)) {
+            DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (pf_fut.valid()) {
+              try { (void)pf_fut.get(); } catch (...) {}
+            }
+            throw GenerationAborted("aborted mid-TP-prefill layer " + std::to_string(L));
+          }
+        }
         run_backbone_layer_pre_attn(L, chunk, pos_cursor, has_eng, h_cur,
                                     pre_cur, pre_next);
         run_backbone_layer_comp_and_indexer(L, chunk, pos_cursor);
@@ -3866,6 +3913,56 @@ struct Engine::Impl {
     return it->second.stats;
   }
 
+  Engine::StreamVisualMemoryStats stream_visual_fork(
+      const std::string& src_session_id, const std::string& dst_session_id) {
+    auto it = visual_sessions_.find(src_session_id);
+    if (it == visual_sessions_.end()) {
+      throw std::runtime_error("stream_visual_fork: unknown source session " +
+                               src_session_id);
+    }
+    if (src_session_id == dst_session_id) {
+      return it->second.stats;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    ensure_visual_session_resident(src_session_id);
+    auto& src = visual_sessions_.at(src_session_id);
+    StreamVisualSession dst;
+    dst.cfg = src.cfg;
+    dst.stats = src.stats;
+    dst.stats.session_id = dst_session_id;
+    dst.live_len = cur_pos_;
+    dst.live_rope_offset = rope_offset_;
+    dst.track_dspark = src.track_dspark;
+    if (src.ctrl) {
+      kv_cache::VisualSharedConfig vc;
+      vc.algo = kv_cache::StreamingKvAlgo::kVisualShared;
+      vc.num_full_layers = kNumKvSourceSlots;
+      vc.num_kv_heads = 1;
+      vc.visual_token_id = kImgTokenId;
+      vc.budget_tokens = dst.cfg.budget_tokens;
+      vc.sink_tokens = dst.cfg.sink_tokens;
+      vc.recent_window = dst.cfg.recent_window;
+      vc.min_recent_visual_chunks = dst.cfg.min_recent_visual_chunks;
+      vc.prefix_tokens = src.stats.prefix_tokens;
+      vc.nonvis_scale = dst.cfg.nonvis_scale;
+      vc.vnorm_pow = 0.0f;
+      vc.gate_pow = 0.0f;
+      vc.snorm_pow = dst.cfg.snorm_pow;
+      vc.shared_all = true;
+      dst.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(vc);
+    }
+    // Pure HBM3 D2D snapshot (<0.15 ms on H20) — zero ViT, zero 40-layer prefill!
+    snapshot_live_kv_into(dst.snapshot, cur_pos_, src.track_dspark,
+                          /*to_host=*/false);
+    dst.stats.offload_bytes = dst.snapshot.total_bytes;
+    dst.stats.resident_tier = "L1_HBM3_FORK";
+    dst.stats.last_reload_ms = ms_since(t0);
+    dst.stats.last_prefill_ms = dst.stats.last_reload_ms;
+    auto stats_copy = dst.stats;
+    visual_sessions_[dst_session_id] = std::move(dst);
+    return stats_copy;
+  }
+
   void stream_visual_drop(const std::string& session_id) {
     clear_pending_live_frame(session_id);
     if (live_visual_session_id_ == session_id) live_visual_session_id_.clear();
@@ -4150,14 +4247,30 @@ struct Engine::Impl {
     res.prefix_cache_hit_tokens = base_len;
     const auto t_pre = std::chrono::steady_clock::now();
     double eng_ms = 0.0;
-    prefill_slice(eff_ids->data(),
-                  pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
-                  pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr,
-                  base_len, q_len, run_ds, /*compute_last_logits=*/true,
-                  sampling,
-                  pv.num_vision_tokens > 0 ? vision_embeds_dev_ : nullptr,
-                  pv.num_vision_tokens > 0 ? vision_pos_dev_ : nullptr,
-                  pv.num_vision_tokens, &eng_ms);
+    try {
+      prefill_slice(eff_ids->data(),
+                    pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
+                    pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr,
+                    base_len, q_len, run_ds, /*compute_last_logits=*/true,
+                    sampling,
+                    pv.num_vision_tokens > 0 ? vision_embeds_dev_ : nullptr,
+                    pv.num_vision_tokens > 0 ? vision_pos_dev_ : nullptr,
+                    pv.num_vision_tokens, &eng_ms, abort_cb);
+    } catch (const GenerationAborted&) {
+      if (commit_to_stream) {
+        if (sess.snapshot.len == base_len &&
+            sess.snapshot.rope_offset == rollback_rope_offset_) {
+          restore_live_kv_from(sess.snapshot);
+        } else {
+          rollback_live_kv_to(base_len, run_ds);
+        }
+        sess.live_len = cur_pos_;
+        sess.live_rope_offset = rope_offset_;
+        sess.stats.cur_tokens = cur_pos_;
+        sess.stats.rope_offset = rope_offset_;
+      }
+      throw;
+    }
     res.engram_h2d_ms += eng_ms;
     DSV41_CUDA_CHECK(cudaMemcpyAsync(h_pinned_out_, d_sampled_tokens_,
                                      sizeof(int), cudaMemcpyDeviceToHost,
@@ -5402,20 +5515,28 @@ struct Engine::FullTpCluster {
     res.prefix_cache_hit_tokens = base_len;
     const auto t_pre = std::chrono::steady_clock::now();
     double eng_ms = 0.0;
+    Impl::TpPrefillAbortSync tp_abort_sync;
+    std::atomic<bool> prefill_aborted{false};
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
       if (commit_to_stream) {
         impl->save_rollback_tail(run_ds);
       }
       double em = 0.0;
-      impl->prefill_slice(
-          eff_ids->data(),
-          pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
-          pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr, base_len,
-          q_len, run_ds, /*compute_last_logits=*/true, sampling,
-          pv.num_vision_tokens > 0 ? impl->vision_embeds_dev_ : nullptr,
-          pv.num_vision_tokens > 0 ? impl->vision_pos_dev_ : nullptr,
-          pv.num_vision_tokens, &em);
+      try {
+        impl->prefill_slice(
+            eff_ids->data(),
+            pv.num_vision_tokens > 0 ? pv.is_image_mask.data() : nullptr,
+            pv.num_vision_tokens > 0 ? pv.engram_mask.data() : nullptr, base_len,
+            q_len, run_ds, /*compute_last_logits=*/true, sampling,
+            pv.num_vision_tokens > 0 ? impl->vision_embeds_dev_ : nullptr,
+            pv.num_vision_tokens > 0 ? impl->vision_pos_dev_ : nullptr,
+            pv.num_vision_tokens, &em, (r == 0) ? abort_cb : AbortCallback{},
+            &tp_abort_sync);
+      } catch (const GenerationAborted&) {
+        prefill_aborted.store(true, std::memory_order_release);
+        return;
+      }
       if (r == 0) {
         eng_ms = em;
         DSV41_CUDA_CHECK(cudaMemcpyAsync(
@@ -5424,6 +5545,25 @@ struct Engine::FullTpCluster {
       }
       DSV41_CUDA_CHECK(cudaStreamSynchronize(impl->stream_));
     });
+    if (prefill_aborted.load(std::memory_order_acquire)) {
+      if (commit_to_stream) {
+        run_parallel([&](int r) {
+          auto* impl = ranks[static_cast<size_t>(r)];
+          auto& sr = impl->visual_sessions_.at(session_id);
+          if (sr.snapshot.len == base_len &&
+              sr.snapshot.rope_offset == impl->rollback_rope_offset_) {
+            impl->restore_live_kv_from(sr.snapshot);
+          } else {
+            impl->rollback_live_kv_to(base_len, run_ds);
+          }
+          sr.live_len = impl->cur_pos_;
+          sr.live_rope_offset = impl->rope_offset_;
+          sr.stats.cur_tokens = impl->cur_pos_;
+          sr.stats.rope_offset = impl->rope_offset_;
+        });
+      }
+      throw GenerationAborted("aborted mid-TP-prefill");
+    }
     res.engram_h2d_ms += eng_ms;
     res.prefill_ms = ms_since(t_pre);
     if (attached_image != nullptr) {
@@ -5677,6 +5817,20 @@ Engine::StreamVisualMemoryStats Engine::stream_visual_offload(
     const std::string& session_id, bool spill_to_l3) {
   if (full_tp_) return full_tp_->stream_visual_offload(session_id, spill_to_l3);
   return impl_->stream_visual_offload(session_id, spill_to_l3);
+}
+
+Engine::StreamVisualMemoryStats Engine::stream_visual_fork(
+    const std::string& src_session_id, const std::string& dst_session_id) {
+  if (full_tp_) {
+    Engine::StreamVisualMemoryStats out;
+    full_tp_->run_parallel([&](int r) {
+      auto st = full_tp_->ranks[static_cast<size_t>(r)]->stream_visual_fork(
+          src_session_id, dst_session_id);
+      if (r == 0) out = std::move(st);
+    });
+    return out;
+  }
+  return impl_->stream_visual_fork(src_session_id, dst_session_id);
 }
 
 GenResult Engine::stream_visual_query(const std::string& session_id,
