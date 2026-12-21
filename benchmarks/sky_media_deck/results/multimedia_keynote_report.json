@@ -1,0 +1,1154 @@
+{
+  "showcase": "Multimedia_Keynote_PPTX_Studio",
+  "model": "deepseek-v41-native",
+  "video_fps": 30.0,
+  "passed": true,
+  "checks_passed": 14,
+  "checks_total": 14,
+  "checks": {
+    "trimmed_mp4_clips_ge_3": true,
+    "generated_charts_and_hero_ge_5": true,
+    "videos_visually_previewed_ge_2": true,
+    "drag_and_drop_assets_ge_4": true,
+    "drag_and_drop_slide_reorder_ge_1": true,
+    "pptx_exists_and_nonempty": true,
+    "pptx_has_10_slides": true,
+    "pptx_embedded_images_ge_5": true,
+    "pptx_embedded_videos_ge_1": true,
+    "pdf_rendered_via_libreoffice": true,
+    "rendered_v1_pngs_10": true,
+    "rendered_v2_pngs_10": true,
+    "visual_qa_diff_nonempty": true,
+    "visual_qa_approved_10_of_10": true
+  },
+  "final_pptx": "/private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_FINAL.pptx",
+  "final_pptx_mb": 1.45,
+  "final_pdf": "/private/tmp/sky_multimedia_keynote_deck_final/ummInfer_Executive_Keynote_FINAL.pdf",
+  "slides_count": 10,
+  "embedded_images_count": 6,
+  "embedded_videos_count": 3,
+  "trimmed_mp4_clips": [
+    "clip_2048_clear.mp4",
+    "clip_office_delivery.mp4",
+    "clip_rts_victory.mp4"
+  ],
+  "generated_visuals": [
+    "chart_6axis_completion.png",
+    "chart_cancel_ablation.png",
+    "chart_engine_architecture.png",
+    "chart_latency_waterfall.png",
+    "hero_showcase_collage.png"
+  ],
+  "drag_events": [
+    "drag_drop:hero_showcase_collage->slide_1.primary_media",
+    "drag_drop:chart_latency_waterfall->slide_4.primary_media",
+    "drag_drop:chart_cancel_ablation->slide_5.primary_media",
+    "drag_drop:clip_rts_victory->slide_6.primary_media",
+    "reorder:8->7"
+  ],
+  "drags_completed": 4,
+  "reorders_completed": 1,
+  "qa_approved_count": 10,
+  "qa_v1_to_v2_critique": "1. **Slide 1 (Cover) & Slide 9 (Scoreboard) missing/blank media & cramped table**: The right-hand hero collage frame on Slide 1 renders as an empty dark box (missing/undetected media fallback), while Slide 9's scoreboard table only shows 2 sparse rows with excessive vertical row height and tiny 10.5pt text, leaving the bottom half of the table empty and unbalanced against the right chart.\n2. **Slide 3, 4, 5, 6, 7, 8 right-column vertical crowding & KPI overlap risk**: On Slides 3–8, the right-hand bullet lists sit in a fixed 3.0\" box while KPI cards are hardcoded at `chart_top + 3.55\"`, causing long bullets (especially Slide 4's 3-line bullets and Slide 8's 4-line bullets) to crowd or collide with the KPI cards, and the 13pt Georgia bullets feel dense with tight 0.35\" column gutters.\n3. **Slide 2 (Problem) & Slide 10 (Close) excessive empty vertical space / weak hierarchy**: Slide 2's three cards have large empty bottom halves because the card height (3.9\") far exceeds the 2-line body text, and Slide 10's centered subtitle/divider spacing leaves an awkward gap between the title and KPI ribbon while the dark KPI cards have low contrast against the espresso background.",
+  "gui_turns_total": 32,
+  "gui_latency_ms_p50": 1367.3,
+  "live_frames_sent": 1021,
+  "gui_log": [
+    {
+      "phase": "media_lab",
+      "turn": 1,
+      "t_video": 45.339,
+      "latency_ms": 2662.6,
+      "actions": [
+        "click 195,646"
+      ],
+      "audit": {
+        "tab": "media",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 0,
+        "reorders_completed": 0,
+        "videos_previewed": 1,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 0,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "media_lab",
+      "turn": 2,
+      "t_video": 46.04,
+      "latency_ms": 428.8,
+      "actions": [
+        "click 1469,729"
+      ],
+      "audit": {
+        "tab": "media",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 0,
+        "reorders_completed": 0,
+        "videos_previewed": 1,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 0,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "media_lab",
+      "turn": 3,
+      "t_video": 47.922,
+      "latency_ms": 1634.1,
+      "actions": [
+        "click 889,441"
+      ],
+      "audit": {
+        "tab": "media",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 0,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 0,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "media_lab",
+      "turn": 4,
+      "t_video": 49.696,
+      "latency_ms": 1509.6,
+      "actions": [
+        "click 1616,729"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 0,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 0,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 1,
+      "t_video": 55.009,
+      "latency_ms": 2091.6,
+      "actions": [
+        "drag 163,717->718,598"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 1,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 1,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 2,
+      "t_video": 58.809,
+      "latency_ms": 2384.1,
+      "actions": [
+        "click 1714,346"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 1,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 1,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 3,
+      "t_video": 60.818,
+      "latency_ms": 1743.2,
+      "actions": [
+        "drag 163,401->718,598"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 2,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 2,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 4,
+      "t_video": 62.809,
+      "latency_ms": 1229.9,
+      "actions": [
+        "click 1714,409"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 2,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 2,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 5,
+      "t_video": 64.492,
+      "latency_ms": 1414.6,
+      "actions": [
+        "drag 163,252->718,598"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 3,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 3,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 6,
+      "t_video": 66.41,
+      "latency_ms": 1100.6,
+      "actions": [
+        "click 1714,472"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 3,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 3,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 7,
+      "t_video": 68.19,
+      "latency_ms": 1512.7,
+      "actions": [
+        "drag 163,638->718,598"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 0,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 4,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s07_office_video",
+          "s08_2048_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "drag_drop",
+      "turn": 8,
+      "t_video": 69.979,
+      "latency_ms": 1001.8,
+      "actions": [
+        "drag 1714,591->1714,528"
+      ],
+      "audit": {
+        "tab": "composer",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v1",
+        "qa_slides_count": 0,
+        "qa_approved_count": 0,
+        "qa_flagged_count": 0,
+        "slides_with_media": 4,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 1,
+      "t_video": 240.035,
+      "latency_ms": 3056.9,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 1,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 2,
+      "t_video": 240.873,
+      "latency_ms": 564.8,
+      "actions": [
+        "click 506,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 1,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 3,
+      "t_video": 244.407,
+      "latency_ms": 3296.3,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 1,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 4,
+      "t_video": 245.916,
+      "latency_ms": 1266.0,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 2,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 5,
+      "t_video": 247.668,
+      "latency_ms": 1500.4,
+      "actions": [
+        "click 163,165"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 2,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 6,
+      "t_video": 249.138,
+      "latency_ms": 1217.1,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 3,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 7,
+      "t_video": 251.358,
+      "latency_ms": 1963.2,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 3,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 8,
+      "t_video": 252.954,
+      "latency_ms": 1369.9,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 4,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 9,
+      "t_video": 254.767,
+      "latency_ms": 1567.2,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 4,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 10,
+      "t_video": 256.372,
+      "latency_ms": 1367.3,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 5,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 11,
+      "t_video": 257.151,
+      "latency_ms": 548.7,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 5,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 12,
+      "t_video": 257.786,
+      "latency_ms": 385.3,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 6,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 13,
+      "t_video": 259.63,
+      "latency_ms": 1569.2,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 6,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 14,
+      "t_video": 261.651,
+      "latency_ms": 1756.8,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 7,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 15,
+      "t_video": 262.703,
+      "latency_ms": 819.1,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 7,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 16,
+      "t_video": 263.878,
+      "latency_ms": 927.7,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 8,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 17,
+      "t_video": 265.201,
+      "latency_ms": 1084.8,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 8,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 18,
+      "t_video": 267.091,
+      "latency_ms": 1613.7,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 9,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 19,
+      "t_video": 268.299,
+      "latency_ms": 964.7,
+      "actions": [
+        "click 514,931"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 9,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    },
+    {
+      "phase": "qa_signoff",
+      "turn": 20,
+      "t_video": 269.687,
+      "latency_ms": 1136.8,
+      "actions": [
+        "click 1763,929"
+      ],
+      "audit": {
+        "tab": "qa",
+        "assets_count": 8,
+        "slides_count": 10,
+        "drags_completed": 4,
+        "reorders_completed": 1,
+        "videos_previewed": 2,
+        "qa_version": "v2",
+        "qa_slides_count": 10,
+        "qa_approved_count": 10,
+        "qa_flagged_count": 0,
+        "slides_with_media": 8,
+        "slide_order": [
+          "s01_title",
+          "s02_problem",
+          "s03_architecture",
+          "s04_speed",
+          "s05_cancel",
+          "s06_rts_video",
+          "s08_2048_video",
+          "s07_office_video",
+          "s09_scoreboard",
+          "s10_roadmap"
+        ]
+      }
+    }
+  ],
+  "dialogue": [
+    {
+      "t_video": 0.41,
+      "role": "user",
+      "text": "Build a 10-slide multimedia executive keynote PPTX: trim live MP4 demo clips, plot data charts, assemble via drag-and-drop, render via LibreOffice, visually QA every slide, and polish V2 FINAL!"
+    }
+  ],
+  "cdp_frames_meta": "/private/tmp/sky_multimedia_keynote_deck_final/cdp_frames.json"
+}

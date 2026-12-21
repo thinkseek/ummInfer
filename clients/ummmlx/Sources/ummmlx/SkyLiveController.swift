@@ -123,17 +123,45 @@ enum SkyRealtimeWire {
         await discoverServedModelInfo(baseEndpoint: baseEndpoint)?.id
     }
 
+    static let standardLocalEndpoints: [String] = [
+        "http://127.0.0.1:43500/v1",
+        "http://127.0.0.1:43510/v1",
+        "http://127.0.0.1:30002/v1",
+        "http://127.0.0.1:8080/v1",
+    ]
+
+    /// Probes `preferred` first; if unreachable, automatically falls back across
+    /// standard local ummInfer gateways so stale saved ports never brick the client.
+    static func discoverHealthyEndpoint(
+        preferred: String
+    ) async -> (endpoint: String, model: String, visionGrid: SkyVisionGridSpec?)? {
+        var candidates: [String] = []
+        let trimmed = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { candidates.append(trimmed) }
+        for ep in standardLocalEndpoints where !candidates.contains(ep) {
+            candidates.append(ep)
+        }
+        for ep in candidates {
+            if let info = await discoverServedModelInfo(baseEndpoint: ep) {
+                return (ep, info.id, info.visionGrid)
+            }
+        }
+        return nil
+    }
+
     static func buildWebSocketURL(baseEndpoint: String, model: String) -> URL? {
         guard var comps = URLComponents(string: baseEndpoint) else { return nil }
         if comps.scheme == "http" { comps.scheme = "ws" }
         else if comps.scheme == "https" { comps.scheme = "wss" }
-        // Standard local tunnel mapping: HTTP 30002 -> WS 30001; HTTP 43500 -> WS 43501.
-        if comps.port == 30002 { comps.port = 30001 }
+        // Standard local gateway port pairs: 30002->30001, 30000->30001, 43500->43501, 43510->43511.
+        // Production reverse proxies on 443/80 keep their unified port untouched.
+        if comps.port == 30002 || comps.port == 30000 { comps.port = 30001 }
         else if comps.port == 43500 { comps.port = 43501 }
+        else if comps.port == 43510 { comps.port = 43511 }
         comps.path = "/v1/realtime"
         comps.queryItems = [
             URLQueryItem(name: "intent", value: "transcription"),
-            URLQueryItem(name: "model", value: model.isEmpty ? "qwen3-unified" : model),
+            URLQueryItem(name: "model", value: model.isEmpty ? "deepseek-v41-native" : model),
         ]
         return comps.url
     }
@@ -923,6 +951,7 @@ final class SkyLiveController: ObservableObject {
         model: String,
         enableMic: Bool = true,
         isReconnect: Bool = false,
+        onResolvedEndpoint: ((String) -> Void)? = nil,
         onResolvedModel: ((String) -> Void)? = nil
     ) {
         teardownSession(preserveCheckpointForReconnect: isReconnect && autoResumeLongTasks)
@@ -953,20 +982,32 @@ final class SkyLiveController: ObservableObject {
 
         connectTask = Task { [weak self] in
             guard let self else { return }
-            let discovered = await SkyRealtimeWire.discoverServedModelInfo(baseEndpoint: endpoint)
-            let effectiveModel = discovered?.id ?? model
+            let healthy = await SkyRealtimeWire.discoverHealthyEndpoint(preferred: endpoint)
             guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
-            let negotiatedGrid = discovered?.visionGrid ?? SkyVisionGridSpec.infer(modelName: effectiveModel)
+            guard let healthy else {
+                self.lastError = "无法连接推理服务（已自动探测 \(endpoint) 及本地 43500/43510 端口）。请确认网关或 SSH 隧道在线后点击重连。"
+                self.status = "未连接"
+                self.stop()
+                return
+            }
+            let effectiveEndpoint = healthy.endpoint
+            let effectiveModel = healthy.model
+            self.lastEndpoint = effectiveEndpoint
+            UserDefaults.standard.set(effectiveEndpoint, forKey: "endpoint")
+            UserDefaults.standard.set(effectiveModel, forKey: "model")
+            onResolvedEndpoint?(effectiveEndpoint)
+
+            let negotiatedGrid = healthy.visionGrid ?? SkyVisionGridSpec.infer(modelName: effectiveModel)
             self.applyVisionGridSpec(negotiatedGrid)
             self.applyDisplayGeometry(SkyDisplayGeometry.mainDisplay(spec: negotiatedGrid))
             self.resolvedModelName = effectiveModel
             onResolvedModel?(effectiveModel)
 
             guard let wsURL = SkyRealtimeWire.buildWebSocketURL(
-                baseEndpoint: endpoint,
+                baseEndpoint: effectiveEndpoint,
                 model: effectiveModel
             ) else {
-                self.lastError = "Invalid realtime endpoint URL: \(endpoint)"
+                self.lastError = "Invalid realtime endpoint URL: \(effectiveEndpoint)"
                 self.stop()
                 return
             }
@@ -983,12 +1024,6 @@ final class SkyLiveController: ObservableObject {
             self.status = "Connecting (\(effectiveModel))…"
             task.resume()
 
-            self.showNotice("已连接 \(effectiveModel)")
-            self.overlay.show()
-            self.humanGuard.start { [weak self] reason in
-                self?.triggerHumanInterrupt(reason: reason)
-            }
-
             self.receiveTask = Task { [weak self] in
                 await self?.runReceiveLoop(connectGen: myConnectGen)
             }
@@ -996,6 +1031,11 @@ final class SkyLiveController: ObservableObject {
             do {
                 try await self.sendCurrentSessionUpdate(includeHistory: true)
                 guard !Task.isCancelled, self.connectGeneration == myConnectGen, self.isActive else { return }
+                self.showNotice("已连接 \(effectiveModel)")
+                self.overlay.show()
+                self.humanGuard.start { [weak self] reason in
+                    self?.triggerHumanInterrupt(reason: reason)
+                }
                 self.status = "Watching screen · Ready"
                 self.startScreenWatcher()
                 if enableMic {
@@ -1003,7 +1043,7 @@ final class SkyLiveController: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, self.connectGeneration == myConnectGen else { return }
-                self.lastError = error.localizedDescription
+                self.lastError = "实时通道连接失败（\(wsURL.absoluteString)）：\(error.localizedDescription)"
                 self.stop()
             }
         }
@@ -3432,10 +3472,24 @@ private struct SkySettingsPopoverView: View {
                         Text("Base URL")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
-                        TextField("http://127.0.0.1:30000/v1", text: endpoint)
+                        TextField("http://127.0.0.1:43500/v1", text: endpoint)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                             .autocorrectionDisabled()
+                    }
+                    HStack(spacing: 6) {
+                        Button("DeepSeek :43500") {
+                            endpoint.wrappedValue = "http://127.0.0.1:43500/v1"
+                            onReconnect()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button("Inkling :43510") {
+                            endpoint.wrappedValue = "http://127.0.0.1:43510/v1"
+                            onReconnect()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
                 }
                 if let modelName {
@@ -3443,7 +3497,7 @@ private struct SkySettingsPopoverView: View {
                         Text("Model")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
-                        TextField("inkling2-native", text: modelName)
+                        TextField("deepseek-v41-native", text: modelName)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                             .autocorrectionDisabled()
@@ -3452,7 +3506,7 @@ private struct SkySettingsPopoverView: View {
                 if endpoint != nil {
                     HStack {
                         Spacer()
-                        Button("应用并重连") {
+                        Button("自动探测并重连") {
                             onReconnect()
                         }
                         .buttonStyle(.borderedProminent)

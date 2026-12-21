@@ -323,7 +323,7 @@ STUDIO_HTML = """<!doctype html>
 """
 
 
-def make_cnc_handler(cnc_root: Path, skirmish: bool = True):
+def make_cnc_handler(cnc_root: Path, skirmish: bool = True, difficulty: str = "standard"):
     cnc_js_raw = (cnc_root / "js" / "cnc.js").read_text(encoding="utf-8", errors="replace")
     # 1) Authentic 1995 C&C Fog-of-War Radar Minimap (drawn strictly from !fog.isOver revealed tiles + click-to-jump camera!)
     RADAR_DRAW_JS = """
@@ -494,7 +494,10 @@ def make_cnc_handler(cnc_root: Path, skirmish: bool = True):
             "if(!unit.selected && unit.name!='harvester' && unit.team==game.currentLevel.team && x1<= unit.x*game.gridSize",
             1,
         )
-        patched = patched.replace("startingCash:3000,", "startingCash:5000,", 1)
+        if difficulty == "brutal":
+            patched = patched.replace("startingCash:3000,", "startingCash:6000,", 1)
+        else:
+            patched = patched.replace("startingCash:3000,", "startingCash:5000,", 1)
         patched = patched.replace("game.animationTimeout*40*600", "20000", 1)
         old_enemy = """            // Enemy Stuff
             this.turrets.push(turrets.add({name:'gun-turret',x:8,y:6,turretDirection:16,team:'nod'}));
@@ -534,7 +537,33 @@ def make_cnc_handler(cnc_root: Path, skirmish: bool = True):
     \t    this.units.push(vehicles.add({name:'mcv',x:23.5,y:23.5,moveDirection:0,orders:{type:'move',to:{x:23,y:21}}}));
     \t    this.units.push(vehicles.add({name:'light-tank',x:23,y:27,moveDirection:0,orders:{type:'move',to:{x:22,y:23}}}));
     \t    this.units.push(vehicles.add({name:'light-tank',x:24,y:27,moveDirection:0,orders:{type:'move',to:{x:24,y:23}}}));"""
-        new_enemy = """            // Balanced 1v1 Skirmish: Nod fortified base (3B + 3T + 4U = 10 targets across all quadrants) vs GDI (MCV + 3 Light Tanks)
+        if difficulty == "brutal":
+            new_enemy = """            // BRUTAL FORTRESS ASSAULT: Heavy Nod Stronghold (4B + 6T + 8U = 18 active enemy targets across all quadrants!) vs GDI (MCV + 4 Light Tanks)
+            this.turrets.push(turrets.add({name:'gun-turret',x:16,y:25,turretDirection:24,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:10,y:23,turretDirection:20,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:9,y:25,turretDirection:24,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:8,y:6,turretDirection:16,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:7,y:5,turretDirection:16,team:'nod'}));
+            this.turrets.push(turrets.add({name:'gun-turret',x:11,y:17,turretDirection:20,team:'nod'}));
+            this.buildings.push(buildings.add({name:'construction-yard',x:1,y:14,team:'nod'}));
+            this.buildings.push(buildings.add({name:'power-plant',x:5,y:14,team:'nod'}));
+            this.buildings.push(buildings.add({name:'hand-of-nod',x:5,y:19,team:'nod'}));
+            this.buildings.push(buildings.add({name:'refinery',x:1,y:19,team:'nod'}));
+            this.units.push(vehicles.add({name:'light-tank',x:15,y:25,team:'nod',orders:{type:'patrol',from:{x:11,y:25},to:{x:19,y:25}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:14,y:24,team:'nod',orders:{type:'patrol',from:{x:10,y:22},to:{x:18,y:24}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:6,y:20,team:'nod',orders:{type:'patrol',from:{x:3,y:17},to:{x:8,y:22}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:4,y:16,team:'nod',orders:{type:'patrol',from:{x:2,y:12},to:{x:8,y:18}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:17,y:12,team:'nod',orders:{type:'patrol',from:{x:15,y:10},to:{x:22,y:13}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:18,y:8,team:'nod',orders:{type:'patrol',from:{x:14,y:6},to:{x:22,y:10}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:7,y:6,team:'nod',orders:{type:'patrol',from:{x:5,y:5},to:{x:10,y:10}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:5,y:8,team:'nod',orders:{type:'patrol',from:{x:3,y:6},to:{x:9,y:12}}}));
+            this.units.push(vehicles.add({name:'mcv',x:23.5,y:23.5,moveDirection:0,orders:{type:'move',to:{x:23,y:21}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:22,y:27,moveDirection:0,orders:{type:'move',to:{x:20,y:19}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:24,y:27,moveDirection:0,orders:{type:'move',to:{x:24,y:23}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:23,y:26,moveDirection:0,orders:{type:'move',to:{x:23,y:24}}}));
+            this.units.push(vehicles.add({name:'light-tank',x:21,y:26,moveDirection:0,orders:{type:'move',to:{x:21,y:22}}}));"""
+        else:
+            new_enemy = """            // Balanced 1v1 Skirmish: Nod fortified base (3B + 3T + 4U = 10 targets across all quadrants) vs GDI (MCV + 3 Light Tanks)
             this.turrets.push(turrets.add({name:'gun-turret',x:16,y:25,turretDirection:24,team:'nod'}));
             this.turrets.push(turrets.add({name:'gun-turret',x:10,y:23,turretDirection:20,team:'nod'}));
             this.turrets.push(turrets.add({name:'gun-turret',x:8,y:6,turretDirection:16,team:'nod'}));
@@ -622,8 +651,8 @@ def make_cnc_handler(cnc_root: Path, skirmish: bool = True):
     return functools.partial(CncStudioHandler, directory=str(cnc_root))
 
 
-def start_server(cnc_root: Path, skirmish: bool = True):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_cnc_handler(cnc_root, skirmish=skirmish))
+def start_server(cnc_root: Path, skirmish: bool = True, difficulty: str = "standard"):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_cnc_handler(cnc_root, skirmish=skirmish, difficulty=difficulty))
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, port
@@ -714,7 +743,7 @@ async def run_session(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     forensics_path = out_dir / "session_forensics.jsonl"
 
-    srv, port = start_server(Path(args.cnc_dir), skirmish=not getattr(args, "raw_demo", False))
+    srv, port = start_server(Path(args.cnc_dir), skirmish=not getattr(args, "raw_demo", False), difficulty=getattr(args, "difficulty", "standard"))
     studio_url = f"http://127.0.0.1:{port}/studio.html"
     print(f"[cnc-rts] serving studio at {studio_url} | max_turns={args.max_turns} | visual_budget={args.visual_budget}", flush=True)
 
@@ -1634,6 +1663,7 @@ async def run_session(args):
     final_st = turns[-1] if turns else {}
     report = {
         "showcase": "cnc_rts_async",
+        "difficulty": getattr(args, "difficulty", "standard"),
         "model": args.model,
         "victory": (mission_outcome == "MISSION_ACCOMPLISHED"),
         "mission_outcome": mission_outcome,
@@ -1686,6 +1716,7 @@ def main():
     ap.add_argument("--effort", default="low", choices=["none", "minimal", "low", "medium"])
     ap.add_argument("--video-fps", type=float, default=30.0)
     ap.add_argument("--cancel-mode", default="hybrid", choices=["none", "preempt", "invalidate", "hybrid"])
+    ap.add_argument("--difficulty", default="standard", choices=["standard", "brutal"], help="standard=10 Nod targets, brutal=18 Nod Fortress Assault (4B+6T+8U)")
     ap.add_argument("--raw-demo", action="store_true", help="Use unmodified 2011 demo test dump instead of balanced 1v1 skirmish")
     args = ap.parse_args()
     asyncio.run(run_session(args))

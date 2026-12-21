@@ -503,8 +503,8 @@ final class ChatModel: ObservableObject {
         )
         self.audioStream = resolvedAudio
         let defaults = UserDefaults.standard
-        endpoint = defaults.string(forKey: "endpoint") ?? "http://127.0.0.1:30000/v1"
-        model = defaults.string(forKey: "model") ?? "inkling2-native"
+        endpoint = defaults.string(forKey: "endpoint") ?? "http://127.0.0.1:43500/v1"
+        model = defaults.string(forKey: "model") ?? "deepseek-v41-native"
         requestSessionID = Self.newSessionID()
         resolvedAudio.onStateChange = { [weak self] playing in
             guard let self else { return }
@@ -528,18 +528,22 @@ final class ChatModel: ObservableObject {
         return String(text.prefix(8))
     }
 
-    /// Auto-discovers the active model id from `<endpoint>/v1/models` so users
-    /// never hit a stale cached model name on connect.
+    /// Auto-discovers a healthy local gateway and its active model id so users
+    /// never get stuck on a stale port or cached model name on connect.
     func autoDiscoverServedModel() {
         let ep = endpoint
         Task { [weak self] in
-            guard let discovered = await SkyRealtimeWire.discoverServedModel(baseEndpoint: ep) else {
+            guard let healthy = await SkyRealtimeWire.discoverHealthyEndpoint(preferred: ep) else {
                 return
             }
             guard let self else { return }
-            if self.model != discovered {
-                self.model = discovered
-                UserDefaults.standard.set(discovered, forKey: "model")
+            if self.endpoint != healthy.endpoint {
+                self.endpoint = healthy.endpoint
+                UserDefaults.standard.set(healthy.endpoint, forKey: "endpoint")
+            }
+            if self.model != healthy.model {
+                self.model = healthy.model
+                UserDefaults.standard.set(healthy.model, forKey: "model")
             }
         }
     }

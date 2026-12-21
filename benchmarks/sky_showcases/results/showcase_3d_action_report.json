@@ -1,0 +1,1482 @@
+{
+  "showcase": "3D_Action_Dev_Debug_Boss",
+  "model": "deepseek-v41-native",
+  "game_title": "Solstice Vanguard 3D",
+  "video_fps": 30.0,
+  "rounds_engineered": 3,
+  "v1_lines": 854,
+  "v1_seconds": 84.13,
+  "v1_console_errors": [],
+  "v1_playtest": {
+    "version": "V1",
+    "turns": 24,
+    "latency_ms_p50": 420.5,
+    "live_frames_sent": 223,
+    "restarts": 0,
+    "victory": false,
+    "victory_turn": null,
+    "final_stats": {
+      "hp": 90,
+      "maxHp": 120,
+      "wave": 2,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "bossMaxHp": 0,
+      "score": 660,
+      "kills": 7,
+      "hitsLanded": 21,
+      "dashesUsed": 0,
+      "victory": false,
+      "gameOver": false,
+      "playerX": 8.76,
+      "playerZ": 7,
+      "fps": 60
+    }
+  },
+  "v1_critique": "**V1 Diagnosis:**\n1. **Lighting/contrast is blown out** — the `#EFE4D2` background plus `0xE4D6BE` floor under a 1.55 directional + 0.85 hemisphere light washes the arena to near-white, so the inlaid rings/spokes lose depth and the ivory player silhouette nearly vanishes against the floor.\n2. **Combat readability is weak** — enemies read as muddy dark blobs with tiny faint red rings, there are no floating HP bars, no bright crimson ground telegraphs before lunges/shockwaves, and the golden slash arc/lance beam are thin and short-lived, making attacks hard to anticipate or confirm.\n3. **Gameplay/telemetry flaws** — `dashesUsed: 0` with the player pinned at `(8.76, 7)` near the rim shows dash isn't being exercised/readable, `invuln` is only 0.35s (risking rapid multi-hits), and the camera is static with no hit feedback, so the action feels flat and the wave-3 boss flow lacks punch.",
+  "v2_lines": 901,
+  "v2_changed_lines": 192,
+  "v2_seconds": 105.33,
+  "v2_console_errors": [],
+  "v2_playtest": {
+    "version": "V2",
+    "turns": 24,
+    "latency_ms_p50": 418.1,
+    "live_frames_sent": 208,
+    "restarts": 0,
+    "victory": false,
+    "victory_turn": null,
+    "final_stats": {
+      "hp": 120,
+      "maxHp": 120,
+      "wave": 3,
+      "enemiesAlive": 1,
+      "bossHp": 148,
+      "bossMaxHp": 220,
+      "score": 780,
+      "kills": 8,
+      "hitsLanded": 21,
+      "dashesUsed": 1,
+      "victory": false,
+      "gameOver": false,
+      "playerX": 8.32,
+      "playerZ": 4.21,
+      "fps": 60
+    }
+  },
+  "v2_critique": "**V2 Evaluation:**\nV2's live screenshots confirm the warm sunlit colosseum reads beautifully and the brass/ivory/terracotta palette plus the golden slash arcs and crimson enemy rims give combat solid visual identity at a locked 60fps with zero console errors. However, the boss encounter lacks dramatic escalation — there's no phase-2 visual state, no top-center boss HP bar for at-a-glance threat reading, and wave transitions happen silently with no `WAVE 2` / `BOSS: THE BRASS COLOSSUS` announcement, which hurts pacing clarity. For V3 I'll add floating golden dust motes for atmospheric depth, a pulsing brass phase-2 aura + faster attack cadence when the Colossus drops below 50% HP, a bold top-center DOM boss health bar during Wave 3, and distinct wave-clear banners so every phase shift lands with ceremony.",
+  "v3_lines": 838,
+  "v3_changed_lines": 168,
+  "v3_seconds": 113.87,
+  "v3_console_errors": [],
+  "v3_boss_run": {
+    "version": "V3",
+    "turns": 31,
+    "latency_ms_p50": 427.5,
+    "live_frames_sent": 279,
+    "restarts": 0,
+    "victory": true,
+    "victory_turn": 31,
+    "final_stats": {
+      "hp": 80,
+      "maxHp": 120,
+      "wave": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "bossMaxHp": 0,
+      "score": 1280,
+      "kills": 9,
+      "hitsLanded": 28,
+      "dashesUsed": 1,
+      "victory": true,
+      "gameOver": false,
+      "playerX": 17.74,
+      "playerZ": 0.97,
+      "fps": 60
+    }
+  },
+  "total_live_play_turns": 79,
+  "total_live_frames_sent": 710,
+  "boss_defeated": true,
+  "victory": true,
+  "final_game_stats": {
+    "hp": 80,
+    "maxHp": 120,
+    "wave": 3,
+    "enemiesAlive": 0,
+    "bossHp": 0,
+    "bossMaxHp": 0,
+    "score": 1280,
+    "kills": 9,
+    "hitsLanded": 28,
+    "dashesUsed": 1,
+    "victory": true,
+    "gameOver": false,
+    "playerX": 17.74,
+    "playerZ": 0.97,
+    "fps": 60
+  },
+  "play_log": [
+    {
+      "version": "V1",
+      "turn": 1,
+      "t_video": 89.214,
+      "latency_ms": 603.0,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 1,
+      "hp": 109,
+      "kills": 0,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 0,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 2,
+      "t_video": 89.736,
+      "latency_ms": 233.4,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 0,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 0,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 3,
+      "t_video": 90.305,
+      "latency_ms": 233.1,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 4,
+      "t_video": 90.86,
+      "latency_ms": 235.2,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 5,
+      "t_video": 91.704,
+      "latency_ms": 526.9,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 6,
+      "t_video": 92.237,
+      "latency_ms": 244.8,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 7,
+      "t_video": 93.056,
+      "latency_ms": 513.0,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 2,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 180,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 8,
+      "t_video": 93.87,
+      "latency_ms": 399.3,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 87,
+      "kills": 2,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 180,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 9,
+      "t_video": 94.904,
+      "latency_ms": 665.0,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 1,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 10,
+      "t_video": 95.878,
+      "latency_ms": 672.1,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 1,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 11,
+      "t_video": 96.55,
+      "latency_ms": 327.1,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 12,
+      "t_video": 97.617,
+      "latency_ms": 310.0,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 3,
+      "enemiesAlive": 5,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 13,
+      "t_video": 98.525,
+      "latency_ms": 430.4,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 3,
+      "enemiesAlive": 5,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 14,
+      "t_video": 99.298,
+      "latency_ms": 488.6,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 4,
+      "enemiesAlive": 4,
+      "bossHp": 0,
+      "score": 360,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 15,
+      "t_video": 100.046,
+      "latency_ms": 420.5,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 109,
+      "kills": 4,
+      "enemiesAlive": 4,
+      "bossHp": 0,
+      "score": 360,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 16,
+      "t_video": 100.577,
+      "latency_ms": 237.7,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 99,
+      "kills": 4,
+      "enemiesAlive": 4,
+      "bossHp": 0,
+      "score": 360,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 17,
+      "t_video": 101.115,
+      "latency_ms": 225.6,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 109,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 18,
+      "t_video": 101.885,
+      "latency_ms": 424.4,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 19,
+      "t_video": 102.917,
+      "latency_ms": 742.8,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 110,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 20,
+      "t_video": 104.116,
+      "latency_ms": 890.2,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 21,
+      "t_video": 104.676,
+      "latency_ms": 235.1,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 22,
+      "t_video": 106.361,
+      "latency_ms": 1367.6,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 90,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 23,
+      "t_video": 106.905,
+      "latency_ms": 264.1,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 90,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V1",
+      "turn": 24,
+      "t_video": 108.125,
+      "latency_ms": 933.4,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 90,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 1,
+      "t_video": 217.656,
+      "latency_ms": 800.9,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 0,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 0,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 2,
+      "t_video": 218.186,
+      "latency_ms": 249.5,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 3,
+      "t_video": 218.797,
+      "latency_ms": 247.7,
+      "actions": [
+        "s",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 4,
+      "t_video": 219.52,
+      "latency_ms": 418.1,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 5,
+      "t_video": 220.077,
+      "latency_ms": 238.0,
+      "actions": [
+        "space",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 98,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 6,
+      "t_video": 221.372,
+      "latency_ms": 900.8,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 87,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 7,
+      "t_video": 222.128,
+      "latency_ms": 375.3,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 8,
+      "t_video": 222.641,
+      "latency_ms": 238.5,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 9,
+      "t_video": 223.237,
+      "latency_ms": 234.4,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 107,
+      "kills": 3,
+      "enemiesAlive": 5,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 10,
+      "t_video": 225.102,
+      "latency_ms": 1131.3,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 107,
+      "kills": 4,
+      "enemiesAlive": 4,
+      "bossHp": 0,
+      "score": 360,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 11,
+      "t_video": 225.888,
+      "latency_ms": 501.3,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 107,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 12,
+      "t_video": 226.515,
+      "latency_ms": 243.3,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 109,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 13,
+      "t_video": 227.204,
+      "latency_ms": 250.4,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 14,
+      "t_video": 227.734,
+      "latency_ms": 229.2,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 15,
+      "t_video": 228.493,
+      "latency_ms": 234.2,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 110,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 16,
+      "t_video": 229.226,
+      "latency_ms": 473.7,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 110,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 17,
+      "t_video": 230.031,
+      "latency_ms": 527.2,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 18,
+      "t_video": 230.739,
+      "latency_ms": 419.5,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 19,
+      "t_video": 231.488,
+      "latency_ms": 433.5,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 20,
+      "t_video": 232.236,
+      "latency_ms": 448.9,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 21,
+      "t_video": 232.979,
+      "latency_ms": 458.8,
+      "actions": [
+        "d",
+        "k"
+      ],
+      "wave": 3,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 220,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 22,
+      "t_video": 233.882,
+      "latency_ms": 628.0,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 3,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 196,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 23,
+      "t_video": 234.501,
+      "latency_ms": 345.9,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 3,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 172,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V2",
+      "turn": 24,
+      "t_video": 235.363,
+      "latency_ms": 540.7,
+      "actions": [
+        "w",
+        "k"
+      ],
+      "wave": 3,
+      "hp": 120,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 148,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 1,
+      "t_video": 353.307,
+      "latency_ms": 782.7,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 109,
+      "kills": 0,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 0,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 2,
+      "t_video": 353.861,
+      "latency_ms": 247.1,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 1,
+      "hp": 109,
+      "kills": 1,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 90,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 3,
+      "t_video": 354.599,
+      "latency_ms": 435.5,
+      "actions": [
+        "j",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 109,
+      "kills": 2,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 180,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 4,
+      "t_video": 355.711,
+      "latency_ms": 830.7,
+      "actions": [
+        "s",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 109,
+      "kills": 2,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 180,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 5,
+      "t_video": 356.505,
+      "latency_ms": 490.5,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 1,
+      "hp": 118,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 6,
+      "t_video": 357.048,
+      "latency_ms": 234.3,
+      "actions": [
+        "k",
+        "a"
+      ],
+      "wave": 1,
+      "hp": 118,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 7,
+      "t_video": 357.598,
+      "latency_ms": 233.7,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 1,
+      "hp": 118,
+      "kills": 3,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 8,
+      "t_video": 358.25,
+      "latency_ms": 336.5,
+      "actions": [
+        "a",
+        "k"
+      ],
+      "wave": 2,
+      "hp": 118,
+      "kills": 3,
+      "enemiesAlive": 5,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 9,
+      "t_video": 358.787,
+      "latency_ms": 240.5,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 118,
+      "kills": 3,
+      "enemiesAlive": 5,
+      "bossHp": 0,
+      "score": 270,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 10,
+      "t_video": 359.348,
+      "latency_ms": 237.0,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 118,
+      "kills": 4,
+      "enemiesAlive": 4,
+      "bossHp": 0,
+      "score": 360,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 11,
+      "t_video": 359.972,
+      "latency_ms": 293.8,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 118,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 12,
+      "t_video": 360.656,
+      "latency_ms": 396.7,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 118,
+      "kills": 5,
+      "enemiesAlive": 3,
+      "bossHp": 0,
+      "score": 450,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 13,
+      "t_video": 361.465,
+      "latency_ms": 399.9,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 14,
+      "t_video": 362.032,
+      "latency_ms": 250.2,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 15,
+      "t_video": 362.735,
+      "latency_ms": 437.7,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 16,
+      "t_video": 363.348,
+      "latency_ms": 334.1,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 120,
+      "kills": 6,
+      "enemiesAlive": 2,
+      "bossHp": 0,
+      "score": 540,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 17,
+      "t_video": 364.085,
+      "latency_ms": 242.3,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 110,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 18,
+      "t_video": 365.119,
+      "latency_ms": 657.7,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 19,
+      "t_video": 366.243,
+      "latency_ms": 778.7,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 7,
+      "enemiesAlive": 1,
+      "bossHp": 0,
+      "score": 660,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 20,
+      "t_video": 366.962,
+      "latency_ms": 419.5,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 21,
+      "t_video": 368.002,
+      "latency_ms": 689.8,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 2,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 22,
+      "t_video": 368.548,
+      "latency_ms": 254.4,
+      "actions": [
+        "k",
+        "w"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 220,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 23,
+      "t_video": 369.618,
+      "latency_ms": 757.9,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 196,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 24,
+      "t_video": 370.615,
+      "latency_ms": 687.8,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 172,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 25,
+      "t_video": 371.368,
+      "latency_ms": 456.6,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 148,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 26,
+      "t_video": 372.26,
+      "latency_ms": 583.2,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 124,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 27,
+      "t_video": 373.087,
+      "latency_ms": 542.6,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 100,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 28,
+      "t_video": 374.042,
+      "latency_ms": 632.8,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 52,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 29,
+      "t_video": 374.882,
+      "latency_ms": 506.0,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 100,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 28,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 30,
+      "t_video": 375.729,
+      "latency_ms": 486.9,
+      "actions": [
+        "space",
+        "k"
+      ],
+      "wave": 3,
+      "hp": 80,
+      "kills": 8,
+      "enemiesAlive": 1,
+      "bossHp": 4,
+      "score": 780,
+      "victory": false
+    },
+    {
+      "version": "V3",
+      "turn": 31,
+      "t_video": 376.262,
+      "latency_ms": 237.6,
+      "actions": [
+        "k",
+        "d"
+      ],
+      "wave": 3,
+      "hp": 80,
+      "kills": 9,
+      "enemiesAlive": 0,
+      "bossHp": 0,
+      "score": 1280,
+      "victory": true
+    }
+  ],
+  "dialogue": [
+    {
+      "t_video": 0.31,
+      "role": "user",
+      "text": "Build a sunlit 3D WebGL action arena game (Solstice Vanguard 3D) with 3 waves & a final 3D Boss!"
+    },
+    {
+      "t_video": 109.01,
+      "role": "user",
+      "text": "Inspect your real V1 WebGL screenshots & telemetry — fix bugs and elevate 3D lighting, telegraphs & combat feel in V2!"
+    },
+    {
+      "t_video": 235.92,
+      "role": "user",
+      "text": "Final polish round! Inspect V2 combat screenshots, tune atmosphere & boss telegraphs in V3, then beat the Brass Colossus live!"
+    }
+  ],
+  "cdp_frames_meta": "/tmp/sky_showcase_3d_action_v2/cdp_frames.json"
+}

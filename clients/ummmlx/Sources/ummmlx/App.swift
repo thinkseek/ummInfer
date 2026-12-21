@@ -170,17 +170,25 @@ struct RootView: View {
                     appearance: appearanceBinding,
                     onReconnect: {
                         sky.stop()
-                        sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
-                            model.model = resolved
-                        }
+                        sky.start(
+                            endpoint: model.endpoint,
+                            model: model.model,
+                            enableMic: true,
+                            onResolvedEndpoint: { ep in model.endpoint = ep },
+                            onResolvedModel: { resolved in model.model = resolved }
+                        )
                     },
                     onToggleConnection: {
                         if sky.isActive {
                             sky.stop()
                         } else {
-                            sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
-                                model.model = resolved
-                            }
+                            sky.start(
+                                endpoint: model.endpoint,
+                                model: model.model,
+                                enableMic: true,
+                                onResolvedEndpoint: { ep in model.endpoint = ep },
+                                onResolvedModel: { resolved in model.model = resolved }
+                            )
                         }
                     }
                 )
@@ -206,14 +214,22 @@ struct RootView: View {
             if !isAutomation {
                 model.autoDiscoverServedModel()
                 if !sky.isActive {
-                    sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
-                        model.model = resolved
-                    }
+                    sky.start(
+                        endpoint: model.endpoint,
+                        model: model.model,
+                        enableMic: true,
+                        onResolvedEndpoint: { ep in model.endpoint = ep },
+                        onResolvedModel: { resolved in model.model = resolved }
+                    )
                 }
             } else if args.contains("--auto-sky") && !sky.isActive {
-                sky.start(endpoint: model.endpoint, model: model.model, enableMic: true) { resolved in
-                    model.model = resolved
-                }
+                sky.start(
+                    endpoint: model.endpoint,
+                    model: model.model,
+                    enableMic: true,
+                    onResolvedEndpoint: { ep in model.endpoint = ep },
+                    onResolvedModel: { resolved in model.model = resolved }
+                )
             }
         }
     }
@@ -342,7 +358,7 @@ struct RootView: View {
                     Text("Base URL")
                         .font(.system(size: theme.captionSize))
                         .foregroundStyle(theme.secondary)
-                    TextField("http://127.0.0.1:43301/v1", text: $model.endpoint)
+                    TextField("http://127.0.0.1:43500/v1", text: $model.endpoint)
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .accessibilityLabel("Base URL")
