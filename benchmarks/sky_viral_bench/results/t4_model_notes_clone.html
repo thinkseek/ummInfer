@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Folio Notes</title>
+<style>
+  :root {
+    --bg: #f6f2eb;
+    --panel: #fffdfa;
+    --panel-2: #ffffff;
+    --border: #e6dfd4;
+    --border-strong: #d8cfc0;
+    --text: #1f1c18;
+    --text-soft: #6b6459;
+    --accent: #c84b31;
+    --accent-soft: #f7e6e1;
+    --accent-border: #e0a99c;
+    --shadow: 0 1px 2px rgba(31, 28, 24, 0.06);
+  }
+
+  body.dark {
+    --bg: #16140f;
+    --panel: #1f1c17;
+    --panel-2: #262219;
+    --border: #332e25;
+    --border-strong: #443d31;
+    --text: #f2ece1;
+    --text-soft: #a79e8e;
+    --accent: #e0654a;
+    --accent-soft: #3a221c;
+    --accent-border: #7a3a2b;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    display: flex;
+    flex-direction: column;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+
+  /* ---------- Header ---------- */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand h1 {
+    font-size: 15px;
+    font-weight: 700;
+    margin: 0;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-soft);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 7px;
+    white-space: nowrap;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  button {
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 7px;
+    padding: 8px 14px;
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: var(--panel-2);
+    color: var(--text);
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+    white-space: nowrap;
+  }
+
+  button:hover { background: var(--bg); }
+  button:active { transform: translateY(1px); }
+
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  button.primary:hover {
+    filter: brightness(1.07);
+    background: var(--accent);
+  }
+
+  /* ---------- Layout ---------- */
+  .layout {
+    flex: 1 1 auto;
+    display: flex;
+    min-height: 0;
+  }
+
+  /* ---------- Sidebar ---------- */
+  aside {
+    width: 250px;
+    flex: 0 0 250px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+
+  #searchInput {
+    width: 100%;
+    font-family: inherit;
+    font-size: 13px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel-2);
+    color: var(--text);
+    outline: none;
+  }
+
+  #searchInput::placeholder { color: var(--text-soft); }
+
+  #searchInput:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  #noteList {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .note-item {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    border-radius: 9px;
+    padding: 9px 11px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+    box-shadow: var(--shadow);
+  }
+
+  .note-item:hover { border-color: var(--border-strong); }
+
+  .note-item.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .note-item .note-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    margin: 0 0 2px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    word-break: break-word;
+  }
+
+  .note-item .note-preview {
+    font-size: 11.5px;
+    color: var(--text-soft);
+    margin: 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .pin-flag {
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .empty-state {
+    font-size: 12px;
+    color: var(--text-soft);
+    padding: 8px 4px;
+  }
+
+  /* ---------- Main ---------- */
+  main {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 14px 16px 24px;
+    overflow-y: auto;
+  }
+
+  #titleInput {
+    width: 100%;
+    font-family: inherit;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    outline: none;
+    margin-bottom: 10px;
+  }
+
+  #titleInput:focus,
+  #bodyInput:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  #bodyInput {
+    width: 100%;
+    min-height: 118px;
+    resize: vertical;
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.5;
+    padding: 11px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    outline: none;
+    display: block;
+  }
+
+  .checklist-heading {
+    font-size: 12.5px;
+    font-weight: 700;
+    margin: 16px 0 8px;
+    color: var(--text);
+  }
+
+  #checkList {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13.5px;
+  }
+
+  .check-row input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: #2f7ae5;
+    cursor: pointer;
+    margin: 0;
+    flex: 0 0 auto;
+  }
+
+  body.dark .check-row input[type="checkbox"] { accent-color: #4f95f0; }
+
+  .check-row label {
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .check-row input[type="checkbox"]:checked + label {
+    color: var(--text);
+  }
+
+  @media (max-width: 720px) {
+    aside { width: 190px; flex-basis: 190px; }
+    .badge { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>Folio Notes</h1>
+    <span class="badge">Reference Spec App</span>
+  </div>
+  <div class="actions">
+    <button id="newNoteBtn" class="primary">+ New Note</button>
+    <button id="pinBtn">Unpin Note</button>
+    <button id="themeBtn">Toggle Dark Mode</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside>
+    <input id="searchInput" type="text" placeholder="Search notes..." autocomplete="off" />
+    <div id="noteList"></div>
+  </aside>
+
+  <main>
+    <input id="titleInput" type="text" placeholder="Note title" />
+    <textarea id="bodyInput" placeholder="Write your note..."></textarea>
+
+    <div class="checklist-heading">Action Checklist</div>
+    <div id="checkList">
+      <div class="check-row">
+        <input type="checkbox" id="chk1" checked />
+        <label for="chk1">Verify 30 FPS stream</label>
+      </div>
+      <div class="check-row">
+        <input type="checkbox" id="chk2" />
+        <label for="chk2">Run live demo</label>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------------- State ---------------- */
+  window.__BENCH_STATE__ = {
+    createdCount: 0,
+    pinToggled: 0,
+    checkToggled: 0,
+    searched: 0,
+    darkMode: false
+  };
+
+  var notes = [
+    {
+      id: 1,
+      title: "🚀 Launch Checklist",
+      body: "Ship open-source Skydive benchmark on 1 computer.",
+      pinned: true
+    },
+    {
+      id: 2,
+      title: "Grocery List",
+      body: "Coffee beans, oat milk, sourdough bread.",
+      pinned: false
+    }
+  ];
+
+  var activeId = 1;
+  var nextId = 3;
+  var query = "";
+
+  /* ---------------- Elements ---------------- */
+  var noteListEl = document.getElementById("noteList");
+  var titleInput = document.getElementById("titleInput");
+  var bodyInput = document.getElementById("bodyInput");
+  var searchInput = document.getElementById("searchInput");
+  var newNoteBtn = document.getElementById("newNoteBtn");
+  var pinBtn = document.getElementById("pinBtn");
+  var themeBtn = document.getElementById("themeBtn");
+  var checkListEl = document.getElementById("checkList");
+
+  /* ---------------- Helpers ---------------- */
+  function getActive() {
+    for (var i = 0; i < notes.length; i++) {
+      if (notes[i].id === activeId) return notes[i];
+    }
+    return null;
+  }
+
+  function orderedNotes() {
+    var pinned = notes.filter(function (n) { return n.pinned; });
+    var rest = notes.filter(function (n) { return !n.pinned; });
+    return pinned.concat(rest);
+  }
+
+  function matchesQuery(note) {
+    if (!query) return true;
+    var q = query.toLowerCase();
+    return (
+      note.title.toLowerCase().indexOf(q) !== -1 ||
+      note.body.toLowerCase().indexOf(q) !== -1
+    );
+  }
+
+  /* ---------------- Rendering ---------------- */
+  function renderSidebar() {
+    noteListEl.innerHTML = "";
+    var list = orderedNotes().filter(matchesQuery);
+
+    if (list.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No notes match your search.";
+      noteListEl.appendChild(empty);
+      return;
+    }
+
+    list.forEach(function (note) {
+      var item = document.createElement("div");
+      item.className = "note-item" + (note.id === activeId ? " active" : "");
+      item.setAttribute("data-id", String(note.id));
+
+      var title = document.createElement("p");
+      title.className = "note-title";
+      if (note.pinned) {
+        var flag = document.createElement("span");
+        flag.className = "pin-flag";
+        flag.textContent = "📌";
+        title.appendChild(flag);
+      }
+      title.appendChild(document.createTextNode(note.title || "Untitled"));
+
+      var preview = document.createElement("p");
+      preview.className = "note-preview";
+      preview.textContent = note.body || "No content yet.";
+
+      item.appendChild(title);
+      item.appendChild(preview);
+
+      item.addEventListener("click", function () {
+        activeId = note.id;
+        renderAll();
+      });
+
+      noteListEl.appendChild(item);
+    });
+  }
+
+  function renderEditor() {
+    var note = getActive();
+    if (!note) {
+      titleInput.value = "";
+      bodyInput.value = "";
+      titleInput.disabled = true;
+      bodyInput.disabled = true;
+      pinBtn.textContent = "Pin Note";
+      return;
+    }
+    titleInput.disabled = false;
+    bodyInput.disabled = false;
+    titleInput.value = note.title;
+    bodyInput.value = note.body;
+    pinBtn.textContent = note.pinned ? "Unpin Note" : "Pin Note";
+  }
+
+  function renderAll() {
+    renderSidebar();
+    renderEditor();
+  }
+
+  /* ---------------- Feature 1: New Note ---------------- */
+  newNoteBtn.addEventListener("click", function () {
+    var note = {
+      id: nextId++,
+      title: "Untitled Note",
+      body: "",
+      pinned: false
+    };
+    notes.push(note);
+    activeId = note.id;
+    query = "";
+    searchInput.value = "";
+    window.__BENCH_STATE__.createdCount += 1;
+    renderAll();
+    titleInput.focus();
+    titleInput.select();
+  });
+
+  /* ---------------- Feature 2: Pin / Unpin ---------------- */
+  pinBtn.addEventListener("click", function () {
+    var note = getActive();
+    if (!note) return;
+    note.pinned = !note.pinned;
+    window.__BENCH_STATE__.pinToggled += 1;
+    renderAll();
+  });
+
+  /* ---------------- Feature 3: Dark Mode ---------------- */
+  themeBtn.addEventListener("click", function () {
+    var isDark = document.body.classList.toggle("dark");
+    window.__BENCH_STATE__.darkMode = isDark;
+    themeBtn.textContent = isDark ? "Toggle Light Mode" : "Toggle Dark Mode";
+  });
+
+  /* ---------------- Feature 4: Live Search ---------------- */
+  searchInput.addEventListener("input", function () {
+    query = searchInput.value.trim();
+    window.__BENCH_STATE__.searched += 1;
+    renderSidebar();
+  });
+
+  /* ---------------- Feature 5: Checklist ---------------- */
+  checkListEl.addEventListener("change", function (e) {
+    var target = e.target;
+    if (target && target.type === "checkbox") {
+      window.__BENCH_STATE__.checkToggled += 1;
+    }
+  });
+
+  /* ---------------- Editor bindings ---------------- */
+  titleInput.addEventListener("input", function () {
+    var note = getActive();
+    if (!note) return;
+    note.title = titleInput.value;
+    renderSidebar();
+  });
+
+  bodyInput.addEventListener("input", function () {
+    var note = getActive();
+    if (!note) return;
+    note.body = bodyInput.value;
+    renderSidebar();
+  });
+
+  /* ---------------- Init ---------------- */
+  renderAll();
+})();
+</script>
+</body>
+</html>
