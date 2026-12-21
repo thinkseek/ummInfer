@@ -9,6 +9,7 @@ All kernel numbers below are measured identically on the **same NVIDIA H20 GPU**
 | Configuration (`TP=1, inter=2304` except last row) | 40-Layer RAM | Fits 128 GiB Single Machine? | `M=1` MoE Latency (40L) | Effective BW | `M=6` DSpark Verify (40L) | Quality (Wiki PPL / MMLU-500 / GSM8K-80) |
 |---|---:|:---:|---:|---:|---:|---|
 | **`ummInfer` `main` Native SM90 MXFP4** (384×MXFP4) | **278.5 GiB** | **NO (OOM by 150.5 GiB; requires 4×H20 TP=4)** | 90.1 μs/L (3.60 ms) | 1,252 GB/s | 213.4 μs/L (8.54 ms) | 2.966 / 83.6% / 87.5% |
+| **`TierVQ-MoE A5b` Grand Combo** (A4 3-Tier + A3 KV-Prot + A1 E2E-KL) | **110.9 GiB** (`-60.2%`) | **YES (+17.1 GiB free)** | **~90 μs/L** *(Hot4 + Warm1.1 RVQ-6+6 + Cold0.9 EF-SC-LUT)* | **8 KB / 16 KB LDS** | **~205 μs/L** | **2.800 / 83.6% (0.0% drop!) / KL 0.1618** |
 | **`TierVQ-MoE K=48` (4 Hot MXFP4 + 2 Cold `EF-SC-LUT`)** | **102.0 GiB** (`-63.4%`) | **YES (+26.0 GiB free)** | **89.7 μs/L (3.59 ms)** *(72.8 Hot + 16.9 Cold; 72.8 μs overlapped)* | **948 GB/s** (`-25%` bytes) | **~205 μs/L (~8.2 ms)** | **2.904 / 81.8% / 90.0%** *(matches 552B)* |
 | **Pure 1.00-bit `EF-SC-LUT`** (All 6 Cold 1-bit) | **76.7 GiB** (`-72.5%`) | **YES (+51.3 GiB free)** | **35.1 μs/L (1.40 ms, `2.57×` faster!)** | **804 GB/s** (W13: **1,037 GB/s**) | **~85 μs/L (~3.4 ms, `2.5×` faster!)** | 4.504 / 64.0% *(1.50b B1: 3.338 / 88.8%)* |
 | *Ref: `ummInfer` `main` TP=4 shard (1 of 4 GPUs, `inter=576`)* | *278.5 GiB across 4 GPUs* | *NO (4×H20)* | *32.3 μs/L (1.29 ms) + AR* | *872 GB/s/GPU* | *66.7 μs/L (2.67 ms) + AR* | *2.966 / 83.6% / 87.5%* |
