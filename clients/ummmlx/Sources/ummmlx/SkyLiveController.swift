@@ -1122,10 +1122,42 @@ final class SkyLiveController: ObservableObject {
         }
     }
 
+    static func parseGuardianDecision(_ text: String) -> Bool? {
+        let cleaned = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。！？!?.，, "))
+            .lowercased()
+        guard !cleaned.isEmpty else { return nil }
+        let denyWords = [
+            "拒绝", "取消", "不要", "不行", "不同意", "不允许", "不批准",
+            "停", "停止", "算了", "别", "deny", "reject", "no", "cancel", "stop",
+        ]
+        if denyWords.contains(where: { cleaned == $0 || cleaned.hasPrefix($0) || cleaned.contains("不要") || cleaned.contains("拒绝") || cleaned.contains("取消") }) {
+            return false
+        }
+        let approveWords = [
+            "允许", "批准", "同意", "确认", "执行", "可以", "好的", "好",
+            "继续", "放行", "没问题", "行", "嗯", "allow", "approve", "yes", "ok", "confirm",
+        ]
+        if approveWords.contains(where: { cleaned == $0 || cleaned.hasPrefix($0) || cleaned.contains("允许") || cleaned.contains("同意") || cleaned.contains("批准") || cleaned.contains("确认") }) {
+            return true
+        }
+        return nil
+    }
+
     func sendTypedPrompt() {
         let trimmed = draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isActive else { return }
         draftPrompt = ""
+
+        if pendingGuardian != nil {
+            if let decision = Self.parseGuardianDecision(trimmed) {
+                appendLog(.user, trimmed)
+                respondToGuardian(allow: decision)
+                return
+            }
+            respondToGuardian(allow: false)
+        }
 
         if isBusy {
             if Self.isExplicitStopCommand(trimmed) {
@@ -1470,6 +1502,11 @@ final class SkyLiveController: ObservableObject {
                     }
                     appendLog(.user, segText)
                     savePersistedTurn(role: "user", content: segText)
+                    if pendingGuardian != nil, let decision = Self.parseGuardianDecision(segText) {
+                        respondToGuardian(allow: decision)
+                        syncOverlay()
+                        return
+                    }
                     if !isBusy {
                         status = "Thinking…"
                     }
@@ -2650,10 +2687,92 @@ struct SkyLivePanelView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            pinnedBottomBanners
             composerArea
         }
         .background(theme.background)
         .foregroundStyle(theme.text)
+    }
+
+    @ViewBuilder
+    private var pinnedBottomBanners: some View {
+        VStack(spacing: 8) {
+            if let guardian = sky.pendingGuardian {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .foregroundStyle(.orange)
+                        Text("高风险操作确认")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                        Text("可直接语音说或点击「允许 / 拒绝」")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.secondary)
+                    }
+                    Text(guardian.reason)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.text)
+                    if !guardian.commands.isEmpty {
+                        Text(guardian.commands.map(\.raw).joined(separator: "\n"))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.secondary)
+                            .lineLimit(4)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(theme.background)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    HStack(spacing: 8) {
+                        Button("允许执行") { sky.respondToGuardian(allow: true) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        Button("拒绝") { sky.respondToGuardian(allow: false) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Spacer()
+                    }
+                }
+                .padding(12)
+                .background(Color.orange.opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.orange.opacity(0.45), lineWidth: 1.2)
+                )
+            }
+
+            if let err = sky.lastError, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.danger)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.danger)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        sky.lastError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.danger.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(theme.danger.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(theme.danger.opacity(0.24), lineWidth: 1)
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, (sky.pendingGuardian != nil || !(sky.lastError ?? "").isEmpty) ? 6 : 0)
     }
 
     @ViewBuilder
@@ -3062,71 +3181,6 @@ struct SkyLivePanelView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(Color.purple.opacity(0.28), lineWidth: 1)
             )
-        }
-
-        if let guardian = sky.pendingGuardian {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .foregroundStyle(.orange)
-                    Text("高风险操作确认")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Spacer()
-                }
-                Text(guardian.reason)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(theme.text)
-                if !guardian.commands.isEmpty {
-                    Text(guardian.commands.map(\.raw).joined(separator: "\n"))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(theme.secondary)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(theme.background)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                HStack(spacing: 8) {
-                    Button("允许执行") { sky.respondToGuardian(allow: true) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    Button("拒绝") { sky.respondToGuardian(allow: false) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            }
-            .padding(12)
-            .background(Color.orange.opacity(0.09))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-            )
-        }
-
-        if let err = sky.lastError, !err.isEmpty {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.danger)
-                Text(err)
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.danger)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    sky.lastError = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.danger.opacity(0.75))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(theme.danger.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 

@@ -1122,4 +1122,16 @@ struct SkyLiveTests {
         #expect(cancel["reason"] as? String == "user_cancelled")
         #expect(cancel["trigger_turn"] as? Bool == false)
     }
+
+    @Test("Guardian voice and typed decision parser distinguishes approve, deny, and unrelated speech")
+    @MainActor
+    func guardianDecisionParser() {
+        #expect(SkyLiveController.parseGuardianDecision("允许") == true)
+        #expect(SkyLiveController.parseGuardianDecision("好的，允许执行。") == true)
+        #expect(SkyLiveController.parseGuardianDecision("Allow") == true)
+        #expect(SkyLiveController.parseGuardianDecision("拒绝") == false)
+        #expect(SkyLiveController.parseGuardianDecision("不允许，取消吧") == false)
+        #expect(SkyLiveController.parseGuardianDecision("deny") == false)
+        #expect(SkyLiveController.parseGuardianDecision("打开浏览器查天气") == nil)
+    }
 }
