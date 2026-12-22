@@ -34,7 +34,9 @@
 #include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
+#include "sky_agent_loop.hpp"
 #include "sky_intent.hpp"
+#include "visual_ctrl_pool.hpp"
 #include "umminfer/audio/audio.hpp"
 #include "umminfer/duplex/speaker_verifier.hpp"
 #include "umminfer/pipeline/unified.hpp"
@@ -46,40 +48,11 @@ namespace {
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-// Truncate a UTF-8 string to at most `max_bytes` WITHOUT ever slicing a
-// multi-byte Chinese/Unicode code point in half (which crashes strict UTF-8
-// JSON serializers like nlohmann::json::dump() with type_error.316!).
-inline void utf8_truncate_safe(std::string& s, size_t max_bytes) {
-  if (s.size() <= max_bytes) return;
-  size_t n = max_bytes;
-  // Walk back over any UTF-8 continuation bytes (10xxxxxx).
-  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
-    --n;
-  }
-  // Verify the code point starting at the last lead byte fits within max_bytes.
-  if (n > 0) {
-    // Check if s[n - 1] starts a multi-byte sequence truncated at max_bytes.
-    size_t lead = n;
-    while (lead > 0 && (static_cast<unsigned char>(s[lead - 1]) & 0xC0) == 0x80) {
-      --lead;
-    }
-    if (lead > 0) {
-      const unsigned char b = static_cast<unsigned char>(s[lead - 1]);
-      size_t need = 1;
-      if ((b & 0xE0) == 0xC0) need = 2;
-      else if ((b & 0xF0) == 0xE0) need = 3;
-      else if ((b & 0xF8) == 0xF0) need = 4;
-      if ((lead - 1) + need > n) {
-        n = lead - 1;
-      }
-    }
-  }
-  s.resize(n);
-}
-
-inline std::string json_dump_safe(const json& j) {
-  return j.dump(-1, ' ', false, json::error_handler_t::replace);
-}
+using serve_detail::KvIpcSyncPool;
+using serve_detail::LiveVisualCtrlClient;
+using serve_detail::SkyAgentLoop;
+using serve_detail::json_dump_safe;
+using serve_detail::utf8_truncate_safe;
 
 constexpr size_t kMaxMessageBytes = 1u << 20;
 constexpr size_t kMaxAudioBytes = 64u << 20;
@@ -101,431 +74,6 @@ constexpr size_t kPreRollBytes = 16000 * 2 * 300 / 1000;
 // Bounded idle audio retention (2 s of 16 kHz PCM16) when Fish ATD drives turn
 // detection so an open idle session stays O(1) memory while keeping full pre-roll.
 constexpr size_t kAtdIdleKeepBytes = 16000 * 2 * 2;
-
-// Wave 140: Non-blocking ZMQ REQ/REP worker pushing live video frames straight
-// into InklingControlServer (`visual_live_append`) WITHOUT blocking the
-// libwebsockets loop or waiting for an active generation turn to finish!
-class LiveVisualCtrlClient {
- public:
-  struct FrameJob {
-    std::string session_id;
-    std::string image_url;
-    std::string meta;
-    std::string system_prompt;
-    std::string tools_json;
-    int budget_tokens = 16384;
-    int64_t frame_seq = 0;
-    bool wait_idle = false;
-    std::string reasoning_effort;
-  };
-  using ReplyCallback = std::function<void(std::string session_id, json reply)>;
-
-  bool start(std::string endpoint, ReplyCallback on_reply) {
-    stop();
-    if (endpoint.empty()) return false;
-    endpoint_ = std::move(endpoint);
-    on_reply_ = std::move(on_reply);
-    stop_flag_.store(false, std::memory_order_release);
-    enabled_.store(true, std::memory_order_release);
-    worker_ = std::thread([this]() { run_loop(); });
-    return true;
-  }
-
-  void stop() {
-    if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
-    stop_flag_.store(true, std::memory_order_release);
-    cv_.notify_all();
-    inflight_cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
-  }
-
-  bool enabled() const { return enabled_.load(std::memory_order_acquire); }
-  const std::string& endpoint() const { return endpoint_; }
-
-  // Coalesces per session so rapid screen/camera frames always push the freshest
-  // frame without growing a backlog.
-  void enqueue(FrameJob job) {
-    if (!enabled()) return;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      ++frames_received_;
-      const std::string sid = job.session_id;
-      if (pending_by_sid_.find(sid) == pending_by_sid_.end()) {
-        order_.push_back(sid);
-      } else {
-        ++frames_coalesced_;
-      }
-      pending_by_sid_[sid] = std::move(job);
-    }
-    cv_.notify_one();
-  }
-
-  void copy_stats(uint64_t& received, uint64_t& coalesced,
-                  uint64_t& ingested) {
-    std::lock_guard<std::mutex> lk(mu_);
-    received = frames_received_;
-    coalesced = frames_coalesced_;
-    ingested = frames_ingested_;
-  }
-
-  // Synchronizes pending/in-flight background frame ingestion for `sid` right
-  // before a query runs so `query` NEVER races ahead of the latest screen frame
-  // and never ingests the same frame_seq twice.
-  // Returns true if the caller should attach `latest_screen_image_url` directly
-  // on the query (because we cancelled an unstarted pending job or latest_seq
-  // has not been ingested yet).
-  bool prepare_for_query(const std::string& sid, int64_t latest_seq) {
-    if (!enabled()) return true;
-    std::unique_lock<std::mutex> lk(mu_);
-    // Drop any queued-but-not-yet-sent job for this session; query will attach
-    // the exact latest frame synchronously in one shot.
-    if (pending_by_sid_.erase(sid) > 0) {
-      return true;
-    }
-    // If the worker is currently mid-RPC for `sid`, wait briefly (~45ms at 8K)
-    // so that frame finishes landing cleanly in KV before query acquires the engine.
-    if (inflight_sid_ == sid) {
-      inflight_cv_.wait_for(lk, std::chrono::milliseconds(600), [&]() {
-        return inflight_sid_ != sid || stop_flag_.load(std::memory_order_acquire);
-      });
-    }
-    auto it = last_ingested_seq_by_sid_.find(sid);
-    const int64_t done_seq = (it != last_ingested_seq_by_sid_.end()) ? it->second : 0;
-    return latest_seq > done_seq;
-  }
-
-  void mark_ingested(const std::string& sid, int64_t seq) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto& cur = last_ingested_seq_by_sid_[sid];
-    if (seq > cur) cur = seq;
-  }
-
-  void drop_session(const std::string& sid) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pending_by_sid_.erase(sid);
-    last_ingested_seq_by_sid_.erase(sid);
-  }
-
- private:
-  void run_loop() {
-    void* ctx = zmq_ctx_new();
-    void* sock = nullptr;
-    auto reset_sock = [&]() {
-      if (sock) {
-        zmq_close(sock);
-        sock = nullptr;
-      }
-      sock = zmq_socket(ctx, ZMQ_REQ);
-      const int linger = 0;
-      const int rcv_to = 3000;
-      const int snd_to = 3000;
-      zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));
-      zmq_setsockopt(sock, ZMQ_RCVTIMEO, &rcv_to, sizeof(rcv_to));
-      zmq_setsockopt(sock, ZMQ_SNDTIMEO, &snd_to, sizeof(snd_to));
-      zmq_connect(sock, endpoint_.c_str());
-    };
-    reset_sock();
-    while (!stop_flag_.load(std::memory_order_acquire)) {
-      FrameJob job;
-      {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this]() {
-          return stop_flag_.load(std::memory_order_acquire) || !order_.empty();
-        });
-        if (stop_flag_.load(std::memory_order_acquire)) break;
-        const std::string sid = std::move(order_.front());
-        order_.pop_front();
-        auto it = pending_by_sid_.find(sid);
-        if (it == pending_by_sid_.end()) continue;
-        job = std::move(it->second);
-        pending_by_sid_.erase(it);
-        inflight_sid_ = job.session_id;
-        inflight_seq_ = job.frame_seq;
-      }
-      auto clear_inflight = [&](bool ok_ingested) {
-        {
-          std::lock_guard<std::mutex> lk(mu_);
-          if (ok_ingested && job.frame_seq > 0) {
-            ++frames_ingested_;
-            auto& cur = last_ingested_seq_by_sid_[job.session_id];
-            if (job.frame_seq > cur) cur = job.frame_seq;
-          }
-          inflight_sid_.clear();
-          inflight_seq_ = 0;
-        }
-        inflight_cv_.notify_all();
-      };
-      std::string body;
-      try {
-        json req = {
-            {"op", "visual_live_append"},
-            {"session_id", job.session_id},
-            {"image_url", job.image_url},
-            {"meta", job.meta},
-            {"system_prompt", job.system_prompt},
-            {"tools_json", job.tools_json},
-            {"budget_tokens", job.budget_tokens},
-            {"frame_seq", job.frame_seq},
-            {"wait_idle", job.wait_idle},
-        };
-        if (!job.reasoning_effort.empty()) {
-          req["reasoning_effort"] = job.reasoning_effort;
-        }
-        body = json_dump_safe(req);
-      } catch (const std::exception& e) {
-        std::cerr << "realtime LiveVisualCtrlClient serialize error: " << e.what() << "\n";
-        clear_inflight(false);
-        continue;
-      }
-      if (zmq_send(sock, body.data(), body.size(), 0) < 0) {
-        clear_inflight(false);
-        reset_sock();
-        continue;
-      }
-      zmq_msg_t msg;
-      zmq_msg_init(&msg);
-      const int rc = zmq_msg_recv(&msg, sock, 0);
-      if (rc <= 0) {
-        zmq_msg_close(&msg);
-        clear_inflight(false);
-        reset_sock();
-        continue;
-      }
-      std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
-                      static_cast<size_t>(rc));
-      zmq_msg_close(&msg);
-      bool ok_ingested = false;
-      try {
-        json rep = json::parse(raw);
-        ok_ingested = (rep.value("status", "") == "ok");
-        clear_inflight(ok_ingested);
-        if (on_reply_) on_reply_(job.session_id, std::move(rep));
-      } catch (...) {
-        clear_inflight(false);
-      }
-    }
-    if (sock) zmq_close(sock);
-    if (ctx) zmq_ctx_term(ctx);
-  }
-
-  std::string endpoint_;
-  ReplyCallback on_reply_;
-  std::atomic<bool> enabled_{false};
-  std::atomic<bool> stop_flag_{false};
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::condition_variable inflight_cv_;
-  std::deque<std::string> order_;
-  std::unordered_map<std::string, FrameJob> pending_by_sid_;
-  std::string inflight_sid_;
-  int64_t inflight_seq_ = 0;
-  std::unordered_map<std::string, int64_t> last_ingested_seq_by_sid_;
-  uint64_t frames_received_ = 0;
-  uint64_t frames_coalesced_ = 0;
-  uint64_t frames_ingested_ = 0;
-  std::thread worker_;
-};
-
-// Wave 162 Tier 2: Background Hopper NVLink CUDA IPC physical KV sync pool.
-// Syncs same-model visual KV pages directly across GPU lanes (`kv_export_ipc`
-// -> `kv_import_ipc`, < 0.5 ms over NVLink P2P) without blocking libwebsockets
-// or contending with the live video-frame control channel.
-class KvIpcSyncPool {
- public:
-  static constexpr int kMaxLanes = 4;
-  struct SyncJob {
-    std::string session_base;
-    int src_lane = 0;
-    std::string src_sid;
-    std::vector<int> dst_lanes;
-    std::vector<std::string> dst_sids;
-    int budget_tokens = 8192;
-    uint64_t kv_epoch = 0;
-  };
-
-  bool start(const std::array<std::string, kMaxLanes>& endpoints) {
-    stop();
-    int count = 0;
-    for (int i = 0; i < kMaxLanes; ++i) {
-      endpoints_[i] = endpoints[i];
-      if (!endpoints_[i].empty()) ++count;
-    }
-    if (count < 2) return false;
-    stop_flag_.store(false, std::memory_order_release);
-    enabled_.store(true, std::memory_order_release);
-    worker_ = std::thread([this]() { run_loop(); });
-    return true;
-  }
-
-  void stop() {
-    if (!enabled_.exchange(false, std::memory_order_acq_rel)) return;
-    stop_flag_.store(true, std::memory_order_release);
-    cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
-  }
-
-  bool enabled() const { return enabled_.load(std::memory_order_acquire); }
-
-  void enqueue_sync(SyncJob job) {
-    if (!enabled() || job.dst_lanes.empty()) return;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      const std::string key = job.session_base;
-      if (pending_.find(key) == pending_.end()) {
-        order_.push_back(key);
-      }
-      pending_[key] = std::move(job);
-    }
-    cv_.notify_one();
-  }
-
-  uint64_t synced_epoch(const std::string& dst_sid) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = synced_epoch_by_sid_.find(dst_sid);
-    return it != synced_epoch_by_sid_.end() ? it->second : 0;
-  }
-
-  void drop_session(const std::string& session_base) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pending_.erase(session_base);
-    for (int i = 0; i < kMaxLanes; ++i) {
-      synced_epoch_by_sid_.erase(session_base + ":lane" + std::to_string(i));
-    }
-  }
-
- private:
-  void run_loop() {
-    void* ctx = zmq_ctx_new();
-    std::array<void*, kMaxLanes> socks{};
-    auto ensure_sock = [&](int lane) -> void* {
-      if (lane < 0 || lane >= kMaxLanes || endpoints_[lane].empty()) return nullptr;
-      if (!socks[lane]) {
-        void* s = zmq_socket(ctx, ZMQ_REQ);
-        const int linger = 0;
-        const int to_ms = 250;
-        zmq_setsockopt(s, ZMQ_LINGER, &linger, sizeof(linger));
-        zmq_setsockopt(s, ZMQ_RCVTIMEO, &to_ms, sizeof(to_ms));
-        zmq_setsockopt(s, ZMQ_SNDTIMEO, &to_ms, sizeof(to_ms));
-        zmq_connect(s, endpoints_[lane].c_str());
-        socks[lane] = s;
-      }
-      return socks[lane];
-    };
-    auto reset_sock = [&](int lane) {
-      if (lane < 0 || lane >= kMaxLanes) return;
-      if (socks[lane]) {
-        zmq_close(socks[lane]);
-        socks[lane] = nullptr;
-      }
-    };
-    auto rpc = [&](int lane, const json& req, json& rep) -> bool {
-      void* s = ensure_sock(lane);
-      if (!s) return false;
-      const std::string body = json_dump_safe(req);
-      if (zmq_send(s, body.data(), body.size(), 0) < 0) {
-        reset_sock(lane);
-        return false;
-      }
-      zmq_msg_t msg;
-      zmq_msg_init(&msg);
-      const int rc = zmq_msg_recv(&msg, s, 0);
-      if (rc <= 0) {
-        zmq_msg_close(&msg);
-        reset_sock(lane);
-        return false;
-      }
-      std::string raw(static_cast<const char*>(zmq_msg_data(&msg)),
-                      static_cast<size_t>(rc));
-      zmq_msg_close(&msg);
-      try {
-        rep = json::parse(raw);
-        return rep.value("status", "") == "ok";
-      } catch (...) {
-        return false;
-      }
-    };
-
-    while (!stop_flag_.load(std::memory_order_acquire)) {
-      SyncJob job;
-      {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this]() {
-          return stop_flag_.load(std::memory_order_acquire) || !order_.empty();
-        });
-        if (stop_flag_.load(std::memory_order_acquire)) break;
-        const std::string key = std::move(order_.front());
-        order_.pop_front();
-        auto it = pending_.find(key);
-        if (it == pending_.end()) continue;
-        job = std::move(it->second);
-        pending_.erase(it);
-      }
-      json exp_rep;
-      if (!rpc(job.src_lane,
-               {{"op", "kv_export_ipc"},
-                {"session_id", job.src_sid},
-                {"wait_idle", false}},
-               exp_rep)) {
-        continue;
-      }
-      const double export_ms = exp_rep.value("transfer_ms", 0.0);
-      for (size_t i = 0; i < job.dst_lanes.size() && i < job.dst_sids.size(); ++i) {
-        const int dst_lane = job.dst_lanes[i];
-        const std::string& dst_sid = job.dst_sids[i];
-        if (dst_lane == job.src_lane) continue;
-        json imp_req = {
-            {"op", "kv_import_ipc"},
-            {"session_id", dst_sid},
-            {"ipc_handle_hex", exp_rep.value("ipc_handle_hex", "")},
-            {"src_gpu", exp_rep.value("src_gpu", 0)},
-            {"cur_tokens", exp_rep.value("cur_tokens", 0)},
-            {"frames_ingested", exp_rep.value("frames_ingested", 0)},
-            {"committed_turns", exp_rep.value("committed_turns", 0)},
-            {"fp8_kv", exp_rep.value("fp8_kv", false)},
-            {"has_mtp", exp_rep.value("has_mtp", false)},
-            {"has_dflash2", exp_rep.value("has_dflash2", false)},
-            {"total_bytes", exp_rep.value("total_bytes", size_t{0})},
-            {"total_saved_pages", exp_rep.value("total_saved_pages", size_t{0})},
-            {"budget_tokens", job.budget_tokens},
-            {"wait_idle", false},
-        };
-        if (exp_rep.contains("slot_saved_blocks")) {
-          imp_req["slot_saved_blocks"] = exp_rep["slot_saved_blocks"];
-        }
-        json imp_rep;
-        if (rpc(dst_lane, imp_req, imp_rep)) {
-          {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto& cur = synced_epoch_by_sid_[dst_sid];
-            if (job.kv_epoch > cur) cur = job.kv_epoch;
-          }
-          std::cerr << "realtime kv_ipc_sync src_lane=" << job.src_lane
-                    << " dst_lane=" << dst_lane
-                    << " sid=" << dst_sid
-                    << " epoch=" << job.kv_epoch
-                    << " tokens=" << exp_rep.value("cur_tokens", 0)
-                    << " bytes=" << exp_rep.value("total_bytes", size_t{0})
-                    << " export_ms=" << std::fixed << std::setprecision(2) << export_ms
-                    << " import_ms=" << imp_rep.value("import_ms", 0.0) << "\n";
-        }
-      }
-    }
-    for (int i = 0; i < kMaxLanes; ++i) {
-      if (socks[i]) zmq_close(socks[i]);
-    }
-    if (ctx) zmq_ctx_term(ctx);
-  }
-
-  std::array<std::string, kMaxLanes> endpoints_{};
-  std::atomic<bool> enabled_{false};
-  std::atomic<bool> stop_flag_{false};
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<std::string> order_;
-  std::unordered_map<std::string, SyncJob> pending_;
-  std::unordered_map<std::string, uint64_t> synced_epoch_by_sid_;
-  std::thread worker_;
-};
 
 using serve_detail::sky_is_continuation_utterance;
 using serve_detail::sky_is_early_preview_stop_command;
@@ -719,500 +267,10 @@ struct RealtimeSession {
   std::string last_response_role = "user";
   std::string last_response_tool;
 
-  // Single strongly-typed Sky Agent Loop state machine (replaces scattered
-  // ad-hoc booleans & guards with explicit Phase + monotonic run_epoch +
-  // unclosed-tool-call KV tracking).
-  struct SkyAgentLoop {
-    enum class Phase { kIdle, kThinking, kWaitingTool, kWaitingSafety };
-
-    Phase phase = Phase::kIdle;
-    uint64_t run_epoch = 0;
-    // Set true when the VLM emits a non-done tool batch into visual KV without
-    // a matching `<tool_result>` yet; cleared on normal `handle_computer_results`
-    // processing or when `start_response` sends `visual_close_aborted_tool=true`.
-    bool has_unclosed_tool_call = false;
-    // Set true on `interrupt()` so stale in-flight `computer.command.results`
-    // are dropped cleanly; cleared on `emit_sky_commands()` / `begin_user_turn()`.
-    bool stale_batch_discard = false;
-    // True while executing a multi-step action goal (vs pure visual Q&A).
-    bool task_active = false;
-
-    std::string goal;
-    std::string last_batch_sig;
-    std::string prev_prev_batch_sig;
-    std::deque<std::string> recent_sigs;
-    std::unordered_set<std::string> drawn_stroke_sigs;
-    std::string last_draw_region_summary;
-    std::string last_repeat_kind;
-    bool last_batch_draw_or_clear = false;
-    bool last_batch_was_alternating_cycle = false;
-    bool last_batch_is_zoom_hotkey = false;
-    bool last_batch_is_scroll = false;
-    bool last_batch_hit_excalidraw_panel = false;
-    bool last_batch_screen_changed = true;
-    int canvas_clear_count = 0;
-    int consecutive_repeat_batches = 0;
-    int consecutive_same_action_streak = 0;
-    int consecutive_pingpong_streak = 0;
-    int consecutive_short_cycle_streak = 0;
-    int consecutive_no_change_batches = 0;
-    bool repeat_batch_warning_pending = false;
-    int nudge_count = 0;
-    int retry_count = 0;
-    std::vector<std::string> executed_steps;
-    std::vector<std::string> session_notes;
-    std::vector<std::string> pending_live_utterances;
-    std::string last_live_user_message;
-
-    // Wave 151: Non-blocking asynchronous tool queue. Tools may acknowledge
-    // immediately with status="running" while executing off the critical path;
-    // their completions arrive later via `computer.async.result` and drain
-    // automatically into the very next VLM turn alongside live video frames.
-    struct AsyncToolRecord {
-      std::string batch_id;
-      std::string kind;
-      std::string channel = "motor";           // motor | io | build | control
-      std::string terminal_status = "running"; // running | succeeded | failed | canceled | preempted | invalidated | expired
-      std::string summary;
-      std::string output;
-      std::string error;
-      int step = 0;
-      uint64_t action_epoch = 0;
-      int64_t frame_epoch = 0;
-      int ttl_ms = 4000;
-      bool ok = true;
-      int64_t ts_ms = 0;
-    };
-    std::deque<AsyncToolRecord> async_in_flight;
-    std::deque<AsyncToolRecord> async_completed;
-    std::deque<std::string> recent_completed_ids;
-    bool last_async_had_error = false;
-    bool last_async_had_invalidated = false;
-
-    void clear_async_queue() {
-      async_in_flight.clear();
-      async_completed.clear();
-      recent_completed_ids.clear();
-      last_async_had_error = false;
-      last_async_had_invalidated = false;
-    }
-
-    void track_async_in_flight(AsyncToolRecord rec) {
-      if (rec.batch_id.empty()) return;
-      for (const auto& done : async_completed) {
-        if (done.batch_id == rec.batch_id) return;
-      }
-      for (const auto& done_id : recent_completed_ids) {
-        if (done_id == rec.batch_id) return;
-      }
-      for (auto& existing : async_in_flight) {
-        if (existing.batch_id == rec.batch_id) {
-          existing = std::move(rec);
-          return;
-        }
-      }
-      async_in_flight.push_back(std::move(rec));
-      while (async_in_flight.size() > 16) {
-        async_in_flight.pop_front();
-      }
-    }
-
-    void complete_async_tool(const std::string& batch_id,
-                             const std::string& kind, bool ok,
-                             const std::string& summary, std::string output,
-                             const std::string& error, int64_t now_ms,
-                             const std::string& terminal_status = "") {
-      AsyncToolRecord rec;
-      rec.batch_id = batch_id;
-      rec.kind = kind.empty() ? std::string("tool") : kind;
-      rec.summary = summary;
-      rec.ok = ok;
-      rec.terminal_status = terminal_status.empty()
-                                ? (ok ? std::string("succeeded") : std::string("failed"))
-                                : terminal_status;
-      rec.output = std::move(output);
-      rec.error = error;
-      rec.ts_ms = now_ms;
-      for (auto it = async_in_flight.begin(); it != async_in_flight.end(); ++it) {
-        if (!batch_id.empty() && it->batch_id == batch_id) {
-          rec.step = it->step;
-          rec.channel = it->channel;
-          rec.action_epoch = it->action_epoch;
-          rec.frame_epoch = it->frame_epoch;
-          if (rec.kind == "tool" && !it->kind.empty()) rec.kind = it->kind;
-          if (rec.summary.empty()) rec.summary = it->summary;
-          async_in_flight.erase(it);
-          break;
-        }
-      }
-      if (!batch_id.empty()) {
-        recent_completed_ids.push_back(batch_id);
-        while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
-      }
-      async_completed.push_back(std::move(rec));
-      while (async_completed.size() > 16) {
-        async_completed.pop_front();
-      }
-    }
-
-    std::vector<std::string> cancel_or_preempt_actions(
-        const std::string& batch_id, const std::string& channel,
-        const std::string& terminal_status, const std::string& reason,
-        int64_t now_ms) {
-      std::vector<std::string> affected;
-      const bool match_all = (batch_id.empty() && (channel.empty() || channel == "all"));
-      const bool clean_cancel =
-          (terminal_status == "preempted" || terminal_status == "canceled");
-      for (auto it = async_in_flight.begin(); it != async_in_flight.end();) {
-        const bool match_id = (!batch_id.empty() && it->batch_id == batch_id);
-        const bool match_ch =
-            (batch_id.empty() && !channel.empty() && it->channel == channel);
-        if (match_all || match_id || match_ch) {
-          AsyncToolRecord rec = std::move(*it);
-          it = async_in_flight.erase(it);
-          affected.push_back(rec.batch_id);
-          rec.terminal_status = terminal_status;
-          rec.ok = clean_cancel;
-          rec.error = reason.empty() ? terminal_status
-                                     : (terminal_status + ": " + reason);
-          rec.ts_ms = now_ms;
-          if (!rec.batch_id.empty()) {
-            recent_completed_ids.push_back(rec.batch_id);
-            while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
-          }
-          async_completed.push_back(std::move(rec));
-          while (async_completed.size() > 16) async_completed.pop_front();
-        } else {
-          ++it;
-        }
-      }
-      return affected;
-    }
-
-    std::vector<std::string> expire_stale_actions(int64_t now_ms) {
-      std::vector<std::string> expired;
-      for (auto it = async_in_flight.begin(); it != async_in_flight.end();) {
-        if (it->ttl_ms > 0 && it->ts_ms > 0 && (now_ms - it->ts_ms) > it->ttl_ms) {
-          AsyncToolRecord rec = std::move(*it);
-          it = async_in_flight.erase(it);
-          expired.push_back(rec.batch_id);
-          rec.terminal_status = "expired";
-          rec.ok = false;
-          rec.error = "lease_expired";
-          rec.ts_ms = now_ms;
-          if (!rec.batch_id.empty()) {
-            recent_completed_ids.push_back(rec.batch_id);
-            while (recent_completed_ids.size() > 32) recent_completed_ids.pop_front();
-          }
-          async_completed.push_back(std::move(rec));
-          while (async_completed.size() > 16) async_completed.pop_front();
-        } else {
-          ++it;
-        }
-      }
-      return expired;
-    }
-
-    bool cancel_async_tool(const std::string& batch_id,
-                           const std::string& reason, int64_t now_ms) {
-      if (batch_id.empty()) return false;
-      auto ids = cancel_or_preempt_actions(batch_id, "", "canceled", reason, now_ms);
-      return !ids.empty();
-    }
-
-    static void extract_stroke_fingerprints(
-        const std::vector<serve_detail::SkyCommand>& cmds,
-        std::vector<std::string>& out_fps, std::string& out_region) {
-      out_fps.clear();
-      out_region.clear();
-      std::vector<std::vector<std::pair<double, double>>> strokes;
-      double min_x = 1e9, min_y = 1e9, max_x = -1e9, max_y = -1e9;
-      for (const auto& c : cmds) {
-        if (c.kind != serve_detail::SkyCommandKind::kDrag) {
-          // Non-drag command (e.g. press 7) separates strokes.
-          if (!strokes.empty() && !strokes.back().empty()) {
-            strokes.emplace_back();
-          }
-          continue;
-        }
-        min_x = std::min({min_x, c.x, c.x2});
-        min_y = std::min({min_y, c.y, c.y2});
-        max_x = std::max({max_x, c.x, c.x2});
-        max_y = std::max({max_y, c.y, c.y2});
-        bool cont = false;
-        if (!strokes.empty() && !strokes.back().empty()) {
-          const auto& prev = strokes.back().back();
-          if (std::hypot(prev.first - c.x, prev.second - c.y) <= 5.0) {
-            strokes.back().emplace_back(c.x2, c.y2);
-            cont = true;
-          }
-        }
-        if (!cont) {
-          if (strokes.empty() || !strokes.back().empty()) {
-            strokes.emplace_back();
-          }
-          strokes.back().emplace_back(c.x, c.y);
-          strokes.back().emplace_back(c.x2, c.y2);
-        }
-      }
-      auto q_step = [](double v, double step) {
-        return static_cast<int>(std::llround(v / step));
-      };
-      int non_empty = 0;
-      for (const auto& st : strokes) {
-        if (st.size() < 2) continue;
-        ++non_empty;
-        const auto& p0 = st.front();
-        const auto& pm = st[st.size() / 2];
-        const auto& p1 = st.back();
-        const double span = std::hypot(p1.first - p0.first, p1.second - p0.second);
-        // Use 64px coarse quantization for long single-span box edges (>=400px)
-        // so 40px-shifted giant rectangle redraws cannot evade loop detection,
-        // while keeping crisp 12px resolution for normal strokes/details.
-        const double step = (st.size() == 2 && span >= 400.0) ? 64.0 : 12.0;
-        int x0 = q_step(p0.first, step), y0 = q_step(p0.second, step);
-        int xm = q_step(pm.first, step), ym = q_step(pm.second, step);
-        int x1 = q_step(p1.first, step), y1 = q_step(p1.second, step);
-        if (st.size() == 2 && (x1 < x0 || (x1 == x0 && y1 < y0))) {
-          std::swap(x0, x1);
-          std::swap(y0, y1);
-          xm = x1;
-          ym = y1;
-        }
-        std::ostringstream oss;
-        oss << (step > 20.0 ? "L:" : "S:") << x0 << "," << y0 << ":"
-            << xm << "," << ym << ":" << x1 << "," << y1;
-        out_fps.push_back(oss.str());
-      }
-      if (non_empty > 0 && min_x <= max_x && min_y <= max_y) {
-        std::ostringstream r;
-        r << non_empty << " strokes @ x=" << static_cast<int>(std::llround(min_x))
-          << ".." << static_cast<int>(std::llround(max_x))
-          << ",y=" << static_cast<int>(std::llround(min_y))
-          << ".." << static_cast<int>(std::llround(max_y));
-        out_region = r.str();
-      }
-    }
-
-    static bool sig_is_zoom_hotkey(const std::string& sig) {
-      if (sig.empty()) return false;
-      const std::string low = serve_detail::lower_ascii(sig);
-      return low.find("hotkey cmd+=") != std::string::npos ||
-             low.find("hotkey cmd+-") != std::string::npos ||
-             low.find("hotkey cmd++") != std::string::npos ||
-             low.find("hotkey ctrl+=") != std::string::npos ||
-             low.find("hotkey ctrl+-") != std::string::npos ||
-             low.find("hotkey ctrl++") != std::string::npos;
-    }
-
-    bool is_busy() const noexcept {
-      return phase != Phase::kIdle || task_active;
-    }
-    bool waiting_tool() const noexcept { return phase == Phase::kWaitingTool; }
-    bool waiting_safety() const noexcept {
-      return phase == Phase::kWaitingSafety;
-    }
-
-    void reset_batch_guards() {
-      last_batch_sig.clear();
-      prev_prev_batch_sig.clear();
-      recent_sigs.clear();
-      drawn_stroke_sigs.clear();
-      last_draw_region_summary.clear();
-      last_repeat_kind.clear();
-      last_batch_draw_or_clear = false;
-      last_batch_was_alternating_cycle = false;
-      last_batch_is_zoom_hotkey = false;
-      last_batch_is_scroll = false;
-      last_batch_hit_excalidraw_panel = false;
-      last_batch_screen_changed = true;
-      canvas_clear_count = 0;
-      consecutive_repeat_batches = 0;
-      consecutive_same_action_streak = 0;
-      consecutive_pingpong_streak = 0;
-      consecutive_short_cycle_streak = 0;
-      consecutive_no_change_batches = 0;
-      repeat_batch_warning_pending = false;
-      nudge_count = 0;
-      retry_count = 0;
-    }
-
-    void begin_user_turn(const std::string& new_goal, bool is_continuation) {
-      ++run_epoch;
-      reset_batch_guards();
-      pending_live_utterances.clear();
-      last_live_user_message.clear();
-      stale_batch_discard = false;
-      phase = Phase::kThinking;
-      if (is_continuation) {
-        task_active = true;
-      } else {
-        goal = new_goal;
-        executed_steps.clear();
-        clear_async_queue();
-        task_active = sky_looks_like_action_goal(new_goal);
-      }
-      // Keep `has_unclosed_tool_call` intact so `start_response` can close any
-      // dangling DSML tool call via `visual_close_aborted_tool=true`.
-    }
-
-    void interrupt() {
-      ++run_epoch;
-      phase = Phase::kIdle;
-      task_active = false;
-      reset_batch_guards();
-      pending_live_utterances.clear();
-      last_live_user_message.clear();
-      clear_async_queue();
-      stale_batch_discard = true;
-      // Keep `has_unclosed_tool_call` intact so the next user turn closes KV.
-    }
-
-    void stop_task() {
-      phase = Phase::kIdle;
-      task_active = false;
-      nudge_count = 0;
-      retry_count = 0;
-      pending_live_utterances.clear();
-      last_live_user_message.clear();
-      clear_async_queue();
-    }
-
-    void push_executed_step(std::string summary) {
-      if (summary.empty()) return;
-      executed_steps.push_back(std::move(summary));
-      if (executed_steps.size() > 4) {
-        executed_steps.erase(executed_steps.begin());
-      }
-    }
-
-    // Non-blocking diagnostic telemetry tracker: NEVER blocks or kills valid
-    // model tool calls! Always dispatches and records factual repeat/occlusion
-    // observations so the model receives crisp hints and self-corrects.
-    void record_dispatched_batch(
-        const std::string& sig, bool has_done, bool batch_draw_or_clear,
-        bool batch_is_clear, bool batch_is_scroll = false,
-        const std::vector<std::string>& stroke_fps = {},
-        const std::string& draw_region = "",
-        bool hit_excalidraw_panel = false) {
-      last_batch_draw_or_clear = batch_draw_or_clear;
-      last_batch_is_zoom_hotkey = sig_is_zoom_hotkey(sig);
-      last_batch_is_scroll = batch_is_scroll;
-      last_batch_hit_excalidraw_panel = hit_excalidraw_panel;
-      const bool second_clear_attempt =
-          !has_done && batch_is_clear && canvas_clear_count >= 1;
-      size_t dup_strokes = 0;
-      if (!has_done && !stroke_fps.empty() && !drawn_stroke_sigs.empty() &&
-          (!batch_is_clear || second_clear_attempt)) {
-        for (const auto& fp : stroke_fps) {
-          if (drawn_stroke_sigs.count(fp) > 0) ++dup_strokes;
-        }
-      }
-      size_t intra_dup_strokes = 0;
-      if (!has_done && stroke_fps.size() >= 6) {
-        std::unordered_set<std::string> seen_in_batch;
-        seen_in_batch.reserve(stroke_fps.size());
-        for (const auto& fp : stroke_fps) {
-          if (!seen_in_batch.insert(fp).second) ++intra_dup_strokes;
-        }
-      }
-      const bool intra_batch_stroke_loop =
-          !has_done && stroke_fps.size() >= 6 &&
-          (intra_dup_strokes * 2 >= stroke_fps.size());
-      const bool canonical_stroke_repeat =
-          !stroke_fps.empty() &&
-          (dup_strokes * 100 >= stroke_fps.size() * 65);
-      const bool seen_in_recent_cycle =
-          !sig.empty() &&
-          std::find(recent_sigs.begin(), recent_sigs.end(), sig) !=
-              recent_sigs.end();
-      const bool same_as_prev = !sig.empty() && (sig == last_batch_sig);
-      const bool exact_pingpong = !sig.empty() && !same_as_prev &&
-                                  (sig == prev_prev_batch_sig);
-      bool exact_short_cycle = false;
-      if (!sig.empty() && !same_as_prev && !exact_pingpong) {
-        const size_t n = recent_sigs.size();
-        if ((n >= 3 && recent_sigs[n - 3] == sig) ||
-            (n >= 4 && recent_sigs[n - 4] == sig)) {
-          exact_short_cycle = true;
-        }
-      }
-      const bool is_alternating = !same_as_prev && seen_in_recent_cycle;
-      if (!has_done && !batch_is_scroll && same_as_prev) {
-        consecutive_same_action_streak += 1;
-      } else {
-        consecutive_same_action_streak = 0;
-      }
-      if (!has_done && !batch_is_scroll && exact_pingpong) {
-        consecutive_pingpong_streak += 1;
-      } else {
-        consecutive_pingpong_streak = 0;
-      }
-      if (!has_done && !batch_is_scroll && exact_short_cycle) {
-        consecutive_short_cycle_streak += 1;
-      } else {
-        consecutive_short_cycle_streak = 0;
-      }
-      const bool is_repeat = !has_done &&
-                             (same_as_prev || seen_in_recent_cycle ||
-                              canonical_stroke_repeat ||
-                              intra_batch_stroke_loop || second_clear_attempt);
-      last_batch_was_alternating_cycle =
-          !has_done && is_alternating && !batch_is_scroll;
-      if (is_repeat) {
-        consecutive_repeat_batches += 1;
-        if (second_clear_attempt) {
-          last_repeat_kind = "repeated_canvas_clear";
-        } else if (intra_batch_stroke_loop) {
-          last_repeat_kind = "intra_batch_duplicate_strokes";
-        } else if (canonical_stroke_repeat) {
-          last_repeat_kind = "repeated_same_strokes";
-        } else if (is_alternating) {
-          last_repeat_kind = "alternating_action_cycle";
-        } else {
-          last_repeat_kind = "repeated_same_action";
-        }
-      } else {
-        consecutive_repeat_batches = 0;
-        last_repeat_kind.clear();
-        last_live_user_message.clear();
-      }
-
-      if (batch_is_clear) {
-        canvas_clear_count += 1;
-        drawn_stroke_sigs.clear();
-      }
-      for (const auto& fp : stroke_fps) {
-        if (drawn_stroke_sigs.size() < 128) drawn_stroke_sigs.insert(fp);
-      }
-      if (!draw_region.empty()) {
-        last_draw_region_summary = draw_region;
-      }
-      prev_prev_batch_sig = last_batch_sig;
-      last_batch_sig = sig;
-      if (!sig.empty()) {
-        recent_sigs.push_back(sig);
-        if (recent_sigs.size() > 12) {
-          recent_sigs.pop_front();
-        }
-      }
-      stale_batch_discard = false;
-      if (!has_done) {
-        phase = Phase::kWaitingTool;
-        task_active = true;
-        has_unclosed_tool_call = true;
-      } else {
-        phase = Phase::kIdle;
-        task_active = false;
-        has_unclosed_tool_call = false;
-      }
-      repeat_batch_warning_pending =
-          !has_done &&
-          ((is_repeat && !batch_is_scroll) ||
-           (is_repeat && batch_is_scroll && consecutive_repeat_batches >= 4) ||
-           hit_excalidraw_panel);
-    }
-  } sky;
+  // Single strongly-typed Sky Agent Loop state machine (defined in
+  // `src/serve/sky_agent_loop.hpp`).
+  using SkyAgentLoop = serve_detail::SkyAgentLoop;
+  SkyAgentLoop sky;
 };
 
 
@@ -1432,8 +490,26 @@ class RealtimeApi::Impl {
         }
       }
     }
-    if (!vis_ctrl_ep.empty()) {
-      live_visual_ctrl_.start(vis_ctrl_ep, [this](std::string sid, json rep) {
+    std::array<std::string, RealtimeSession::kMaxVlmLanes> ctrl_eps{};
+    ctrl_eps[0] = vis_ctrl_ep;
+    if (const char* env_ep2 = std::getenv("UMM_VLM_SECONDARY_CONTROL_ENDPOINT");
+        env_ep2 != nullptr && *env_ep2 != '\0') {
+      ctrl_eps[1] = env_ep2;
+    } else if (!config_.vlm_secondary_ctrl_endpoint.empty()) {
+      ctrl_eps[1] = config_.vlm_secondary_ctrl_endpoint;
+    }
+    if (const char* env_ep3 = std::getenv("UMM_VLM_TERTIARY_CONTROL_ENDPOINT");
+        env_ep3 != nullptr && *env_ep3 != '\0') {
+      ctrl_eps[2] = env_ep3;
+    } else if (!config_.vlm_tertiary_ctrl_endpoint.empty()) {
+      ctrl_eps[2] = config_.vlm_tertiary_ctrl_endpoint;
+    }
+    if (const char* env_ep4 = std::getenv("UMM_VLM_QUATERNARY_CONTROL_ENDPOINT");
+        env_ep4 != nullptr && *env_ep4 != '\0') {
+      ctrl_eps[3] = env_ep4;
+    }
+    auto make_ctrl_cb = [this]() {
+      return [this](std::string sid, json rep) {
         {
           std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
           if (live_vis_replies_.size() < 128) {
@@ -1441,61 +517,15 @@ class RealtimeApi::Impl {
           }
         }
         if (running_ && context_) lws_cancel_service(context_);
-      });
-      std::cerr << "realtime live streaming-video control channel enabled endpoint="
-                << vis_ctrl_ep << "\n";
-    }
-    std::string vis_ctrl_ep_secondary;
-    if (const char* env_ep2 = std::getenv("UMM_VLM_SECONDARY_CONTROL_ENDPOINT");
-        env_ep2 != nullptr && *env_ep2 != '\0') {
-      vis_ctrl_ep_secondary = env_ep2;
-    } else if (!config_.vlm_secondary_ctrl_endpoint.empty()) {
-      vis_ctrl_ep_secondary = config_.vlm_secondary_ctrl_endpoint;
-    }
-    if (!vis_ctrl_ep_secondary.empty()) {
-      live_visual_ctrl_secondary_.start(
-          vis_ctrl_ep_secondary, [this](std::string sid, json rep) {
-            {
-              std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
-              if (live_vis_replies_.size() < 128) {
-                live_vis_replies_.emplace_back(std::move(sid), std::move(rep));
-              }
-            }
-            if (running_ && context_) lws_cancel_service(context_);
-          });
-      std::cerr
-          << "realtime secondary live streaming-video control channel enabled endpoint="
-          << vis_ctrl_ep_secondary << "\n";
-    }
-    std::string vis_ctrl_ep_tertiary;
-    if (const char* env_ep3 = std::getenv("UMM_VLM_TERTIARY_CONTROL_ENDPOINT");
-        env_ep3 != nullptr && *env_ep3 != '\0') {
-      vis_ctrl_ep_tertiary = env_ep3;
-    } else if (!config_.vlm_tertiary_ctrl_endpoint.empty()) {
-      vis_ctrl_ep_tertiary = config_.vlm_tertiary_ctrl_endpoint;
-    }
-    if (!vis_ctrl_ep_tertiary.empty()) {
-      live_visual_ctrl_tertiary_.start(
-          vis_ctrl_ep_tertiary, [this](std::string sid, json rep) {
-            {
-              std::lock_guard<std::mutex> lk(live_vis_reply_mu_);
-              if (live_vis_replies_.size() < 128) {
-                live_vis_replies_.emplace_back(std::move(sid), std::move(rep));
-              }
-            }
-            if (running_ && context_) lws_cancel_service(context_);
-          });
-      std::cerr
-          << "realtime tertiary live streaming-video control channel enabled endpoint="
-          << vis_ctrl_ep_tertiary << "\n";
-    }
+      };
+    };
     std::array<std::string, KvIpcSyncPool::kMaxLanes> ipc_eps{};
-    if (live_visual_ctrl_.enabled()) ipc_eps[0] = live_visual_ctrl_.endpoint();
-    if (live_visual_ctrl_secondary_.enabled()) {
-      ipc_eps[1] = live_visual_ctrl_secondary_.endpoint();
-    }
-    if (live_visual_ctrl_tertiary_.enabled()) {
-      ipc_eps[2] = live_visual_ctrl_tertiary_.endpoint();
+    for (int lane = 0; lane < RealtimeSession::kMaxVlmLanes; ++lane) {
+      if (ctrl_eps[lane].empty()) continue;
+      live_visual_ctrls_[lane].start(ctrl_eps[lane], make_ctrl_cb());
+      ipc_eps[lane] = live_visual_ctrls_[lane].endpoint();
+      std::cerr << "realtime live streaming-video control channel enabled lane="
+                << lane << " endpoint=" << ctrl_eps[lane] << "\n";
     }
     if (kv_ipc_sync_.start(ipc_eps)) {
       std::cerr << "realtime same-model NVLink CUDA IPC physical KV sync pool enabled\n";
@@ -1504,9 +534,7 @@ class RealtimeApi::Impl {
 
   ~Impl() {
     kv_ipc_sync_.stop();
-    live_visual_ctrl_.stop();
-    live_visual_ctrl_secondary_.stop();
-    live_visual_ctrl_tertiary_.stop();
+    for (auto& ctrl : live_visual_ctrls_) ctrl.stop();
     atd_client_.stop();
     if (context_) lws_context_destroy(context_);
   }
@@ -1751,16 +779,41 @@ class RealtimeApi::Impl {
   }
 
   LiveVisualCtrlClient* ctrl_for_lane(int lane) {
-    if (lane == 1 && live_visual_ctrl_secondary_.enabled()) {
-      return &live_visual_ctrl_secondary_;
-    }
-    if (lane == 2 && live_visual_ctrl_tertiary_.enabled()) {
-      return &live_visual_ctrl_tertiary_;
-    }
-    if (lane == 0 && live_visual_ctrl_.enabled()) {
-      return &live_visual_ctrl_;
+    if (lane >= 0 && lane < RealtimeSession::kMaxVlmLanes &&
+        live_visual_ctrls_[lane].enabled()) {
+      return &live_visual_ctrls_[lane];
     }
     return nullptr;
+  }
+
+  LiveVisualCtrlClient::FrameJob make_visual_frame_job(
+      const RealtimeSession* session, std::string sid, std::string image_url,
+      bool wait_idle = false) const {
+    LiveVisualCtrlClient::FrameJob job;
+    job.session_id = std::move(sid);
+    job.image_url = std::move(image_url);
+    job.meta = format_screen_meta(session->screen_ctx);
+    job.system_prompt = sky_system_prompt(session);
+    job.tools_json = sky_tools_json(session);
+    job.budget_tokens = effective_visual_budget_tokens(session);
+    job.frame_seq = session->screen_ctx.frame_seq;
+    job.wait_idle = wait_idle;
+    job.reasoning_effort = session->reasoning_effort;
+    return job;
+  }
+
+  void cancel_pending_safety(lws* wsi, RealtimeSession* session) {
+    if (session->pending_safety_check_id.empty()) return;
+    const std::string cid = session->pending_safety_check_id;
+    const std::string rid = session->pending_safety_response_id;
+    session->pending_safety_check_id.clear();
+    session->pending_safety_response_id.clear();
+    session->pending_safety_commands.clear();
+    send(wsi, session,
+         {{"type", "computer.safety.finished"},
+          {"check_id", cid},
+          {"response_id", rid},
+          {"outcome", "cancelled"}});
   }
 
   bool interleaved_dual_active(const RealtimeSession* session) const {
@@ -1926,21 +979,14 @@ class RealtimeApi::Impl {
       disown_unified_response(session->visual_ingest_request_id);
       session->visual_ingest_request_id.clear();
     }
-    if (live_visual_ctrl_.enabled() && !session->unified_session.empty()) {
-      live_visual_ctrl_.drop_session(session->unified_session);
-      live_visual_ctrl_.drop_session(session->unified_session + ":lane0");
-    }
-    if (live_visual_ctrl_secondary_.enabled() &&
-        !session->unified_session.empty()) {
-      live_visual_ctrl_secondary_.drop_session(session->unified_session);
-      live_visual_ctrl_secondary_.drop_session(session->unified_session +
-                                               ":lane1");
-    }
-    if (live_visual_ctrl_tertiary_.enabled() &&
-        !session->unified_session.empty()) {
-      live_visual_ctrl_tertiary_.drop_session(session->unified_session);
-      live_visual_ctrl_tertiary_.drop_session(session->unified_session +
-                                              ":lane2");
+    if (!session->unified_session.empty()) {
+      for (int lane = 0; lane < RealtimeSession::kMaxVlmLanes; ++lane) {
+        if (live_visual_ctrls_[lane].enabled()) {
+          live_visual_ctrls_[lane].drop_session(session->unified_session);
+          live_visual_ctrls_[lane].drop_session(
+              session->unified_session + ":lane" + std::to_string(lane));
+        }
+      }
     }
     if (kv_ipc_sync_.enabled() && !session->unified_session.empty()) {
       kv_ipc_sync_.drop_session(session->unified_session);
@@ -2319,18 +1365,7 @@ class RealtimeApi::Impl {
                   << " waiting_tools=" << (session->sky.waiting_tool() ? 1 : 0)
                   << " epoch=" << session->sky.run_epoch
                   << " resp=" << interrupted_response_id << "\n";
-        if (!session->pending_safety_check_id.empty()) {
-          const std::string cid = session->pending_safety_check_id;
-          const std::string rid = session->pending_safety_response_id;
-          session->pending_safety_check_id.clear();
-          session->pending_safety_response_id.clear();
-          session->pending_safety_commands.clear();
-          send(wsi, session,
-               {{"type", "computer.safety.finished"},
-                {"check_id", cid},
-                {"response_id", rid},
-                {"outcome", "cancelled"}});
-        }
+        cancel_pending_safety(wsi, session);
         session->computer_step_count = 0;
         session->sky.interrupt();
         send(wsi, session,
@@ -3710,20 +2745,13 @@ class RealtimeApi::Impl {
           }
         }
         uint64_t rx = 0, coal = 0, ing = 0;
-        live_visual_ctrl_.copy_stats(rx, coal, ing);
-        if (live_visual_ctrl_secondary_.enabled()) {
-          uint64_t rx2 = 0, coal2 = 0, ing2 = 0;
-          live_visual_ctrl_secondary_.copy_stats(rx2, coal2, ing2);
-          rx += rx2;
-          coal += coal2;
-          ing += ing2;
-        }
-        if (live_visual_ctrl_tertiary_.enabled()) {
-          uint64_t rx3 = 0, coal3 = 0, ing3 = 0;
-          live_visual_ctrl_tertiary_.copy_stats(rx3, coal3, ing3);
-          rx += rx3;
-          coal += coal3;
-          ing += ing3;
+        for (auto& ctrl : live_visual_ctrls_) {
+          if (!ctrl.enabled()) continue;
+          uint64_t rx_i = 0, coal_i = 0, ing_i = 0;
+          ctrl.copy_stats(rx_i, coal_i, ing_i);
+          rx += rx_i;
+          coal += coal_i;
+          ing += ing_i;
         }
         rep["frames_received"] = rx;
         rep["coalesced_frames"] = coal;
@@ -3839,44 +2867,25 @@ class RealtimeApi::Impl {
     const bool idle_live_prewarm =
         session->computer_fuse_frame_query &&
         !dual_interleaved &&
-        live_visual_ctrl_.enabled() &&
+        live_visual_ctrls_[0].enabled() &&
         !session->sky.task_active &&
         session->response_request_id.empty() &&
         !any_dual_lane_active(session);
     if (!session->computer_fuse_frame_query || idle_live_prewarm) {
       if (dual_interleaved) {
-        // Warm whichever engine lane is currently idle with live video frames
-        // so both KV caches stay fresh without stalling the busy lane!
         const int idle_lane = pick_free_dual_lane(session);
         LiveVisualCtrlClient* ctrl =
             (idle_lane >= 0) ? ctrl_for_lane(idle_lane) : nullptr;
         if (ctrl != nullptr) {
-          LiveVisualCtrlClient::FrameJob job;
-          job.session_id =
-              session->unified_session + ":lane" + std::to_string(idle_lane);
-          job.image_url = data_url;
-          job.meta = format_screen_meta(session->screen_ctx);
-          job.system_prompt = sky_system_prompt(session);
-          job.tools_json = sky_tools_json(session);
-          job.budget_tokens = effective_visual_budget_tokens(session);
-          job.frame_seq = session->screen_ctx.frame_seq;
-          job.wait_idle = want_interrupt;
-          job.reasoning_effort = session->reasoning_effort;
-          ctrl->enqueue(std::move(job));
+          ctrl->enqueue(make_visual_frame_job(
+              session,
+              session->unified_session + ":lane" + std::to_string(idle_lane),
+              data_url, want_interrupt));
           session->visual_memory_active = true;
         }
-      } else if (live_visual_ctrl_.enabled()) {
-        LiveVisualCtrlClient::FrameJob job;
-        job.session_id = session->unified_session;
-        job.image_url = data_url;
-        job.meta = format_screen_meta(session->screen_ctx);
-        job.system_prompt = sky_system_prompt(session);
-        job.tools_json = sky_tools_json(session);
-        job.budget_tokens = effective_visual_budget_tokens(session);
-        job.frame_seq = session->screen_ctx.frame_seq;
-        job.wait_idle = want_interrupt;
-        job.reasoning_effort = session->reasoning_effort;
-        live_visual_ctrl_.enqueue(std::move(job));
+      } else if (live_visual_ctrls_[0].enabled()) {
+        live_visual_ctrls_[0].enqueue(make_visual_frame_job(
+            session, session->unified_session, data_url, want_interrupt));
         session->visual_memory_active = true;
       } else {
         submit_background_visual_ingest(session);
@@ -3920,18 +2929,7 @@ class RealtimeApi::Impl {
             {"reason", from_preview ? "voice_preview_stop" : "user_voice_stop"},
             {"action_epoch", session->next_action_epoch}});
     }
-    if (!session->pending_safety_check_id.empty()) {
-      const std::string cid = session->pending_safety_check_id;
-      const std::string rid = session->pending_safety_response_id;
-      session->pending_safety_check_id.clear();
-      session->pending_safety_response_id.clear();
-      session->pending_safety_commands.clear();
-      send(wsi, session,
-           {{"type", "computer.safety.finished"},
-            {"check_id", cid},
-            {"response_id", rid},
-            {"outcome", "cancelled"}});
-    }
+    cancel_pending_safety(wsi, session);
     session->computer_step_count = 0;
     session->sky.interrupt();
     session->sky.pending_live_utterances.clear();
@@ -5228,17 +4226,10 @@ class RealtimeApi::Impl {
         apply_frame_timestamp(session, explicit_ts);
         session->latest_screen_image_url = fresh_img;
         session->latest_screen_dirty = true;
-        if (!session->computer_fuse_frame_query && live_visual_ctrl_.enabled()) {
-          LiveVisualCtrlClient::FrameJob job;
-          job.session_id = session->unified_session;
-          job.image_url = fresh_img;
-          job.meta = format_screen_meta(session->screen_ctx);
-          job.system_prompt = sky_system_prompt(session);
-          job.tools_json = sky_tools_json(session);
-          job.budget_tokens = effective_visual_budget_tokens(session);
-          job.frame_seq = session->screen_ctx.frame_seq;
-          job.reasoning_effort = session->reasoning_effort;
-          live_visual_ctrl_.enqueue(std::move(job));
+        if (!session->computer_fuse_frame_query &&
+            live_visual_ctrls_[0].enabled()) {
+          live_visual_ctrls_[0].enqueue(make_visual_frame_job(
+              session, session->unified_session, fresh_img));
           session->visual_memory_active = true;
         }
       }
@@ -5360,6 +4351,10 @@ class RealtimeApi::Impl {
 
   void handle_computer_interrupt(lws* wsi, RealtimeSession* session,
                                  const json& event) {
+    if (!session->ready || !session->computer_use) {
+      throw ProtocolError(
+          "computer.interrupt requires session.update with computer_use=true");
+    }
     const std::string reason =
         event.value("reason", std::string("user_physical_input"));
     std::cerr << "realtime sky_interrupt sid=" << session->unified_session
@@ -5392,18 +4387,7 @@ class RealtimeApi::Impl {
     }
     session->sky.interrupt();
     session->sky.pending_live_utterances.clear();
-    if (!session->pending_safety_check_id.empty()) {
-      const std::string cid = session->pending_safety_check_id;
-      const std::string rid = session->pending_safety_response_id;
-      session->pending_safety_check_id.clear();
-      session->pending_safety_response_id.clear();
-      session->pending_safety_commands.clear();
-      send(wsi, session,
-           {{"type", "computer.safety.finished"},
-            {"check_id", cid},
-            {"response_id", rid},
-            {"outcome", "cancelled"}});
-    }
+    cancel_pending_safety(wsi, session);
     session->computer_step_count = 0;
     send(wsi, session,
          {{"type", "computer.interrupted"},
@@ -5546,7 +4530,7 @@ class RealtimeApi::Impl {
             ? (session->unified_session + ":lane" + std::to_string(chosen_lane))
             : session->unified_session;
     LiveVisualCtrlClient* lane_ctrl =
-        dual_interleaved ? ctrl_for_lane(chosen_lane) : &live_visual_ctrl_;
+        dual_interleaved ? ctrl_for_lane(chosen_lane) : &live_visual_ctrls_[0];
     const bool lane_ctrl_enabled =
         lane_ctrl != nullptr && lane_ctrl->enabled();
     const bool lane_needs_frame =
@@ -5789,7 +4773,12 @@ class RealtimeApi::Impl {
                   << " request=" << session->response_request_id << "\n";
       }
     } catch (const std::exception& error) {
-      session->response_request_id.clear();
+      if (dual_interleaved && chosen_lane >= 0 &&
+          chosen_lane < RealtimeSession::kMaxVlmLanes) {
+        session->dual_lanes[chosen_lane].request_id.clear();
+      } else {
+        session->response_request_id.clear();
+      }
       session->sky.stop_task();
       reset_response_tracking(session);
       std::cerr << "realtime response_start failed: " << error.what() << "\n";
@@ -7045,18 +6034,11 @@ class RealtimeApi::Impl {
                          !session->sky.waiting_safety()) {
                 if ((!session->computer_fuse_frame_query ||
                      !session->sky.task_active) &&
-                    live_visual_ctrl_.enabled() &&
+                    live_visual_ctrls_[0].enabled() &&
                     !session->latest_screen_image_url.empty()) {
-                  LiveVisualCtrlClient::FrameJob job;
-                  job.session_id = session->unified_session;
-                  job.image_url = session->latest_screen_image_url;
-                  job.meta = format_screen_meta(session->screen_ctx);
-                  job.system_prompt = sky_system_prompt(session);
-                  job.tools_json = sky_tools_json(session);
-                  job.budget_tokens = effective_visual_budget_tokens(session);
-                  job.frame_seq = session->screen_ctx.frame_seq;
-                  job.reasoning_effort = session->reasoning_effort;
-                  live_visual_ctrl_.enqueue(std::move(job));
+                  live_visual_ctrls_[0].enqueue(make_visual_frame_job(
+                      session, session->unified_session,
+                      session->latest_screen_image_url));
                 } else if (!session->computer_fuse_frame_query) {
                   submit_background_visual_ingest(session);
                 }
@@ -7197,9 +6179,8 @@ class RealtimeApi::Impl {
   serve_detail::AtdClient atd_client_;
   std::mutex atd_mu_;
   std::deque<serve_detail::AtdStepResult> atd_queue_;
-  LiveVisualCtrlClient live_visual_ctrl_;
-  LiveVisualCtrlClient live_visual_ctrl_secondary_;
-  LiveVisualCtrlClient live_visual_ctrl_tertiary_;
+  std::array<LiveVisualCtrlClient, RealtimeSession::kMaxVlmLanes>
+      live_visual_ctrls_;
   KvIpcSyncPool kv_ipc_sync_;
   std::mutex live_vis_reply_mu_;
   std::deque<std::pair<std::string, json>> live_vis_replies_;
