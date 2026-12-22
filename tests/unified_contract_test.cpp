@@ -1031,5 +1031,6 @@ int main() {
   RUN(test_public_http_admin_drain_gate());
   RUN(test_public_http_admin_undrain_restores_admissions());
   RUN(test_public_http_admin_drain_counts_media_inflight());
+  RUN(test_gdr_rdma_config_stripes_and_wire_schema());
   return g_failures == 0 ? 0 : 1;
 }

@@ -789,6 +789,7 @@ void test_explicit_anchor_failure_cancel_and_validation();
 void test_explicit_anchor_http_wire();
 void test_explicit_image_reference_chain();
 void test_forwarded_sink_cancel_order(bool);
+void test_gdr_rdma_config_stripes_and_wire_schema();
 void test_joint_image_audio();
 void test_joint_image_remote_url();
 void test_loopback_default_host_allowlist();

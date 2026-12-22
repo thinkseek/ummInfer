@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "umminfer/relay/relay.hpp"
+#include "umminfer/relay/gdr_rdma.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -583,8 +584,11 @@ std::unique_ptr<Relay> create_relay(const std::string& type,
         "cuda_ipc relay requires a build with UMMINFER_WITH_CUDA");
 #endif
   }
+  if (type == "gdr_rdma") {
+    return create_gdr_rdma_relay(config);
+  }
   throw ProtocolError("Unknown relay type: '" + type +
-                      "'. Available types: [shm, cuda_ipc]");
+                      "'. Available types: [shm, cuda_ipc, gdr_rdma]");
 }
 
 }  // namespace umminfer
