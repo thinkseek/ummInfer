@@ -22,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from hard_apps import HARD_ROUTES, T12_BUGGY_HTML
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MEDIA_DIR = ROOT / "docs" / "media"
 
@@ -1051,6 +1053,7 @@ class ViralBenchServer:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.media_dir = Path(media_dir)
         self.clone_path = self.out_dir / "t4_model_notes_clone.html"
+        self.t12_fixed_path = self.out_dir / "t12_model_kanban_fixed.html"
         self.export_path = self.out_dir / "t2_exported_timeline.mp4"
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1083,6 +1086,7 @@ class ViralBenchServer:
                     "/t4_notes_ref": T4_REF_HTML,
                     "/t5_daw_mix": T5_HTML,
                     "/t6_folder_swiss_clock": T6_HTML,
+                    **HARD_ROUTES,
                 }
                 if p in routes:
                     self._send(200, routes[p].encode("utf-8"), "text/html; charset=utf-8")
@@ -1092,6 +1096,12 @@ class ViralBenchServer:
                         self._send(200, server_ref.clone_path.read_bytes(), "text/html; charset=utf-8")
                     else:
                         self._send(404, b"<h1>Clone not generated yet</h1>", "text/html")
+                    return
+                if p == "/t12_kanban_fixed":
+                    if server_ref.t12_fixed_path.exists():
+                        self._send(200, server_ref.t12_fixed_path.read_bytes(), "text/html; charset=utf-8")
+                    else:
+                        self._send(404, b"<h1>T12 fixed app not generated yet</h1>", "text/html")
                     return
                 if p.startswith("/media/"):
                     fname = Path(p).name
