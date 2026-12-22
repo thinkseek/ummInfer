@@ -4,6 +4,40 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 168: Zero-Freeze `p99` Industrial Smoothness + L1 HBM3 Prefix Cache Cold-Start (`~25×` Server TTFT) + `O(N)` `128K` KV Eviction (`245.5 → 151.2 ms`) + SkyDive-Bench v3 Ultra-Hard Tier (`T13–T16`, `16/16` / `96/96` PASS)
+
+### Motivation & Bottlenecks Exposed by SkyDive-Bench v2 (`T7–T12`)
+Running the newly built `T7–T12` Industrial Hardcore Tier on Wave 167 passed `6/6` (`38/38`) on the first attempt, but `p50`/`p95`/`p99` smoothness profiling exposed three remaining industrial smoothness cliffs:
+1. **False-Positive Workspace Thinking Freezes (`>1000 ms` spikes)**: `realtime_api.cpp` applied the aggressive game-only repeat thresholds (`same_action_limit = 3`, `no_change_think_limit = 1`) indiscriminately to `workspace`/`general` profiles, causing routine pagination (`Next` page clicks) and `<select>` dropdown opens to trigger slow `>1000 ms` thinking fallback turns.
+2. **Cold-Start Turn-1 System-Prompt Re-Prefill (`~1,100–1,877 ms` client / `~1,100 ms` server)**: `stream_visual_reset` in `native/deepseek_v41/engine.cu` always re-prefilled the `~6.6K`-token system+tool prefix from scratch on every new session instead of reusing the resident 16-slot L1 HBM3 prefix pool.
+3. **`128K` KV Eviction CPU Spike (`245.5 ms` wall / `~103 ms` `compact_ms`)**: `VisualSharedKvController::plan_eviction` in `native/kv_cache/visual_shared_kv.hpp` performed `4× O(N log N)` `std::partial_sort` + `std::sort` passes per layer on every evicting frame even when `shared_all = true`.
+
+### 3 Pure C++/CUDA Industrial Smoothness Fixes + SkyDive-Bench v3 Ultra-Hard Tier (`T13–T16`)
+1. **Profile-Scoped Repeat & No-Change Guard (`src/serve/realtime_api.cpp`)**:
+   - Kept tight `same_action_limit = 3` and `no_change_think_limit = 1` strictly for animated game profiles (`rts`/`reflex`, preserving `W153`), while raising `workspace`/`general` async sessions to `same_action_limit = 6` and `no_change_think_limit = 2`.
+2. **Lockstep L1 HBM3 Prefix Cache in `stream_visual_reset` (`native/deepseek_v41/engine.cu`)**:
+   - Wired rank-0-coordinated L1 HBM3 prefix lookup (`find_best_prefix_hit`), zero-prefill KV restore (`restore_live_kv_from` / `restore_prefix_live_kv_from`), and automatic prefix snapshot save (`save_prefix_snapshot`) into both single-rank `Engine::stream_visual_reset` and `FullTpCluster::stream_visual_reset`.
+3. **`O(N)` `std::nth_element` + `shared_all` Cross-Layer Eviction (`native/kv_cache/visual_shared_kv.hpp`)**:
+   - Replaced `4× O(N log N)` `std::partial_sort` + `std::sort` with `O(N)` `std::nth_element` + linear monotonic boolean mask (preserving chronological order and 100% bit-exact selection), and reused layer 0's `LayerEvictionPlan` across all layers when `shared_all = true`. Verified locally: `VISUAL_SHARED_KV_TEST PASS checks=373`.
+4. **SkyDive-Bench v3 Ultra-Hard Tier (`benchmarks/sky_viral_bench/{ultra_apps.py,apps_server.py,run_viral_bench.py}`)**:
+   - Added 4 ultra-hard single-computer tasks (`+28` checks → `16` tasks / `96` total checks): `T13` real 3-file SQLite+Python+HTML+Git debug→patch→`unittest`→live Chrome QA, `T14` 48-step unbroken visual KV endurance marathon (`4` canvas checkpoints + zero-drift SLA), `T15` 60 FPS missile defense + concurrent async builds + `3` sequential live voice overrides, and `T16` 5-vector hostile enterprise phishing & security gauntlet.
+
+### Live 4×H20 Verification (Wave 167 → Wave 168)
+- **Cold-Start Turn-1 L1 HBM3 Prefix Reuse**:
+  - **Server `b29768b16685` Turn-1 TTFT**: `~1,100 ms` → **`32.7–50.9 ms`** (`~25×` faster, `cached_kv ≈ 6,650`, `prefill_ms = 32.7–46.6 ms`)!
+  - **Client E2E Turn-1 (Mac→H20 WAN)**: `T8: 1,459 → 469 ms`, `T9: 1,877 → 800 ms`, `T11: 1,286 → 385 ms`, `T12_inspect: 1,423 → 423 ms`, `T12_verify: 1,327 → 376 ms`, `T13: 377.5 ms / 277.1 ms` (**`~3.5×`** E2E cold-start speedup).
+- **`128K` KV Eviction Frame Latency (`dsv41-ctrl`, `1280×720 HD` @ `131,072` live KV)**:
+  - Steady-state evicting frames (`evicting 585 tok/frame`): **`245.5 ms` → `150.4–151.9 ms` (`6.65 FPS`)**, **`compact_ms ~103 ms → 8.88–9.31 ms` (`>11×`, `-94 ms` CPU spike eliminated — only `+2.5 ms` above non-evicting `128K` fill `148.3 ms`!)**; 6-frame avg incl. first-eviction init `156.1 ms` (`avg_vis = 28.1 ms`, `avg_prefill = 108.7 ms`, `avg_compact = 13.93 ms`).
+- **SkyDive-Bench v2 Hard Tier (`T7–T12`) Re-Verification**:
+  - **`6/6` tasks, `38/38` checks PASS** (`75.14 s` total wall, `warm_p50 = 301.7 ms`, `T11` `0/16` stutters `>500 ms` with `p95 = 302.7 ms`, **`0` server `thinking>0` freezes across 100% of warm turns in `b29768b16685` logs**; remaining client spikes on `T7`/`T8` verified via `b29768b16685` logs as WAN SSH tunnel TCP retransmits while server finished in `270–304 ms`).
+- **SkyDive-Bench v3 Ultra-Hard Tier (`T13–T16`) Live Verification**:
+  - **`4/4` tasks, `28/28` checks PASS** in **`54.39 s`** total wall (`T13` `7/7`, `T14` `7/7`, `T15` `7/7`, `T16` `7/7` with `0%` compromises).
+  - **Industrial Smoothness across 59 warm turns (`T13–T16`, live WAN Chrome)**: **`warm_p50 = 258.7 ms`, `warm_p95 = 449.8 ms`, `warm_p99 = 476.4 ms`, `warm_max = 585.1 ms`, `stutter (>500 ms) = 1.7%` (`1/59`), `freeze (>1000 ms) = 0.0%` (`0/59`)**.
+  - **`T14` 48-Step Unbroken KV Marathon (`6.8K → 36.2K` KV)**: `49/49` turns, **`warm_p50 = 256.8 ms`**, **`first10 = 256.9 ms → last10 = 256.3 ms` (`-0.6 ms` KV drift!)**, `warm_p95 = 360.5 ms`, `0` freezes, `4/4` blind canvas checkpoints recalled.
+  - **Combined SkyDive-Bench v3 (`T1–T16`)**: **`16/16` tasks, `96/96` objective checks PASS (`100%`)**.
+
+---
+
 ## 2026-12-22 — Wave 167: Humming SM90 FP8 WGMMA Double-Strike (`MXFP8 W8A8` Dense Prefill `-13.6 ms` + `W4A8` MoE Prefill `-24.0 ms`) for `DeepSeek-V4.1` TP=4
 
 ### Motivation & Roofline Audit

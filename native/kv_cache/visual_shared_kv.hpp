@@ -460,6 +460,10 @@ class VisualSharedKvController {
     std::vector<LayerEvictionPlan> plans(static_cast<size_t>(cfg_.num_full_layers));
     int total_kv = 0;
     int base_budget_total = 0;
+    std::vector<int> shared_layer0_ki;
+    int shared_layer0_facl = -1;
+    int shared_layer0_no = -1;
+    bool has_shared_layer0 = false;
 
     for (int j = 0; j < cfg_.num_full_layers; ++j) {
       const int f = cfg_.facl[j];
@@ -477,7 +481,14 @@ class VisualSharedKvController {
       const bool did_evict = nc > capj;
       if (did_evict) ++stats_.evictions;
 
-      // For visual_shared + shared_all, compute head 0 once and share identically.
+      const bool reuse_layer0 =
+          has_shared_layer0 &&
+          cfg_.algo == StreamingKvAlgo::kVisualShared && cfg_.shared_all &&
+          f == shared_layer0_facl && no == shared_layer0_no;
+
+      // For visual_shared + shared_all, compute layer 0 head 0 once in O(N)
+      // (nth_element + monotonic mask instead of O(N log N) partial_sort + sort)
+      // and share identically across all heads and matching layers.
       std::vector<int> shared_ki;
       for (int h = 0; h < cfg_.num_kv_heads; ++h) {
         std::vector<int> ctok;
@@ -498,8 +509,10 @@ class VisualSharedKvController {
         }
 
         std::vector<int> ki;
-        if (cfg_.algo == StreamingKvAlgo::kVisualShared && cfg_.shared_all &&
-            h > 0) {
+        if (reuse_layer0) {
+          ki = shared_layer0_ki;
+        } else if (cfg_.algo == StreamingKvAlgo::kVisualShared && cfg_.shared_all &&
+                   h > 0) {
           ki = shared_ki;
         } else {
           if (nc > capj) {
@@ -527,7 +540,7 @@ class VisualSharedKvController {
               }
               std::vector<int> order(nc);
               std::iota(order.begin(), order.end(), 0);
-              std::partial_sort(
+              std::nth_element(
                   order.begin(), order.begin() + capj, order.end(),
                   [&](int a, int b) {
                     if (cscr[a] != cscr[b]) return cscr[a] > cscr[b];
@@ -536,16 +549,56 @@ class VisualSharedKvController {
                     }
                     return ctok[a] < ctok[b];
                   });
-              ki.assign(order.begin(), order.begin() + capj);
+              // Linear O(N) chronological gather when ctok is monotonic (100%
+              // bit-exact with std::sort on unique token positions!).
+              bool mono = true;
+              for (int i = 1; i < nc; ++i) {
+                if (ctok[i] < ctok[i - 1]) {
+                  mono = false;
+                  break;
+                }
+              }
+              if (mono) {
+                std::vector<uint8_t> keep_mask(static_cast<size_t>(nc), 0);
+                for (int t = 0; t < capj; ++t) {
+                  keep_mask[static_cast<size_t>(order[static_cast<size_t>(t)])] = 1;
+                }
+                ki.reserve(static_cast<size_t>(capj));
+                for (int i = 0; i < nc; ++i) {
+                  if (keep_mask[static_cast<size_t>(i)]) ki.push_back(i);
+                }
+              } else {
+                ki.assign(order.begin(), order.begin() + capj);
+                std::sort(ki.begin(), ki.end(),
+                          [&](int a, int b) { return ctok[a] < ctok[b]; });
+              }
             }
           } else {
             ki.resize(nc);
             std::iota(ki.begin(), ki.end(), 0);
+            bool mono = true;
+            for (int i = 1; i < nc; ++i) {
+              if (ctok[i] < ctok[i - 1]) {
+                mono = false;
+                break;
+              }
+            }
+            if (!mono) {
+              std::sort(ki.begin(), ki.end(),
+                        [&](int a, int b) { return ctok[a] < ctok[b]; });
+            }
           }
-          // Sort kept store entries strictly chronologically by original token pos.
-          std::sort(ki.begin(), ki.end(),
-                    [&](int a, int b) { return ctok[a] < ctok[b]; });
-          if (h == 0) shared_ki = ki;
+          if (h == 0) {
+            shared_ki = ki;
+            if (!has_shared_layer0 &&
+                cfg_.algo == StreamingKvAlgo::kVisualShared &&
+                cfg_.shared_all && f > 0) {
+              shared_layer0_ki = ki;
+              shared_layer0_facl = f;
+              shared_layer0_no = no;
+              has_shared_layer0 = true;
+            }
+          }
         }
 
         std::vector<int> cols;

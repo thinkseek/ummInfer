@@ -4312,16 +4312,28 @@ class RealtimeApi::Impl {
     const bool board_valid_move =
         session->computer_skill_profile == "board" &&
         session->sky.last_batch_screen_changed;
-    const int same_action_limit = session->computer_async_tools ? 3 : 5;
+    const bool animated_game_profile =
+        session->computer_skill_profile == "rts" ||
+        session->computer_skill_profile == "reflex";
+    // Wave 168: Only animated game profiles (rts/reflex) need the tight 3-click
+    // repeat guard; desktop/workspace UIs legitimately click pagination/Next
+    // buttons at the same (x,y) while the screen genuinely advances!
+    const int same_action_limit =
+        animated_game_profile ? (session->computer_async_tools ? 3 : 5) : 6;
     const bool animation_masked_repeat =
         !board_valid_move &&
         (session->sky.consecutive_same_action_streak >= same_action_limit ||
          session->sky.consecutive_pingpong_streak >= 6 ||
          session->sky.consecutive_short_cycle_streak >= 6) &&
         !session->sky.last_batch_is_scroll;
+    // Desktop focus/dropdown clicks often cause small/zero pixel diffs for 1
+    // turn before typing/selecting; require 2 consecutive zero-change turns in
+    // workspace/general async mode to eliminate false >1000ms p99 spikes.
+    const int no_change_think_limit =
+        (!animated_game_profile && session->computer_async_tools) ? 2 : 1;
     if (tool_name == "tool_error" ||
         session->sky.last_async_had_error ||
-        session->sky.consecutive_no_change_batches >= 1 ||
+        session->sky.consecutive_no_change_batches >= no_change_think_limit ||
         stuck_or_draw_repeat ||
         animation_masked_repeat ||
         session->sky.last_batch_hit_excalidraw_panel) {
@@ -5182,7 +5194,11 @@ class RealtimeApi::Impl {
         !session->sky.last_batch_is_zoom_hotkey;
     const bool board_valid_move =
         session->computer_skill_profile == "board" && screen_changed;
-    const int same_action_limit = session->computer_async_tools ? 3 : 5;
+    const bool animated_game_profile =
+        session->computer_skill_profile == "rts" ||
+        session->computer_skill_profile == "reflex";
+    const int same_action_limit =
+        animated_game_profile ? (session->computer_async_tools ? 3 : 5) : 6;
     const bool animation_masked_repeat =
         !board_valid_move &&
         (session->sky.consecutive_same_action_streak >= same_action_limit ||

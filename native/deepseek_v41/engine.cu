@@ -3636,7 +3636,8 @@ struct Engine::Impl {
 
   Engine::StreamVisualMemoryStats stream_visual_reset(
       const std::string& session_id, const std::vector<int>& system_prefix_ids,
-      const Engine::StreamVisualMemoryConfig& cfg) {
+      const Engine::StreamVisualMemoryConfig& cfg, int forced_hit_idx = -2,
+      int forced_best_lcp = 0) {
     if (session_id.empty()) {
       throw std::invalid_argument("stream_visual_reset: empty session_id");
     }
@@ -3680,9 +3681,39 @@ struct Engine::Impl {
     const bool track_ds = enable_dspark_ && weights_->dspark.loaded;
     reset_cache();
     const auto t0 = std::chrono::steady_clock::now();
-    prefill_slice(system_prefix_ids.data(), nullptr, nullptr, 0, p_len, track_ds,
-                  /*compute_last_logits=*/false, SamplingOptions{}, nullptr,
-                  nullptr, 0);
+    // Wave 168: L1 HBM3 prefix cache lookup & auto-save inside stream_visual_reset
+    // eliminates ~1.1s cold-start system-prompt re-prefill on new WS sessions!
+    int best_lcp = forced_best_lcp;
+    int hit_idx = forced_hit_idx;
+    if (forced_hit_idx == -2) {
+      hit_idx = find_best_prefix_hit(system_prefix_ids, track_ds, &best_lcp);
+    }
+    if (hit_idx >= 0 &&
+        hit_idx < static_cast<int>(prefix_cache_.size()) &&
+        best_lcp == p_len &&
+        prefix_cache_[static_cast<size_t>(hit_idx)].len == p_len) {
+      restore_live_kv_from(prefix_cache_[static_cast<size_t>(hit_idx)]);
+    } else if (hit_idx >= 0 &&
+               hit_idx < static_cast<int>(prefix_cache_.size()) &&
+               best_lcp >= kSwaWindow + 64) {
+      const int restore_len = ((best_lcp - kSwaWindow) / 2) * 2;
+      restore_prefix_live_kv_from(prefix_cache_[static_cast<size_t>(hit_idx)],
+                                  restore_len);
+      const int rem = p_len - restore_len;
+      if (rem > 0) {
+        prefill_slice(system_prefix_ids.data() + restore_len, nullptr, nullptr,
+                      restore_len, rem, track_ds, /*compute_last_logits=*/false,
+                      SamplingOptions{}, nullptr, nullptr, 0);
+      }
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      save_prefix_snapshot(system_prefix_ids, track_ds, /*has_first=*/false, 0);
+    } else {
+      prefill_slice(system_prefix_ids.data(), nullptr, nullptr, 0, p_len, track_ds,
+                    /*compute_last_logits=*/false, SamplingOptions{}, nullptr,
+                    nullptr, 0);
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      save_prefix_snapshot(system_prefix_ids, track_ds, /*has_first=*/false, 0);
+    }
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     const double pre_ms = ms_since(t0);
 
@@ -5366,10 +5397,27 @@ struct Engine::FullTpCluster {
   Engine::StreamVisualMemoryStats stream_visual_reset(
       const std::string& session_id, const std::vector<int>& system_prefix_ids,
       const Engine::StreamVisualMemoryConfig& cfg) {
+    // Lockstep prefix-cache decision on rank 0 so all 4 TP ranks take the exact
+    // same restore/prefill branch (zero NVSwitch collective divergence!).
+    const bool track_ds = ranks[0]->enable_dspark_ && ranks[0]->weights_->dspark.loaded;
+    int best_lcp = 0;
+    int hit_idx = ranks[0]->find_best_prefix_hit(system_prefix_ids, track_ds, &best_lcp);
+    if (hit_idx >= 0) {
+      // Verify every rank holds the matching prefix entry before lockstep restore.
+      const int expect_len = ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)].len;
+      for (int r = 1; r < static_cast<int>(ranks.size()); ++r) {
+        if (hit_idx >= static_cast<int>(ranks[static_cast<size_t>(r)]->prefix_cache_.size()) ||
+            ranks[static_cast<size_t>(r)]->prefix_cache_[static_cast<size_t>(hit_idx)].len != expect_len) {
+          hit_idx = -1;
+          best_lcp = 0;
+          break;
+        }
+      }
+    }
     Engine::StreamVisualMemoryStats s0;
     run_parallel([&](int r) {
       auto st = ranks[static_cast<size_t>(r)]->stream_visual_reset(
-          session_id, system_prefix_ids, cfg);
+          session_id, system_prefix_ids, cfg, hit_idx, best_lcp);
       if (r == 0) s0 = std::move(st);
     });
     return s0;

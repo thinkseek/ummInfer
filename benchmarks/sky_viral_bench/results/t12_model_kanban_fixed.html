@@ -76,13 +76,16 @@ function toggleHighFilter() {
   render();
 }
 
+function csvEscape(v) {
+  const s = String(v);
+  if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
 function exportCsv() {
   const header = "id,title,status,priority";
-  const rows = tasks.map(t => {
-    const title = '"' + String(t.title).replace(/"/g, '""') + '"';
-    return [t.id, title, t.status, t.priority].join(",");
-  });
-  lastCsv = [header, ...rows].join("\n");
+  const rows = tasks.map(t => [t.id, t.title, t.status, t.priority].map(csvEscape).join(","));
+  lastCsv = [header].concat(rows).join("\n");
   document.getElementById("csvOut").textContent = lastCsv;
   syncState();
 }
