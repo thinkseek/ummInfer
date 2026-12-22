@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modular slice of the unified engine contract suite.
 #include "harness.hpp"
+#include "umminfer/relay/gdr_rdma.hpp"
 
 namespace umminfer {
 namespace uctest {
@@ -951,6 +952,87 @@ void test_upstream_media_proxy_routes() {
   video_thread.join();
   upstream.stop();
   upstream_thread.join();
+}
+
+void test_gdr_rdma_config_stripes_and_wire_schema() {
+  // 1. Config parsing + validation
+  std::map<std::string, Value> cfg_map;
+  cfg_map["ib_dev"] = Value("mlx5_1");
+  cfg_map["ib_port"] = Value(1);
+  cfg_map["gid_index"] = Value(3);
+  cfg_map["device"] = Value(1);
+  cfg_map["traffic_class"] = Value(236);
+  cfg_map["num_qps"] = Value(4);
+  const gdr::GdrTransportConfig cfg = gdr_config_from_map(cfg_map);
+  check(cfg.ib_dev == "mlx5_1" && cfg.gid_index == 3 && cfg.cuda_device == 1 &&
+            cfg.traffic_class == 236 && cfg.num_qps == 4,
+        "gdr_config_from_map lost fields");
+
+  bool bad_threw = false;
+  try {
+    std::map<std::string, Value> bad = cfg_map;
+    bad["num_qps"] = Value(0);
+    (void)gdr_config_from_map(bad);
+  } catch (const ProtocolError&) {
+    bad_threw = true;
+  }
+  check(bad_threw, "invalid num_qps=0 must throw ProtocolError");
+
+  // 2. Stripe planner alignment & full coverage
+  const auto small_stripes = gdr::plan_gdr_stripes(4096, 4);
+  check(small_stripes.size() == 1 && small_stripes[0].offset == 0 &&
+            small_stripes[0].length == 4096,
+        "small payload below min_stripe_bytes should stay on 1 QP");
+
+  const size_t total_big = (16u << 20) + 123;
+  const auto big_stripes = gdr::plan_gdr_stripes(total_big, 4, 65536, 4096);
+  check(big_stripes.size() == 4, "16 MiB payload should stripe across 4 QPs");
+  size_t covered = 0;
+  for (size_t i = 0; i < big_stripes.size(); ++i) {
+    check(big_stripes[i].offset == covered, "stripe offset discontinuity");
+    if (i + 1 < big_stripes.size()) {
+      check((big_stripes[i].length % 4096) == 0,
+            "non-final stripe must be 4 KiB MTU-aligned");
+    }
+    covered += big_stripes[i].length;
+  }
+  check(covered == total_big, "stripes did not cover exact payload length");
+
+  // 3. MessagePack wire round-trip for GdrEndpointInfo + GID formatting
+  gdr::GdrEndpointInfo ep;
+  ep.gid = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 26, 46, 242, 66};
+  ep.lid = 0;
+  ep.psn = 0x123456;
+  ep.mtu = 4096;
+  ep.ib_port = 1;
+  ep.gid_index = 3;
+  ep.traffic_class = 236;
+  ep.qp_nums = {101, 102, 103, 104};
+  ep.remote_addr = 0x7f1234560000ull;
+  ep.rkey = 0xdeadbeefu;
+  ep.buffer_bytes = 256ull << 20;
+
+  check(gdr::format_gid(ep.gid) == "::ffff:26.46.242.66",
+        "IPv4-mapped RoCEv2 GID formatting mismatch");
+  const Value packed_val = unpack(pack(gdr_endpoint_to_value(ep)));
+  const gdr::GdrEndpointInfo rt = gdr_endpoint_from_value(packed_val);
+  check(rt.gid == ep.gid && rt.psn == ep.psn && rt.mtu == ep.mtu &&
+            rt.traffic_class == ep.traffic_class && rt.qp_nums == ep.qp_nums &&
+            rt.remote_addr == ep.remote_addr && rt.rkey == ep.rkey &&
+            rt.buffer_bytes == ep.buffer_bytes,
+        "GdrEndpointInfo MessagePack round-trip mismatch");
+
+  // 4. Factory error contract on non-RDMA builds
+  if (!gdr::gdr_compiled_in()) {
+    bool factory_threw = false;
+    try {
+      (void)create_relay("gdr_rdma", cfg_map);
+    } catch (const ProtocolError&) {
+      factory_threw = true;
+    }
+    check(factory_threw,
+          "create_relay(gdr_rdma) must raise ProtocolError when not compiled in");
+  }
 }
 
 
