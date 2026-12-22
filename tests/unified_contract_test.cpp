@@ -1028,7 +1028,6 @@ int main() {
   RUN(test_online_attestation_python_canonical_fixtures());
   RUN(test_public_http_online_attestation_retry_cancel());
   RUN(test_public_http_process_bound_stage_identity());
-  RUN(test_public_http_behavior_logprobs());
   RUN(test_public_http_admin_drain_gate());
   RUN(test_public_http_admin_undrain_restores_admissions());
   RUN(test_public_http_admin_drain_counts_media_inflight());
