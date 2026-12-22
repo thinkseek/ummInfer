@@ -12,10 +12,10 @@ Every number below is measured end-to-end on real models and real applications, 
 
 | Benchmark Axis | Headline Measured Result | Video & Raw Logs |
 | :--- | :--- | :--- |
-| **1. Real-Time Reflex Speed (`30 FPS` Video)** | **`18.4 ms` p50** action cadence (**`94.8×`** faster than initial live Chrome baseline, **`73.2×`** faster than localhost baseline) · **`T→128` in `4.38 s`** (`21.2` valid moves/s) | [6-Axis Scoreboard](benchmarks/eval_suite/README.md) · [2048 Speed Benchmark](benchmarks/bench_2048_time/README.md) |
+| **1. Real-Time Reflex Speed (`30–60 FPS` Video)** | **`18.4 ms` p50** (`54.3 Action FPS`, **`94.8×`** vs live baseline) · Under **`60 FPS`** video: **`T→128` in `4.37 s`** (`28.1 ms` valid interval, `82.2%` valid rate, `25.9 ms` p50; 4-lane `--vlm-quaternary-*` wired for sustained `60+ FPS`) | [6-Axis Scoreboard](benchmarks/eval_suite/README.md) · [2048 Speed Benchmark](benchmarks/bench_2048_time/README.md) |
 | **2. Enterprise Office (`67` Steps) & Multi-Media Keynote (`10` Slides)** | **`67`-step Office Close (`34/34` PASSED, `4` files)** · **10-Slide Keynote Studio (`14/14` PASSED)**: terminal `ffmpeg` trims **3 MP4 clips**, `matplotlib` plots **4 charts**, live `30 FPS` Chrome **mouse drag-and-drop** binds media & reorders slides, builds **10-slide `.pptx` (`1.45 MB`, `6` images + `3` embedded MP4s)**, LibreOffice renders & visually QAs **`10/10` slides** | [Keynote Studio (MP4)](docs/media/showcase_multimedia_keynote.mp4) · [Final PPTX](benchmarks/sky_media_deck/results/deliverables/ummInfer_Executive_Keynote_FINAL.pptx) · [Office Reel (MP4)](docs/media/showcase_office_workflows.mp4) |
 | **3. Pure-Vision `2048` Cleared (Pixels Only)** | **CLEARED Tile `2048`** (`score 20,328`, **`967/967` = `100.0%` exact visual OCR**, `100.0%` valid moves, **`210.3 s`**, zero hidden state) · Tier-1 direct vision: **Tile `512`** (`146.2 s`) | [2048 Solved (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) |
-| **4. Brutal `1×` Live RTS (`18/18` Nod Fortress Assault, `30 FPS`)** | **MISSION ACCOMPLISHED (`18/18` Brutal Nod targets destroyed: `4` buildings + `6` heavy gun turrets + `8` patrol tanks → `0B/0T/0U`)** in **`326` unpaused turns (`1,035.7 s`, `18,933` frames @ `30 FPS`, `118` overlapping `io`+`motor` turns, max `3` concurrent, `25` preemptions, `32` invalidations)** · Fast reflex ablation: `328.9–394.7 ms` p50 | [Brutal RTS Victory (MP4)](docs/media/showcase_cnc_rts_async.mp4) · [4-Arm Cancel Study](benchmarks/sky_showcases/results/rts_cancel_ablation_4arm.json) |
+| **4. Brutal `1×` Live RTS (`18/18` Nod) & Classic `1×` *Plants vs. Zombies* (`Level 1-8`)** | **C&C Brutal (`18/18` Nod → `0B/0T/0U`)** in `326` turns (`1,035.7 s`, `30 FPS`, `118` overlapping `io`+`motor` turns) · **Plants vs. Zombies Level 1-8 (`VICTORY`, Repeater unlocked)**: **`10/10` waves, `5/5` lawnmowers intact, `25` peak plants across `6` species** (incl. Wave 10 **Cherry Bomb 4-kill** `7 → 3`), `208` turns @ **`448.1 ms` p50**, `4,948` frames | [PvZ Victory (MP4)](docs/media/showcase_pvz_hard_1_8.mp4) · [Brutal RTS Victory (MP4)](docs/media/showcase_cnc_rts_async.mp4) · [PvZ Report](benchmarks/sky_showcases/results/pvz_hard_level1_8/pvz_report.json) |
 | **5. Autonomous 3D WebGL Game (`V1→V2→V3`) → Boss Victory & 2D Clear** | **3D Action (*Solstice Vanguard 3D*)**: authors `854L` Three.js WebGL2 game → 3 live playtest & visual-debug rounds (`+192L`, `+168L`, `0` errors, `60 fps`) → **BOSS DEFEATED (`0` deaths, `9` kills, `427.5 ms` p50 @ `30 FPS`)** · **2D (*Terracotta Bastion*)**: Wave 1 **`21/21` CLEARED** (`241` turns, `336.4 ms` p50) | [3D Boss Victory (MP4)](docs/media/showcase_3d_action_dev_play.mp4) · [3D V1→V3 Diffs](benchmarks/sky_showcases/results/showcase_3d_action_artifacts/v1_to_v2.diff) · [2D Clear (MP4)](docs/media/showcase_c_code_debug_play.mp4) |
 | **6. Million-Token Memory & Sub-Pixel Precision** | **`10/10` acts**, **`926` continuous steps** (`1.79M` logical tokens, `2,041` rolling compactions, `0` budget violations), **`0.40 → 0.94 px`** click accuracy | [Long-Horizon Benchmark](benchmarks/sky_longbench/README.md) |
 | **7. SkyDive-Bench (6 Viral X Cases on 1 Computer)** | **`6 / 6` tasks · `30 / 30` objective checks PASSED** (`128.99 s`, `858 ms` median, zero external SaaS/hardware): Lava Water-Bucket Clutch + Egg Golem Lure, `1×` NLE Video Edit + Voice Pivot + `ffmpeg` MP4, Live Unpaused Fact-Check Overlay, Inspect → `553L` Notes Clone (`0` errs), Zero-Plugin 4-Track DAW Voice Mix, App Folder + Swiss Railway Clock Redesign | [SkyDive-Bench Suite](benchmarks/sky_viral_bench/README.md) · [Highlight Reel (MP4)](docs/media/showcase_skydive_viral_bench.mp4) · [Raw Log](benchmarks/sky_viral_bench/results/viral_bench_report.json) |
@@ -52,7 +52,19 @@ Zero hand-written game code — `DeepSeek-V4.1` builds, playtests, visually debu
 
 ---
 
-### 3. Winning Brutal `1×` Real-Time Strategy (`Command & Conquer` 18-Target Fortress Assault, `30 FPS`)
+### 3. Winning Classic `1×` *Plants vs. Zombies* (`Level 1-8`, 10 Waves + Huge Flag Wave, Pure Pixels)
+
+[![Plants vs. Zombies Level 1-8 played live at 1.0x real time from pure pixels to Repeater Unlock Victory with 25 plants and 5/5 lawnmowers intact](docs/media/showcase_pvz_hard_1_8_poster.png)](docs/media/showcase_pvz_hard_1_8.mp4)
+
+Full open-source classic **Plants vs. Zombies Level 1-8** (`900×600` 5×9 lawn, 7 plants with real cooldown timers, Conehead + Buckethead + Flag zombies, 5 lawnmowers, manual sun clicking — **zero DOM coordinates, zero auto-sun, authentic `1.0×` speed**):
+
+- **Flawless `5/5` Lawnmower Victory (`VICTORY` · Repeater Unlocked)**: Across **`208` live turns (`269.4 s` at `1.0×` speed, `448.1 ms` p50, `4,948` zero-jitter CDP frames)**, `DeepSeek-V4.1` organically deploys **`25` peak plants across `6` species** (`4` Sunflowers, `11` Peashooters, `4` Snow Peas, `4` Wall-nuts, `1` armed Potato Mine, and `1` tactical **Cherry Bomb**) while keeping **all `5/5` lawnmowers untouched**.
+- **Wave 10 Cherry Bomb 4-Kill & Victory Claim**: When the final huge wave (`一大波僵尸即将来袭！`) surges, `DeepSeek-V4.1` selects **Cherry Bomb** on Turn 188, drops it straight into the horde on Turn 189 (**vaporizing 4 zombies `7 → 3` instantly**), clears the last survivor, and clicks the glowing bottom-right Repeater reward packet on Turn 205 to unlock **`双发射手`**.
+- Watch: [1080p@30fps Showcase (MP4)](docs/media/showcase_pvz_hard_1_8.mp4) · [Wave 10 Highlight (GIF)](docs/media/showcase_pvz_hard_1_8.gif) · [Raw Report (JSON)](benchmarks/sky_showcases/results/pvz_hard_level1_8/pvz_report.json) · [Runner Script](benchmarks/sky_showcases/run_pvz_hard_live.py)
+
+---
+
+### 4. Winning Brutal `1×` Real-Time Strategy (`Command & Conquer` 18-Target Fortress Assault, `30 FPS`)
 
 [![Command & Conquer Brutal 18-target fortress assault played live at 1x real time to MISSION ACCOMPLISHED](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
 
@@ -83,6 +95,7 @@ Measured on the exact same deterministic `2048` board (`seed=2048`, pure pixels 
 | `Inkling-2-Mini` · Single-Pass Fused (1 GPU) | Direct Neural (`30 FPS`) | `154.2 ms` | `11.3×` | `64` | `12.6 s` | — | — | `90.0%` |
 | `Inkling-2-Mini` · 1-Token Atomic Reflex (1 GPU) | Direct Neural (`0 ms` decode) | `60.2 ms` | `29.0×` | `64` | `12.8 s` | — | — | `73.3%` |
 | `Inkling-2-Mini` · **3-GPU Interleaved Reflex (`112 px`)** | Direct Neural (`30 FPS`, `512` KV) | **`25.4 ms`** | **`68.7×`** | `128` / `1,216` | **`3.10 s`** | **`4.38 s`** | — | `75.3%` |
+| `Inkling-2-Mini` · **3-GPU Interleaved Reflex (`112 px`, `60 FPS` vid)** | Direct Neural (`60 FPS`, `256` KV) | **`25.9 ms`** (`28.1 ms` valid Δt) | **`67.4×`** | `128` / `932` | `3.78 s` | **`4.37 s`** | — | **`82.2%`** |
 | `Inkling-2-Mini` · **3-GPU Interleaved Peak (`112 px`)** | Direct Neural (`30 FPS`, Peak) | **`18.4 ms`** | **`94.8×`** (`110.8×` early) | `64` | — | — | — | `77.4%` |
 | `Inkling-2-Mini` · Pure Vision Endurance (`448 px`) | Tier 1 Direct (`4K` rolling KV) | `278.1 ms` | `6.3×` | **`512`** / `5,688` | `14.1 s` | `27.7 s` | — (`T→512 146.2 s`) | `81.2%` |
 | `DeepSeek-V4.1` · 1-Token Atomic Reflex (`160 px`) | Direct Neural (`30 FPS`, 1 engine) | **`127.9 ms`** | `13.6×` | `64` | `10.1 s` | — | — | `86.6%` |

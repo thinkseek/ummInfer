@@ -4,6 +4,19 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 170: Authentic `1.0×` Pure-Pixel *Plants vs. Zombies* Level 1-8 Victory Showcase (10/10 Waves, 6 Plant Species, 5/5 Lawnmowers Intact, Cherry Bomb 4-Kill) + Full 4-Lane `--vlm-quaternary-*` CLI Wiring & `60 FPS` Video `Inkling-2-Mini` Verification
+
+### What Was Built & Verified
+1. **Authentic `1.0×` Real-Time *Plants vs. Zombies* Level 1-8 Pure-Pixel Victory & 1080p@30fps Showcase**:
+   - Added [`benchmarks/sky_showcases/run_pvz_hard_live.py`](../benchmarks/sky_showcases/run_pvz_hard_live.py) & [`benchmarks/sky_showcases/compose_pvz_showcase.py`](../benchmarks/sky_showcases/compose_pvz_showcase.py) driving unmodified open-source `New-Plants-vs-Zombies-JavaScript` (`jspvz` **Level 1-8**, `900×600`, `1.0×` speed, `AutoSun=0`, 7 plant cards with cooldowns, Conehead + Buckethead + Flag zombies, 10 waves + Final Huge Wave, 5 lawnmowers).
+   - **Live 4×H20 `DeepSeek-V4.1-Flash-1214` Result**: **`VICTORY` (Repeater unlocked)** in **`208` turns (`269.4 s`, `448.1 ms` p50)** with **`5/5` lawnmowers intact**, **`25` peak plants across `6` species** (`4` Sunflowers, `11` Peashooters, `4` Snow Peas, `4` Wall-nuts, `1` Potato Mine, and `1` Wave-10 **Cherry Bomb** vaporizing `4` zombies `7 → 3`), clicking the bottom-right reward card autonomously at Turn 205.
+   - Composed 30 FPS zero-jitter showcase deliverables from `4,948` raw CDP frames: [`docs/media/showcase_pvz_hard_1_8.mp4`](../docs/media/showcase_pvz_hard_1_8.mp4) (`100.6 s`, `25 MB`), [`docs/media/showcase_pvz_hard_1_8.gif`](../docs/media/showcase_pvz_hard_1_8.gif) (`3.6 MB`), and [`docs/media/showcase_pvz_hard_1_8_poster.png`](../docs/media/showcase_pvz_hard_1_8_poster.png).
+2. **4-Lane CLI Closure (`--vlm-quaternary-*`) & Live `60 FPS` Video `Inkling-2-Mini` Benchmark**:
+   - Wired `--vlm-quaternary-entry`, `--vlm-quaternary-entry-endpoint`, and `--vlm-quaternary-ctrl-endpoint` through [`src/main.cpp`](../src/main.cpp), [`include/umminfer/serve/openai_api.hpp`](../include/umminfer/serve/openai_api.hpp), and [`src/serve/realtime_api.cpp`](../src/serve/realtime_api.cpp) (`kMaxVlmLanes=4`), verified `ReleaseSafe unified-test` PASS and `lane=0..3` + `KvIpcSyncPool` startup on H20.
+   - Verified 3×H20 `Inkling-2-Mini` under continuous **`60 FPS` video** ([`report_inkling2-native_w170_3gpu_112px_60fps_vid.json`](../benchmarks/bench_2048_time/results/report_inkling2-native_w170_3gpu_112px_60fps_vid.json)): **`T→128` in `4.37 s`**, **`25.9 ms` p50**, new best **`28.1 ms` valid-move interval (`35.6` valid moves/s)**, **`82.2%` valid rate** (early burst `9.5–13.2 ms = 75+ FPS`; sustained `60+ FPS` ready when a 4th dedicated `Inkling-2-Mini` GPU is assigned via `--vlm-quaternary-*`).
+
+---
+
 ## 2026-12-22 — Wave 169: Multi-Model Progressive Architectural Refactoring & Multimodal Visual Understanding Hardening (`-1,500+` LOC Deduplication, 8 Clean Modules, `6/6` Live VQA + `4/4` `28/28` SkyDive-Bench v3 PASS)
 
 ### Motivation & Findings from Multi-Model Audit

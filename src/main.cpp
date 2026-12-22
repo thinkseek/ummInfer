@@ -58,6 +58,8 @@ CommandOptions command_options(const std::string& command) {
              "vlm-secondary-entry-endpoint", "vlm-secondary-ctrl-endpoint",
              "vlm-tertiary-entry", "vlm-tertiary-entry-endpoint",
              "vlm-tertiary-ctrl-endpoint",
+             "vlm-quaternary-entry", "vlm-quaternary-entry-endpoint",
+             "vlm-quaternary-ctrl-endpoint",
              "image-entry", "image-entry-endpoint",
              "tts-entry", "tts-entry-endpoint", "video-entry",
              "video-entry-endpoint", "max-in-flight", "web-root",
@@ -416,6 +418,18 @@ int run_serve(const Flags& flags) {
       api_config.vlm_tertiary_ctrl_endpoint = "ipc://" + cand_ctrl3;
     }
   }
+  const std::string vlm4_name = flag(flags, "vlm-quaternary-entry", "vlm4");
+  const std::string vlm4_ep = flag(flags, "vlm-quaternary-entry-endpoint");
+  api_config.vlm_quaternary_ctrl_endpoint =
+      flag(flags, "vlm-quaternary-ctrl-endpoint");
+  if (api_config.vlm_quaternary_ctrl_endpoint.empty() &&
+      vlm4_ep.rfind("ipc://", 0) == 0) {
+    const std::string cand_ctrl4 = vlm4_ep.substr(6) + "-ctrl";
+    std::error_code ctrl_ec4;
+    if (std::filesystem::exists(cand_ctrl4, ctrl_ec4)) {
+      api_config.vlm_quaternary_ctrl_endpoint = "ipc://" + cand_ctrl4;
+    }
+  }
   const std::string image_name = flag(flags, "image-entry", "image");
   const std::string image_ep = flag(flags, "image-entry-endpoint");
   const std::string tts_name = flag(flags, "tts-entry", "tts");
@@ -501,6 +515,10 @@ int run_serve(const Flags& flags) {
       ensure_ipc_parent(vlm3_ep);
       coordinator.register_stage(vlm3_name, vlm3_ep, false);
     }
+    if (!vlm4_ep.empty()) {
+      ensure_ipc_parent(vlm4_ep);
+      coordinator.register_stage(vlm4_name, vlm4_ep, false);
+    }
   }
   // Optional output stages never gate /ready: a deployment without the image,
   // tts or video worker stays a healthy text server. require_ready stays false.
@@ -523,6 +541,7 @@ int run_serve(const Flags& flags) {
     unified_config.vlm_stage = vlm_name;
     if (!vlm2_ep.empty()) unified_config.vlm_secondary_stage = vlm2_name;
     if (!vlm3_ep.empty()) unified_config.vlm_extra_stages.push_back(vlm3_name);
+    if (!vlm4_ep.empty()) unified_config.vlm_extra_stages.push_back(vlm4_name);
     unified_config.max_in_flight = static_cast<size_t>(max_in_flight);
     if (!image_ep.empty()) unified_config.image_stage = image_name;
     if (!tts_ep.empty()) unified_config.tts_stage = tts_name;

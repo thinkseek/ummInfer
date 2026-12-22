@@ -507,6 +507,8 @@ class RealtimeApi::Impl {
     if (const char* env_ep4 = std::getenv("UMM_VLM_QUATERNARY_CONTROL_ENDPOINT");
         env_ep4 != nullptr && *env_ep4 != '\0') {
       ctrl_eps[3] = env_ep4;
+    } else if (!config_.vlm_quaternary_ctrl_endpoint.empty()) {
+      ctrl_eps[3] = config_.vlm_quaternary_ctrl_endpoint;
     }
     auto make_ctrl_cb = [this]() {
       return [this](std::string sid, json rep) {
