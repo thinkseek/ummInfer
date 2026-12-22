@@ -1,0 +1,4939 @@
+{
+  "game": "New-Plants-vs-Zombies-JavaScript (jspvz)",
+  "level": "1-8",
+  "model": "deepseek-v41-native",
+  "viewport": "900x600",
+  "pure_pixel_vision": true,
+  "outcome": "VICTORY",
+  "turns": 208,
+  "total_clicks": 190,
+  "wall_s": 269.41,
+  "p50_ms": 448.1,
+  "p95_ms": 2409.7,
+  "max_plants": 25,
+  "max_zombies_simultaneous": 8,
+  "used_plants": [
+    "oCherryBomb",
+    "oPeashooter",
+    "oPotatoMine",
+    "oSnowPea",
+    "oSunFlower",
+    "oWallNut"
+  ],
+  "saw_wave_10": true,
+  "saw_wave_20": false,
+  "final_state": {
+    "sun": 175,
+    "wave": 10,
+    "flag_num": 10,
+    "chose": 0,
+    "plants": 24,
+    "plant_breakdown": {
+      "oSunFlower": 4,
+      "oPeashooter": 11,
+      "oSnowPea": 4,
+      "oWallNut": 4,
+      "oPotatoMine": 1
+    },
+    "zombies_alive": 0,
+    "zombie_breakdown": {},
+    "min_zombie_x": 9999,
+    "suns_on_board": 3,
+    "mowers_intact": 5,
+    "reward_visible": true,
+    "victory_screen": true,
+    "defeat_screen": false
+  },
+  "cdp_frames_json": "/Users/bytedance/code/ummInfer/benchmarks/sky_showcases/results/pvz_hard_level1_8/cdp_frames.json",
+  "timeline": [
+    {
+      "turn": 1,
+      "t_s": 1.635,
+      "wall_s": 1.31,
+      "latency_ms": 328.9,
+      "cmds": [
+        "click(630,105)"
+      ],
+      "sun": 100,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 0,
+      "plant_breakdown": {},
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 2,
+      "t_s": 2.38,
+      "wall_s": 2.06,
+      "latency_ms": 421.7,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 100,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 0,
+      "plant_breakdown": {},
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 3,
+      "t_s": 3.027,
+      "wall_s": 2.7,
+      "latency_ms": 353.2,
+      "cmds": [
+        "click(190,140)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 4,
+      "t_s": 5.129,
+      "wall_s": 4.8,
+      "latency_ms": 409.5,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 5,
+      "t_s": 7.147,
+      "wall_s": 6.82,
+      "latency_ms": 330.6,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 6,
+      "t_s": 9.171,
+      "wall_s": 8.85,
+      "latency_ms": 335.6,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 7,
+      "t_s": 11.2,
+      "wall_s": 10.88,
+      "latency_ms": 334.9,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 8,
+      "t_s": 12.207,
+      "wall_s": 11.88,
+      "latency_ms": 708.5,
+      "cmds": [
+        "click(555,60)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 9,
+      "t_s": 13.54,
+      "wall_s": 13.22,
+      "latency_ms": 1032.9,
+      "cmds": [
+        "click(330,60)"
+      ],
+      "sun": 100,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 10,
+      "t_s": 14.421,
+      "wall_s": 14.1,
+      "latency_ms": 568.3,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 100,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 1,
+      "plant_breakdown": {
+        "oSunFlower": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 11,
+      "t_s": 15.206,
+      "wall_s": 14.88,
+      "latency_ms": 474.9,
+      "cmds": [
+        "click(190,240)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 2,
+      "plant_breakdown": {
+        "oSunFlower": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 12,
+      "t_s": 15.937,
+      "wall_s": 15.61,
+      "latency_ms": 421.1,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 50,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 2,
+      "plant_breakdown": {
+        "oSunFlower": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 13,
+      "t_s": 16.722,
+      "wall_s": 16.4,
+      "latency_ms": 468.3,
+      "cmds": [
+        "click(160,80)"
+      ],
+      "sun": 100,
+      "wave": 0,
+      "flag_num": 10,
+      "plants": 2,
+      "plant_breakdown": {
+        "oSunFlower": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 14,
+      "t_s": 17.607,
+      "wall_s": 17.28,
+      "latency_ms": 587.2,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 100,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 2,
+      "plant_breakdown": {
+        "oSunFlower": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 937,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 15,
+      "t_s": 19.158,
+      "wall_s": 18.83,
+      "latency_ms": 1240.1,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 100,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 2,
+      "plant_breakdown": {
+        "oSunFlower": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 916,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 16,
+      "t_s": 19.882,
+      "wall_s": 19.56,
+      "latency_ms": 435.1,
+      "cmds": [
+        "click(290,340)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 905,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 17,
+      "t_s": 22.0,
+      "wall_s": 21.68,
+      "latency_ms": 425.1,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 876,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 18,
+      "t_s": 24.171,
+      "wall_s": 23.85,
+      "latency_ms": 1857.7,
+      "cmds": [
+        "click(640,80)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 846,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 19,
+      "t_s": 25.272,
+      "wall_s": 24.95,
+      "latency_ms": 776.5,
+      "cmds": [
+        "click(640,190)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 832,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 20,
+      "t_s": 26.006,
+      "wall_s": 25.68,
+      "latency_ms": 419.1,
+      "cmds": [
+        "click(370,120)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 820,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 21,
+      "t_s": 26.769,
+      "wall_s": 26.44,
+      "latency_ms": 448.1,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 3,
+      "plant_breakdown": {
+        "oSunFlower": 2,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 811,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 22,
+      "t_s": 27.736,
+      "wall_s": 27.41,
+      "latency_ms": 653.4,
+      "cmds": [
+        "click(190,340)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 796,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 23,
+      "t_s": 28.87,
+      "wall_s": 28.55,
+      "latency_ms": 821.6,
+      "cmds": [
+        "click(215,240)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 782,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 24,
+      "t_s": 30.171,
+      "wall_s": 29.85,
+      "latency_ms": 980.8,
+      "cmds": [
+        "click(185,130)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 763,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 25,
+      "t_s": 31.169,
+      "wall_s": 30.84,
+      "latency_ms": 679.9,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 750,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 26,
+      "t_s": 31.971,
+      "wall_s": 31.65,
+      "latency_ms": 466.2,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 739,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 27,
+      "t_s": 33.636,
+      "wall_s": 33.31,
+      "latency_ms": 1340.2,
+      "cmds": [
+        "click(880,55)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 715,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 28,
+      "t_s": 34.59,
+      "wall_s": 34.27,
+      "latency_ms": 650.7,
+      "cmds": [
+        "click(870,140)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 702,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 29,
+      "t_s": 35.753,
+      "wall_s": 35.43,
+      "latency_ms": 871.1,
+      "cmds": [
+        "click(485,100)"
+      ],
+      "sun": 100,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 686,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 30,
+      "t_s": 36.536,
+      "wall_s": 36.21,
+      "latency_ms": 478.4,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 100,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 4,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 675,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 31,
+      "t_s": 37.22,
+      "wall_s": 36.9,
+      "latency_ms": 381.5,
+      "cmds": [
+        "click(390,340)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 5,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 665,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 32,
+      "t_s": 40.519,
+      "wall_s": 40.19,
+      "latency_ms": 3004.0,
+      "cmds": [
+        "click(215,350)"
+      ],
+      "sun": 0,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 5,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 33,
+      "t_s": 41.503,
+      "wall_s": 41.18,
+      "latency_ms": 670.2,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 5,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 34,
+      "t_s": 42.268,
+      "wall_s": 41.94,
+      "latency_ms": 473.1,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 100,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 5,
+      "plant_breakdown": {
+        "oSunFlower": 3,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 35,
+      "t_s": 42.97,
+      "wall_s": 42.65,
+      "latency_ms": 390.3,
+      "cmds": [
+        "click(190,440)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 6,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 36,
+      "t_s": 45.079,
+      "wall_s": 44.75,
+      "latency_ms": 406.1,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 1,
+      "flag_num": 10,
+      "plants": 6,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 37,
+      "t_s": 45.767,
+      "wall_s": 45.44,
+      "latency_ms": 389.5,
+      "cmds": [
+        "click(640,80)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 6,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 945,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 38,
+      "t_s": 46.539,
+      "wall_s": 46.21,
+      "latency_ms": 472.4,
+      "cmds": [
+        "click(375,65)"
+      ],
+      "sun": 100,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 6,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 934,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 39,
+      "t_s": 47.286,
+      "wall_s": 46.96,
+      "latency_ms": 442.9,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 100,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 6,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 924,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 40,
+      "t_s": 47.964,
+      "wall_s": 47.64,
+      "latency_ms": 383.4,
+      "cmds": [
+        "click(290,140)"
+      ],
+      "sun": 0,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 915,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 41,
+      "t_s": 50.053,
+      "wall_s": 49.73,
+      "latency_ms": 401.6,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 0,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 886,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 42,
+      "t_s": 51.518,
+      "wall_s": 51.19,
+      "latency_ms": 1169.9,
+      "cmds": [
+        "click(230,410)"
+      ],
+      "sun": 0,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 865,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 43,
+      "t_s": 53.103,
+      "wall_s": 52.78,
+      "latency_ms": 1278.7,
+      "cmds": [
+        "click(180,215)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 843,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 44,
+      "t_s": 54.003,
+      "wall_s": 53.68,
+      "latency_ms": 609.9,
+      "cmds": [
+        "click(40,90)"
+      ],
+      "sun": 100,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 830,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 45,
+      "t_s": 56.741,
+      "wall_s": 56.42,
+      "latency_ms": 2409.7,
+      "cmds": [
+        "click(190,440)"
+      ],
+      "sun": 100,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 793,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 46,
+      "t_s": 57.554,
+      "wall_s": 57.23,
+      "latency_ms": 485.6,
+      "cmds": [
+        "click(720,150)"
+      ],
+      "sun": 100,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 780,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 47,
+      "t_s": 58.251,
+      "wall_s": 57.93,
+      "latency_ms": 402.6,
+      "cmds": [
+        "click(400,100)"
+      ],
+      "sun": 150,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 771,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 48,
+      "t_s": 59.005,
+      "wall_s": 58.68,
+      "latency_ms": 443.6,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 150,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 7,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 761,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 49,
+      "t_s": 60.019,
+      "wall_s": 59.69,
+      "latency_ms": 724.2,
+      "cmds": [
+        "click(290,440)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 747,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 50,
+      "t_s": 62.296,
+      "wall_s": 61.97,
+      "latency_ms": 583.1,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 716,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 51,
+      "t_s": 64.952,
+      "wall_s": 64.63,
+      "latency_ms": 952.0,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 680,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 52,
+      "t_s": 67.803,
+      "wall_s": 67.48,
+      "latency_ms": 2539.4,
+      "cmds": [
+        "click(215,350)"
+      ],
+      "sun": 50,
+      "wave": 2,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 640,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 53,
+      "t_s": 68.552,
+      "wall_s": 68.23,
+      "latency_ms": 454.3,
+      "cmds": [
+        "click(720,70)"
+      ],
+      "sun": 100,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 628,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 54,
+      "t_s": 69.252,
+      "wall_s": 68.93,
+      "latency_ms": 388.2,
+      "cmds": [
+        "click(400,60)"
+      ],
+      "sun": 150,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 619,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 55,
+      "t_s": 69.952,
+      "wall_s": 69.63,
+      "latency_ms": 385.0,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 150,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 609,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 56,
+      "t_s": 70.634,
+      "wall_s": 70.31,
+      "latency_ms": 374.5,
+      "cmds": [
+        "click(165,80)"
+      ],
+      "sun": 200,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 600,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 57,
+      "t_s": 72.05,
+      "wall_s": 71.73,
+      "latency_ms": 1106.0,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 200,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 8,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 580,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 58,
+      "t_s": 73.902,
+      "wall_s": 73.58,
+      "latency_ms": 1554.2,
+      "cmds": [
+        "click(390,440)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 555,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 59,
+      "t_s": 76.068,
+      "wall_s": 75.74,
+      "latency_ms": 473.3,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 843,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 60,
+      "t_s": 78.755,
+      "wall_s": 78.43,
+      "latency_ms": 1006.9,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 806,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 61,
+      "t_s": 79.553,
+      "wall_s": 79.23,
+      "latency_ms": 460.9,
+      "cmds": [
+        "click(190,390)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 795,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 62,
+      "t_s": 80.234,
+      "wall_s": 79.91,
+      "latency_ms": 389.2,
+      "cmds": [
+        "click(190,440)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 785,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 63,
+      "t_s": 80.921,
+      "wall_s": 80.6,
+      "latency_ms": 379.2,
+      "cmds": [
+        "click(190,230)"
+      ],
+      "sun": 75,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 776,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 64,
+      "t_s": 81.601,
+      "wall_s": 81.28,
+      "latency_ms": 379.4,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 125,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 766,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 65,
+      "t_s": 82.344,
+      "wall_s": 82.02,
+      "latency_ms": 429.5,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 9,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 4,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 756,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 66,
+      "t_s": 87.418,
+      "wall_s": 87.09,
+      "latency_ms": 4750.0,
+      "cmds": [
+        "click(290,540)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 686,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 67,
+      "t_s": 89.985,
+      "wall_s": 89.66,
+      "latency_ms": 2240.9,
+      "cmds": [
+        "click(870,420)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 649,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 68,
+      "t_s": 90.701,
+      "wall_s": 90.38,
+      "latency_ms": 401.2,
+      "cmds": [
+        "click(870,545)"
+      ],
+      "sun": 25,
+      "wave": 3,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 640,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 69,
+      "t_s": 91.398,
+      "wall_s": 91.07,
+      "latency_ms": 376.5,
+      "cmds": [
+        "click(485,280)"
+      ],
+      "sun": 75,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 630,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 70,
+      "t_s": 92.066,
+      "wall_s": 91.74,
+      "latency_ms": 370.7,
+      "cmds": [
+        "click(800,90)"
+      ],
+      "sun": 75,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 620,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 71,
+      "t_s": 92.733,
+      "wall_s": 92.41,
+      "latency_ms": 368.8,
+      "cmds": [
+        "click(440,65)"
+      ],
+      "sun": 125,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 612,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 72,
+      "t_s": 93.487,
+      "wall_s": 93.16,
+      "latency_ms": 437.8,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 601,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 73,
+      "t_s": 94.201,
+      "wall_s": 93.88,
+      "latency_ms": 410.0,
+      "cmds": [
+        "click(215,350)"
+      ],
+      "sun": 125,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 592,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 74,
+      "t_s": 94.868,
+      "wall_s": 94.54,
+      "latency_ms": 360.3,
+      "cmds": [
+        "click(180,180)"
+      ],
+      "sun": 175,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 582,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 75,
+      "t_s": 95.6,
+      "wall_s": 95.28,
+      "latency_ms": 419.7,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 10,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 572,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 76,
+      "t_s": 100.35,
+      "wall_s": 100.03,
+      "latency_ms": 4436.1,
+      "cmds": [
+        "click(390,540)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 11,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 507,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 77,
+      "t_s": 101.216,
+      "wall_s": 100.89,
+      "latency_ms": 547.1,
+      "cmds": [
+        "click(215,150)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 11,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 500,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 78,
+      "t_s": 101.919,
+      "wall_s": 101.59,
+      "latency_ms": 391.8,
+      "cmds": [
+        "click(180,100)"
+      ],
+      "sun": 50,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 11,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 495,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 79,
+      "t_s": 102.684,
+      "wall_s": 102.36,
+      "latency_ms": 441.8,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 50,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 11,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 489,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 80,
+      "t_s": 103.367,
+      "wall_s": 103.04,
+      "latency_ms": 376.0,
+      "cmds": [
+        "click(690,540)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 784,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 81,
+      "t_s": 105.435,
+      "wall_s": 105.11,
+      "latency_ms": 1755.4,
+      "cmds": [
+        "click(230,60)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 755,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 82,
+      "t_s": 108.134,
+      "wall_s": 107.81,
+      "latency_ms": 2385.7,
+      "cmds": [
+        "click(235,155)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 716,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 83,
+      "t_s": 108.849,
+      "wall_s": 108.52,
+      "latency_ms": 403.1,
+      "cmds": [
+        "click(180,100)"
+      ],
+      "sun": 50,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 707,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 84,
+      "t_s": 109.551,
+      "wall_s": 109.23,
+      "latency_ms": 382.6,
+      "cmds": [
+        "click(240,240)"
+      ],
+      "sun": 50,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 697,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 85,
+      "t_s": 111.833,
+      "wall_s": 111.51,
+      "latency_ms": 1959.5,
+      "cmds": [
+        "click(180,130)"
+      ],
+      "sun": 100,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 665,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 86,
+      "t_s": 112.585,
+      "wall_s": 112.26,
+      "latency_ms": 437.5,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 100,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 12,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 5,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 656,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 87,
+      "t_s": 113.283,
+      "wall_s": 112.96,
+      "latency_ms": 372.7,
+      "cmds": [
+        "click(290,240)"
+      ],
+      "sun": 0,
+      "wave": 4,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 646,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 88,
+      "t_s": 115.316,
+      "wall_s": 114.99,
+      "latency_ms": 1710.8,
+      "cmds": [
+        "click(235,440)"
+      ],
+      "sun": 0,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 936,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 89,
+      "t_s": 117.133,
+      "wall_s": 116.81,
+      "latency_ms": 1496.2,
+      "cmds": [
+        "click(470,70)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 910,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 90,
+      "t_s": 121.665,
+      "wall_s": 121.34,
+      "latency_ms": 4231.7,
+      "cmds": [
+        "click(480,170)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 848,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 91,
+      "t_s": 122.5,
+      "wall_s": 122.18,
+      "latency_ms": 518.0,
+      "cmds": [
+        "click(215,350)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 835,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 92,
+      "t_s": 123.216,
+      "wall_s": 122.89,
+      "latency_ms": 392.2,
+      "cmds": [
+        "click(480,375)"
+      ],
+      "sun": 100,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 825,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 93,
+      "t_s": 123.986,
+      "wall_s": 123.66,
+      "latency_ms": 449.8,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 150,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 13,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 6,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 816,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 94,
+      "t_s": 124.682,
+      "wall_s": 124.36,
+      "latency_ms": 384.2,
+      "cmds": [
+        "click(390,140)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 14,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 806,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 95,
+      "t_s": 132.466,
+      "wall_s": 132.14,
+      "latency_ms": 7468.9,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 14,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 720,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 96,
+      "t_s": 133.2,
+      "wall_s": 132.88,
+      "latency_ms": 417.7,
+      "cmds": [
+        "click(690,340)"
+      ],
+      "sun": 0,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 15,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 710,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 97,
+      "t_s": 133.955,
+      "wall_s": 133.63,
+      "latency_ms": 442.9,
+      "cmds": [
+        "click(240,150)"
+      ],
+      "sun": 0,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 15,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 700,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 98,
+      "t_s": 134.65,
+      "wall_s": 134.33,
+      "latency_ms": 383.8,
+      "cmds": [
+        "click(640,375)"
+      ],
+      "sun": 50,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 15,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 691,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 99,
+      "t_s": 135.349,
+      "wall_s": 135.02,
+      "latency_ms": 376.5,
+      "cmds": [
+        "click(375,190)"
+      ],
+      "sun": 100,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 15,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 681,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 100,
+      "t_s": 136.065,
+      "wall_s": 135.74,
+      "latency_ms": 408.7,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 100,
+      "wave": 5,
+      "flag_num": 10,
+      "plants": 15,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 7,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 670,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 101,
+      "t_s": 139.1,
+      "wall_s": 138.77,
+      "latency_ms": 2722.1,
+      "cmds": [
+        "click(390,240)"
+      ],
+      "sun": 0,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 923,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 102,
+      "t_s": 141.966,
+      "wall_s": 141.64,
+      "latency_ms": 2553.1,
+      "cmds": [
+        "click(720,110)"
+      ],
+      "sun": 0,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 883,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 103,
+      "t_s": 144.316,
+      "wall_s": 143.99,
+      "latency_ms": 2039.7,
+      "cmds": [
+        "click(190,240)"
+      ],
+      "sun": 0,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 856,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 104,
+      "t_s": 145.016,
+      "wall_s": 144.69,
+      "latency_ms": 387.2,
+      "cmds": [
+        "click(190,440)"
+      ],
+      "sun": 50,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 852,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 105,
+      "t_s": 145.749,
+      "wall_s": 145.42,
+      "latency_ms": 421.0,
+      "cmds": [
+        "click(720,265)"
+      ],
+      "sun": 100,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 847,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 106,
+      "t_s": 146.499,
+      "wall_s": 146.17,
+      "latency_ms": 441.5,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 150,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 841,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 107,
+      "t_s": 147.244,
+      "wall_s": 146.92,
+      "latency_ms": 437.6,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 150,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 836,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 108,
+      "t_s": 148.098,
+      "wall_s": 147.77,
+      "latency_ms": 541.1,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 150,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 830,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 109,
+      "t_s": 150.065,
+      "wall_s": 149.74,
+      "latency_ms": 1651.4,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 150,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 16,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 8,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 816,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 110,
+      "t_s": 151.849,
+      "wall_s": 151.52,
+      "latency_ms": 1469.8,
+      "cmds": [
+        "click(490,440)"
+      ],
+      "sun": 50,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 816,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 111,
+      "t_s": 152.816,
+      "wall_s": 152.49,
+      "latency_ms": 669.1,
+      "cmds": [
+        "click(640,180)"
+      ],
+      "sun": 50,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 810,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 112,
+      "t_s": 153.883,
+      "wall_s": 153.56,
+      "latency_ms": 740.2,
+      "cmds": [
+        "click(370,110)"
+      ],
+      "sun": 100,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 802,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 113,
+      "t_s": 154.614,
+      "wall_s": 154.29,
+      "latency_ms": 411.5,
+      "cmds": [
+        "click(235,150)"
+      ],
+      "sun": 100,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 797,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 114,
+      "t_s": 155.315,
+      "wall_s": 154.99,
+      "latency_ms": 388.7,
+      "cmds": [
+        "click(190,350)"
+      ],
+      "sun": 150,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 792,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 115,
+      "t_s": 155.998,
+      "wall_s": 155.67,
+      "latency_ms": 376.8,
+      "cmds": [
+        "click(165,180)"
+      ],
+      "sun": 200,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 788,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 116,
+      "t_s": 157.632,
+      "wall_s": 157.31,
+      "latency_ms": 1320.3,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 200,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 17,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 2,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 776,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 117,
+      "t_s": 159.117,
+      "wall_s": 158.79,
+      "latency_ms": 1165.3,
+      "cmds": [
+        "click(490,140)"
+      ],
+      "sun": 25,
+      "wave": 6,
+      "flag_num": 10,
+      "plants": 18,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 2
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 766,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 118,
+      "t_s": 162.172,
+      "wall_s": 161.85,
+      "latency_ms": 1362.3,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 18,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 2
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 744,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 119,
+      "t_s": 163.098,
+      "wall_s": 162.77,
+      "latency_ms": 605.3,
+      "cmds": [
+        "click(800,170)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 18,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 2
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 738,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 120,
+      "t_s": 163.915,
+      "wall_s": 163.59,
+      "latency_ms": 516.8,
+      "cmds": [
+        "click(440,100)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 18,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 896,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 121,
+      "t_s": 164.781,
+      "wall_s": 164.46,
+      "latency_ms": 510.0,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 18,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 2
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 884,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 122,
+      "t_s": 165.482,
+      "wall_s": 165.16,
+      "latency_ms": 386.3,
+      "cmds": [
+        "click(690,240)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 19,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 875,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 123,
+      "t_s": 166.231,
+      "wall_s": 165.91,
+      "latency_ms": 437.4,
+      "cmds": [
+        "click(250,440)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 19,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 864,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 124,
+      "t_s": 166.914,
+      "wall_s": 166.59,
+      "latency_ms": 376.4,
+      "cmds": [
+        "click(190,200)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 19,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 854,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 125,
+      "t_s": 167.6,
+      "wall_s": 167.28,
+      "latency_ms": 373.2,
+      "cmds": [
+        "click(180,130)"
+      ],
+      "sun": 125,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 19,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 844,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 126,
+      "t_s": 168.331,
+      "wall_s": 168.01,
+      "latency_ms": 419.5,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 19,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 9,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 835,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 127,
+      "t_s": 169.016,
+      "wall_s": 168.69,
+      "latency_ms": 370.0,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 825,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 128,
+      "t_s": 171.107,
+      "wall_s": 170.78,
+      "latency_ms": 393.8,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 796,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 129,
+      "t_s": 174.385,
+      "wall_s": 174.06,
+      "latency_ms": 1573.5,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 832,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 130,
+      "t_s": 175.17,
+      "wall_s": 174.85,
+      "latency_ms": 471.5,
+      "cmds": [
+        "click(800,150)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 826,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 131,
+      "t_s": 175.952,
+      "wall_s": 175.63,
+      "latency_ms": 452.4,
+      "cmds": [
+        "click(440,100)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 820,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 132,
+      "t_s": 176.75,
+      "wall_s": 176.42,
+      "latency_ms": 476.5,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 815,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 133,
+      "t_s": 178.935,
+      "wall_s": 178.61,
+      "latency_ms": 486.5,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 134,
+      "t_s": 179.611,
+      "wall_s": 179.29,
+      "latency_ms": 378.1,
+      "cmds": [
+        "click(215,350)"
+      ],
+      "sun": 75,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 135,
+      "t_s": 180.648,
+      "wall_s": 180.32,
+      "latency_ms": 733.6,
+      "cmds": [
+        "click(165,180)"
+      ],
+      "sun": 125,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 136,
+      "t_s": 181.898,
+      "wall_s": 181.57,
+      "latency_ms": 941.2,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 20,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 10,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 137,
+      "t_s": 182.844,
+      "wall_s": 182.52,
+      "latency_ms": 650.4,
+      "cmds": [
+        "click(490,540)"
+      ],
+      "sun": 25,
+      "wave": 7,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 138,
+      "t_s": 184.682,
+      "wall_s": 184.36,
+      "latency_ms": 1512.9,
+      "cmds": [
+        "click(190,70)"
+      ],
+      "sun": 25,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 926,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 139,
+      "t_s": 186.158,
+      "wall_s": 185.83,
+      "latency_ms": 1181.0,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 25,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 905,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 140,
+      "t_s": 186.857,
+      "wall_s": 186.53,
+      "latency_ms": 399.8,
+      "cmds": [
+        "click(150,80)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 896,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 141,
+      "t_s": 187.615,
+      "wall_s": 187.29,
+      "latency_ms": 434.6,
+      "cmds": [
+        "click(235,140)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 884,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 142,
+      "t_s": 188.298,
+      "wall_s": 187.97,
+      "latency_ms": 375.1,
+      "cmds": [
+        "click(180,100)"
+      ],
+      "sun": 125,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 875,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 143,
+      "t_s": 189.364,
+      "wall_s": 189.04,
+      "latency_ms": 749.1,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 862,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 144,
+      "t_s": 190.247,
+      "wall_s": 189.92,
+      "latency_ms": 568.5,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 125,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 21,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 3
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 856,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 145,
+      "t_s": 191.491,
+      "wall_s": 191.17,
+      "latency_ms": 928.7,
+      "cmds": [
+        "click(690,140)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 848,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 146,
+      "t_s": 193.865,
+      "wall_s": 193.54,
+      "latency_ms": 669.5,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 822,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 147,
+      "t_s": 195.53,
+      "wall_s": 195.21,
+      "latency_ms": 1350.0,
+      "cmds": [
+        "click(235,370)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 810,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 148,
+      "t_s": 196.246,
+      "wall_s": 195.92,
+      "latency_ms": 393.9,
+      "cmds": [
+        "click(550,50)"
+      ],
+      "sun": 75,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 805,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 149,
+      "t_s": 196.946,
+      "wall_s": 196.62,
+      "latency_ms": 382.4,
+      "cmds": [
+        "click(330,50)"
+      ],
+      "sun": 125,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 800,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 150,
+      "t_s": 197.631,
+      "wall_s": 197.31,
+      "latency_ms": 373.1,
+      "cmds": [
+        "click(235,240)"
+      ],
+      "sun": 125,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 796,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 151,
+      "t_s": 198.298,
+      "wall_s": 197.97,
+      "latency_ms": 370.1,
+      "cmds": [
+        "click(180,130)"
+      ],
+      "sun": 175,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 800,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 152,
+      "t_s": 199.68,
+      "wall_s": 199.36,
+      "latency_ms": 1071.9,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 22,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 3,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 791,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 153,
+      "t_s": 200.531,
+      "wall_s": 200.21,
+      "latency_ms": 534.5,
+      "cmds": [
+        "click(490,240)"
+      ],
+      "sun": 0,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 23,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 784,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 154,
+      "t_s": 201.546,
+      "wall_s": 201.22,
+      "latency_ms": 704.0,
+      "cmds": [
+        "click(250,440)"
+      ],
+      "sun": 0,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 23,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 777,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 155,
+      "t_s": 203.081,
+      "wall_s": 202.76,
+      "latency_ms": 1211.4,
+      "cmds": [
+        "click(180,215)"
+      ],
+      "sun": 50,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 23,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 767,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 156,
+      "t_s": 204.882,
+      "wall_s": 204.56,
+      "latency_ms": 1472.8,
+      "cmds": [
+        "click(40,210)"
+      ],
+      "sun": 50,
+      "wave": 8,
+      "flag_num": 10,
+      "plants": 23,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 754,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 157,
+      "t_s": 205.957,
+      "wall_s": 205.63,
+      "latency_ms": 770.1,
+      "cmds": [
+        "click(40,270)"
+      ],
+      "sun": 50,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 23,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 747,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 158,
+      "t_s": 206.999,
+      "wall_s": 206.67,
+      "latency_ms": 717.5,
+      "cmds": [
+        "click(590,340)"
+      ],
+      "sun": 25,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 740,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 159,
+      "t_s": 207.764,
+      "wall_s": 207.44,
+      "latency_ms": 457.3,
+      "cmds": [
+        "click(550,50)"
+      ],
+      "sun": 25,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 735,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 160,
+      "t_s": 208.463,
+      "wall_s": 208.14,
+      "latency_ms": 389.0,
+      "cmds": [
+        "click(330,50)"
+      ],
+      "sun": 75,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 4,
+      "min_zombie_x": 730,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 161,
+      "t_s": 209.178,
+      "wall_s": 208.85,
+      "latency_ms": 392.2,
+      "cmds": [
+        "click(190,350)"
+      ],
+      "sun": 75,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 904,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 162,
+      "t_s": 211.279,
+      "wall_s": 210.95,
+      "latency_ms": 1787.7,
+      "cmds": [
+        "click(165,180)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 875,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 163,
+      "t_s": 216.814,
+      "wall_s": 216.49,
+      "latency_ms": 5218.8,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 831,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 164,
+      "t_s": 218.296,
+      "wall_s": 217.97,
+      "latency_ms": 1159.0,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 827,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 165,
+      "t_s": 219.014,
+      "wall_s": 218.69,
+      "latency_ms": 400.9,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 820,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 166,
+      "t_s": 219.713,
+      "wall_s": 219.39,
+      "latency_ms": 383.6,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 816,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 167,
+      "t_s": 221.546,
+      "wall_s": 221.22,
+      "latency_ms": 1507.4,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 803,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 168,
+      "t_s": 222.281,
+      "wall_s": 221.96,
+      "latency_ms": 422.4,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 797,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 169,
+      "t_s": 224.061,
+      "wall_s": 223.74,
+      "latency_ms": 1481.0,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 785,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 170,
+      "t_s": 224.794,
+      "wall_s": 224.47,
+      "latency_ms": 425.7,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 171,
+      "t_s": 225.513,
+      "wall_s": 225.19,
+      "latency_ms": 392.1,
+      "cmds": [
+        "click(40,30)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 172,
+      "t_s": 226.23,
+      "wall_s": 225.9,
+      "latency_ms": 413.8,
+      "cmds": [
+        "click(235,240)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 173,
+      "t_s": 226.913,
+      "wall_s": 226.59,
+      "latency_ms": 379.2,
+      "cmds": [
+        "click(235,240)"
+      ],
+      "sun": 125,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 174,
+      "t_s": 227.778,
+      "wall_s": 227.45,
+      "latency_ms": 561.6,
+      "cmds": [
+        "click(180,130)"
+      ],
+      "sun": 175,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 175,
+      "t_s": 228.572,
+      "wall_s": 228.25,
+      "latency_ms": 503.8,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 176,
+      "t_s": 229.281,
+      "wall_s": 228.96,
+      "latency_ms": 393.9,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 9,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 177,
+      "t_s": 229.956,
+      "wall_s": 229.63,
+      "latency_ms": 385.5,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 950,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 178,
+      "t_s": 230.663,
+      "wall_s": 230.34,
+      "latency_ms": 377.9,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 937,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 179,
+      "t_s": 231.344,
+      "wall_s": 231.02,
+      "latency_ms": 375.4,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 924,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 180,
+      "t_s": 232.028,
+      "wall_s": 231.7,
+      "latency_ms": 373.8,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 910,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 181,
+      "t_s": 232.714,
+      "wall_s": 232.39,
+      "latency_ms": 389.7,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 899,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 182,
+      "t_s": 233.448,
+      "wall_s": 233.12,
+      "latency_ms": 428.0,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 884,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 183,
+      "t_s": 234.897,
+      "wall_s": 234.57,
+      "latency_ms": 1148.2,
+      "cmds": [
+        "click(390,270)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 858,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 184,
+      "t_s": 236.545,
+      "wall_s": 236.22,
+      "latency_ms": 1331.5,
+      "cmds": [
+        "click(390,350)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 841,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 185,
+      "t_s": 238.428,
+      "wall_s": 238.1,
+      "latency_ms": 1571.4,
+      "cmds": [
+        "click(235,270)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 823,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 186,
+      "t_s": 239.147,
+      "wall_s": 238.82,
+      "latency_ms": 389.9,
+      "cmds": [
+        "click(235,350)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 817,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 187,
+      "t_s": 239.847,
+      "wall_s": 239.52,
+      "latency_ms": 380.9,
+      "cmds": [
+        "click(180,180)"
+      ],
+      "sun": 225,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 8,
+      "min_zombie_x": 810,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 188,
+      "t_s": 240.595,
+      "wall_s": 240.27,
+      "latency_ms": 438.8,
+      "cmds": [
+        "click(40,150)"
+      ],
+      "sun": 225,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 7,
+      "min_zombie_x": 808,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 189,
+      "t_s": 241.297,
+      "wall_s": 240.97,
+      "latency_ms": 381.8,
+      "cmds": [
+        "click(840,340)"
+      ],
+      "sun": 75,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 25,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1,
+        "oCherryBomb": 1
+      },
+      "zombies_alive": 7,
+      "min_zombie_x": 800,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 190,
+      "t_s": 242.03,
+      "wall_s": 241.7,
+      "latency_ms": 409.3,
+      "cmds": [
+        "click(190,150)"
+      ],
+      "sun": 75,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 828,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 191,
+      "t_s": 242.762,
+      "wall_s": 242.44,
+      "latency_ms": 421.7,
+      "cmds": [
+        "click(165,80)"
+      ],
+      "sun": 125,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 822,
+      "suns_on_board": 2,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 192,
+      "t_s": 243.446,
+      "wall_s": 243.12,
+      "latency_ms": 362.2,
+      "cmds": [
+        "click(870,170)"
+      ],
+      "sun": 125,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 3,
+      "min_zombie_x": 817,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 193,
+      "t_s": 244.13,
+      "wall_s": 243.81,
+      "latency_ms": 368.8,
+      "cmds": [
+        "click(490,100)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 2,
+      "min_zombie_x": 813,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 194,
+      "t_s": 244.844,
+      "wall_s": 244.52,
+      "latency_ms": 401.9,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 813,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 195,
+      "t_s": 245.531,
+      "wall_s": 245.21,
+      "latency_ms": 365.1,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 809,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 196,
+      "t_s": 246.212,
+      "wall_s": 245.89,
+      "latency_ms": 368.2,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 804,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 197,
+      "t_s": 246.877,
+      "wall_s": 246.55,
+      "latency_ms": 365.5,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 800,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 198,
+      "t_s": 247.578,
+      "wall_s": 247.25,
+      "latency_ms": 360.3,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 795,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 199,
+      "t_s": 248.261,
+      "wall_s": 247.94,
+      "latency_ms": 362.1,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 790,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 200,
+      "t_s": 250.494,
+      "wall_s": 250.17,
+      "latency_ms": 1919.1,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 775,
+      "suns_on_board": 0,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 201,
+      "t_s": 251.179,
+      "wall_s": 250.85,
+      "latency_ms": 373.3,
+      "cmds": [
+        "click(490,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 770,
+      "suns_on_board": 1,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 202,
+      "t_s": 253.746,
+      "wall_s": 253.42,
+      "latency_ms": 2251.4,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 752,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 203,
+      "t_s": 255.295,
+      "wall_s": 254.97,
+      "latency_ms": 1225.8,
+      "cmds": [
+        "click(390,340)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 1,
+      "min_zombie_x": 741,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": false
+    },
+    {
+      "turn": 204,
+      "t_s": 260.046,
+      "wall_s": 259.72,
+      "latency_ms": 4419.6,
+      "cmds": [
+        "click(40,330)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": true
+    },
+    {
+      "turn": 205,
+      "t_s": 261.296,
+      "wall_s": 260.97,
+      "latency_ms": 548.6,
+      "cmds": [
+        "click(860,545)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": true
+    },
+    {
+      "turn": 206,
+      "t_s": 262.495,
+      "wall_s": 262.17,
+      "latency_ms": 483.3,
+      "cmds": [
+        "click(450,190)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": true
+    },
+    {
+      "turn": 207,
+      "t_s": 264.988,
+      "wall_s": 264.66,
+      "latency_ms": 401.0,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": true
+    },
+    {
+      "turn": 208,
+      "t_s": 267.503,
+      "wall_s": 267.18,
+      "latency_ms": 431.1,
+      "cmds": [
+        "wait(1500ms)"
+      ],
+      "sun": 175,
+      "wave": 10,
+      "flag_num": 10,
+      "plants": 24,
+      "plant_breakdown": {
+        "oSunFlower": 4,
+        "oPeashooter": 11,
+        "oSnowPea": 4,
+        "oWallNut": 4,
+        "oPotatoMine": 1
+      },
+      "zombies_alive": 0,
+      "min_zombie_x": 9999,
+      "suns_on_board": 3,
+      "mowers_intact": 5,
+      "reward_visible": true
+    }
+  ]
+}
