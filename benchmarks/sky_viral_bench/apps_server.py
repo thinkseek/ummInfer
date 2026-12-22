@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from hard_apps import HARD_ROUTES, T12_BUGGY_HTML
+from ultra_apps import ULTRA_ROUTES
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MEDIA_DIR = ROOT / "docs" / "media"
@@ -1087,6 +1088,7 @@ class ViralBenchServer:
                     "/t5_daw_mix": T5_HTML,
                     "/t6_folder_swiss_clock": T6_HTML,
                     **HARD_ROUTES,
+                    **ULTRA_ROUTES,
                 }
                 if p in routes:
                     self._send(200, routes[p].encode("utf-8"), "text/html; charset=utf-8")
