@@ -66,6 +66,20 @@ namespace umminfer::deepseek_v41 {
 
 using umminfer::dsv41::kernels::Mxfp4MoeTcWeight;
 using umminfer::dsv41::kernels::Mxfp8TcWeight;
+#if DSV41_HAS_KERNEL_TYPES_HEADER
+using umminfer::dsv41::kernels::TierVqColdLayerWeight;
+#else
+struct TierVqColdLayerWeight {
+  const uint8_t* cold_blobs = nullptr;
+  const int32_t* orig_to_hot = nullptr;
+  const int32_t* orig_to_cold = nullptr;
+  const float* codebook = nullptr;
+  int hot_k = 0;
+  int num_local_cold = 0;
+  int hidden = 5120;
+  int inter = 2304;
+};
+#endif
 
 // Exact byte-size helpers for zero-pad SM90 TensorCore buffers.
 inline size_t mxfp8_tc_weight_bytes(int n, int k) {
@@ -109,6 +123,7 @@ struct Dsv41GlobalWeights {
   uint16_t* image_start = nullptr;    // BF16 [5120]
   uint16_t* image_newline = nullptr;  // BF16 [5120]
   uint16_t* image_end = nullptr;      // BF16 [5120]
+  float* tiervq_codebook = nullptr;   // F32 [256, 8] shared 1-bit VQ codebook (optional)
 };
 
 struct Dsv41LayerWeights {
@@ -167,7 +182,8 @@ struct Dsv41LayerWeights {
   uint16_t* gate_weight = nullptr;     // [384, 5120] BF16 replicated
   float* gate_bias = nullptr;          // [384] F32 replicated
   float* gate_bias_vl = nullptr;       // [384] F32 replicated
-  Mxfp4MoeTcWeight routed_experts;     // E=384, hidden=5120, inter_loc=576
+  Mxfp4MoeTcWeight routed_experts;     // E=384 (or K=hot_k when TierVQ enabled)
+  TierVqColdLayerWeight tiervq_cold;   // Optional EP-sharded 1.00-bit Cold 8D-VQ experts
   Mxfp8TcWeight shared_w13;            // fused [2 * inter_loc, 5120] = [1152, 5120]
   Mxfp8TcWeight shared_w2;             // [5120, inter_loc] = [5120, 576]
 };
@@ -234,6 +250,8 @@ struct Dsv41WeightLoadOptions {
   // When false (standalone loader test without kernels/*.cu), copies raw sliced
   // MXFP8/MXFP4 bytes into the allocated TC buffers to validate slicing & VRAM budget.
   bool run_tc_repack = (DSV41_HAS_KERNEL_TYPES_HEADER != 0);
+  // Optional TierVQ-MoE binary checkpoint directory (or env UMM_DSV41_TIERVQ_DIR).
+  std::string tiervq_dir;
 };
 
 struct Dsv41RankWeightStore {
@@ -241,6 +259,8 @@ struct Dsv41RankWeightStore {
   int device_id = 0;
   int tp_rank = 0;
   int tp_size = 1;
+  bool tiervq_enabled = false;
+  int tiervq_hot_k = 0;
 
   Dsv41GlobalWeights global;
   std::vector<Dsv41LayerWeights> layers;  // indexed by layer_id (0..39)

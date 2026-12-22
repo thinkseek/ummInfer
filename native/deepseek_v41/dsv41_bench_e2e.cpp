@@ -201,6 +201,10 @@ int main(int argc, char** argv) {
       return argv[++i];
     };
     if (a == "--model") model_dir = next();
+    else if (a == "--tiervq-dir") {
+      std::string td = next();
+      setenv("UMM_DSV41_TIERVQ_DIR", td.c_str(), 1);
+    }
     else if (a == "--tp-gpus") tp_gpus = parse_gpu_csv(next());
     else if (a == "--max-seq") max_seq = std::stoi(next());
     else if (a == "--max-tokens") max_tokens = std::stoi(next());
@@ -211,7 +215,7 @@ int main(int argc, char** argv) {
     else if (a == "--long-ctx") long_ctx = (std::stoi(next()) != 0);
     else if (a == "--help" || a == "-h") {
       std::printf(
-          "usage: umm-dsv41-bench --model DIR [--tp-gpus 0,1,2,3] "
+          "usage: umm-dsv41-bench --model DIR [--tiervq-dir DIR] [--tp-gpus 0,1,2,3] "
           "[--max-seq 16384] [--max-tokens 256] [--cuda-graph 1] "
           "[--parity 1] [--vision 1] [--effort none|low|medium] "
           "[--long-ctx 1]\n");

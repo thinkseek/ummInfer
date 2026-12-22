@@ -60,6 +60,7 @@
 #include "kernels/dsv41_mhc_ar_sm90.cuh"
 #include "kernels/dsv41_mla_sm90.cuh"
 #include "kernels/dsv41_moe_sm90.cuh"
+#include "kernels/dsv41_tiervq_sm90.cuh"
 #include "kv_cache/visual_shared_kv.hpp"
 
 namespace umminfer::deepseek_v41 {
@@ -690,11 +691,14 @@ struct Engine::Impl {
   cudaStream_t stream_ = nullptr;
   cudaStream_t mhc_stream_ = nullptr;
   cudaStream_t shared_stream_ = nullptr;  // concurrent shared-expert MLP
+  cudaStream_t cold_stream_ = nullptr;    // concurrent TierVQ Cold 1-bit EF-SC-LUT
   cudaStream_t engram_h2d_stream_ = nullptr;
   cudaEvent_t main_to_mhc_ev_ = nullptr;
   cudaEvent_t mhc_to_main_ev_ = nullptr;
   cudaEvent_t shared_fork_ev_ = nullptr;
   cudaEvent_t shared_done_ev_ = nullptr;
+  cudaEvent_t cold_start_ev_ = nullptr;
+  cudaEvent_t cold_done_ev_ = nullptr;
   cudaEvent_t engram_ready_ev_[2]{};
   cudaEvent_t step_done_ev_ = nullptr;
 
@@ -730,6 +734,7 @@ struct Engine::Impl {
   // share dense_ws_.counters/partials with the main-stream GEMMs).
   K::DenseSplitKWorkspace shared_dense_ws_{};
   K::MoeWorkspace moe_ws_{};
+  K::TierVqWorkspace tvq_ws_{};
   K::MlaWorkspace mla_ws_{};
   K::IndexerWorkspace idx_ws_{};
   K::MhcWorkspace mhc_ws_{};
@@ -917,6 +922,8 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(
         cudaStreamCreateWithFlags(&shared_stream_, cudaStreamNonBlocking));
     DSV41_CUDA_CHECK(
+        cudaStreamCreateWithFlags(&cold_stream_, cudaStreamNonBlocking));
+    DSV41_CUDA_CHECK(
         cudaStreamCreateWithFlags(&engram_h2d_stream_, cudaStreamNonBlocking));
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&main_to_mhc_ev_, cudaEventDisableTiming));
@@ -926,6 +933,10 @@ struct Engine::Impl {
         cudaEventCreateWithFlags(&shared_fork_ev_, cudaEventDisableTiming));
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&shared_done_ev_, cudaEventDisableTiming));
+    DSV41_CUDA_CHECK(
+        cudaEventCreateWithFlags(&cold_start_ev_, cudaEventDisableTiming));
+    DSV41_CUDA_CHECK(
+        cudaEventCreateWithFlags(&cold_done_ev_, cudaEventDisableTiming));
     DSV41_CUDA_CHECK(
         cudaEventCreateWithFlags(&pf_gpu_done_ev_, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
@@ -1020,6 +1031,7 @@ struct Engine::Impl {
     if (stream_) cudaStreamSynchronize(stream_);
     if (mhc_stream_) cudaStreamSynchronize(mhc_stream_);
     if (shared_stream_) cudaStreamSynchronize(shared_stream_);
+    if (cold_stream_) cudaStreamSynchronize(cold_stream_);
     if (engram_h2d_stream_) cudaStreamSynchronize(engram_h2d_stream_);
 
     graph_m1_.destroy();
@@ -1047,9 +1059,12 @@ struct Engine::Impl {
     if (pf_gpu_done_ev_) cudaEventDestroy(pf_gpu_done_ev_);
     if (shared_fork_ev_) cudaEventDestroy(shared_fork_ev_);
     if (shared_done_ev_) cudaEventDestroy(shared_done_ev_);
+    if (cold_start_ev_) cudaEventDestroy(cold_start_ev_);
+    if (cold_done_ev_) cudaEventDestroy(cold_done_ev_);
     if (mhc_to_main_ev_) cudaEventDestroy(mhc_to_main_ev_);
     if (main_to_mhc_ev_) cudaEventDestroy(main_to_mhc_ev_);
     if (engram_h2d_stream_) cudaStreamDestroy(engram_h2d_stream_);
+    if (cold_stream_) cudaStreamDestroy(cold_stream_);
     if (shared_stream_) cudaStreamDestroy(shared_stream_);
     if (mhc_stream_) cudaStreamDestroy(mhc_stream_);
     if (stream_) cudaStreamDestroy(stream_);
@@ -1260,6 +1275,16 @@ struct Engine::Impl {
     cf(moe_ws_.prefill_x);
     cf(moe_ws_.prefill_h);
     cf(moe_ws_.prefill_y);
+    cf(tvq_ws_.hot_topk_ids);
+    cf(tvq_ws_.cold_pair_tok);
+    cf(tvq_ws_.cold_pair_cid);
+    cf(tvq_ws_.cold_pair_wt);
+    cf(tvq_ws_.cold_pair_count);
+    cf(tvq_ws_.lut13);
+    cf(tvq_ws_.w13_part);
+    cf(tvq_ws_.lut2);
+    cf(tvq_ws_.w2_out);
+    cf(tvq_ws_.hot_out);
     cf(mla_ws_.work_o);
     cf(mla_ws_.work_ml);
     cf(idx_ws_.logits);
@@ -1372,6 +1397,20 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.prefill_x, M * kTopK * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.prefill_h, M * kTopK * inter_loc_ * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&moe_ws_.prefill_y, M * kTopK * kHidden * sizeof(bf16)));
+
+    if (weights_->tiervq_enabled) {
+      tvq_ws_.max_m = ws_max_m_;
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.hot_topk_ids, M * kTopK * sizeof(int)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.cold_pair_tok, M * kTopK * sizeof(int)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.cold_pair_cid, M * kTopK * sizeof(int)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.cold_pair_wt, M * kTopK * sizeof(float)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.cold_pair_count, sizeof(int)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.lut13, size_t(8) * 640 * 256 * 2));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.w13_part, size_t(48) * 4 * 4608 * sizeof(float)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.lut2, size_t(48) * 288 * 256 * 2));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.w2_out, size_t(48) * kHidden * sizeof(float)));
+      DSV41_CUDA_CHECK(cudaMalloc(&tvq_ws_.hot_out, M * kHidden * sizeof(bf16)));
+    }
 
     // Sparse MLA workspace.
     mla_ws_.max_m = ws_max_m_;
@@ -2135,9 +2174,17 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, shared_done_ev_, 0));
 
     if (use_fast_lamport && tp_world_ > 1) {
-      K::launch_dsv41_moe_routed(d_x_, lw.routed_experts, moe_ws_.shared_out,
-                                 d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_,
-                                 stream_, /*publish_mbox=*/&mbox_);
+      if (weights_->tiervq_enabled) {
+        K::launch_dsv41_tiervq_moe_routed(
+            d_x_, lw.routed_experts, lw.tiervq_cold, moe_ws_.shared_out,
+            d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_, tvq_ws_, stream_,
+            cold_stream_, cold_start_ev_, cold_done_ev_,
+            /*publish_mbox=*/&mbox_);
+      } else {
+        K::launch_dsv41_moe_routed(d_x_, lw.routed_experts, moe_ws_.shared_out,
+                                   d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_,
+                                   stream_, /*publish_mbox=*/&mbox_);
+      }
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
       const bool is_last = (L + 1 == kLayers);
       K::launch_dsv41_lamport_collect_mhc_rmsnorm(
@@ -2148,9 +2195,16 @@ struct Engine::Impl {
           /*residual_only=*/!is_last, stream_);
       std::swap(h_cur, h_alt);
     } else {
-      K::launch_dsv41_moe_routed(d_x_, lw.routed_experts, moe_ws_.shared_out,
-                                 d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_,
-                                 stream_);
+      if (weights_->tiervq_enabled) {
+        K::launch_dsv41_tiervq_moe_routed(
+            d_x_, lw.routed_experts, lw.tiervq_cold, moe_ws_.shared_out,
+            d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_, tvq_ws_, stream_,
+            cold_stream_, cold_start_ev_, cold_done_ev_);
+      } else {
+        K::launch_dsv41_moe_routed(d_x_, lw.routed_experts, moe_ws_.shared_out,
+                                   d_y_tmp_, m, kTopK, kSwigluLimit, moe_ws_,
+                                   stream_);
+      }
       if (tp_world_ > 1) all_reduce_bf16_inplace(d_y_tmp_, m);
       DSV41_CUDA_CHECK(cudaStreamWaitEvent(stream_, mhc_to_main_ev_, 0));
       K::launch_dsv41_hc_post(d_y_tmp_, h_cur, mhc_ws_.post, mhc_ws_.comb,
