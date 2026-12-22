@@ -1,0 +1,146 @@
+{
+  "benchmark": "2048_time_to_solve",
+  "version": "1.0",
+  "model": "inkling2-native",
+  "target_tile": 128,
+  "base_seed": 2048,
+  "reasoning_effort": "none",
+  "visual_budget_tokens": 2048,
+  "board_px": 336,
+  "fuse_frame_query": true,
+  "compact_action_tags": false,
+  "interleaved_dual_engine": true,
+  "video_fps": 60.0,
+  "attempts_run": 1,
+  "solved_target": true,
+  "time_to_target_wall_s": 2.74,
+  "time_to_target_decision_s": 2.492,
+  "total_wall_s": 2.74,
+  "total_decision_s": 2.492,
+  "best_max_tile": 128,
+  "best_score": 880,
+  "best_attempt_decision_ms_p50": 18.1,
+  "best_attempt_valid_interval_ms_p50": 20.1,
+  "best_attempt_valid_rate_pct": 84.8,
+  "fastest_milestones": {
+    "32": {
+      "wall_s": 0.971,
+      "decision_s": 0.88,
+      "cum_wall_s": 0.987,
+      "cum_decision_s": 0.88,
+      "moves": 30,
+      "valid_moves": 25,
+      "score": 152,
+      "attempt": 1
+    },
+    "64": {
+      "wall_s": 1.577,
+      "decision_s": 1.443,
+      "cum_wall_s": 1.593,
+      "cum_decision_s": 1.443,
+      "moves": 56,
+      "valid_moves": 43,
+      "score": 340,
+      "attempt": 1
+    },
+    "128": {
+      "wall_s": 2.719,
+      "decision_s": 2.492,
+      "cum_wall_s": 2.735,
+      "cum_decision_s": 2.492,
+      "moves": 105,
+      "valid_moves": 89,
+      "score": 880,
+      "attempt": 1
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "seed": 2048,
+      "outcome": "SOLVED_128",
+      "solved_target": true,
+      "target_tile": 128,
+      "final_max_tile": 128,
+      "final_score": 880,
+      "moves": 105,
+      "valid_moves": 89,
+      "valid_move_rate_pct": 84.8,
+      "total_wall_s": 2.719,
+      "decision_time_s": 2.492,
+      "harness_overhead_pct": 8.34,
+      "render_ms_mean": 1.62,
+      "first_turn_ms": 275.2,
+      "decision_ms_p50": 18.1,
+      "decision_ms_p90": 33.8,
+      "decision_ms_mean": 21.1,
+      "effective_valid_action_interval_ms_p50": 20.1,
+      "effective_valid_action_interval_ms_mean": 30.6,
+      "valid_moves_per_sec": 32.73,
+      "dual_interleaved_active": true,
+      "lane_counts": {
+        "0": 36,
+        "1": 35,
+        "2": 35
+      },
+      "superseded_count": 0,
+      "video_frames_streamed": 143,
+      "milestones": {
+        "32": {
+          "wall_s": 0.971,
+          "decision_s": 0.88,
+          "cum_wall_s": 0.987,
+          "cum_decision_s": 0.88,
+          "moves": 30,
+          "valid_moves": 25,
+          "score": 152
+        },
+        "64": {
+          "wall_s": 1.577,
+          "decision_s": 1.443,
+          "cum_wall_s": 1.593,
+          "cum_decision_s": 1.443,
+          "moves": 56,
+          "valid_moves": 43,
+          "score": 340
+        },
+        "128": {
+          "wall_s": 2.719,
+          "decision_s": 2.492,
+          "cum_wall_s": 2.735,
+          "cum_decision_s": 2.492,
+          "moves": 105,
+          "valid_moves": 89,
+          "score": 880
+        }
+      },
+      "final_grid": [
+        [
+          2,
+          2,
+          8,
+          2
+        ],
+        [
+          0,
+          0,
+          4,
+          16
+        ],
+        [
+          0,
+          4,
+          16,
+          2
+        ],
+        [
+          0,
+          4,
+          128,
+          8
+        ]
+      ],
+      "trace_len": 106
+    }
+  ]
+}

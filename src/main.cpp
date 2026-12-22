@@ -54,19 +54,19 @@ CommandOptions command_options(const std::string& command) {
              "abort", "realtime-port", "ipc-dir", "upstream-kind", "upstream-base-url",
              "upstream-model", "upstream-api-key", "upstream-variant",
              "upstream-cb-failures", "upstream-cb-cooldown", "vlm-entry",
-             "vlm-entry-endpoint", "vlm-secondary-entry",
+             "vlm-entry-endpoint", "vlm-ctrl-endpoint", "vlm-secondary-entry",
              "vlm-secondary-entry-endpoint", "vlm-secondary-ctrl-endpoint",
              "vlm-tertiary-entry", "vlm-tertiary-entry-endpoint",
              "vlm-tertiary-ctrl-endpoint",
              "vlm-quaternary-entry", "vlm-quaternary-entry-endpoint",
-             "vlm-quaternary-ctrl-endpoint",
+             "vlm-quaternary-ctrl-endpoint", "vlm-extra-lane",
              "image-entry", "image-entry-endpoint",
              "tts-entry", "tts-entry-endpoint", "video-entry",
              "video-entry-endpoint", "max-in-flight", "web-root",
              "online-rollout-config", "atd-endpoint",
              "realtime-system-prompt"},
             {"demo", "session-history"},
-            {}};
+            {"vlm-extra-lane"}};
   }
   // --next, --peer and --peer-gpu carry one name=value pair each and repeat.
   return {{"name", "recv", "coordinator", "abort", "next", "peer", "gpu-id", "peer-gpu"},
@@ -430,6 +430,37 @@ int run_serve(const Flags& flags) {
       api_config.vlm_quaternary_ctrl_endpoint = "ipc://" + cand_ctrl4;
     }
   }
+  struct ExtraVlmLane {
+    std::string name;
+    std::string ep;
+    std::string ctrl_ep;
+  };
+  std::vector<ExtraVlmLane> extra_vlm_lanes;
+  for (auto [it, end] = flags.equal_range("vlm-extra-lane"); it != end; ++it) {
+    const std::string& spec = it->second;
+    const size_t eq = spec.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+      std::cerr << "--vlm-extra-lane requires name=endpoint[|ctrl_endpoint]\n";
+      return usage();
+    }
+    ExtraVlmLane lane;
+    lane.name = spec.substr(0, eq);
+    const std::string rest = spec.substr(eq + 1);
+    const size_t bar = rest.find('|');
+    if (bar == std::string::npos) {
+      lane.ep = rest;
+    } else {
+      lane.ep = rest.substr(0, bar);
+      lane.ctrl_ep = rest.substr(bar + 1);
+    }
+    if (lane.ctrl_ep.empty() && lane.ep.rfind("ipc://", 0) == 0) {
+      const std::string cand = lane.ep.substr(6) + "-ctrl";
+      std::error_code ec;
+      if (std::filesystem::exists(cand, ec)) lane.ctrl_ep = "ipc://" + cand;
+    }
+    api_config.vlm_extra_ctrl_endpoints.push_back(lane.ctrl_ep);
+    extra_vlm_lanes.push_back(std::move(lane));
+  }
   const std::string image_name = flag(flags, "image-entry", "image");
   const std::string image_ep = flag(flags, "image-entry-endpoint");
   const std::string tts_name = flag(flags, "tts-entry", "tts");
@@ -519,6 +550,12 @@ int run_serve(const Flags& flags) {
       ensure_ipc_parent(vlm4_ep);
       coordinator.register_stage(vlm4_name, vlm4_ep, false);
     }
+    for (const auto& lane : extra_vlm_lanes) {
+      if (!lane.ep.empty()) {
+        ensure_ipc_parent(lane.ep);
+        coordinator.register_stage(lane.name, lane.ep, false);
+      }
+    }
   }
   // Optional output stages never gate /ready: a deployment without the image,
   // tts or video worker stays a healthy text server. require_ready stays false.
@@ -542,6 +579,9 @@ int run_serve(const Flags& flags) {
     if (!vlm2_ep.empty()) unified_config.vlm_secondary_stage = vlm2_name;
     if (!vlm3_ep.empty()) unified_config.vlm_extra_stages.push_back(vlm3_name);
     if (!vlm4_ep.empty()) unified_config.vlm_extra_stages.push_back(vlm4_name);
+    for (const auto& lane : extra_vlm_lanes) {
+      if (!lane.ep.empty()) unified_config.vlm_extra_stages.push_back(lane.name);
+    }
     unified_config.max_in_flight = static_cast<size_t>(max_in_flight);
     if (!image_ep.empty()) unified_config.image_stage = image_name;
     if (!tts_ep.empty()) unified_config.tts_stage = tts_name;

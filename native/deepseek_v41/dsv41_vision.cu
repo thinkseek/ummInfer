@@ -10,12 +10,14 @@
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1119,6 +1121,74 @@ __global__ void vit_p2p_allreduce_bias_bf16_kernel(
   reinterpret_cast<uint4*>(out)[idx] = ov;
 }
 
+struct Fp8Weight {
+  uint8_t* data = nullptr;
+  float* scale_dev = nullptr;
+};
+
+__global__ void vit_amax_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                     size_t n, float* __restrict__ d_amax) {
+  float local_max = 0.0f;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const size_t n4 = n >> 2;
+  const uint2* x4 = reinterpret_cast<const uint2*>(x);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n4; i += stride) {
+    const uint2 v = x4[i];
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+    const float2 f0 = __bfloat1622float2(b[0]);
+    const float2 f1 = __bfloat1622float2(b[1]);
+    local_max = fmaxf(local_max, fmaxf(fabsf(f0.x), fabsf(f0.y)));
+    local_max = fmaxf(local_max, fmaxf(fabsf(f1.x), fabsf(f1.y)));
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+  }
+  __shared__ float smem[8];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) smem[warp] = local_max;
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    if (lane == 0 && v > 0.0f) {
+      atomicMax(reinterpret_cast<int*>(d_amax), __float_as_int(v));
+    }
+  }
+}
+
+__global__ void vit_bf16_to_fp8_e4m3_kernel(const __nv_bfloat16* __restrict__ x,
+                                            size_t n,
+                                            const float* __restrict__ d_amax,
+                                            float* __restrict__ d_scale,
+                                            uint8_t* __restrict__ out) {
+  const float amax = *d_amax;
+  const float scale = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+  const float inv_scale = 1.0f / scale;
+  const size_t idx =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx == 0) *d_scale = scale;
+  const size_t n4 = n >> 2;
+  if (idx >= n4) return;
+  const uint2 v = reinterpret_cast<const uint2*>(x)[idx];
+  const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+  const float2 f0 = __bfloat1622float2(b[0]);
+  const float2 f1 = __bfloat1622float2(b[1]);
+  __nv_fp8_e4m3 q0(f0.x * inv_scale);
+  __nv_fp8_e4m3 q1(f0.y * inv_scale);
+  __nv_fp8_e4m3 q2(f1.x * inv_scale);
+  __nv_fp8_e4m3 q3(f1.y * inv_scale);
+  const uint32_t packed =
+      static_cast<uint32_t>(q0.__x) |
+      (static_cast<uint32_t>(q1.__x) << 8) |
+      (static_cast<uint32_t>(q2.__x) << 16) |
+      (static_cast<uint32_t>(q3.__x) << 24);
+  reinterpret_cast<uint32_t*>(out)[idx] = packed;
+}
+
 struct VitBlockWeights {
   __nv_bfloat16* norm1_w = nullptr;  // [1024]
   __nv_bfloat16* wqkv_w = nullptr;   // [3072, 1024]
@@ -1128,6 +1198,10 @@ struct VitBlockWeights {
   __nv_bfloat16* norm2_w = nullptr;  // [1024]
   __nv_bfloat16* mlp_w1 = nullptr;   // [5632, 1024]
   __nv_bfloat16* mlp_w2 = nullptr;   // [1024, 2816]
+  Fp8Weight wqkv_fp8{};
+  Fp8Weight wo_fp8{};
+  Fp8Weight mlp_w1_fp8{};
+  Fp8Weight mlp_w2_fp8{};
 };
 
 struct GemmKey {
@@ -1322,10 +1396,12 @@ struct Dsv41VisionEncoder::Impl {
 
   cublasLtHandle_t lt_handle = nullptr;
   cublasLtMatmulDesc_t op_desc = nullptr;
+  cublasLtMatmulDesc_t op_desc_fp8 = nullptr;
   cublasLtMatmulPreference_t pref = nullptr;
   void* lt_ws = nullptr;
   size_t lt_ws_bytes = 32u << 20;
   cudaStream_t own_stream = nullptr;
+  bool use_fp8_vit = true;
 
   std::vector<void*> weight_allocs;
   size_t weights_vram_bytes = 0;
@@ -1350,6 +1426,8 @@ struct Dsv41VisionEncoder::Impl {
   __nv_bfloat16* align_b1 = nullptr;      // [5120]
   __nv_bfloat16* align_w2 = nullptr;      // [5120, 5120]
   __nv_bfloat16* align_b2 = nullptr;      // [5120]
+  Fp8Weight align_w1_fp8{};
+  Fp8Weight align_w2_fp8{};
 
   // Optional learned span delimiters [5120]
   __nv_bfloat16* image_start = nullptr;
@@ -1379,10 +1457,14 @@ struct Dsv41VisionEncoder::Impl {
   __nv_bfloat16* ws_align_mid = nullptr;   // [M_llm, 5120]
   __nv_bfloat16* ws_align_out = nullptr;   // [M_llm, 5120]
   __nv_bfloat16* ws_span_out = nullptr;    // [M_span, 5120]
+  uint8_t* ws_x_fp8 = nullptr;             // [max(N*I_loc, M_llm*Adim)]
+  float* ws_act_amax = nullptr;            // [1]
+  float* ws_act_scale = nullptr;           // [1]
   float* ws_fp32_out = nullptr;            // [M_llm, 5120] (lazy-allocated)
   size_t ws_fp32_out_elems = 0;
 
   std::unordered_map<GemmKey, CachedGemmPlan, GemmKeyHash> gemm_cache;
+  std::unordered_map<GemmKey, CachedGemmPlan, GemmKeyHash> gemm_fp8_cache;
 
   // Pinned staging for host patches (one reusable buffer). Callers synchronize
   // the stream before issuing the next encode (engine prepare_vision_inputs
@@ -1456,6 +1538,13 @@ struct Dsv41VisionEncoder::Impl {
       if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
     }
     gemm_cache.clear();
+    for (auto& kv : gemm_fp8_cache) {
+      if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+      if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+      if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+    }
+    gemm_fp8_cache.clear();
+    if (op_desc_fp8) cublasLtMatmulDescDestroy(op_desc_fp8);
     free_workspace();
     if (ws_proj_a) cudaFree(ws_proj_a);
     if (ws_proj_b) cudaFree(ws_proj_b);
@@ -1501,6 +1590,9 @@ struct Dsv41VisionEncoder::Impl {
     df(ws_align_mid);
     df(ws_align_out);
     df(ws_span_out);
+    df(ws_x_fp8);
+    df(ws_act_amax);
+    df(ws_act_scale);
     df(ws_fp32_out);
     ws_cap_patches = 0;
     ws_cap_llm_toks = 0;
@@ -1596,6 +1688,18 @@ struct Dsv41VisionEncoder::Impl {
         op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_t, sizeof(trans_t)));
     DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
         op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_n, sizeof(trans_n)));
+    const char* fp8_env = std::getenv("UMM_DSV41_VIT_FP8");
+    use_fp8_vit = !(fp8_env != nullptr && fp8_env[0] == '0' && fp8_env[1] == '\0');
+    DSV41_CUBLAS_CHECK(
+        cublasLtMatmulDescCreate(&op_desc_fp8, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        op_desc_fp8, CUBLASLT_MATMUL_DESC_TRANSA, &trans_t, sizeof(trans_t)));
+    DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        op_desc_fp8, CUBLASLT_MATMUL_DESC_TRANSB, &trans_n, sizeof(trans_n)));
+    const int8_t fast_accum = 1;
+    DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        op_desc_fp8, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
+        sizeof(fast_accum)));
     DSV41_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
     DSV41_CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes,
@@ -1615,8 +1719,39 @@ struct Dsv41VisionEncoder::Impl {
         throw std::invalid_argument("vision TP world must divide H, D, I, Ldim");
       }
     }
+    auto quantize_weight_fp8 = [&](const __nv_bfloat16* w_bf16,
+                                   size_t elems) -> Fp8Weight {
+      Fp8Weight fw{};
+      if (!use_fp8_vit || elems == 0 || (elems & 3u) != 0u) return fw;
+      void* d_q = nullptr;
+      void* d_sc = nullptr;
+      void* d_am = nullptr;
+      DSV41_CUDA_CHECK(cudaMalloc(&d_q, elems));
+      DSV41_CUDA_CHECK(cudaMalloc(&d_sc, sizeof(float)));
+      DSV41_CUDA_CHECK(cudaMalloc(&d_am, sizeof(float)));
+      weight_allocs.push_back(d_q);
+      weight_allocs.push_back(d_sc);
+      weights_vram_bytes += elems + sizeof(float);
+      DSV41_CUDA_CHECK(cudaMemsetAsync(d_am, 0, sizeof(float), own_stream));
+      vit_amax_bf16_kernel<<<64, 256, 0, own_stream>>>(
+          w_bf16, elems, static_cast<float*>(d_am));
+      const size_t n4 = elems >> 2;
+      vit_bf16_to_fp8_e4m3_kernel<<<static_cast<unsigned>((n4 + 255) / 256),
+                                    256, 0, own_stream>>>(
+          w_bf16, elems, static_cast<float*>(d_am), static_cast<float*>(d_sc),
+          static_cast<uint8_t*>(d_q));
+      DSV41_CUDA_CHECK(cudaStreamSynchronize(own_stream));
+      cudaFree(d_am);
+      fw.data = static_cast<uint8_t*>(d_q);
+      fw.scale_dev = static_cast<float*>(d_sc);
+      return fw;
+    };
+
     patch_w = upload_bf16(st, "vision.patch_embed.proj.weight");
     patch_b = upload_bf16(st, "vision.patch_embed.proj.bias");
+    const size_t d_loc = static_cast<size_t>(D / tp_world);
+    const size_t i_loc = static_cast<size_t>(I / tp_world);
+    const size_t l_loc = static_cast<size_t>(Ldim / tp_world);
     blocks.resize(static_cast<size_t>(vc.num_hidden_layers));
     for (int l = 0; l < vc.num_hidden_layers; ++l) {
       const std::string pfx = "vision.blocks." + std::to_string(l) + ".";
@@ -1629,12 +1764,18 @@ struct Dsv41VisionEncoder::Impl {
       b.norm2_w = upload_bf16(st, pfx + "norm2.weight");
       b.mlp_w1 = upload_bf16_row_bands(st, pfx + "mlp.w1.weight", 2, I, D);
       b.mlp_w2 = upload_bf16_col_slice(st, pfx + "mlp.w2.weight", D, I);
+      b.wqkv_fp8 = quantize_weight_fp8(b.wqkv_w, 3u * d_loc * D);
+      b.wo_fp8 = quantize_weight_fp8(b.wo_w, static_cast<size_t>(D) * d_loc);
+      b.mlp_w1_fp8 = quantize_weight_fp8(b.mlp_w1, 2u * i_loc * D);
+      b.mlp_w2_fp8 = quantize_weight_fp8(b.mlp_w2, static_cast<size_t>(D) * i_loc);
     }
     final_norm_w = upload_bf16(st, "vision.norm.weight");
     align_w1 = upload_bf16_row_bands(st, "aligner.w1.weight", 1, Ldim, Adim);
     align_b1 = upload_bf16_row_bands(st, "aligner.w1.bias", 1, Ldim, 1);
     align_w2 = upload_bf16_col_slice(st, "aligner.w2.weight", Ldim, Ldim);
     align_b2 = upload_bf16(st, "aligner.w2.bias");
+    align_w1_fp8 = quantize_weight_fp8(align_w1, l_loc * Adim);
+    align_w2_fp8 = quantize_weight_fp8(align_w2, static_cast<size_t>(Ldim) * l_loc);
 
     if (st.contains("image_start") && st.contains("image_newline") &&
         st.contains("image_end")) {
@@ -1691,6 +1832,9 @@ struct Dsv41VisionEncoder::Impl {
     dalloc(ws_align_mid, nl * Ldim_loc);
     dalloc(ws_align_out, nl * Ldim);
     dalloc(ws_span_out, ns * Ldim);
+    dalloc(ws_x_fp8, std::max(np * std::max(D, I_loc), nl * Adim));
+    dalloc(ws_act_amax, 1);
+    dalloc(ws_act_scale, 1);
     // ws_fp32_out (~60 MiB/GPU) is only used by offline FP32 host-parity tests;
     // allocate it lazily inside encode_patches_to_host_fp32().
   }
@@ -1738,6 +1882,75 @@ struct Dsv41VisionEncoder::Impl {
   void gemm_bf16_f32out(const __nv_bfloat16* X, const __nv_bfloat16* W,
                         float* Y, int M, int N, int K, cudaStream_t stream) {
     gemm_bf16_impl(X, W, Y, M, N, K, true, stream);
+  }
+
+  // Hopper SM90 FP8 E4M3 W8A8 GEMM (2x TensorCore TFLOPS, 100% CUDA-Graph safe).
+  // Falls back cleanly to BF16 whenever shapes are not 16-aligned or FP8 disabled.
+  void gemm_linear(const __nv_bfloat16* X, const __nv_bfloat16* W_bf16,
+                   const Fp8Weight& W_fp8, __nv_bfloat16* Y, int M, int N,
+                   int K, cudaStream_t stream) {
+    if (!use_fp8_vit || W_fp8.data == nullptr || W_fp8.scale_dev == nullptr ||
+        (M & 15) != 0 || (N & 15) != 0 || (K & 15) != 0) {
+      gemm_bf16(X, W_bf16, Y, M, N, K, stream);
+      return;
+    }
+    const size_t x_elems = static_cast<size_t>(M) * K;
+    DSV41_CUDA_CHECK(cudaMemsetAsync(ws_act_amax, 0, sizeof(float), stream));
+    vit_amax_bf16_kernel<<<64, 256, 0, stream>>>(X, x_elems, ws_act_amax);
+    const size_t n4 = x_elems >> 2;
+    vit_bf16_to_fp8_e4m3_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256,
+                                  0, stream>>>(X, x_elems, ws_act_amax,
+                                               ws_act_scale, ws_x_fp8);
+
+    GemmKey key{M, N, K, 2};
+    auto it = gemm_fp8_cache.find(key);
+    if (it == gemm_fp8_cache.end()) {
+      CachedGemmPlan plan;
+      DSV41_CUBLAS_CHECK(
+          cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_8F_E4M3, K, N, K));
+      DSV41_CUBLAS_CHECK(
+          cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_8F_E4M3, K, M, K));
+      DSV41_CUBLAS_CHECK(
+          cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, N, M, N));
+      const float* a_sc = W_fp8.scale_dev;
+      const float* b_sc = ws_act_scale;
+      DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+          op_desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc,
+          sizeof(a_sc)));
+      DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+          op_desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc,
+          sizeof(b_sc)));
+      cublasLtMatmulHeuristicResult_t heur{};
+      int returned = 0;
+      const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+          lt_handle, op_desc_fp8, plan.a_desc, plan.b_desc, plan.c_desc,
+          plan.c_desc, pref, 1, &heur, &returned);
+      if (st != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        cublasLtMatrixLayoutDestroy(plan.a_desc);
+        cublasLtMatrixLayoutDestroy(plan.b_desc);
+        cublasLtMatrixLayoutDestroy(plan.c_desc);
+        gemm_bf16(X, W_bf16, Y, M, N, K, stream);
+        return;
+      }
+      plan.algo = heur.algo;
+      it = gemm_fp8_cache.emplace(key, plan).first;
+    }
+    const auto& plan = it->second;
+    const float* a_sc = W_fp8.scale_dev;
+    const float* b_sc = ws_act_scale;
+    DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        op_desc_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc,
+        sizeof(a_sc)));
+    DSV41_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        op_desc_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc,
+        sizeof(b_sc)));
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    DSV41_CUBLAS_CHECK(cublasLtMatmul(lt_handle, op_desc_fp8, &alpha,
+                                      W_fp8.data, plan.a_desc, ws_x_fp8,
+                                      plan.b_desc, &beta, Y, plan.c_desc, Y,
+                                      plan.c_desc, &plan.algo, lt_ws,
+                                      lt_ws_bytes, stream));
   }
 
   void run_vit_body(int n_vit_h, int n_vit_w, cudaStream_t stream) {
@@ -1799,7 +2012,8 @@ struct Dsv41VisionEncoder::Impl {
       // norm1 -> wqkv -> split + 2D RoPE -> FlashAttn -> wo + bias + residual
       rmsnorm_bf16_kernel<<<N, 256, 0, stream>>>(ws_hidden, blk.norm1_w,
                                                  ws_norm, N, D, kVitEps);
-      gemm_bf16(ws_norm, blk.wqkv_w, ws_qkv, N, 3 * D_loc, D, stream);
+      gemm_linear(ws_norm, blk.wqkv_w, blk.wqkv_fp8, ws_qkv, N, 3 * D_loc, D,
+                  stream);
       split_qkv_rope2d_kernel<<<dim3(N, H_loc), 32, 0, stream>>>(
           ws_qkv, blk.wqkv_b, ws_cos, ws_sin, ws_q, ws_k, ws_v, N, H_loc);
       {
@@ -1810,14 +2024,15 @@ struct Dsv41VisionEncoder::Impl {
                 ws_q, ws_k, ws_v, ws_attn_out, N, H_loc, scale_log2);
       }
       if (use_tp) {
-        gemm_bf16(ws_attn_out, blk.wo_w, ws_proj_a, N, D, D_loc, stream);
+        gemm_linear(ws_attn_out, blk.wo_w, blk.wo_fp8, ws_proj_a, N, D, D_loc,
+                    stream);
         p2p_barrier();
         vit_p2p_allreduce_residual_add_bf16_kernel
             <<<static_cast<unsigned>((n_vec_d + 255) / 256), 256, 0, stream>>>(
                 ws_hidden, peer_proj_a[0], peer_proj_a[1], peer_proj_a[2],
                 peer_proj_a[3], blk.wo_b, N, D, tp_world);
       } else {
-        gemm_bf16(ws_attn_out, blk.wo_w, ws_proj, N, D, D, stream);
+        gemm_linear(ws_attn_out, blk.wo_w, blk.wo_fp8, ws_proj, N, D, D, stream);
         const int total = N * D;
         residual_add_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             ws_hidden, ws_proj, blk.wo_b, N, D);
@@ -1826,21 +2041,24 @@ struct Dsv41VisionEncoder::Impl {
       // norm2 -> w1 (no bias) -> SwiGLU -> w2 (no bias) + residual
       rmsnorm_bf16_kernel<<<N, 256, 0, stream>>>(ws_hidden, blk.norm2_w,
                                                  ws_norm, N, D, kVitEps);
-      gemm_bf16(ws_norm, blk.mlp_w1, ws_mlp_w1, N, 2 * I_loc, D, stream);
+      gemm_linear(ws_norm, blk.mlp_w1, blk.mlp_w1_fp8, ws_mlp_w1, N, 2 * I_loc,
+                  D, stream);
       {
         const int total = N * I_loc;
         swiglu_split_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             ws_mlp_w1, ws_mlp_act, N, I_loc);
       }
       if (use_tp) {
-        gemm_bf16(ws_mlp_act, blk.mlp_w2, ws_proj_b, N, D, I_loc, stream);
+        gemm_linear(ws_mlp_act, blk.mlp_w2, blk.mlp_w2_fp8, ws_proj_b, N, D,
+                    I_loc, stream);
         p2p_barrier();
         vit_p2p_allreduce_residual_add_bf16_kernel
             <<<static_cast<unsigned>((n_vec_d + 255) / 256), 256, 0, stream>>>(
                 ws_hidden, peer_proj_b[0], peer_proj_b[1], peer_proj_b[2],
                 peer_proj_b[3], nullptr, N, D, tp_world);
       } else {
-        gemm_bf16(ws_mlp_act, blk.mlp_w2, ws_proj, N, D, I, stream);
+        gemm_linear(ws_mlp_act, blk.mlp_w2, blk.mlp_w2_fp8, ws_proj, N, D, I,
+                    stream);
         const int total = N * D;
         residual_add_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
             ws_hidden, ws_proj, nullptr, N, D);
@@ -1854,15 +2072,16 @@ struct Dsv41VisionEncoder::Impl {
     // 5. Aligner: 3x3 channel-first unfold -> w1 + b1 + erf-GELU -> w2 + b2
     aligner_unfold_bf16_kernel<<<M_llm, 256, 0, stream>>>(
         ws_norm, ws_unfold, n_vit_h, n_vit_w, n_llm_h, n_llm_w, D, r);
-    gemm_bf16(ws_unfold, align_w1, ws_align_mid, M_llm, Ldim_loc, Adim, stream);
+    gemm_linear(ws_unfold, align_w1, align_w1_fp8, ws_align_mid, M_llm,
+                Ldim_loc, Adim, stream);
     {
       const int total = M_llm * Ldim_loc;
       bias_gelu_erf_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
           ws_align_mid, align_b1, M_llm, Ldim_loc);
     }
     if (use_tp) {
-      gemm_bf16(ws_align_mid, align_w2, ws_align_p2p, M_llm, Ldim,
-                Ldim_loc, stream);
+      gemm_linear(ws_align_mid, align_w2, align_w2_fp8, ws_align_p2p, M_llm,
+                  Ldim, Ldim_loc, stream);
       p2p_barrier();
       const size_t n_vec_l = (static_cast<size_t>(M_llm) * Ldim) >> 3;
       vit_p2p_allreduce_bias_bf16_kernel
@@ -1874,7 +2093,8 @@ struct Dsv41VisionEncoder::Impl {
       // before any peer enters the next frame's graph!
       p2p_barrier();
     } else {
-      gemm_bf16(ws_align_mid, align_w2, ws_align_out, M_llm, Ldim, Ldim, stream);
+      gemm_linear(ws_align_mid, align_w2, align_w2_fp8, ws_align_out, M_llm,
+                  Ldim, Ldim, stream);
       const int total = M_llm * Ldim;
       add_bias_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
           ws_align_out, align_b2, M_llm, Ldim);

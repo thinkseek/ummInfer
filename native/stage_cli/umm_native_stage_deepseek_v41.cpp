@@ -1556,7 +1556,9 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                   << " cmds=" << sky_filter.commands().size()
                   << " dspark_rounds=" << gen.mtp_rounds
                   << " dspark_acc=" << gen.mtp_accepted
-                  << " prefill_ms=" << std::fixed << std::setprecision(2)
+                  << " vision_ms=" << std::fixed << std::setprecision(2)
+                  << after_st.last_vision_ms
+                  << " prefill_ms=" << std::setprecision(2)
                   << gen.prefill_ms
                   << " ttft_ms=" << std::setprecision(2)
                   << (first_visible_ttft_ms >= 0.0 ? first_visible_ttft_ms

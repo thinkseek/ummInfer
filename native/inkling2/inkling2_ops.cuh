@@ -474,7 +474,8 @@ void launch_attention(const dev_bf16* q, const dev_bf16* k_pool,
                       const dev_bf16* gate_raw_or_null = nullptr,
                       int kv_ring_mask = 0, const dev_bf16* k_new = nullptr,
                       const dev_bf16* v_new = nullptr, int q_heads = 24,
-                      int kv_heads = 8);
+                      int kv_heads = 8, float* split_acc = nullptr,
+                      float* split_ml = nullptr);
 
 // FP8 E4M3 PagedAttention (on-the-fly SM90 e4m3x2_to_half2 dequant).
 void launch_attention_fp8(const dev_bf16* q, const uint8_t* k_pool_fp8,

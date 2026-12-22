@@ -306,10 +306,10 @@ class LiveVisualCtrlClient {
   std::thread worker_;
 };
 
-// Background Hopper NVLink CUDA IPC physical KV sync pool across up to 4 lanes.
+// Background Hopper NVLink CUDA IPC physical KV sync pool across up to 8 lanes.
 class KvIpcSyncPool {
  public:
-  static constexpr int kMaxLanes = 4;
+  static constexpr int kMaxLanes = 8;
   struct SyncJob {
     std::string session_base;
     int src_lane = 0;

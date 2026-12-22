@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "umminfer/pipeline/pipeline.hpp"
 
@@ -57,11 +58,12 @@ struct ApiConfig {
   // VLM entry stage (`<vlm-entry-endpoint>-ctrl`). Prevents cross-model stale
   // socket pickup when serving DeepSeek-V4.1 alongside an older inkling2 IPC dir.
   std::string vlm_ctrl_endpoint;
-  // Wave 154/155/170: Opt-in secondary/tertiary/quaternary VLM visual-memory
-  // control sockets for physical N-Way Shared-KV Interleaved Async (`Lane 1..3`).
+  // Wave 154/155/170/172: Opt-in secondary..8th VLM visual-memory control
+  // sockets for physical N-Way Shared-KV Interleaved Async (`Lane 1..7`).
   std::string vlm_secondary_ctrl_endpoint;
   std::string vlm_tertiary_ctrl_endpoint;
   std::string vlm_quaternary_ctrl_endpoint;
+  std::vector<std::string> vlm_extra_ctrl_endpoints;
   // Opt-in system prompt prepended to realtime spoken turns (e.g. spoken
   // homophone correction & concise conversational style). Empty keeps legacy
   // single-user-message payloads unchanged.
