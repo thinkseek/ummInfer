@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Diagram 1 — Single-Stream Latency Cascade (1,745 ms to 7.5 ms)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1200px; height: 640px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    color: #0f172a; overflow: hidden;
+  }
+  .canvas {
+    width: 1200px; height: 640px; background: #ffffff;
+    padding: 38px 46px 34px 46px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .header {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    border-bottom: 2px solid #e2e8f0; padding-bottom: 14px;
+  }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
+  .legend { display: flex; gap: 16px; font-size: 12px; font-weight: 700; color: #475569; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+
+  .grid {
+    display: grid; grid-template-columns: 1.18fr 0.82fr; gap: 26px;
+    flex: 1; margin: 22px 0 14px 0; align-items: stretch;
+  }
+  .panel {
+    border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 20px 22px;
+    background: #ffffff; display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .panel-head {
+    display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px;
+  }
+  .panel-title { font-size: 16px; font-weight: 800; color: #0f172a; }
+  .panel-meta { font-size: 12px; font-weight: 700; color: #64748b; }
+
+  .bars { display: flex; flex-direction: column; gap: 13px; flex: 1; justify-content: center; }
+  .row { display: grid; grid-template-columns: 215px 1fr 118px; align-items: center; gap: 12px; }
+  .lbl { font-size: 12.5px; font-weight: 700; color: #1e293b; line-height: 1.25; }
+  .lbl span { display: block; font-size: 11px; font-weight: 500; color: #64748b; margin-top: 2px; }
+  .track {
+    height: 28px; background: #f1f5f9; border-radius: 7px; overflow: hidden;
+    display: flex; align-items: center;
+  }
+  .fill {
+    height: 100%; border-radius: 7px; display: flex; align-items: center;
+    padding-left: 10px; font-size: 11.5px; font-weight: 800; color: #ffffff;
+    white-space: nowrap;
+  }
+  .fill.muted { background: #94a3b8; }
+  .fill.slate { background: #475569; }
+  .fill.blue { background: #1d4ed8; }
+  .fill.hero { background: #c84b31; }
+  .val { text-align: right; font-size: 13.5px; font-weight: 800; color: #0f172a; }
+  .val.hero { color: #c84b31; }
+  .val.blue { color: #1d4ed8; }
+  .val span { display: block; font-size: 11px; font-weight: 600; color: #64748b; }
+
+  .ds-cards { display: flex; flex-direction: column; gap: 12px; flex: 1; justify-content: center; }
+  .card {
+    border: 1.5px solid #cbd5e1; border-radius: 11px; padding: 13px 15px; background: #f8fafc;
+  }
+  .card.blue { border-color: #1d4ed8; background: #eff6ff; }
+  .card.hero { border: 2px solid #b5381f; background: #c84b31; color: #ffffff; }
+  .ck { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; }
+  .card.blue .ck { color: #1d4ed8; }
+  .card.hero .ck { color: #fde6df; }
+  .cm { display: flex; justify-content: space-between; align-items: baseline; margin-top: 4px; }
+  .ct { font-size: 15px; font-weight: 800; color: #0f172a; }
+  .card.hero .ct { color: #ffffff; }
+  .cn { font-size: 20px; font-weight: 900; color: #1d4ed8; letter-spacing: -0.02em; }
+  .card.hero .cn { color: #ffffff; }
+  .cd { font-size: 12px; color: #334155; margin-top: 4px; line-height: 1.4; }
+  .card.hero .cd { color: #fff5f2; }
+
+  .footer {
+    display: flex; justify-content: space-between; font-size: 11.5px; color: #64748b;
+    border-top: 1px solid #e2e8f0; padding-top: 10px; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div>
+      <div class="title">Pure C++/CUDA Single-Stream Latency Cascade</div>
+      <div class="subtitle">Measured end-to-end on live Hopper H20 GPUs under continuous 30–60 FPS video</div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#94a3b8"></i>Baseline</span>
+      <span><i class="dot" style="background:#1d4ed8"></i>Hopper Kernels</span>
+      <span><i class="dot" style="background:#c84b31"></i>Sub-10 ms / Breakthrough</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">Inkling-2-Mini Reflex Path</div>
+        <div class="panel-meta">Log-scale bar · 2048 Pure Pixels</div>
+      </div>
+      <div class="bars">
+        <div class="row">
+          <div class="lbl">2-Pass XML Baseline<span>1 GPU · live Chrome</span></div>
+          <div class="track"><div class="fill muted" style="width:100%">1,745 ms</div></div>
+          <div class="val">1,745 ms<span>0.6 FPS</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">Single-Pass Fused<span>1 GPU · 160px</span></div>
+          <div class="track"><div class="fill slate" style="width:55%">154.2 ms</div></div>
+          <div class="val">154.2 ms<span>6.5 FPS</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">1-Token Reflex<span>1 GPU · 0 ms decode</span></div>
+          <div class="track"><div class="fill slate" style="width:38%">60.2 ms</div></div>
+          <div class="val">60.2 ms<span>16.6 FPS</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">3-GPU Interleaved Pool<span>3 GPUs · Wave 155</span></div>
+          <div class="track"><div class="fill blue" style="width:24%"></div><span style="margin-left:8px;font-size:11.5px;font-weight:800;color:#1d4ed8">94.8x</span></div>
+          <div class="val blue">18.4 ms<span>54.3 FPS</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">Split-KV FA2 + 336px HD<span>3 GPUs · 9x pixels · 60 FPS vid</span></div>
+          <div class="track"><div class="fill blue" style="width:23%"></div><span style="margin-left:8px;font-size:11.5px;font-weight:800;color:#1d4ed8">96.4x</span></div>
+          <div class="val blue">18.1 ms<span>55.2 FPS</span></div>
+        </div>
+        <div class="row">
+          <div class="lbl">Split-KV FA2 + Zero Spike<span>3 GPUs · 112px · 60 FPS vid</span></div>
+          <div class="track"><div class="fill hero" style="width:11%"></div><span style="margin-left:8px;font-size:12px;font-weight:900;color:#c84b31">232.7x faster</span></div>
+          <div class="val hero">7.5 ms<span>133.3 FPS</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">DeepSeek-V4.1 TP4 Path</div>
+        <div class="panel-meta">4x H20 · Full Frontier Brain</div>
+      </div>
+      <div class="ds-cards">
+        <div class="card hero">
+          <div class="ck">GPU nvJPEG + FP8 E4M3 ViT + Zero-Sync</div>
+          <div class="cm"><div class="ct">160px 1-Token Reflex</div><div class="cn">58.2 ms</div></div>
+          <div class="cd">Down from 127.9 ms (2.20x faster). T-&gt;64 drops from 10.1 s to 3.64 s with 92.7% valid moves.</div>
+        </div>
+        <div class="card blue">
+          <div class="ck">Full 1280x720 Desktop Grounding</div>
+          <div class="cm"><div class="ct">720p Click Action p50</div><div class="cn">173.3 ms</div></div>
+          <div class="cd">Vision drops to 22.7 ms and prefill to 94–99 ms. 10/10 targets hit at exact 0.0 px error.</div>
+        </div>
+        <div class="card">
+          <div class="ck">Lossless Stochastic TP4 DSpark k=5</div>
+          <div class="cm"><div class="ct">Coding &amp; Reasoning Decode</div><div class="cn">572 tok/s</div></div>
+          <div class="cd">Sharded Lamport rejection sampling unlocks 3.14x faster temp&gt;0 decode. 3-file bugfix completes in 5.5 s.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>ummInfer · Pure C++20 / CUDA SM90 · Zero Python Inference Stages</span>
+    <span>All latencies verified live on H20 GPUs · Zero synthetic padding</span>
+  </div>
+</div>
+</body>
+</html>

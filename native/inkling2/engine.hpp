@@ -304,6 +304,43 @@ class Engine {
       const std::string& dst_session_id, const KvIpcDescriptor& desc,
       const StreamVisualMemoryConfig& cfg);
 
+  // Wave 174: Cross-node / RoCEv2 GPUDirect RDMA (nvidia_peermem) zero-copy
+  // physical HBM3 KV transport — registers live `ipc_kv_slab_` / `ipc_rx_slab_`
+  // directly as ibv_mr memory regions (zero host DRAM bounce).
+  struct KvGdrEndpoint {
+    std::string ib_dev;
+    std::string gid_hex;  // 16-byte RoCEv2 GID hex-encoded (32 hex chars)
+    uint16_t lid = 0;
+    uint32_t psn = 0;
+    uint32_t mtu = 4096;
+    int ib_port = 1;
+    int gid_index = 3;
+    int traffic_class = 0;
+    std::vector<uint32_t> qp_nums;
+    uint64_t remote_addr = 0;
+    uint32_t rkey = 0;
+    uint64_t buffer_bytes = 0;
+    int64_t peermem_refcnt = -1;
+  };
+
+  struct KvGdrDescriptor {
+    KvIpcDescriptor base;
+    uint64_t remote_addr = 0;
+    uint32_t rkey = 0;
+    double rdma_ms = 0.0;
+    double unpack_ms = 0.0;
+  };
+
+  KvGdrEndpoint stream_visual_gdr_init(const std::string& ib_dev,
+                                       int gid_index = 3, int num_qps = 4,
+                                       size_t slab_bytes = 256u << 20);
+  void stream_visual_gdr_connect(const KvGdrEndpoint& remote);
+  KvGdrDescriptor stream_visual_export_gdr(const std::string& session_id);
+  StreamVisualMemoryStats stream_visual_import_gdr(
+      const std::string& dst_session_id, const KvGdrDescriptor& desc,
+      const StreamVisualMemoryConfig& cfg, double* out_rdma_ms = nullptr,
+      double* out_unpack_ms = nullptr);
+
   GenResult stream_visual_query(const std::string& session_id,
                                 const std::vector<int>& query_token_ids,
                                 int max_new_tokens, bool use_mtp = false,

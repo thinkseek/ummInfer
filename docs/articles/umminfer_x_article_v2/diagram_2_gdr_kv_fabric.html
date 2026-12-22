@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Diagram 2 — 400G RoCEv2 GPUDirect RDMA Visual KV Pool</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1200px; height: 600px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    color: #0f172a; overflow: hidden;
+  }
+  .canvas {
+    width: 1200px; height: 600px; background: #ffffff;
+    padding: 36px 46px 32px 46px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .header {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    border-bottom: 2px solid #e2e8f0; padding-bottom: 14px;
+  }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
+  .badge {
+    font-size: 12px; font-weight: 800; color: #c84b31; background: #fff5f2;
+    border: 1.5px solid #f4b8aa; padding: 6px 12px; border-radius: 8px;
+  }
+
+  .flow {
+    display: grid; grid-template-columns: 310px 64px 290px 64px 310px;
+    align-items: stretch; justify-content: center; margin: 20px 0 14px 0; flex: 1;
+  }
+  .node {
+    border: 2px solid #cbd5e1; border-radius: 14px; padding: 18px;
+    background: #f8fafc; display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .node.src { border-color: #1d4ed8; background: #eff6ff; }
+  .node.fabric { border-color: #b5381f; background: #c84b31; color: #ffffff; box-shadow: 0 10px 24px rgba(200,75,49,0.2); }
+  .node.dst { border-color: #15803d; background: #f0fdf4; }
+
+  .nk { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.07em; color: #64748b; }
+  .node.src .nk { color: #1d4ed8; }
+  .node.fabric .nk { color: #fde6df; }
+  .node.dst .nk { color: #15803d; }
+
+  .nt { font-size: 18px; font-weight: 800; margin-top: 4px; color: #0f172a; }
+  .node.fabric .nt { color: #ffffff; }
+
+  .step-box {
+    background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 10px;
+    padding: 11px 12px; margin-top: 10px;
+  }
+  .node.fabric .step-box { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.3); }
+  .st-t { font-size: 12.5px; font-weight: 800; color: #0f172a; }
+  .node.fabric .st-t { color: #ffffff; }
+  .st-d { font-size: 11.5px; color: #475569; margin-top: 3px; line-height: 1.4; }
+  .node.fabric .st-d { color: #fff5f2; }
+
+  .arrow {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #c84b31; font-weight: 900; font-size: 28px; gap: 6px;
+  }
+  .arrow span { font-size: 10.5px; font-weight: 800; color: #475569; text-align: center; line-height: 1.2; }
+
+  .strip {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 10px;
+  }
+  .kpi {
+    border: 1.5px solid #e2e8f0; border-radius: 10px; padding: 11px 14px; background: #ffffff;
+  }
+  .kpi.em { border-color: #c84b31; background: #fff5f2; }
+  .kl { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.04em; }
+  .kv { font-size: 19px; font-weight: 900; color: #0f172a; margin-top: 2px; }
+  .kpi.em .kv { color: #c84b31; }
+  .ks { font-size: 11px; color: #475569; margin-top: 2px; }
+
+  .footer {
+    display: flex; justify-content: space-between; font-size: 11.5px; color: #64748b;
+    border-top: 1px solid #e2e8f0; padding-top: 10px; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div>
+      <div class="title">Zero-Copy 400G GPUDirect RDMA Visual KV Pool</div>
+      <div class="subtitle">Live Inkling-2-Mini HBM3-to-HBM3 KV migration bypassing host CPU and system RAM</div>
+    </div>
+    <div class="badge">nvidia_peermem refcnt: 0 -&gt; 4 -&gt; 0</div>
+  </div>
+
+  <div class="flow">
+    <div class="node src">
+      <div>
+        <div class="nk">Node A · Vision Prefill</div>
+        <div class="nt">GPU 1 + mlx5_1</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">1. Ingest 720p Screen Frame</div>
+        <div class="st-d">Encodes 1280x720 JPEG into 617 visual tokens inside HBM3 KV cache (370 ms).</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">2. Pack Registered KV Slab</div>
+        <div class="st-d">kv_export_gdr packs 129.11 MiB into peermem MR in <b>0.627 ms</b>.</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">Answer on Node A</div>
+        <div class="st-d"><b>GDR-RDMA-774G-LIVE</b></div>
+      </div>
+    </div>
+
+    <div class="arrow">
+      &#8594;
+      <span>PCIe P2P<br/>Direct BAR1</span>
+    </div>
+
+    <div class="node fabric">
+      <div>
+        <div class="nk">Lossless RoCEv2 Fabric</div>
+        <div class="nt">400G ToR Switch</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">One-Sided 4-QP RDMA_READ</div>
+        <div class="st-d">4 KiB striped across 4 RC queue pairs, MTU 4096, gid_index 3, PFC tclass 236.</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">Zero Host Bounce</div>
+        <div class="st-d">strict_device_memory enforces cudaMemoryTypeDevice. Zero CPU copies, zero DRAM staging.</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">Wire Performance</div>
+        <div class="st-d"><b>2.775 ms · 390.3 Gbps</b> (97.6% of 400G line rate; 774.4 Gbps dual-rail).</div>
+      </div>
+    </div>
+
+    <div class="arrow">
+      &#8594;
+      <span>One-Sided<br/>RDMA Pull</span>
+    </div>
+
+    <div class="node dst">
+      <div>
+        <div class="nk">Node B · Zero-Pixel Decode</div>
+        <div class="nt">GPU 2 + mlx5_2</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">3. Pull Direct into HBM3</div>
+        <div class="st-d">kv_import_gdr lands 129.11 MiB directly into GPU 2 rx slab (resident_tier L1_GDR_RDMA).</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">4. Unpack Live Session</div>
+        <div class="st-d">Restores paged KV slots on GPU 2 in <b>0.425 ms</b> without touching pixels.</div>
+      </div>
+      <div class="step-box">
+        <div class="st-t">Bit-Exact VQA on Node B</div>
+        <div class="st-d"><b>GDR-RDMA-774G-LIVE</b> (0 pixels sent)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="strip">
+    <div class="kpi em">
+      <div class="kl">Total KV Migration</div>
+      <div class="kv">3.83 ms</div>
+      <div class="ks">96.6x faster than 370 ms re-encode</div>
+    </div>
+    <div class="kpi">
+      <div class="kl">Live VLM Wire Rate</div>
+      <div class="kv">390.3 Gbps</div>
+      <div class="ks">48.79 GB/s · 97.6% of 400G NIC</div>
+    </div>
+    <div class="kpi">
+      <div class="kl">Dual-Rail Ceiling</div>
+      <div class="kv">774.4 Gbps</div>
+      <div class="ks">90.15 GiB/s · 96.8% of 800G fabric</div>
+    </div>
+    <div class="kpi">
+      <div class="kl">vs Host-Staged RDMA</div>
+      <div class="kv">2.77x faster</div>
+      <div class="ks">Direct GPU HBM3 BAR1 DMA</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>ummInfer · GdrRegisteredRegion + GdrRdmaChannel (libibverbs + CUDA Runtime)</span>
+    <span>Verified live on 8xH20 · 0 bit mismatches · Clean MR teardown</span>
+  </div>
+</div>
+</body>
+</html>

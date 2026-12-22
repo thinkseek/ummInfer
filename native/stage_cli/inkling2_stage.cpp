@@ -1011,6 +1011,135 @@ class InklingControlServer {
               {"import_ms", st.last_reload_ms},
               {"stage", "inkling2"},
           };
+        } else if (op == "kv_gdr_init") {
+          const std::string ib_dev = req.value("ib_dev", std::string("mlx5_1"));
+          const int gid_index = req.value("gid_index", 3);
+          const int num_qps = req.value("num_qps", 4);
+          const size_t slab_bytes =
+              req.value("slab_bytes", static_cast<size_t>(256u << 20));
+          std::lock_guard<std::mutex> lk(*engine_mu_);
+          const auto ep = engine_->stream_visual_gdr_init(ib_dev, gid_index,
+                                                          num_qps, slab_bytes);
+          reply = {
+              {"status", "ok"},
+              {"ib_dev", ep.ib_dev},
+              {"gid_hex", ep.gid_hex},
+              {"lid", ep.lid},
+              {"psn", ep.psn},
+              {"mtu", ep.mtu},
+              {"ib_port", ep.ib_port},
+              {"gid_index", ep.gid_index},
+              {"traffic_class", ep.traffic_class},
+              {"qp_nums", ep.qp_nums},
+              {"remote_addr", ep.remote_addr},
+              {"rkey", ep.rkey},
+              {"buffer_bytes", ep.buffer_bytes},
+              {"peermem_refcnt", ep.peermem_refcnt},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "kv_gdr_connect") {
+          const auto& r = req.contains("remote") ? req["remote"] : req;
+          inkling2::Engine::KvGdrEndpoint ep;
+          ep.ib_dev = r.value("ib_dev", std::string(""));
+          ep.gid_hex = r.value("gid_hex", std::string(""));
+          ep.lid = static_cast<uint16_t>(r.value("lid", 0));
+          ep.psn = r.value("psn", uint32_t{0});
+          ep.mtu = r.value("mtu", uint32_t{4096});
+          ep.ib_port = r.value("ib_port", 1);
+          ep.gid_index = r.value("gid_index", 3);
+          ep.traffic_class = r.value("traffic_class", 0);
+          if (r.contains("qp_nums") && r["qp_nums"].is_array()) {
+            ep.qp_nums = r["qp_nums"].get<std::vector<uint32_t>>();
+          }
+          ep.remote_addr = r.value("remote_addr", uint64_t{0});
+          ep.rkey = r.value("rkey", uint32_t{0});
+          ep.buffer_bytes = r.value("buffer_bytes", uint64_t{0});
+          std::lock_guard<std::mutex> lk(*engine_mu_);
+          engine_->stream_visual_gdr_connect(ep);
+          reply = {{"status", "ok"}, {"connected", true}, {"stage", "inkling2"}};
+        } else if (op == "kv_export_gdr") {
+          const std::string sid = req.value("session_id", "");
+          if (sid.empty()) {
+            throw std::runtime_error("kv_export_gdr requires session_id");
+          }
+          std::lock_guard<std::mutex> lk(*engine_mu_);
+          const auto gdesc = engine_->stream_visual_export_gdr(sid);
+          const auto& desc = gdesc.base;
+          reply = {
+              {"status", "ok"},
+              {"session_id", sid},
+              {"remote_addr", gdesc.remote_addr},
+              {"rkey", gdesc.rkey},
+              {"src_gpu", desc.src_gpu},
+              {"cur_tokens", desc.cur_tokens},
+              {"frames_ingested", desc.frames_ingested},
+              {"committed_turns", desc.committed_turns},
+              {"fp8_kv", desc.fp8_kv},
+              {"has_mtp", desc.has_mtp},
+              {"has_dflash2", desc.has_dflash2},
+              {"total_bytes", desc.total_bytes},
+              {"total_saved_pages", desc.total_saved_pages},
+              {"slot_saved_blocks", desc.slot_saved_blocks},
+              {"pack_ms", desc.transfer_ms},
+              {"stage", "inkling2"},
+          };
+        } else if (op == "kv_import_gdr") {
+          const std::string dst_sid = req.value("session_id", "");
+          if (dst_sid.empty()) {
+            throw std::runtime_error("kv_import_gdr requires session_id");
+          }
+          inkling2::Engine::KvGdrDescriptor gdesc;
+          gdesc.remote_addr = req.value("remote_addr", uint64_t{0});
+          gdesc.rkey = req.value("rkey", uint32_t{0});
+          gdesc.base.src_gpu = req.value("src_gpu", 0);
+          gdesc.base.cur_tokens = req.value("cur_tokens", 0);
+          gdesc.base.frames_ingested = req.value("frames_ingested", 0);
+          gdesc.base.committed_turns = req.value("committed_turns", 0);
+          gdesc.base.fp8_kv = req.value("fp8_kv", false);
+          gdesc.base.has_mtp = req.value("has_mtp", false);
+          gdesc.base.has_dflash2 = req.value("has_dflash2", false);
+          gdesc.base.total_bytes = req.value("total_bytes", size_t{0});
+          gdesc.base.total_saved_pages = req.value("total_saved_pages", size_t{0});
+          if (req.contains("slot_saved_blocks") &&
+              req["slot_saved_blocks"].is_array()) {
+            gdesc.base.slot_saved_blocks =
+                req["slot_saved_blocks"].get<std::vector<int>>();
+          }
+          const auto cfg = build_visual_memory_config<
+              inkling2::Engine::StreamVisualMemoryConfig>(
+              VisualBudgetPolicy::inkling2(),
+              req.value("budget_tokens", 8192));
+          double rdma_ms = 0.0, unpack_ms = 0.0;
+          std::lock_guard<std::mutex> lk(*engine_mu_);
+          const auto st = engine_->stream_visual_import_gdr(
+              dst_sid, gdesc, cfg, &rdma_ms, &unpack_ms);
+          const double gbps =
+              rdma_ms > 0.0
+                  ? (static_cast<double>(gdesc.base.total_bytes) * 8.0) /
+                        (rdma_ms * 1e6)
+                  : 0.0;
+          std::cerr << "inkling2 kv_import_gdr sid=" << dst_sid
+                    << " dst_gpu=" << gpu_
+                    << " cur_tokens=" << st.cur_tokens
+                    << " bytes=" << gdesc.base.total_bytes
+                    << " rdma_ms=" << std::fixed << std::setprecision(3)
+                    << rdma_ms << " unpack_ms=" << unpack_ms
+                    << " gbps=" << std::setprecision(1) << gbps << "\n";
+          reply = {
+              {"status", "ok"},
+              {"session_id", st.session_id},
+              {"dst_gpu", gpu_},
+              {"cur_tokens", st.cur_tokens},
+              {"frames_ingested", st.frames_ingested},
+              {"committed_turns", st.committed_turns},
+              {"total_bytes", gdesc.base.total_bytes},
+              {"rdma_ms", rdma_ms},
+              {"unpack_ms", unpack_ms},
+              {"gbps", gbps},
+              {"import_ms", st.last_reload_ms},
+              {"resident_tier", st.resident_tier},
+              {"stage", "inkling2"},
+          };
         } else {
           reply = {{"status", "rejected"},
                    {"committed", false},

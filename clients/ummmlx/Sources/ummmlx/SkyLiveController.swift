@@ -1665,17 +1665,24 @@ final class SkyLiveController: ObservableObject {
                 commands: parsed
             )
             status = "Waiting for Guardian approval"
-            appendLog(.guardian, "需要确认：\(reason)")
+            appendLog(.guardian, "需要确认：\(reason)（可点击或直接语音说「允许」/「取消」）")
+            syncOverlay()
             NSApp.activate(ignoringOtherApps: false)
 
         case "computer.safety.finished":
             let outcome = (root["outcome"] as? String) ?? ""
-            if outcome != "allowed" {
-                pendingGuardian = nil
+            let source = (root["source"] as? String) ?? ""
+            pendingGuardian = nil
+            if outcome == "allowed" {
+                if source == "voice" {
+                    appendLog(.guardian, "已通过语音允许执行")
+                }
+                status = "Live · Executing approved action"
+            } else {
                 saveCheckpoint(nil)
                 status = "Action \(outcome)"
-                syncOverlay()
             }
+            syncOverlay()
 
         case "computer.action.cancel":
             let mode = (root["mode"] as? String) ?? "explicit"

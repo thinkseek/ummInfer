@@ -528,6 +528,14 @@ if(UMM_STAGE_CUDA)
     UMM_INKLING2_HAS_FUSED_INDEXER=1)
   target_link_libraries(umm-native-stage-inkling2 PRIVATE
     umm_stage_common umm_native_common umm_video_native CUDA::cudart CUDA::cublas CUDA::cublasLt)
+  find_library(UMM_IBVERBS_LIB ibverbs)
+  find_path(UMM_IBVERBS_INCLUDE infiniband/verbs.h)
+  if(UMM_IBVERBS_LIB AND UMM_IBVERBS_INCLUDE)
+    target_sources(umm-native-stage-inkling2 PRIVATE ${UMM_ROOT}/src/relay/gdr_transport.cpp)
+    target_include_directories(umm-native-stage-inkling2 PRIVATE ${UMM_IBVERBS_INCLUDE})
+    target_compile_definitions(umm-native-stage-inkling2 PRIVATE UMMINFER_WITH_GDR_RDMA=1)
+    target_link_libraries(umm-native-stage-inkling2 PRIVATE ${UMM_IBVERBS_LIB})
+  endif()
   set_target_properties(umm-native-stage-inkling2 PROPERTIES CUDA_ARCHITECTURES 90a)
 
   # ---- Flagship DeepSeek-V4.1-Flash-1214 TP=4 + Vision + Engram + DSpark (100% Pure C++/CUDA) ----

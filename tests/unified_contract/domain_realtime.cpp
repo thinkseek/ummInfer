@@ -12,6 +12,7 @@
 #include "umminfer/duplex/speaker_verifier.hpp"
 #include "serve/computer_dsl.hpp"
 #include "serve/computer_safety.hpp"
+#include "serve/sky_intent.hpp"
 
 namespace umminfer {
 namespace uctest {
@@ -1807,9 +1808,101 @@ void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
 }
 
 
+void run_w169_sky_intent_and_tts_stripper_unit_subtest() {
+  using namespace serve_detail;
+  // 1. Visual understanding / VQA questions must NEVER be hijacked into action
+  //    goals even when containing substrings like "type", "run", "open", "画", "改".
+  check(!sky_looks_like_action_goal("What type of chart is this?"),
+        "W169 VQA 'What type of chart is this?' misclassified as action goal");
+  check(!sky_looks_like_action_goal("What is running on the left?"),
+        "W169 VQA 'What is running' misclassified as action goal");
+  check(!sky_looks_like_action_goal("What does the open dialog say?"),
+        "W169 VQA 'open dialog' misclassified as action goal");
+  check(!sky_looks_like_action_goal("Compare these two photos"),
+        "W169 VQA 'Compare these two photos' misclassified as action goal");
+  check(!sky_looks_like_action_goal("这幅画是谁画的？"),
+        "W169 ZH VQA '这幅画是谁画的？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("为什么这个按钮是打开的？"),
+        "W169 ZH VQA '打开的？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("这个界面怎么修改字体？"),
+        "W169 ZH VQA '怎么修改字体？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("不要调用工具，打开看看这是什么"),
+        "W169 explicit no-tools phrase ignored");
+
+  // Genuine action imperatives remain action goals.
+  check(sky_looks_like_action_goal("帮我打开浏览器并搜索天气"),
+        "W169 ZH action goal missed");
+  check(sky_looks_like_action_goal("Open Chrome and click Submit"),
+        "W169 EN action goal missed");
+  check(sky_looks_like_action_goal("Draw a red circle on the canvas"),
+        "W169 EN draw action goal missed");
+  check(sky_looks_like_action_goal("帮我打开设置好吗？"),
+        "W169 polite imperative missed");
+
+  // 2. Stop detection must NOT trigger on questions or compound nouns with "停".
+  check(!sky_is_explicit_stop_command("这个停车场叫什么？"),
+        "W169 '停车场' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("为什么视频暂停了？"),
+        "W169 '暂停了？' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("这下可以了吗？"),
+        "W169 '可以了吗？' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("不要停，继续"),
+        "W169 negated stop falsely triggered stop");
+  check(sky_is_explicit_stop_command("停下"), "W169 '停下' missed");
+  check(sky_is_explicit_stop_command("停！"), "W169 '停！' missed");
+  check(sky_is_explicit_stop_command("stop"), "W169 'stop' missed");
+  check(sky_is_explicit_stop_command("好了"), "W169 '好了' missed");
+
+  // 3. Mixed live Q&A during active tasks must NOT pivot or wipe task state.
+  check(!sky_live_input_pivots_task("为什么不要点那个？"),
+        "W169 live Q&A '为什么不要点那个？' falsely pivoted task");
+  check(!sky_live_input_pivots_task("怎么改字体？"),
+        "W169 live Q&A '怎么改字体？' falsely pivoted task");
+  check(!sky_live_input_pivots_task("Who sent that message?"),
+        "W169 EN live Q&A falsely pivoted task");
+  check(sky_live_input_pivots_task("不要画了，帮我打开终端"),
+        "W169 real ZH task pivot missed");
+  check(sky_live_input_pivots_task("Switch to dark mode instead"),
+        "W169 real EN task pivot missed");
+
+  // 4. ServedModelProfile resolves consistently across model vs served_model_name.
+  const auto ds_prof =
+      resolve_served_model_profile("vlm", "deepseek-v41-native");
+  check(ds_prof.is_deepseek_v41 && ds_prof.default_visual_budget_tokens == 131072 &&
+            ds_prof.ctrl_socket_basename == "dsv41-ctrl",
+        "W169 DeepSeek served_model_name profile mismatch");
+  const auto ink_prof =
+      resolve_served_model_profile("inkling2-native", "my-custom-alias");
+  check(ink_prof.is_inkling2 && ink_prof.default_visual_budget_tokens == 24576 &&
+            ink_prof.ctrl_socket_basename == "inkling2-ctrl",
+        "W169 Inkling model profile mismatch");
+  check(sky_same_action_limit("workspace", true) == 5 &&
+            sky_same_action_limit("rts", true) == 3,
+        "W169 sky_same_action_limit mismatch");
+
+  // 5. SkyCmdTtsStripper strips <think>, <tool_call>, <sky_cmd>, and DSML
+  //    even when delivered 1 byte at a time.
+  const std::string raw =
+      "<think>internal plan</think>Hello "
+      "<｜DSML｜function_calls><｜DSML｜invoke name=\"click\"/></｜DSML｜function_calls>"
+      "world <tool_call>{\"name\":\"click\"}</tool_call>"
+      "<sky_cmd>click 10,20</sky_cmd>!";
+  SkyCmdTtsStripper stripper;
+  std::string spoken;
+  for (char c : raw) {
+    spoken += stripper.feed(std::string_view(&c, 1));
+  }
+  spoken += stripper.flush();
+  const std::string msg = "W169 SkyCmdTtsStripper leaked markup into TTS: [" + spoken + "]";
+  check(spoken == "Hello world !", msg.c_str());
+  std::cout << "W169_SKY_INTENT_VQA_TTS_STRIPPER=PASS\n";
+}
+
 void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4);
+void run_w155_tri_lane_reflex_subtest();
 
 void test_realtime_spoken_audio_format_and_leg_error() {
+  run_w169_sky_intent_and_tts_stripper_unit_subtest();
   run_w130_speaker_verifier_unit_subtest();
   Harness h("rtspoken");
   ApiConfig rt_config;
@@ -3182,6 +3275,73 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
         check(released.has_value() &&
                   (*released)["commands"][0]["kind"] == "type",
               "W133 Guardian allow did not release computer.commands");
+      }
+
+      // 3b. Wave 174: Voice/text Guardian safety approval & classifier parity.
+      {
+        using umminfer::serve_detail::SkySafetyVoiceDecision;
+        using umminfer::serve_detail::sky_classify_safety_decision;
+        check(sky_classify_safety_decision("允许。") == SkySafetyVoiceDecision::kAllow,
+              "W174 voice safety classifier allow zh failed");
+        check(sky_classify_safety_decision("可以") == SkySafetyVoiceDecision::kAllow,
+              "W174 voice safety classifier allow zh2 failed");
+        check(sky_classify_safety_decision("yes, go ahead!") == SkySafetyVoiceDecision::kAllow,
+              "W174 voice safety classifier allow en failed");
+        check(sky_classify_safety_decision("不允许") == SkySafetyVoiceDecision::kDeny,
+              "W174 voice safety classifier deny-precedence zh failed");
+        check(sky_classify_safety_decision("不要继续") == SkySafetyVoiceDecision::kDeny,
+              "W174 voice safety classifier deny-precedence zh2 failed");
+        check(sky_classify_safety_decision("cancel") == SkySafetyVoiceDecision::kDeny,
+              "W174 voice safety classifier deny en failed");
+        check(sky_classify_safety_decision("帮我打开终端") == SkySafetyVoiceDecision::kNone,
+              "W174 voice safety classifier neutral utterance failed");
+
+        // Clear previous waiting_tool state from step 3 (`type secret123`, done=0)
+        // before testing voice Guardian approval.
+        client.send(json{{"type", "computer.interrupt"}, {"reason", "test_reset"}});
+        (void)client.wait_for("computer.interrupted");
+
+        // Trigger Guardian again and approve via spoken/text "允许"
+        client.send(json{{"type", "input_text"}, {"text", "删除文件"}});
+        if (auto q2v = h4.next_submit(h4.vlm_recv)) {
+          h4.complete(q2v->request_id, "vlm", true,
+                      text_result("需要删除。<sky_cmd>\nkey cmd+delete\n</sky_cmd>"));
+        }
+        const auto guard_v = client.wait_for("computer.safety.started");
+        check(guard_v.has_value() && (*guard_v).contains("check_id"),
+              "W174 Guardian did not hold cmd+delete");
+        if (guard_v) {
+          client.send(json{{"type", "input_text"}, {"text", "允许"}});
+          const auto fin_v = client.wait_for("computer.safety.finished");
+          check(fin_v.has_value() && (*fin_v)["outcome"] == "allowed" &&
+                    (*fin_v).value("source", "") == "voice",
+                "W174 voice allow did not emit safety.finished(source=voice)");
+          const auto rel_v = client.wait_for("computer.commands");
+          check(rel_v.has_value() &&
+                    (*rel_v)["commands"][0]["kind"] == "press",
+                "W174 voice allow did not release computer.commands");
+        }
+
+        // Clear waiting_tool state before testing voice deny ("取消")
+        client.send(json{{"type", "computer.interrupt"}, {"reason", "test_reset2"}});
+        (void)client.wait_for("computer.interrupted");
+
+        // Trigger Guardian and deny via spoken/text "取消"
+        client.send(json{{"type", "input_text"}, {"text", "再删一次"}});
+        if (auto q2d = h4.next_submit(h4.vlm_recv)) {
+          h4.complete(q2d->request_id, "vlm", true,
+                      text_result("确认删除。<sky_cmd>\nkey cmd+delete\n</sky_cmd>"));
+        }
+        const auto guard_d = client.wait_for("computer.safety.started");
+        check(guard_d.has_value(), "W174 Guardian did not hold second cmd+delete");
+        if (guard_d) {
+          client.send(json{{"type", "input_text"}, {"text", "取消"}});
+          const auto fin_d = client.wait_for("computer.safety.finished");
+          check(fin_d.has_value() && (*fin_d)["outcome"] == "blocked" &&
+                    (*fin_d).value("source", "") == "voice",
+                "W174 voice deny did not emit safety.finished(blocked, voice)");
+          std::cout << "W174_VOICE_SAFETY_APPROVAL=PASS\n";
+        }
       }
 
       // 4. Human-priority interrupt.
@@ -4599,8 +4759,287 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                 "W153 pending_actionable was not forwarded to VLM observation");
           check(w153_cycle_64_ok,
                 "W153 3-step short-cycle loop did not trigger 64-token fast recovery");
+
+          // W154.1: Fused Single-Prefill + Compact Prompt/Action Tags + Ultra-Lean Obs
+          // + 10,000+ step cap + O(1) infinite video latest-wins coalescing.
+          client.send(json{
+              {"type", "session.update"},
+              {"session",
+               {
+                   {"turn_detection", nullptr},
+                   {"audio_output", nullptr},
+                   {"reasoning_effort", "none"},
+                   {"computer_use",
+                    {{"enabled", true},
+                     {"async_tools", true},
+                     {"fuse_frame_query", true},
+                     {"compact_action_tags", true},
+                     {"skill_profile", "board"},
+                     {"screen_width", 448},
+                     {"screen_height", 448},
+                     {"visual_budget_tokens", 2048},
+                     {"max_steps", 10000}}},
+               }},
+          });
+          const auto upd_w154 = client.wait_for("transcription_session.updated");
+          check(upd_w154.has_value() &&
+                    upd_w154->at("session").at("computer_use").value("fuse_frame_query", false) &&
+                    upd_w154->at("session").at("computer_use").value("compact_action_tags", false) &&
+                    upd_w154->at("session").at("computer_use").value("max_steps", 0) == 10000,
+                "W154.1 session.update did not echo fuse_frame_query / compact_action_tags / max_steps=10000");
+
+          // Stream 2 rapid passive frames: with fuse_frame_query=true, ZERO separate
+          // append_frame RPCs should fire (O(1) latest-wins coalescing)!
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                           {"width", 448},
+                           {"height", 448},
+                           {"frame_seq", 1001},
+                           {"passive", true}});
+          client.send(json{{"type", "input_screen_frame"},
+                           {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                           {"width", 448},
+                           {"height", 448},
+                           {"frame_seq", 1002},
+                           {"passive", true}});
+          check(h4.no_submit(h4.vlm_recv),
+                "W154.1 fuse_frame_query=true unexpectedly sent separate append_frame prefill");
+
+          client.send(json{{"type", "input_text"}, {"text", "Play 2048 to 2048"}});
+          if (auto q154_1 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp = StagePayload::from_value(q154_1->data);
+            const std::string sysp = sp.request.params.at("visual_system_prompt").as_str();
+            const std::string tjson = sp.request.params.at("visual_tools_json").as_str();
+            const auto& content =
+                sp.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            bool has_inline_img = false;
+            if (content.is_array()) {
+              for (const auto& p : content.as_array()) {
+                if (p.is_map() && p.as_map().count("type") &&
+                    p.as_map().at("type").as_str() == "image_url") {
+                  has_inline_img = true;
+                }
+              }
+            }
+            check(sp.request.params.at("visual_session_op").as_str() == "query" &&
+                      sysp.size() < 1600 && tjson.empty() && has_inline_img,
+                  "W154.1 fused compact query missing compact prompt, empty tools_json, or inline image");
+            h4.complete(q154_1->request_id, "vlm", true,
+                        text_result("<sky_cmd>press left</sky_cmd>"));
+          } else {
+            check(false, "W154.1 fused query did not arrive");
+          }
+          auto c154_1 = client.wait_for("computer.commands");
+          check(c154_1.has_value() &&
+                    c154_1->at("commands")[0].value("kind", "") == "press" &&
+                    c154_1->at("commands")[0].value("key", "") == "left",
+                "W154.1 compact <sky_cmd>press left</sky_cmd> did not parse");
+          check(client.wait_for("response.completed").has_value(),
+                "W154.1 turn 1 missing response.completed");
+
+          // Step 2: send result + fresh frame inline -> must produce ultra-lean JSON
+          // `{"s":...,"chg":1}` + inline image in a SINGLE fused query!
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", c154_1 ? c154_1->value("batch_id", "f1") : "f1"},
+              {"aborted", false},
+              {"has_done", false},
+              {"screen_changed", true},
+              {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+              {"width", 448},
+              {"height", 448},
+              {"frame_seq", 1003},
+              {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+          });
+          if (auto q154_2 = h4.next_submit(h4.vlm_recv)) {
+            const StagePayload sp = StagePayload::from_value(q154_2->data);
+            const auto& content =
+                sp.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+            bool has_img = false;
+            std::string txt;
+            if (content.is_array()) {
+              for (const auto& p : content.as_array()) {
+                if (!p.is_map()) continue;
+                if (p.as_map().count("type") && p.as_map().at("type").as_str() == "image_url") {
+                  has_img = true;
+                }
+                if (p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+              }
+            }
+            const json uo = json::parse(txt);
+            check(has_img && uo.contains("s") && uo.value("chg", -1) == 1 &&
+                      !uo.contains("screen") && !uo.contains("batch_id"),
+                  "W154.1 step 2 did not produce ultra-lean obs + fused inline image");
+            h4.complete(q154_2->request_id, "vlm", true,
+                        text_result("<sky_cmd>done fused ok</sky_cmd>"));
+          }
+          check(client.wait_for("computer.commands").has_value(),
+                "W154.1 turn 2 done commands missing");
+          check(client.wait_for("response.completed").has_value(),
+                "W154.1 turn 2 completed missing");
         }
       }
+    }
+
+    // W154.2: Dual-Engine Shared-KV Interleaved Async Pool (`vlm` + `vlm2`):
+    // proves BOTH physical engines run concurrently in flight simultaneously,
+    // monotonic interleave_seq commit + stale out-of-order drop, and Shared-KV
+    // `[kv e=N prev=...]` action-delta synchronization across engines!
+    {
+      Harness h_dual("w154-dual-engine");
+      UnifiedConfig ucfg;
+      ucfg.vlm_stage = "vlm";
+      ucfg.vlm_secondary_stage = "vlm2";
+      UnifiedEngine engine(h_dual.coordinator, ucfg);
+      check(engine.has_dual_vlm(), "W154.2 UnifiedEngine::has_dual_vlm() must be true");
+      ApiConfig acfg;
+      acfg.host = "127.0.0.1";
+      acfg.port = 0;
+      acfg.model = "deepseek-v41-native";
+      acfg.entry_stage = "asr";
+      acfg.request_timeout_s = 10.0;
+      RealtimeApi rt(h_dual.coordinator, acfg);
+      rt.attach_unified(engine);
+      engine.on_event = [&](const UnifiedEvent& event) {
+        rt.forward_event(event);
+      };
+      rt.install_stream_sink();
+      check(rt.bind(), "W154.2 dual-engine realtime server did not bind");
+      h_dual.start_pump();
+      std::thread rt_thread([&] { rt.listen(); });
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=deepseek-v41-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"compact_action_tags", true},
+                {"interleaved_dual_engine", true},
+                {"skill_profile", "board"},
+                {"screen_width", 448},
+                {"screen_height", 448},
+                {"visual_budget_tokens", 2048},
+                {"max_steps", 10000}}}}}});
+        const auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("interleaved_dual_engine", false),
+              "W154.2 session.update did not enable interleaved_dual_engine=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 448},
+                         {"height", 448},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "Play 2048 dual"}});
+        auto q_lane0 = h_dual.next_submit(h_dual.vlm_recv);
+        check(q_lane0.has_value(), "W154.2 turn 1 did not route to primary vlm (lane 0)");
+        if (q_lane0) {
+          const StagePayload sp0 = StagePayload::from_value(q_lane0->data);
+          check(sp0.request.params.at("vlm_lane").as_int() == 0 &&
+                    sp0.request.params.at("interleave_seq").as_int() == 1 &&
+                    sp0.request.params.at("visual_session_id").as_str().find(":lane0") !=
+                        std::string::npos,
+                "W154.2 lane 0 metadata mismatch");
+        }
+
+        // WHILE Lane 0 is STILL RUNNING (uncompleted!), push Frame #2 with trigger_turn=true!
+        // Lane 1 (`vlm2`) MUST start executing CONCURRENTLY without cancelling Lane 0!
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                         {"width", 448},
+                         {"height", 448},
+                         {"frame_seq", 2},
+                         {"trigger_turn", true}});
+        auto q_lane1 = h_dual.next_submit(h_dual.vlm2_recv);
+        check(q_lane1.has_value(),
+              "W154.2 overlapping frame did not concurrently dispatch to secondary vlm2 (lane 1)");
+        if (q_lane1) {
+          const StagePayload sp1 = StagePayload::from_value(q_lane1->data);
+          check(sp1.request.params.at("vlm_lane").as_int() == 1 &&
+                    sp1.request.params.at("interleave_seq").as_int() == 2 &&
+                    sp1.request.params.at("visual_session_id").as_str().find(":lane1") !=
+                        std::string::npos,
+                "W154.2 lane 1 metadata mismatch");
+        }
+
+        // Out-of-order completion: Lane 1 (seq=2) finishes BEFORE Lane 0 (seq=1)!
+        if (q_lane1) {
+          h_dual.complete(q_lane1->request_id, "vlm2", true,
+                          text_result("<sky_cmd>press down</sky_cmd>"));
+        }
+        auto cmd_l1 = client.wait_for("computer.commands");
+        check(cmd_l1.has_value() && cmd_l1->value("lane", -1) == 1 &&
+                  cmd_l1->value("interleave_seq", 0) == 2 &&
+                  cmd_l1->value("shared_kv_epoch", 0) == 1,
+              "W154.2 lane 1 commit missing lane=1 / interleave_seq=2 / shared_kv_epoch=1");
+        auto done_l1 = client.wait_for("response.completed");
+        check(done_l1.has_value() && !done_l1->value("superseded", true),
+              "W154.2 lane 1 response.completed should not be superseded");
+
+        // Now stale Lane 0 (seq=1) finishes AFTER Lane 1 committed seq=2 ->
+        // MUST be dropped as superseded=true with NO stale commands emitted!
+        if (q_lane0) {
+          h_dual.complete(q_lane0->request_id, "vlm", true,
+                          text_result("<sky_cmd>press left</sky_cmd>"));
+        }
+        auto done_l0 = client.wait_for("response.completed");
+        check(done_l0.has_value() && done_l0->value("lane", -1) == 0 &&
+                  done_l0->value("interleave_seq", 0) == 1 &&
+                  done_l0->value("superseded", false),
+              "W154.2 stale lane 0 completion was not marked superseded=true");
+
+        // Next tool result routes back to now-free Lane 0 and carries Shared-KV sync delta!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd_l1 ? cmd_l1->value("batch_id", "d1") : "d1"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+            {"width", 448},
+            {"height", 448},
+            {"frame_seq", 3},
+            {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+        });
+        auto q_lane0_sync = h_dual.next_submit(h_dual.vlm_recv);
+        check(q_lane0_sync.has_value(),
+              "W154.2 post-commit turn did not dispatch back to free lane 0");
+        if (q_lane0_sync) {
+          const StagePayload sps = StagePayload::from_value(q_lane0_sync->data);
+          const auto& content =
+              sps.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string txt;
+          if (content.is_array()) {
+            for (const auto& p : content.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+            }
+          }
+          check(sps.request.params.at("shared_kv_epoch").as_int() == 1 &&
+                    txt.find("[kv e=1 prev=press down]") != std::string::npos,
+                "W154.2 shared-KV action delta [kv e=1 prev=press down] missing on peer lane");
+          h_dual.complete(q_lane0_sync->request_id, "vlm", true,
+                          text_result("<sky_cmd>done dual verified</sky_cmd>"));
+        }
+        auto cmd_done = client.wait_for("computer.commands");
+        check(cmd_done.has_value() && cmd_done->value("lane", -1) == 0 &&
+                  cmd_done->value("shared_kv_epoch", 0) == 2 &&
+                  cmd_done->value("has_done", false),
+              "W154.2 final dual lane done command mismatch");
+        check(client.wait_for("response.completed").has_value(),
+              "W154.2 final dual lane response.completed missing");
+      }
+      rt.stop();
+      rt_thread.join();
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W154.2 dual engine left requests in flight");
     }
     std::cout << "W133_SKY_COMPUTER_USE_WIRE dsl_stream=PASS visual_shared_wire=PASS "
                  "text_only=PASS guardian_gate=PASS interrupt=PASS full_duplex_tts_strip=PASS "
@@ -4608,8 +5047,892 @@ void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4) {
                  "w150_lean_obs=PASS w150_thinking_delta=PASS w150_repeat_breakout=PASS "
                  "w150_monotonic_frame_seq=PASS w150_2_tail_visual_attach=PASS "
                  "w150_3_stroke_fp_minp_think=PASS w150_4_adaptive_vision_grid=PASS "
-                 "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS\n";
+                 "w150_5_anti_loop_dedup=PASS w151_async_tool_queue=PASS "
+                 "w154_fused_dual_interleaved=PASS\n";
   }
+}
+
+void run_w155_tri_lane_reflex_subtest() {
+    // W155: 1-Token Atomic Reflex (`single_token_action=true`, `max_new_tokens=1`,
+    // zero blocked-move bloat `chg=0, blk=1`) + 3-Lane Shared-KV Interleaved Pool
+    // (`vlm` + `vlm2` + `vlm3`) + `max_thinking_tokens` forwarding!
+    {
+      auto h_tri_ptr = std::make_unique<Harness>("w155-tri-lane-reflex", false, true);
+      auto& h_tri = *h_tri_ptr;
+      UnifiedConfig ucfg;
+      ucfg.vlm_stage = "vlm";
+      ucfg.vlm_secondary_stage = "vlm2";
+      ucfg.vlm_extra_stages = {"vlm3"};
+      auto engine_ptr = std::make_unique<UnifiedEngine>(h_tri.coordinator, ucfg);
+      auto& engine = *engine_ptr;
+      check(engine.has_dual_vlm() && engine.vlm_lane_count() == 3,
+            "W155 UnifiedEngine::vlm_lane_count() must be 3");
+      ApiConfig acfg;
+      acfg.host = "127.0.0.1";
+      acfg.port = 0;
+      acfg.model = "inkling2-native";
+      acfg.entry_stage = "asr";
+      acfg.request_timeout_s = 10.0;
+      auto rt_ptr = std::make_unique<RealtimeApi>(h_tri.coordinator, acfg);
+      auto& rt = *rt_ptr;
+      rt.attach_unified(engine);
+      engine.on_event = [&](const UnifiedEvent& event) {
+        rt.forward_event(event);
+      };
+      rt.install_stream_sink();
+      check(rt.bind(), "W155 3-lane realtime server did not bind");
+      h_tri.start_pump();
+      std::thread rt_thread([&] { rt.listen(); });
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"single_token_action", true},
+                {"interleaved_dual_engine", true},
+                {"skill_profile", "board"},
+                {"screen_width", 160},
+                {"screen_height", 160},
+                {"visual_budget_tokens", 2048},
+                {"max_steps", 20000}}}}}});
+        const auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("single_token_action", false) &&
+                  upd->at("session").at("computer_use").value("interleaved_dual_engine", false),
+              "W155 session.update did not echo single_token_action=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "2048 L/D/R/U"}});
+        auto q0 = h_tri.next_submit(h_tri.vlm_recv);
+        check(q0.has_value(), "W155 turn 1 did not route to lane 0");
+        if (q0) {
+          const StagePayload sp0 = StagePayload::from_value(q0->data);
+          check(sp0.request.params.at("max_new_tokens").as_int() == 1 &&
+                    sp0.request.params.at("vlm_lane").as_int() == 0 &&
+                    sp0.request.params.at("visual_tools_json").as_str().empty(),
+                "W155 single_token_action must force max_new_tokens=1 and empty tools_json");
+        }
+        // Concurrently saturate Lane 1 AND Lane 2 while Lane 0 is still in flight!
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 2},
+                         {"trigger_turn", true}});
+        auto q1 = h_tri.next_submit(h_tri.vlm2_recv);
+        check(q1.has_value(), "W155 overlapping frame 2 did not dispatch to lane 1");
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAC"},
+                         {"width", 160},
+                         {"height", 160},
+                         {"frame_seq", 3},
+                         {"trigger_turn", true}});
+        auto q2 = h_tri.next_submit(*h_tri.vlm3_recv);
+        check(q2.has_value(), "W155 overlapping frame 3 did not dispatch to lane 2 (vlm3)");
+        if (q2) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          check(sp2.request.params.at("vlm_lane").as_int() == 2 &&
+                    sp2.request.params.at("visual_session_id").as_str().find(":lane2") !=
+                        std::string::npos,
+                "W155 lane 2 metadata mismatch");
+          // Complete Lane 2 with single raw token "L" -> parses as `press left`!
+          h_tri.complete(q2->request_id, "vlm3", true, text_result("L"));
+        }
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value() && cmd2->value("lane", -1) == 2 &&
+                  cmd2->at("commands").size() == 1 &&
+                  cmd2->at("commands")[0].value("kind", "") == "press" &&
+                  cmd2->at("commands")[0].value("key", "") == "left",
+              "W155 1-token reflex 'L' did not parse to press left on lane 2");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 lane 2 missing response.completed");
+        // Drain lanes 0 and 1 as superseded.
+        if (q0) h_tri.complete(q0->request_id, "vlm", true, text_result("D"));
+        if (q1) h_tri.complete(q1->request_id, "vlm2", true, text_result("R"));
+        check(client.wait_for("response.completed").has_value(),
+              "W155 stale lane 0 missing response.completed");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 stale lane 1 missing response.completed");
+
+        // Blocked move (screen_changed=false) MUST emit ultra-lean {"s":1,"chg":0,"blk":1}
+        // with ZERO verbose visual_warning bloat!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd2 ? cmd2->value("batch_id", "t1") : "t1"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", false},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAD"},
+            {"width", 160},
+            {"height", 160},
+            {"frame_seq", 4},
+            {"results", json::array({{{"kind", "press"}, {"ok", true}}})},
+        });
+        auto q_blk = h_tri.next_submit(h_tri.vlm_recv);
+        check(q_blk.has_value(), "W155 blocked move did not route back to free lane 0");
+        if (q_blk) {
+          const StagePayload spb = StagePayload::from_value(q_blk->data);
+          const auto& content =
+              spb.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string txt;
+          if (content.is_array()) {
+            for (const auto& p : content.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) txt += p.as_map().at("text").as_str();
+            }
+          }
+          check(txt.find("\"chg\":0") != std::string::npos &&
+                    txt.find("\"blk\":1") != std::string::npos &&
+                    txt.find("WARNING:") == std::string::npos,
+                "W155 blocked move bloated instead of ultra-lean chg=0/blk=1");
+          h_tri.complete(q_blk->request_id, "vlm", true, text_result("D"));
+        }
+        auto cmd_blk = client.wait_for("computer.commands");
+        check(cmd_blk.has_value() &&
+                  cmd_blk->at("commands")[0].value("key", "") == "down",
+              "W155 blocked recovery 'D' did not parse to press down");
+        check(client.wait_for("response.completed").has_value(),
+              "W155 blocked recovery missing response.completed");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd_blk ? cmd_blk->value("batch_id", "t2") : "t2"},
+            {"aborted", false},
+            {"has_done", true},
+            {"screen_changed", true},
+            {"results", json::array({{{"kind", "done"}, {"ok", true}}})},
+        });
+      }
+      run_w157_action_cancel_preempt_subtest(h_tri, engine, rt);
+      rt.stop();
+      rt_thread.join();
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W155 3-lane engine left requests in flight");
+      rt_ptr.reset();
+      engine_ptr.reset();
+      h_tri_ptr.reset();
+    }
+    std::cout << "W155_TRI_LANE_1TOK_REFLEX=PASS\n";
+}
+
+void run_w157_action_cancel_preempt_subtest(
+    Harness& h, UnifiedEngine& engine, RealtimeApi& rt) {
+    // Wave 157: Full-duplex bidirectional action cancellation, natural `motor`
+    // channel preemption, world-state invalidation (`status="invalidated"`),
+    // and single-turn model-triggered `cancel_action` + replacement action!
+    using json = nlohmann::json;
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session", {
+                {"input_audio_format", "pcm16"},
+                {"audio_output", nullptr},
+                {"computer_use", {
+                    {"enabled", true},
+                    {"visual_budget_tokens", 2048},
+                    {"max_steps", 50},
+                    {"screen_width", 640},
+                    {"screen_height", 480},
+                    {"async_tools", true},
+                    {"fuse_frame_query", true},
+                    {"action_preemption", true},
+                    {"action_ttl_ms", 4000},
+                    {"skill_profile", "rts"},
+                }},
+            }},
+        });
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("action_preemption", false) &&
+                  upd->at("session").at("computer_use").value("action_ttl_ms", 0) == 4000,
+              "W157 session.update did not negotiate action_preemption=true / action_ttl_ms=4000");
+
+        // 1) Initial turn emits a motor action `click 230,405`.
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAA"},
+                         {"width", 640}, {"height", 480}, {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "Attack enemy"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W157 turn 1 did not reach VLM");
+        if (q1) {
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 230,405\n</sky_cmd>"));
+        }
+        auto cmd1 = client.wait_for("computer.commands");
+        check(cmd1.has_value() && cmd1->value("channel", "") == "motor" &&
+                  cmd1->value("action_epoch", 0) >= 1,
+              "W157 cmd1 missing motor channel or action_epoch");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 1 missing response.completed");
+        const std::string bid1 = cmd1 ? cmd1->value("batch_id", "sky-1") : "sky-1";
+
+        // 2) Client acks bid1 as running on `motor` channel; next VLM turn emits
+        // a NEW `motor` action `click 410,220` -> MUST naturally preempt bid1!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", bid1},
+            {"status", "running"},
+            {"channel", "motor"},
+            {"aborted", false},
+            {"has_done", false},
+            {"results", json::array({{{"kind", "click"}, {"ok", true}, {"status", "running"}}})},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W157 turn 2 did not reach VLM");
+        if (q2) {
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 410,220\n</sky_cmd>"));
+        }
+        auto cancel_preempt = client.wait_for("computer.action.cancel");
+        check(cancel_preempt.has_value() &&
+                  cancel_preempt->value("mode", "") == "preempt" &&
+                  cancel_preempt->value("channel", "") == "motor" &&
+                  cancel_preempt->at("batch_ids").size() == 1 &&
+                  cancel_preempt->at("batch_ids")[0] == bid1,
+              "W157 newer motor action did not emit natural computer.action.cancel(mode=preempt)");
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value() && cmd2->contains("supersedes") &&
+                  cmd2->at("supersedes").size() == 1 &&
+                  cmd2->at("supersedes")[0] == bid1,
+              "W157 cmd2 missing supersedes=[bid1]");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 2 missing response.completed");
+        const std::string bid2 = cmd2 ? cmd2->value("batch_id", "sky-2") : "sky-2";
+
+        // 3) Client reports world precondition invalidation (unit died!) on bid2
+        // AND has an orthogonal `io` job running -> model must see `invalidated_actions`
+        // + `invalidated_notice`, and then explicitly emit `cancel_action` + replacement!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", bid2},
+            {"status", "invalidated"},
+            {"invalidation_reason", "unit_died_selected_0"},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},
+            {"width", 640}, {"height", 480}, {"frame_seq", 2},
+            {"results", json::array({{{"kind", "click"}, {"ok", false}, {"status", "invalidated"}}})},
+        });
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(), "W157 invalidated turn did not reach VLM");
+        if (q3) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const auto& c3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t3;
+          if (c3.is_str()) t3 = c3.as_str();
+          else if (c3.is_array()) {
+            for (const auto& p : c3.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) t3 += p.as_map().at("text").as_str();
+            }
+          }
+          check(t3.find("invalidated_actions") != std::string::npos &&
+                    t3.find("unit_died_selected_0") != std::string::npos &&
+                    t3.find("invalidated_notice") != std::string::npos &&
+                    t3.find("async_error_notice") == std::string::npos,
+                "W157 invalidated feedback missing or clean preempt falsely triggered async_error_notice");
+          // Model explicitly calls `cancel_action` + replacement `drag` in the SAME turn!
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\ncancel_action motor unit_died\ndrag 100,100 220,220\n</sky_cmd>"));
+        }
+        auto cancel_exp = client.wait_for("computer.action.cancel");
+        check(cancel_exp.has_value() &&
+                  cancel_exp->value("mode", "") == "explicit" &&
+                  cancel_exp->value("reason", "") == "unit_died",
+              "W157 model-triggered cancel_action did not emit computer.action.cancel(mode=explicit)");
+        auto cmd3 = client.wait_for("computer.commands");
+        check(cmd3.has_value() && cmd3->at("commands").size() == 1 &&
+                  cmd3->at("commands")[0].value("kind", "") == "drag",
+              "W157 single-turn Cancel + Re-Execute did not dispatch replacement drag");
+        check(client.wait_for("response.completed").has_value(),
+              "W157 turn 3 missing response.completed");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", cmd3 ? cmd3->value("batch_id", "sky-3") : "sky-3"},
+            {"aborted", false},
+            {"has_done", true},
+            {"screen_changed", true},
+            {"results", json::array({{{"kind", "done"}, {"ok", true}}})},
+        });
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W157 engine left requests in flight");
+    }
+    std::cout << "W157_ACTION_CANCEL_PREEMPT_INVALIDATE=PASS\n";
+
+    // Wave 158: Session 12/13/14 forensic fixes — workspace profile does NOT
+    // force spurious nudges on standby replies, fuse_frame_query preserves tool
+    // results/screen metadata in workspace mode, zoom_region crop never clobbers
+    // latest full-screen frame, async I/O completion waits for active motor
+    // batch, live task pivot replaces stale goal, and casual "行了 ok 了" halts!
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"input_audio_format", "pcm16"},
+              {"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"async_tools", true},
+                {"skill_profile", "workspace"},
+                {"screen_width", 1722},
+                {"screen_height", 966}}}}},
+        });
+        check(client.wait_for("transcription_session.updated").has_value(),
+              "W158 missing session.updated");
+
+        const std::string full_img = "data:image/jpeg;base64,/9j/4AAQFULLSCREEN01";
+        const std::string zoom_img = "data:image/jpeg;base64,/9j/4AAQZOOMCROP9999";
+        client.send(json{
+            {"type", "input_screen_frame"},
+            {"image", full_img},
+            {"width", 1722},
+            {"height", 966},
+            {"front_app", "Google Chrome"},
+            {"frame_seq", 1},
+        });
+
+        // 1) Standby reply in workspace mode must NOT trigger sky_nudge!
+        client.send(json{{"type", "input_text"}, {"text", "你别动我测试一下"}});
+        auto q_chat = h.next_submit(h.vlm_recv);
+        check(q_chat.has_value(), "W158 standby query missing");
+        if (q_chat) {
+          h.complete(q_chat->request_id, "vlm", true,
+                     text_result("好的，我不动了，你继续。"));
+        }
+        check(client.wait_for("response.completed").has_value(),
+              "W158 standby response.completed missing");
+        check(!h.vlm_recv.recv_timeout(120).has_value(),
+              "W158 standby reply falsely triggered sky_nudge!");
+
+        // 2) Start an action task -> verify workspace fuse_frame_query keeps
+        //    `results` & `screen`, zoom_region does NOT clobber full_img, and
+        //    async I/O completion while motor batch is running does NOT race!
+        client.send(json{{"type", "input_text"}, {"text", "帮我打开飞书录个屏"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W158 action turn 1 missing");
+        if (q1) {
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nopen_app Lark\n</sky_cmd>"));
+        }
+        auto cmd1 = client.wait_for("computer.commands");
+        check(cmd1.has_value(), "W158 cmd1 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 1 response.completed missing");
+        const std::string b1 = cmd1 ? cmd1->value("batch_id", "sky-1") : "sky-1";
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b1},
+            {"aborted", false},
+            {"has_done", false},
+            {"screen_changed", true},
+            {"image", full_img},
+            {"width", 1722},
+            {"height", 966},
+            {"front_app", "Lark"},
+            {"frame_seq", 2},
+            {"results", json::array({{{"kind", "open_app"},
+                                      {"ok", true},
+                                      {"output", "Opened app 'Lark' (frontmost: Lark)"}}})},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W158 turn 2 missing");
+        if (q2) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          const auto& c2 = sp2.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t2;
+          if (c2.is_array()) {
+            for (const auto& p : c2.as_array()) {
+              if (p.is_map() && p.as_map().count("text")) t2 += p.as_map().at("text").as_str();
+            }
+          }
+          check(t2.find("Opened app 'Lark'") != std::string::npos &&
+                    t2.find("\"screen\"") != std::string::npos,
+                "W158 workspace fuse_frame_query stripped open_app results/screen into ultra!");
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nzoom_region 900,500 84\n</sky_cmd>"));
+        }
+        auto cmd2 = client.wait_for("computer.commands");
+        check(cmd2.has_value(), "W158 zoom cmd2 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 2 response.completed missing");
+        const std::string b2 = cmd2 ? cmd2->value("batch_id", "sky-2") : "sky-2";
+        // Return zoom crop with is_zoom_crop=true + send a live TASK PIVOT!
+        client.send(json{{"type", "input_text"},
+                         {"text", "行了不要录飞书了打开Chrome看淘宝"}});
+        check(client.wait_for("computer.live_input_queued").has_value(),
+              "W158 stop+pivot utterance should queue as pivot, not halt!");
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b2},
+            {"aborted", false},
+            {"has_done", false},
+            {"is_zoom_crop", true},
+            {"image", zoom_img},
+            {"width", 1722},
+            {"height", 966},
+            {"frame_seq", 3},
+            {"results", json::array({{{"kind", "zoom_region"},
+                                      {"ok", true},
+                                      {"output", "ZOOM 8x crop"}}})},
+        });
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(), "W158 turn 3 (zoom + pivot) missing");
+        if (q3) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const auto& c3 = sp3.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string t3, img3;
+          if (c3.is_array()) {
+            for (const auto& p : c3.as_array()) {
+              if (!p.is_map()) continue;
+              if (p.as_map().count("text")) t3 += p.as_map().at("text").as_str();
+              if (p.as_map().count("image_url")) {
+                img3 = p.as_map().at("image_url").as_map().at("url").as_str();
+              }
+            }
+          }
+          check(img3 == zoom_img,
+                "W158 zoom_region turn did not attach zoom crop");
+          check(t3.find("USER TASK PIVOT") != std::string::npos &&
+                    t3.find("帮我打开飞书录个屏") == std::string::npos,
+                "W158 live task pivot did not replace stale goal!");
+          // Now emit web_search (async IO) so we can test async+motor race!
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nweb_search taobao\n</sky_cmd>"));
+        }
+        auto cmd3 = client.wait_for("computer.commands");
+        check(cmd3.has_value(), "W158 cmd3 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 3 response.completed missing");
+        const std::string b3 = cmd3 ? cmd3->value("batch_id", "sky-3") : "sky-3";
+        // Ack web_search as running -> VLM emits motor `hotkey cmd+l`.
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", b3},
+            {"status", "running"},
+            {"aborted", false},
+            {"has_done", false},
+            {"results", json::array({{{"kind", "web_search"},
+                                      {"ok", true},
+                                      {"status", "running"}}})},
+        });
+        auto q4 = h.next_submit(h.vlm_recv);
+        check(q4.has_value(), "W158 turn 4 missing");
+        if (q4) {
+          // Verify latest_screen_image_url stayed full_img (NOT clobbered by zoom_img!).
+          const StagePayload sp4 = StagePayload::from_value(q4->data);
+          const auto& c4 = sp4.request.inputs.as_map().at("messages").as_array().back().as_map().at("content");
+          std::string img4;
+          if (c4.is_array()) {
+            for (const auto& p : c4.as_array()) {
+              if (p.is_map() && p.as_map().count("image_url")) {
+                img4 = p.as_map().at("image_url").as_map().at("url").as_str();
+              }
+            }
+          }
+          check(img4 == full_img,
+                "W158 zoom_region permanently clobbered latest_screen_image_url!");
+          h.complete(q4->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nhotkey cmd+l\n</sky_cmd>"));
+        }
+        auto cmd4 = client.wait_for("computer.commands");
+        check(cmd4.has_value(), "W158 cmd4 missing");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 turn 4 response.completed missing");
+        // While motor batch cmd4 is executing (waiting_tool), async b3 finishes!
+        // Server MUST NOT fire a premature VLM turn before cmd4's results arrive!
+        client.send(json{
+            {"type", "computer.async.result"},
+            {"batch_id", b3},
+            {"kind", "web_search"},
+            {"ok", true},
+            {"output", "Taobao homepage"},
+            {"trigger_turn", true},
+        });
+        check(client.wait_for("computer.status").has_value(),
+              "W158 async_tool_completed status missing");
+        check(!h.vlm_recv.recv_timeout(120).has_value(),
+              "W158 async completion prematurely raced ahead of in-flight motor batch!");
+
+        // 3) Casual pure stop "行了 ok 了" while motor batch is running MUST halt!
+        client.send(json{{"type", "input_text"}, {"text", "行了 ok 了"}});
+        auto inter = client.wait_for("computer.interrupted");
+        check(inter.has_value() &&
+                  inter->value("reason", "") == "user_voice_stop",
+              "W158 casual stop '行了 ok 了' did not immediately trigger user_voice_stop!");
+        check(client.wait_for("response.completed").has_value(),
+              "W158 stop acknowledgment missing response.completed");
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W158 engine left requests in flight");
+    }
+    std::cout << "W158_VISUAL_SYNC_STOP_PIVOT_ZOOM_ASYNC=PASS\n";
+
+    // Wave 162: Extreme Single-Model Full-Duplex Contract:
+    //   1) Mid-Stream Early Action Dispatch (command fires during kVlmDelta BEFORE EOS, zero double-emit on kComplete)
+    //   2) Hot Thought Steering (`computer.thought_steered` + `visual_close_aborted_think=true` on hot KV)
+    //   3) Same-Model Speculative Dual-Branch Decode (`speculative_verify=true` -> Branch B rollback + replacement)
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "minimal"},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"early_dispatch", true},
+                {"screen_width", 1440},
+                {"screen_height", 900}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("early_dispatch", false),
+              "W162 session.update did not negotiate early_dispatch=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1440},
+                         {"height", 900},
+                         {"app", "Finder"},
+                         {"frame_seq", 1}});
+
+        // 1) Mid-Stream Early Action Dispatch: fire command during delta BEFORE EOS!
+        client.send(json{{"type", "input_text"}, {"text", "点击打开按钮"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W162 early-dispatch turn did not reach VLM");
+        if (q1.has_value()) {
+          h.stream(q1->request_id, "vlm",
+                   text_chunk("我来点一下。<sky_cmd>\nclick 200 300\n</sky_cmd>",
+                              false));
+          // MUST emit computer.commands IMMEDIATELY before h.complete()!
+          auto early_cmd = client.wait_for("computer.commands");
+          check(early_cmd.has_value() &&
+                    early_cmd->at("commands").size() == 1 &&
+                    early_cmd->at("commands")[0].value("kind", "") == "click",
+                "W162 Mid-Stream Early Dispatch did not fire command before EOS!");
+          // Now stream trailing prose + complete: MUST NOT double-emit computer.commands!
+          h.stream(q1->request_id, "vlm", text_chunk(" 已经点击完成。", false));
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("我来点一下。<sky_cmd>\nclick 200 300\n</sky_cmd> 已经点击完成。"));
+          auto done1 = client.wait_for("response.completed");
+          check(done1.has_value(), "W162 early-dispatch missing response.completed");
+        }
+
+        // Complete motor batch so we return cleanly to ready state, then test Hot Thought Steering!
+        client.send(json{
+            {"type", "computer.command.results"},
+            {"batch_id", "sky-1"},
+            {"results", json::array({{{"kind", "click"}, {"ok", true}}})},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+            {"width", 1440},
+            {"height", 900},
+            {"app", "Finder"},
+            {"frame_seq", 2},
+        });
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W162 thought-steering turn did not reach VLM");
+        if (q2.has_value()) {
+          // Model enters active <think> without emitting any command yet.
+          h.stream(q2->request_id, "vlm",
+                   text_chunk("<think>正在慢慢分析界面布局...", false));
+          auto th_delta = client.wait_for("response.thinking.delta");
+          check(th_delta.has_value(), "W162 thinking delta missing");
+          // User live-steers mid-thought!
+          client.send(json{{"type", "input_text"}, {"text", "不用了，改打开 Safari"}});
+          auto steered = client.wait_for("computer.thought_steered");
+          check(steered.has_value(),
+                "W162 Hot Thought Steering did not emit computer.thought_steered!");
+          // Complete aborted q2 cleanly (simulating inter-layer abort)
+          h.complete(q2->request_id, "vlm", false, Value{}, "aborted");
+          auto q3 = h.next_submit(h.vlm_recv);
+          check(q3.has_value(), "W162 steered replacement turn did not reach VLM");
+          if (q3.has_value()) {
+            const StagePayload sp3 = StagePayload::from_value(q3->data);
+            const Value* cat = sp3.request.params.count("visual_close_aborted_think")
+                                   ? &sp3.request.params.at("visual_close_aborted_think")
+                                   : nullptr;
+            check(cat != nullptr && cat->is_bool() && cat->as_bool(),
+                  "W162 Hot Thought Steering did not set visual_close_aborted_think=true!");
+            h.complete(q3->request_id, "vlm", true,
+                       text_result("<sky_cmd>\nopen_app Safari\n</sky_cmd>"));
+          }
+          auto cmd3 = client.wait_for("computer.commands");
+          check(cmd3.has_value(), "W162 steered command missing");
+          check(client.wait_for("response.completed").has_value(),
+                "W162 steered turn response.completed missing");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W162 single-lane engine left requests in flight");
+    }
+
+    // 3) Same-Model Speculative Dual-Branch Decode + Rollback (reusing live 3-lane `rt`)
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"fuse_frame_query", true},
+                {"interleaved_dual_engine", true},
+                {"early_dispatch", true},
+                {"speculative_verify", true},
+                {"screen_width", 1440},
+                {"screen_height", 900}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("speculative_verify", false),
+              "W162 session.update did not negotiate speculative_verify=true");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1440},
+                         {"height", 900},
+                         {"app", "Browser"},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "点击搜索框"}});
+
+        // Branch A (fast reflex on lane 0 / vlm)
+        auto qa = h.next_submit(h.vlm_recv);
+        check(qa.has_value(), "W162 Branch A did not reach lane 0");
+        std::string fast_bid;
+        if (qa.has_value()) {
+          h.complete(qa->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nclick 100 100\n</sky_cmd>"));
+          auto cmd_a = client.wait_for("computer.commands");
+          check(cmd_a.has_value(), "W162 Branch A command missing");
+          if (cmd_a.has_value()) fast_bid = cmd_a->value("batch_id", "");
+          check(client.wait_for("response.completed").has_value(),
+                "W162 Branch A response.completed missing");
+        }
+
+        // Branch B (same-model verifier on lane 1 / vlm2) MUST launch automatically!
+        auto qb = h.next_submit(h.vlm2_recv);
+        check(qb.has_value(),
+              "W162 Same-Model Speculative Verifier Branch B did not launch on lane 1!");
+        if (qb.has_value()) {
+          const StagePayload spb = StagePayload::from_value(qb->data);
+          const auto& vp = spb.request.params;
+          check(vp.count("speculative_verify") &&
+                    vp.at("speculative_verify").as_bool() &&
+                    vp.count("reasoning_effort") &&
+                    vp.at("reasoning_effort").as_str() == "minimal" &&
+                    vp.count("visual_stream_commit") &&
+                    vp.at("visual_stream_commit").as_int() == 0,
+                "W162 Verifier Branch B missing minimal/read-only KV contract!");
+          // Verifier catches misclick -> rolls back Branch A & issues corrected click!
+          h.complete(qb->request_id, "vlm2", true,
+                     text_result("<sky_cmd>\ncancel_action " + fast_bid +
+                                 " reason=\"misclick\"\nclick 500 500\n</sky_cmd>"));
+          auto rb = client.wait_for("computer.action.cancel");
+          check(rb.has_value() &&
+                    rb->value("mode", "") == "speculative_rollback" &&
+                    rb->value("target_batch_id", "") == fast_bid,
+                "W162 Speculative Verifier did not emit computer.action.cancel(mode=speculative_rollback)!");
+          auto ver = client.wait_for("computer.speculative.verified");
+          check(ver.has_value() && ver->value("verdict", "") == "rolled_back",
+                "W162 missing computer.speculative.verified(verdict=rolled_back)!");
+          auto rep_cmd = client.wait_for("computer.commands");
+          check(rep_cmd.has_value() &&
+                    rep_cmd->at("commands").size() == 1 &&
+                    rep_cmd->at("commands")[0].value("x", 0) == 500,
+                "W162 Speculative Verifier did not emit corrective replacement command!");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W162 spec-verify engine left requests in flight");
+    }
+    std::cout << "W162_EXTREME_DUPLEX_EARLY_HOTSTEER_NVLINK_SPECVERIFY=PASS\n";
+
+    // Wave 164: DeepSeek-V4.1 Full-Duplex Async Tools Closure:
+    //   1) Mixed io+motor orthogonal batch split (`channel=io` + `channel=motor`)
+    //   2) Early-dispatch fast `status="running"` ACK deferred cleanly until EOS
+    //      (ZERO mid-decode `barge_in` / KV rollback!)
+    //   3) Waiting quietly for `async_in_flight` NEVER triggers false stall nudge
+    //   4) `computer.async.result(trigger_turn=true)` arriving mid-reply wakes
+    //      immediately on `kComplete` via `pending_async_wake`!
+    {
+      {
+        W130WsClient client(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        client.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"reasoning_effort", "none"},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", true},
+                {"fuse_frame_query", true},
+                {"early_dispatch", true},
+                {"action_preemption", true},
+                {"screen_width", 1280},
+                {"screen_height", 720}}}}}});
+        auto upd = client.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  upd->at("session").at("computer_use").value("async_tools", false) &&
+                  upd->at("session").at("computer_use").value("early_dispatch", false),
+              "W164 session.update did not negotiate async_tools + early_dispatch");
+
+        client.send(json{{"type", "input_screen_frame"},
+                         {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                         {"width", 1280},
+                         {"height", 720},
+                         {"app", "Terminal"},
+                         {"frame_seq", 1}});
+        client.send(json{{"type", "input_text"}, {"text", "跑一下构建并点开窗口"}});
+        auto q1 = h.next_submit(h.vlm_recv);
+        check(q1.has_value(), "W164 turn 1 did not reach VLM");
+        std::string io_bid;
+        if (q1.has_value()) {
+          h.stream(q1->request_id, "vlm",
+                   text_chunk("<sky_cmd>\nshell echo build_ok\nclick 400 300\n</sky_cmd>",
+                              false));
+          auto c_io = client.wait_for("computer.commands");
+          check(c_io.has_value() &&
+                    c_io->value("channel", "") == "io" &&
+                    c_io->at("commands").size() == 1 &&
+                    c_io->at("commands")[0].value("kind", "") == "shell",
+                "W164 mixed batch did not split orthogonal channel=io first!");
+          if (c_io.has_value()) io_bid = c_io->value("batch_id", "");
+          auto c_motor = client.wait_for("computer.commands");
+          check(c_motor.has_value() &&
+                    c_motor->value("channel", "") == "motor" &&
+                    c_motor->at("commands").size() == 1 &&
+                    c_motor->at("commands")[0].value("kind", "") == "click",
+                "W164 mixed batch did not emit orthogonal channel=motor second!");
+
+          // Client replies `status="running"` BEFORE EOS completes!
+          client.send(json{
+              {"type", "computer.command.results"},
+              {"batch_id", io_bid},
+              {"channel", "io"},
+              {"status", "running"},
+              {"results", json::array({{{"kind", "shell"}, {"ok", true}, {"status", "running"}}})},
+          });
+          // Must NOT trigger a premature second VLM request before q1 completes!
+          check(h.no_submit(h.vlm_recv),
+                "W164 fast running ACK after early_dispatch barged into active EOS!");
+          h.complete(q1->request_id, "vlm", true,
+                     text_result("<sky_cmd>\nshell echo build_ok\nclick 400 300\n</sky_cmd>"));
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 1 missing response.completed after deferred ACK");
+        }
+
+        auto extract_msg_text = [](const Value& c) -> std::string {
+          if (c.is_str()) return c.as_str();
+          if (c.is_array()) {
+            for (const auto& p : c.as_array()) {
+              if (p.is_map() && p.as_map().count("text") &&
+                  p.as_map().at("text").is_str()) {
+                return p.as_map().at("text").as_str();
+              }
+            }
+          }
+          return "";
+        };
+
+        // Deferred `status="running"` result must now fire q2 cleanly!
+        auto q2 = h.next_submit(h.vlm_recv);
+        check(q2.has_value(), "W164 deferred running ACK did not start turn 2 after EOS!");
+        if (q2.has_value()) {
+          const StagePayload sp2 = StagePayload::from_value(q2->data);
+          const std::string q2_txt = extract_msg_text(
+              sp2.request.inputs.as_map()
+                  .at("messages")
+                  .as_array()
+                  .back()
+                  .as_map()
+                  .at("content"));
+          check(q2_txt.find("in_flight_tools") != std::string::npos &&
+                    q2_txt.find(io_bid) != std::string::npos,
+                "W164 turn 2 missing in_flight_tools for background shell!");
+          // Model streams quiet wait prose (NO tool call) while shell completes mid-reply!
+          h.stream(q2->request_id, "vlm",
+                   text_chunk("命令正在后台执行，完成后我会继续。", false));
+          client.send(json{
+              {"type", "computer.async.result"},
+              {"batch_id", io_bid},
+              {"kind", "shell"},
+              {"ok", true},
+              {"summary", "shell finished"},
+              {"output", "W164_BUILD_OK"},
+              {"trigger_turn", true},
+          });
+          auto ast = client.wait_for("computer.status");
+          check(ast.has_value() &&
+                    ast->value("phase", "") == "async_tool_completed",
+                "W164 missing async_tool_completed status!");
+          h.complete(q2->request_id, "vlm", true,
+                     text_result("命令正在后台执行，完成后我会继续。"));
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 2 missing response.completed");
+        }
+
+        // `pending_async_wake` must immediately trigger q3 with W164_BUILD_OK (NO stall nudge!)
+        auto q3 = h.next_submit(h.vlm_recv);
+        check(q3.has_value(),
+              "W164 mid-reply computer.async.result did not wake turn 3 on kComplete!");
+        if (q3.has_value()) {
+          const StagePayload sp3 = StagePayload::from_value(q3->data);
+          const std::string q3_txt = extract_msg_text(
+              sp3.request.inputs.as_map()
+                  .at("messages")
+                  .as_array()
+                  .back()
+                  .as_map()
+                  .at("content"));
+          check(q3_txt.find("W164_BUILD_OK") != std::string::npos &&
+                    q3_txt.find("no_tool_called") == std::string::npos,
+                "W164 turn 3 did not carry W164_BUILD_OK or falsely nudged stall!");
+          h.complete(q3->request_id, "vlm", true,
+                     text_result("<sky_cmd>\ndone \"构建完成：W164_BUILD_OK\"\n</sky_cmd>"));
+          auto c_done = client.wait_for("computer.commands");
+          check(c_done.has_value() && c_done->value("has_done", false),
+                "W164 turn 3 missing final done command");
+          check(client.wait_for("response.completed").has_value(),
+                "W164 turn 3 missing response.completed");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "W164 engine left requests in flight");
+    }
+    std::cout << "W164_DSV41_DUPLEX_ASYNC_SPLIT_DEFER_WAKE=PASS\n";
 }
 
 

@@ -107,6 +107,66 @@ inline bool sky_is_question_utterance(std::string_view raw) {
   return false;
 }
 
+enum class SkySafetyVoiceDecision { kNone, kAllow, kDeny };
+
+// Classifies a short spoken/typed utterance when a Guardian safety
+// confirmation card (`pending_safety_check_id`) is awaiting user approval.
+inline SkySafetyVoiceDecision sky_classify_safety_decision(
+    std::string_view raw) {
+  std::string s = trim_ascii(raw);
+  // Strip trailing Chinese/ASCII punctuation (。！？.,!)
+  while (!s.empty()) {
+    const unsigned char last = static_cast<unsigned char>(s.back());
+    if (last == '.' || last == '!' || last == '?' || last == ',' ||
+        last == ' ' || last == '\n' || last == '\r') {
+      s.pop_back();
+      continue;
+    }
+    if (s.size() >= 3) {
+      const std::string_view tail(s.data() + s.size() - 3, 3);
+      if (tail == "。" || tail == "！" || tail == "？" || tail == "，" ||
+          tail == "、") {
+        s.resize(s.size() - 3);
+        continue;
+      }
+    }
+    break;
+  }
+  if (s.empty() || s.size() > 48) return SkySafetyVoiceDecision::kNone;
+  const std::string low = lower_ascii(s);
+
+  // Deny phrases first so "不允许"/"不同意"/"不要继续" NEVER match allow!
+  static const char* kDenySub[] = {
+      "不允许", "不同意", "不确认", "不可以", "不行", "不要", "别", "取消",
+      "拒绝", "算了", "拦截", "禁止", "停止", "停下", "不执行", "不放行"};
+  for (const char* p : kDenySub) {
+    if (s.find(p) != std::string::npos) return SkySafetyVoiceDecision::kDeny;
+  }
+  static const char* kDenyEn[] = {
+      "no", "nope", "cancel", "deny", "reject", "block", "stop", "abort",
+      "don't", "do not", "never"};
+  for (const char* w : kDenyEn) {
+    if (sky_contains_ascii_word(low, w)) return SkySafetyVoiceDecision::kDeny;
+  }
+
+  static const char* kAllowSub[] = {
+      "允许", "同意", "确认", "确定", "可以", "放行", "准许", "批准",
+      "好的", "好吧", "行吧", "继续执行", "继续吧", "继续", "执行", "没问题"};
+  for (const char* p : kAllowSub) {
+    if (s.find(p) != std::string::npos) return SkySafetyVoiceDecision::kAllow;
+  }
+  if (s == "好" || s == "行" || s == "嗯" || s == "对" || s == "是") {
+    return SkySafetyVoiceDecision::kAllow;
+  }
+  static const char* kAllowEn[] = {
+      "yes", "yeah", "yep", "allow", "approve", "approved", "confirm",
+      "ok", "okay", "proceed", "continue", "go ahead", "do it", "sure"};
+  for (const char* w : kAllowEn) {
+    if (sky_contains_ascii_word(low, w)) return SkySafetyVoiceDecision::kAllow;
+  }
+  return SkySafetyVoiceDecision::kNone;
+}
+
 inline bool sky_is_continuation_utterance(std::string_view raw) {
   const std::string s = trim_ascii(raw);
   const std::string low = lower_ascii(s);

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Diagram 3 — Full-Duplex Voice Steering & Spoken Guardian Gate</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1200px; height: 580px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    color: #0f172a; overflow: hidden;
+  }
+  .canvas {
+    width: 1200px; height: 580px; background: #ffffff;
+    padding: 36px 46px 32px 46px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .header {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    border-bottom: 2px solid #e2e8f0; padding-bottom: 14px;
+  }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; font-weight: 700; color: #475569; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+
+  .board {
+    display: grid; grid-template-columns: 270px 44px 310px 44px 1fr;
+    align-items: stretch; flex: 1; margin: 22px 0 16px 0;
+  }
+  .col { display: flex; flex-direction: column; gap: 14px; justify-content: center; }
+  .arr { display: flex; align-items: center; justify-content: center; font-size: 26px; font-weight: 900; color: #94a3b8; }
+
+  .box {
+    border: 1.5px solid #cbd5e1; border-radius: 12px; padding: 15px 16px; background: #f8fafc;
+  }
+  .box.blue { border: 2px solid #1d4ed8; background: #eff6ff; }
+  .box.hero { border: 2px solid #b5381f; background: #c84b31; color: #ffffff; box-shadow: 0 8px 20px rgba(200,75,49,0.18); }
+  .box.green { border: 1.5px solid #15803d; background: #f0fdf4; }
+  .box.amber { border: 2px solid #d97706; background: #fffbeb; }
+
+  .k { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; }
+  .box.blue .k { color: #1d4ed8; }
+  .box.hero .k { color: #fde6df; }
+  .box.green .k { color: #15803d; }
+  .box.amber .k { color: #b45309; }
+
+  .t { font-size: 15.5px; font-weight: 800; margin-top: 4px; color: #0f172a; }
+  .box.hero .t { color: #ffffff; }
+  .d { font-size: 12px; color: #334155; margin-top: 5px; line-height: 1.45; }
+  .box.hero .d { color: #fff5f2; }
+
+  .branch-grid { display: flex; flex-direction: column; gap: 11px; justify-content: center; }
+  .branch {
+    border: 1.5px solid #cbd5e1; border-radius: 11px; padding: 12px 15px; background: #ffffff;
+    display: grid; grid-template-columns: 112px 1fr; gap: 12px; align-items: center;
+  }
+  .branch.allow { border-color: #15803d; background: #f0fdf4; }
+  .branch.deny { border-color: #c84b31; background: #fff5f2; }
+  .branch.pivot { border-color: #1d4ed8; background: #eff6ff; }
+  .pill {
+    font-size: 11.5px; font-weight: 800; text-align: center; padding: 6px 8px;
+    border-radius: 7px; color: #ffffff;
+  }
+  .allow .pill { background: #15803d; }
+  .deny .pill { background: #c84b31; }
+  .pivot .pill { background: #1d4ed8; }
+  .bt { font-size: 13.5px; font-weight: 800; color: #0f172a; }
+  .bd { font-size: 11.5px; color: #475569; margin-top: 2px; line-height: 1.38; }
+
+  .footer {
+    display: flex; justify-content: space-between; font-size: 11.5px; color: #64748b;
+    border-top: 1px solid #e2e8f0; padding-top: 10px; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div>
+      <div class="title">Non-Blocking Guardian Safety Gate with Spoken Approval</div>
+      <div class="subtitle">One C++20 classifier and synchronized macOS overlay prevent stuck confirmation cards</div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#d97706"></i>Held Action</span>
+      <span><i class="dot" style="background:#c84b31"></i>Deny-First Classifier</span>
+      <span><i class="dot" style="background:#15803d"></i>Voice Release</span>
+    </div>
+  </div>
+
+  <div class="board">
+    <div class="col">
+      <div class="box amber">
+        <div class="k">Step 1 · Risk Detected</div>
+        <div class="t">Destructive Command Held</div>
+        <div class="d">Model emits cmd+delete, sudo shell, or password typing. Gateway holds batch and sends computer.safety.started.</div>
+      </div>
+      <div class="box blue">
+        <div class="k">Step 2 · User Speaks or Clicks</div>
+        <div class="t">Mic Stays Live</div>
+        <div class="d">on_speech_started preserves pending_safety_check_id so speaking an approval never aborts the card.</div>
+      </div>
+    </div>
+
+    <div class="arr">&#8594;</div>
+
+    <div class="col">
+      <div class="box hero">
+        <div class="k">Single Source of Truth</div>
+        <div class="t">sky_classify_safety_decision</div>
+        <div class="d">Runs inside handle_sky_live_user_input for both FireRedASR2 speech and typed text.</div>
+        <div class="d" style="margin-top:8px;"><b>Deny-first precedence:</b> checks negative phrases before positive words so "don't allow" or "不要继续" never triggers allow.</div>
+      </div>
+      <div class="box">
+        <div class="k">Client Overlay Sync</div>
+        <div class="t">SkyLiveController.swift</div>
+        <div class="d">Always clears pendingGuardian and calls syncOverlay on computer.safety.finished, eliminating stuck UI cards.</div>
+      </div>
+    </div>
+
+    <div class="arr">&#8594;</div>
+
+    <div class="branch-grid">
+      <div class="branch allow">
+        <div class="pill">kAllow</div>
+        <div>
+          <div class="bt">"Yes" / "Allow" / "允许" / "可以"</div>
+          <div class="bd">Emits computer.safety.finished (outcome=allowed, source=voice) and immediately dispatches held computer.commands.</div>
+        </div>
+      </div>
+      <div class="branch deny">
+        <div class="pill">kDeny</div>
+        <div>
+          <div class="bt">"No" / "Cancel" / "取消" / "不允许"</div>
+          <div class="bd">Emits computer.safety.finished (outcome=blocked, source=voice), clears held batch, and returns to idle cleanly.</div>
+        </div>
+      </div>
+      <div class="branch pivot">
+        <div class="pill">kNone</div>
+        <div>
+          <div class="bt">Any New Task ("Open Terminal")</div>
+          <div class="bd">Cancels the stale pending card automatically and starts the new user instruction without blocking.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>ummInfer · src/serve/sky_intent.hpp + realtime_api.cpp + SkyLiveController.swift</span>
+    <span>Verified by unified-test (W174_VOICE_SAFETY_APPROVAL=PASS) &amp; Swift 26/26 tests</span>
+  </div>
+</div>
+</body>
+</html>
