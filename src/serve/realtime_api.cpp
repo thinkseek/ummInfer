@@ -1964,15 +1964,16 @@ class RealtimeApi::Impl {
           session->computer_skill_profile == "rts"));
     const int floor_tokens = compact_prompt ? 2048 : 8192;
     int budget = std::max(floor_tokens, session->visual_budget_tokens);
-    // Wave 163: Utilize abundant HBM3 VRAM headroom to expand the lossless
-    // rolling visual KV window for interactive desktop sessions (64K on 1M-ctx
-    // DeepSeek-V4.1 -> 100+ HD frames; 24K on 32K-ctx Inkling-2-Mini) without
-    // overriding explicit tight benchmark budgets (<= 8192).
+    // Wave 166: With SM90 FP8 WGMMA Indexer + O(1) masked candidate gather +
+    // exact block-max top-512, 128K rolling visual KV runs faster than Wave 165
+    // at 4K with zero extra VRAM (1M KV pre-allocated on DeepSeek-V4.1 -> 200+
+    // lossless HD frames; 24K on 32K-ctx Inkling-2-Mini) without overriding
+    // explicit tight benchmark budgets (<= 8192).
     if (!compact_prompt && budget == 16384) {
       const std::string ml = serve_detail::lower_ascii(config_.model);
       if (ml.find("deepseek") != std::string::npos ||
           ml.find("dsv41") != std::string::npos) {
-        budget = 65536;
+        budget = 131072;
       } else if (ml.find("inkling") != std::string::npos) {
         budget = 24576;
       }

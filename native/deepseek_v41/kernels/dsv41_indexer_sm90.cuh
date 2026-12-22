@@ -74,10 +74,12 @@ void launch_dsv41_indexer_select_candidates(const int* comp_lens, int m,
                                             bool enable_pdl = true);
 
 // Level-2 Top-512 Position Selector:
-//   Selects top-512 positions per row from ws.logits, sorted ascending in
-//   position order, unreachable entries set to -1.
+//   Selects top-512 positions per row from ws.logits (or O(1) compact
+//   ws.masked_logits when use_cand_mask=true), sorted ascending in position
+//   order, unreachable entries set to -1.
 void launch_dsv41_indexer_topk512(const int* comp_lens, int m, int topk,
                                   IndexerWorkspace ws, cudaStream_t stream,
-                                  bool enable_pdl = true);
+                                  bool enable_pdl = true,
+                                  bool use_cand_mask = false);
 
 }  // namespace umminfer::dsv41::kernels

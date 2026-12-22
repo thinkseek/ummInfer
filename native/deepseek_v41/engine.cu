@@ -1267,6 +1267,8 @@ struct Engine::Impl {
     cf(mla_ws_.work_o);
     cf(mla_ws_.work_ml);
     cf(idx_ws_.logits);
+    cf(idx_ws_.block_max);
+    cf(idx_ws_.masked_logits);
     cf(idx_ws_.cand_blocks);
     cf(idx_ws_.cand_bits);
     cf(idx_ws_.topk_indices);
@@ -1393,11 +1395,19 @@ struct Engine::Impl {
     // by the masked logits at L=24/28/32/36 across the layer loop.
     idx_ws_.max_m = ws_max_m_;
     idx_ws_.logits_stride = align_up(comp_cap_[3], 64);
+    idx_ws_.block_max_stride = align_up((idx_ws_.logits_stride + 7) / 8, 8);
     idx_ws_.cand_bits_stride = (idx_ws_.logits_stride + 255) / 256;
     const int idx_rows = std::max(kPrefillIdxBatch, K::kDecodeMaxM);
     DSV41_CUDA_CHECK(cudaMalloc(
         &idx_ws_.logits,
         static_cast<size_t>(idx_rows) * idx_ws_.logits_stride * sizeof(float)));
+    DSV41_CUDA_CHECK(cudaMalloc(
+        &idx_ws_.block_max,
+        static_cast<size_t>(idx_rows) * idx_ws_.block_max_stride * sizeof(float)));
+    DSV41_CUDA_CHECK(cudaMalloc(
+        &idx_ws_.masked_logits,
+        static_cast<size_t>(idx_rows) * (kCandTopKBlocks * K::kCandBlockSize) *
+            sizeof(float)));
     DSV41_CUDA_CHECK(cudaMalloc(
         &idx_ws_.cand_blocks, M * kCandTopKBlocks * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(
@@ -1914,7 +1924,8 @@ struct Engine::Impl {
             comp_lens_all + b, mb, kCandTopKBlocks, iws, stream_);
       }
       K::launch_dsv41_indexer_topk512(comp_lens_all + b, mb, kIndexTopK, iws,
-                                      stream_);
+                                      stream_, /*enable_pdl=*/true,
+                                      use_cand_mask);
     }
   }
 
@@ -2018,7 +2029,8 @@ struct Engine::Impl {
             comp_lens, m, kCandTopKBlocks, idx_ws_, stream_);
       }
       K::launch_dsv41_indexer_topk512(comp_lens, m, kIndexTopK, idx_ws_,
-                                      stream_);
+                                      stream_, /*enable_pdl=*/true,
+                                      use_cand_mask);
     }
   }
 
@@ -4625,8 +4637,6 @@ struct Engine::FullTpCluster {
     ensure_tp_vision_loaded();
     const auto t0 = std::chrono::steady_clock::now();
 
-    std::vector<PreprocessedVisionImage> pres;
-    pres.reserve(images.size());
     std::vector<int> span_lens;
     span_lens.reserve(images.size());
     int total_vis_rows = 0;
@@ -4636,13 +4646,11 @@ struct Engine::FullTpCluster {
               static_cast<size_t>(img.width) * img.height * 3u) {
         throw std::invalid_argument("dsv41: invalid ImageInput dimensions");
       }
-      auto pre = preprocess_rgb_to_vision_patches(
-          img.rgb_hwc.data(), img.height, img.width,
-          ranks[0]->cfg_.vision_config);
-      const int rows = pre.plan.num_span_tokens();
+      const VisionImagePlan plan = plan_vision_image_grid(
+          img.width, img.height, ranks[0]->cfg_.vision_config);
+      const int rows = plan.num_span_tokens();
       span_lens.push_back(rows);
       total_vis_rows += rows;
-      pres.push_back(std::move(pre));
     }
 
     // Expand placeholders or match already-expanded kImgTokenId runs.
@@ -4690,10 +4698,10 @@ struct Engine::FullTpCluster {
       auto* impl = ranks[static_cast<size_t>(r)];
       impl->ensure_vision_buf(total_vis_rows);
       size_t row_off = 0;
-      for (size_t i = 0; i < pres.size(); ++i) {
-        VisionEncodeOutput out =
-            impl->vision_->encode_patches_span_to_device_bf16(
-                pres[i].patches_bf16.data(), pres[i].plan, impl->stream_);
+      for (size_t i = 0; i < images.size(); ++i) {
+        VisionEncodeOutput out = impl->vision_->encode_rgb_span_to_device_bf16(
+            images[i].rgb_hwc.data(), images[i].height, images[i].width,
+            impl->stream_);
         DSV41_CUDA_CHECK(cudaMemcpyAsync(
             impl->vision_embeds_dev_ + row_off * kHidden,
             out.embeddings_bf16_dev,

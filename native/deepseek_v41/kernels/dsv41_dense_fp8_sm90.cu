@@ -12,6 +12,7 @@
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace umminfer::dsv41::kernels {
 
@@ -757,6 +758,9 @@ struct DenseStreamCublasCtx {
   size_t w_bf16_elems = 0;
   float* x_f32 = nullptr;
   size_t x_f32_elems = 0;
+  // Never call blocking cudaFree mid-TP-forward (cudaFree implicitly syncs the
+  // device and deadlocks against in-flight NVSwitch/Lamport collectives).
+  std::vector<void*> retired_ptrs;
 };
 
 __global__ void bf16_to_f32_rowmajor_kernel(const bf16* __restrict__ x, int ldx,
@@ -793,19 +797,21 @@ static bool get_dense_cublas_ctx(int& out_dev, DenseStreamCublasCtx*& out_ctx,
                                                     DenseCublasPlan,
                                                     DenseCublasPlanHash>*&
                                      out_plans) {
-  static std::mutex mu;
-  static std::unordered_map<uintptr_t, DenseStreamCublasCtx> stream_ctxs;
+  static constexpr int kMaxDevs = 16;
+  static std::mutex dev_mus[kMaxDevs];
+  static std::unordered_map<uintptr_t, DenseStreamCublasCtx>
+      dev_stream_ctxs[kMaxDevs];
   static std::unordered_map<DenseCublasPlanKey, DenseCublasPlan,
                             DenseCublasPlanHash>
-      plans;
+      dev_plans[kMaxDevs];
 
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return false;
-  const uintptr_t skey =
-      (static_cast<uintptr_t>(dev) << 48) ^ reinterpret_cast<uintptr_t>(stream);
+  const int dslot = (dev >= 0 && dev < kMaxDevs) ? dev : 0;
+  const uintptr_t skey = reinterpret_cast<uintptr_t>(stream);
 
-  std::lock_guard<std::mutex> lk(mu);
-  auto& c = stream_ctxs[skey];
+  std::lock_guard<std::mutex> lk(dev_mus[dslot]);
+  auto& c = dev_stream_ctxs[dslot][skey];
   if (c.lt == nullptr) {
     c.dev = dev;
     if (cublasLtCreate(&c.lt) != CUBLAS_STATUS_SUCCESS) return false;
@@ -823,31 +829,38 @@ static bool get_dense_cublas_ctx(int& out_dev, DenseStreamCublasCtx*& out_ctx,
     if (cudaMalloc(&c.lt_ws, c.lt_ws_bytes) != cudaSuccess) return false;
   }
   if (need_w_bf16 > c.w_bf16_elems) {
-    if (c.w_bf16) cudaFree(c.w_bf16);
+    // Pre-size generously (32M BF16 = 64 MiB) so TP=4 never reallocates mid-
+    // forward; if growth ever happens, retire old ptr without blocking cudaFree.
+    bf16* prev = c.w_bf16;
     const size_t alloc_elems =
-        std::max<size_t>(need_w_bf16, 16ULL * 1024 * 1024);
-    if (cudaMalloc(&c.w_bf16, alloc_elems * sizeof(bf16)) != cudaSuccess) {
-      c.w_bf16 = nullptr;
-      c.w_bf16_elems = 0;
+        std::max<size_t>(need_w_bf16, 32ULL * 1024 * 1024);
+    bf16* next = nullptr;
+    if (cudaMalloc(&next, alloc_elems * sizeof(bf16)) != cudaSuccess) {
       return false;
     }
+    if (prev) c.retired_ptrs.push_back(prev);
+    c.w_bf16 = next;
     c.w_bf16_elems = alloc_elems;
   }
   if (need_x_f32 > c.x_f32_elems) {
-    if (c.x_f32) cudaFree(c.x_f32);
+    // Pre-size generously (16M FP32 = 64 MiB, covers M<=3276 x K=5120) and
+    // never call blocking cudaFree while NVSwitch/Lamport collectives may be
+    // in flight on this GPU's stream.
+    float* prev = c.x_f32;
     const size_t alloc_elems =
-        std::max<size_t>(need_x_f32, 4ULL * 1024 * 1024);
-    if (cudaMalloc(&c.x_f32, alloc_elems * sizeof(float)) != cudaSuccess) {
-      c.x_f32 = nullptr;
-      c.x_f32_elems = 0;
+        std::max<size_t>(need_x_f32, 16ULL * 1024 * 1024);
+    float* next = nullptr;
+    if (cudaMalloc(&next, alloc_elems * sizeof(float)) != cudaSuccess) {
       return false;
     }
+    if (prev) c.retired_ptrs.push_back(prev);
+    c.x_f32 = next;
     c.x_f32_elems = alloc_elems;
   }
   out_dev = dev;
   out_ctx = &c;
-  out_mu = &mu;
-  out_plans = &plans;
+  out_mu = &dev_mus[dslot];
+  out_plans = &dev_plans[dslot];
   return true;
 }
 
