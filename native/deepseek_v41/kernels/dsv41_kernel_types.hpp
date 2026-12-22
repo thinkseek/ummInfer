@@ -77,21 +77,22 @@ struct Mxfp8TcWeight {
   int k = 0;  // Input columns (must be multiple of 32)
 };
 
-// Lane-direct m16n8k16 MXFP4 routed-MoE weight (1x32 UE8M0 scale, zero padding).
+// Single-copy Humming-native kdiv=32 MXFP4 routed-MoE weight (1x32 fused
+// UE8M0 scale + per-expert float ws2, zero padding, zero duplicate weights).
 // Sharded by TP=world along inter (TP=4 -> inter_loc = 576 = 9 * 64).
-//   w13_tc: uint4[E][hidden/16][inter_loc/64 * 2][32]
-//           Block (2*rb + 0) = gate rows [rb*64..rb*64+63],
-//           Block (2*rb + 1) = up   rows [rb*64..rb*64+63].
-//   s13_tc: uint2[E][hidden/32][inter_loc/64 * 2][8]
-//           Per g=0..7 (lane>>2): 8 UE8M0 bytes for rows
-//           {g, g+8, 16+g, 24+g, 32+g, 40+g, 48+g, 56+g}.
-//   w2_tc:  uint4[E][inter_loc/16][hidden/64][32]
-//   s2_tc:  uint2[E][inter_loc/32][hidden/64][8]
+//   w13_tc: uint4[E][hidden/32][inter_loc/64 * 2][2][32]  (interleave_mode=2)
+//   s13_tc: uint2[E][hidden/32][inter_loc/64 * 2][8]     (shifted 1..12 E8M0)
+//   ws2_13: float[E]                                      (2^(s_min_new - 128))
+//   w2_tc:  uint4[E][inter_loc/32][hidden/64][2][32]      (interleave_mode=2)
+//   s2_tc:  uint2[E][inter_loc/32][hidden/64][8]          (shifted 1..12 E8M0)
+//   ws2_2:  float[E]                                      (2^(s_min_new - 128))
 struct Mxfp4MoeTcWeight {
   uint4* w13_tc = nullptr;
   uint2* s13_tc = nullptr;
+  float* ws2_13 = nullptr;
   uint4* w2_tc = nullptr;
   uint2* s2_tc = nullptr;
+  float* ws2_2 = nullptr;
   int num_experts = 0;  // 384 (backbone) or 128 (DSpark)
   int hidden = kHidden;
   int inter_loc = 576;  // kMoeInter / tp_world (576 for TP4, 2304 for TP1)

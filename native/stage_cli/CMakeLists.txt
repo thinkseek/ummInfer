@@ -539,6 +539,7 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/deepseek_v41/dsv41_weights.cpp
     ${NATIVE_DIR}/deepseek_v41/dsv41_vision.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_dense_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_moe_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_moe_w13_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_moe_w2_sm90.cu
@@ -570,6 +571,7 @@ if(UMM_STAGE_CUDA)
     ${NATIVE_DIR}/deepseek_v41/dsv41_weights.cpp
     ${NATIVE_DIR}/deepseek_v41/dsv41_vision.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu
+    ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_dense_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_moe_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_moe_w13_sm90.cu
     ${NATIVE_DIR}/deepseek_v41/kernels/dsv41_humming_moe_w2_sm90.cu

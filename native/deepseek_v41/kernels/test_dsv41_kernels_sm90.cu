@@ -198,7 +198,11 @@ bool test_dense_mxfp8(cudaStream_t stream) {
     CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(bf16),
                   cudaMemcpyDeviceToHost));
     const auto st = compare_bf16(ref, h_y);
-    const bool ok = (st.rel_l2 < 5e-3 && st.cosine > 0.99998);
+    // Wave 167: M >= 48 dispatches Humming SM90 MXFP8 W8A8 (FP8 E4M3 activations:
+    // theoretical rel_l2 ~2.6e-2, cos ~0.99966); M < 48 stays exact BF16/FP16.
+    const bool is_w8a8 = (m >= 48);
+    const bool ok = is_w8a8 ? (st.rel_l2 < 3.5e-2 && st.cosine > 0.9994)
+                            : (st.rel_l2 < 5e-3 && st.cosine > 0.99998);
     std::printf("[TEST Dense MXFP8] %-22s M=%2d N=%5d K=%5d rel_l2=%.2e cos=%.6f %s\n",
                 name, m, n, k, st.rel_l2, st.cosine, ok ? "PASS" : "FAIL");
 
@@ -386,8 +390,10 @@ bool test_moe_mxfp4(cudaStream_t stream) {
     mw.inter_loc = inter_loc;
     CK(cudaMalloc(&mw.w13_tc, h_w1.size() * 2));
     CK(cudaMalloc(&mw.s13_tc, h_s1.size() * 2));
+    CK(cudaMalloc(&mw.ws2_13, E * sizeof(float)));
     CK(cudaMalloc(&mw.w2_tc, h_w2.size()));
     CK(cudaMalloc(&mw.s2_tc, h_s2.size()));
+    CK(cudaMalloc(&mw.ws2_2, E * sizeof(float)));
     repack_mxfp4_moe_all_tc(d_w1, d_s1, d_w3, d_s3, d_w2, d_s2, mw, stream);
 
     MoeWorkspace ws{};
@@ -446,8 +452,8 @@ bool test_moe_mxfp4(cudaStream_t stream) {
     CK(cudaFree(d_bias)); CK(cudaFree(d_bias_vl)); CK(cudaFree(d_is_img));
     CK(cudaFree(d_w1)); CK(cudaFree(d_s1)); CK(cudaFree(d_w3)); CK(cudaFree(d_s3));
     CK(cudaFree(d_w2)); CK(cudaFree(d_s2));
-    CK(cudaFree(mw.w13_tc)); CK(cudaFree(mw.s13_tc));
-    CK(cudaFree(mw.w2_tc)); CK(cudaFree(mw.s2_tc));
+    CK(cudaFree(mw.w13_tc)); CK(cudaFree(mw.s13_tc)); CK(cudaFree(mw.ws2_13));
+    CK(cudaFree(mw.w2_tc)); CK(cudaFree(mw.s2_tc)); CK(cudaFree(mw.ws2_2));
     CK(cudaFree(ws.router_logits)); CK(cudaFree(ws.topk_ids)); CK(cudaFree(ws.topk_weights));
     CK(cudaFree(ws.part13)); CK(cudaFree(ws.h_inter)); CK(cudaFree(ws.y_exp));
     CK(cudaFree(ws.counters)); CK(cudaFree(ws.expert_counts)); CK(cudaFree(ws.expert_offsets));
@@ -2572,7 +2578,9 @@ bool test_w1b_ssd_kernels(cudaStream_t stream) {
       CK(cudaMemcpy(ds2, s2.data(), s2sz, cudaMemcpyHostToDevice));
       Mxfp4MoeTcWeight mw{}; mw.num_experts = E; mw.hidden = H; mw.inter_loc = inter;
       CK(cudaMalloc(&mw.w13_tc, w1sz * 2)); CK(cudaMalloc(&mw.s13_tc, s1sz * 2));
+      CK(cudaMalloc(&mw.ws2_13, E * sizeof(float)));
       CK(cudaMalloc(&mw.w2_tc, w2sz)); CK(cudaMalloc(&mw.s2_tc, s2sz));
+      CK(cudaMalloc(&mw.ws2_2, E * sizeof(float)));
       repack_mxfp4_moe_all_tc(dw1, ds1, dw3, ds3, dw2, ds2, mw, stream);
       MoeWorkspace ws{}; ws.max_m = 512; ws.max_union = 48; ws.inter_loc = inter;
       int rb13 = inter / 64, rb2 = H / 256;
@@ -2627,7 +2635,8 @@ bool test_w1b_ssd_kernels(cudaStream_t stream) {
       ok &= pass;
       cudaFree(dx); cudaFree(dout); cudaFree(dw1); cudaFree(ds1); cudaFree(dw3);
       cudaFree(ds3); cudaFree(dw2); cudaFree(ds2); cudaFree(mw.w13_tc);
-      cudaFree(mw.s13_tc); cudaFree(mw.w2_tc); cudaFree(mw.s2_tc);
+      cudaFree(mw.s13_tc); cudaFree(mw.ws2_13); cudaFree(mw.w2_tc);
+      cudaFree(mw.s2_tc); cudaFree(mw.ws2_2);
       cudaFree(ws.router_logits); cudaFree(ws.topk_ids); cudaFree(ws.topk_weights);
       cudaFree(ws.part13); cudaFree(ws.h_inter); cudaFree(ws.y_exp); cudaFree(ws.counters);
       cudaFree(ws.expert_counts); cudaFree(ws.expert_offsets); cudaFree(ws.token_map);

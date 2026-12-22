@@ -297,8 +297,10 @@ class RankLoader {
 
     dst.w13_tc = alloc_dev<uint4>(w13_total / sizeof(uint4));
     dst.s13_tc = alloc_dev<uint2>(s13_total / sizeof(uint2));
+    dst.ws2_13 = alloc_dev<float>(static_cast<size_t>(num_experts));
     dst.w2_tc = alloc_dev<uint4>(w2_total / sizeof(uint4));
     dst.s2_tc = alloc_dev<uint2>(s2_total / sizeof(uint2));
+    dst.ws2_2 = alloc_dev<float>(static_cast<size_t>(num_experts));
 
     const size_t w1_e = static_cast<size_t>(inter_loc) * (hidden / 2);
     const size_t s1_e = static_cast<size_t>(inter_loc) * (hidden / 32);

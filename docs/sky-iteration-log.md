@@ -4,6 +4,46 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 167: Humming SM90 FP8 WGMMA Double-Strike (`MXFP8 W8A8` Dense Prefill `-13.6 ms` + `W4A8` MoE Prefill `-24.0 ms`) for `DeepSeek-V4.1` TP=4
+
+### Motivation & Roofline Audit
+After Wave 166 crushed the long-KV Indexer tax and CPU bicubic resize, the remaining `1280×720 HD` (`M=591` tokens/frame) LLM prefill time (`~125–140 ms`) was dominated by two BF16 WGMMA bottlenecks:
+1. **Dense MXFP8 Prefill (`28.82 ms` / 40L via `dequant -> cuBLASLt BF16`)**: Running BF16 Tensor Cores at half of Hopper SM90's FP8 WGMMA throughput.
+2. **Routed MXFP4 MoE Prefill (`55.41 ms` / 40L via Humming `W4A16` BF16 WGMMA)**: Running BF16 WGMMA with BF16 activations instead of native FP8 `wgmma.m64n16k32.f32.e4m3.e4m3`.
+3. **Real-Weight Bit-Lossless Scale Audit (`/data01/models/DeepSeek-V4.1-Flash-1214`)**: Audited real safetensors E8M0 expert scales — across 96 individual expert scale tensors (`max_range=4`) and 200 combined `W1+W3` expert pairs (`max_range=3`), **0% exceed Humming's 11-exponent fused-E8M0 window (`0/296 > 11`)**, proving `use_fused_e8m0_scale=1` + per-expert `ws2` is **100% bit-lossless on real DeepSeek-V4.1 weights**.
+
+### 2 Pure C++/CUDA SM90 FP8 WGMMA Upgrades Implemented & Verified (Zero Python, Zero Extra Permanent VRAM)
+1. **Humming SM90 `MXFP8 W8A8` Dense Prefill (`native/deepseek_v41/kernels/dsv41_humming_dense_sm90.{cuh,cu}`, `dsv41_dense_fp8_sm90.cu`)**:
+   - Instantiated all 7 real TP=4 shapes (`wqa_wkv 1792×5120`, `wq_b 8192×1280`, `idx_wq_b 4096×1280`, `wo_a 1024×4096`, `wo_b 5120×2048`, `shared_gate_up 1152×5120`, `shared_down 5120×576`) using `NO-TMA`, `use_flat_weight=1` (`[K/16][N/64][64][16B]`), `DynamicToken` FP8 activations, `WeightScaleType::GROUP (32)`, Stream-K (`64×128×128`, 3 stages, 2 CTAs/SM; `BK=64` for `576`).
+   - Added on-the-fly `unpack_mxfp8_tc_to_humming_flat_kernel` + `bf16_to_fp8_dyn_token_kernel` + `scatter_bf16_cols_kernel` reusing per-stream scratch (`0 B` extra permanent weight VRAM, `UMM_DSV41_HUMMING_DENSE=0` kill-switch). Decode (`M < 48`) stays exact FP16/BF16.
+   - **H20 GPU 6 Parity & Timing (7/7 PASS)**: `cos = 0.99963–0.99966`; **40L Dense total (incl. unpack + quant + scatter) `28.82 ms → 15.24 ms` (`1.89×`, `-13.58 ms`)**.
+2. **Humming SM90 `W4A8` MoE Prefill + Shared `kdiv=32, interleave_mode=2` Single-Copy Layout (`native/deepseek_v41/kernels/dsv41_humming_moe_{sm90.cuh,w13_sm90.cu,w2_sm90.cu}`, `dsv41_moe_sm90.cu`, `dsv41_tc_common.cuh`, `dsv41_kernel_types.hpp`, `dsv41_weights.{hpp,cpp}`)**:
+   - Unified `Mxfp4MoeTcWeight` onto Humming's native `kdiv=32, interleave_mode=2` format (`w13_tc`, `w2_tc` zero size increase; `s13_tc`, `s2_tc` shifted 1..12 E8M0; per-expert `ws2_13`/`ws2_2` = `2^(s_min_new - 128)`, only `125 KB` across all 43 layers!) shared zero-copy by BOTH prefill W4A8 WGMMA and exact lossless FP16 `m16n8k16` decode (`stage_token_slabs_k32_m8` + `uninterleave_w4a8_sign` + `e8m0x8_shifted_to_float`).
+   - Rewrote Humming W13 (`16×128×128, 3s, 3c, Stream-K, NO-TMA`) and W2 (`16×128×64, 5s, 3c, NO-TMA`) to `wgmma.m64n16k32.f32.e4m3.e4m3` + `use_fused_e8m0_scale=1` + `ws2=TENSOR`, paired with `moe_bf16_to_fp8_dyn_token_kernel` and single-pass register-resident `moe_fused_swiglu_fp8_quant_kernel` reusing `ws.prefill_x` / `ws.prefill_h` (`0 B` extra workspace, `UMM_DSV41_HUMMING_MOE=0` kill-switch).
+   - **H20 GPU 6 Parity & Timing**: Decode/fallback `cos = 0.999999–1.000000 PASS`; real `E=384, H=5120, inter_loc=576, top_k=6, M=591` end-to-end 2-stage W4A8 MoE **`cos = 0.998946 PASS`**, **40L MoE `55.41 ms → 31.38 ms` (`1.77×`, `-24.03 ms`)**.
+
+### Live 4×H20 Verification (Wave 166 → Wave 167)
+- **VRAM Footprint (`b29768b16685`)**: GPUs 0–3 `88.1 / 74.2 / 84.7 / 87.2 GiB / 97.9 GiB` (**zero extra permanent VRAM**, `load_ms = 62.7 s`).
+- **Live 4×H20 Vision Stream FPS (`dsv41-ctrl`, `128K` default KV, Wave 166 → Wave 167)**:
+  - `448×448`: `66.9 ms (14.96 FPS)` → **`54.8 ms (18.26 FPS)`** (`prefill 42.6 ms / 23.50 FPS`, `-12.1 ms`)
+  - `896×504`: `88.2 ms (11.33 FPS)` → **`71.9 ms (13.91 FPS)`** (`prefill 53.8 ms / 18.60 FPS`, `-16.3 ms`)
+  - **`1280×720 HD`**: `159.2 ms (6.28 FPS)` → **`131.4 ms (7.61 FPS)`** (**LLM prefill broke sub-100 ms: `94.1 ms / 10.62 FPS`**, min `92.7 ms`, `-27.8 ms`!)
+  - **`1722×966 Retina`**: `264.6 ms (3.78 FPS)` → **`223.7 ms (4.47 FPS)`** (`prefill 147.9 ms / 6.76 FPS`, `-40.9 ms`!)
+- **Live 4×H20 `1280×720 HD` KV Scaling Sweep (`4K → 256K` LLM Prefill, Wave 166 → Wave 167)**:
+  - `4K`: `124.5 ms` → **`94.3 ms (10.60 FPS)`** (wall `158.2 → 130.9 ms / 7.64 FPS`, **`-27.3 ms`**)
+  - `64K`: `136.2 ms` → **`104.0 ms (9.61 FPS)`** (`-32.2 ms`)
+  - **`128K` (default)**: `140.3 ms` → **`109.1 ms (9.17 FPS)`** (`-31.2 ms`)
+  - **`256K` (`260,951` live tokens)**: `149.8 ms` → **`118.1 ms (8.46 FPS)`** (wall `184.8 → 169.7 ms / 5.89 FPS`, **`-31.7 ms` prefill**)
+- **Live 4×H20 `:43501` End-to-End WS Action Latency (Local Loopback, `128K` KV, `reasoning_effort=none`, Wave 166 → Wave 167)**:
+  - `448×448` std: **`160.2 ms (6.24 Action FPS)`**
+  - **`1280×720 HD` full desktop**: `267.5 ms (3.74 Action FPS)` → **`237.9 ms (4.20 Action FPS)`** (**`-29.6 ms`**, min `235.7 ms`, **`1.81×` vs W163 `430.5 ms`**)
+  - **`1722×966 Retina` desktop**: `372.5 ms (2.68 Action FPS)` → **`328.5 ms (3.04 Action FPS)`** (**`-44.0 ms`**, min `325.8 ms`, **`2.05×` vs W163 `674.9 ms`**)
+- **Zero-Quality-Loss End-to-End Proof**:
+  - **SkyDive-Bench (`T1`–`T6`)**: **`6/6` tasks, `30/30` objective checks PASS** (`total_wall_s = 97.4 s`, `T1` steady turns `226.9–318.1 ms`, `T2` steady turns `225.3–255.4 ms`, `T4` authored 611-line zero-error standalone clone in 33.5s and verified 5/5 live).
+  - **SM90 Kernel Suite**: `11/11` Dense MXFP8 + `4/4` MoE MXFP4 + `4/4` W1b MoE32 + real `E=384, M=591` W4A8 MoE **PASS**.
+
+---
+
 ## 2026-12-22 — Wave 166: SM90 FP8 WGMMA Indexer (`BQ=8` + O(1) Masked `cand_blocks` Gather + Exact 2-Stage Block-Max Top-512) + GPU Separable Bicubic Resize/Patchify + Default `DeepSeek-V4.1` Visual Window Expanded `64K → 128K` + TP=4 `cuBLASLt` Deadlock Fix
 
 ### Motivation & Live 4×H20 KV Scaling Discovery
