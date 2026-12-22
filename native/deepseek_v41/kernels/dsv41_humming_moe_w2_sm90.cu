@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure C++/CUDA Hopper SM90 Humming 0.1.18 WGMMA MXFP4 W4A16 MoE W2 kernel
-// (DeepSeek-V4.1 TP=4: N=5120, K=576, E=384, BM=16, BN=256, BK=64, 5 stages,
-// 2 CTAs/SM, zero padding, 100% lossless BF16 activations).
+// Pure C++/CUDA Hopper SM90 Humming 0.1.18 FP8 WGMMA MXFP4 W4A8 MoE W2 kernel
+// (DeepSeek-V4.1 TP=4: N=5120, K=576, E=384, BM=16, BN=128, BK=64, 5 stages,
+// 3 CTAs/SM, 128 threads, NO-TMA, fused E8M0 + DynamicToken FP8).
 #include "dsv41_humming_moe_sm90.cuh"
 
 #include <cuda.h>
@@ -17,7 +17,7 @@
 #define HUMMING_WEIGHT_SCALE_GROUP_SIZE 32
 #define HUMMING_WEIGHT_SCALE_GROUP_SIZE_N 0
 #define HUMMING_USE_INT_WEIGHT_SCALE 0
-#define HUMMING_USE_FUSED_E8M0_SCALE 0
+#define HUMMING_USE_FUSED_E8M0_SCALE 1
 #define HUMMING_HAS_ZERO_POINT 0
 #define HUMMING_IS_FP_ZERO_POINT 0
 #define HUMMING_HAS_BIAS 0
@@ -27,13 +27,13 @@
 #define HUMMING_IS_GROUP_WEIGHT_SCALE 1
 #define HUMMING_IS_TENSOR_WEIGHT_SCALE 0
 #define HUMMING_IS_CHANNEL_WEIGHT_SCALE_2 0
-#define HUMMING_IS_TENSOR_WEIGHT_SCALE_2 0
+#define HUMMING_IS_TENSOR_WEIGHT_SCALE_2 1
 #define HUMMING_HAS_CHANNEL_WEIGHT_SCALE 0
-#define HUMMING_HAS_TENSOR_WEIGHT_SCALE 0
-#define HUMMING_HAS_INPUT_SCALE 0
+#define HUMMING_HAS_TENSOR_WEIGHT_SCALE 1
+#define HUMMING_HAS_INPUT_SCALE 1
 #define HUMMING_HAS_INPUT_SCALE_2 0
 #define HUMMING_IS_GROUP_INPUT_SCALE 0
-#define HUMMING_IS_TOKEN_INPUT_SCALE 0
+#define HUMMING_IS_TOKEN_INPUT_SCALE 1
 #define HUMMING_IS_TENSOR_INPUT_SCALE 0
 #define HUMMING_IS_TOKEN_INPUT_SCALE_2 0
 #define HUMMING_IS_TENSOR_INPUT_SCALE_2 0
@@ -59,7 +59,7 @@
 #define HUMMING_NUM_STAGES 5
 #define HUMMING_PRODUCER_STAGE_UNROLL 5
 #define HUMMING_CONSUMER_STAGE_UNROLL 5
-#define HUMMING_NUM_CTAS_PER_SM 2
+#define HUMMING_NUM_CTAS_PER_SM 3
 #define HUMMING_UMMA_NUM_DEQUANT_WARPGROUPS 1
 #define HUMMING_UMMA_CTA_GROUP_SIZE 1
 #define HUMMING_OUTPUT_CHUNK_ROWS 0
@@ -81,14 +81,14 @@
 #define HUMMING_EVICT_WEIGHTS_FIRST 0
 #define HUMMING_MMA_TYPE_ID 1
 #define HUMMING_USE_UMMA_SS 0
-#define HUMMING_NUM_THREADS 256
-#define HUMMING_NUM_MATH_THREADS 256
-#define HUMMING_NUM_LOAD_THREADS 256
+#define HUMMING_NUM_THREADS 128
+#define HUMMING_NUM_MATH_THREADS 128
+#define HUMMING_NUM_LOAD_THREADS 128
 #define HUMMING_SMEM_REUSE_MODE_ID 2
 #define HUMMING_USE_UMMA_PIPELINE 0
 #define HUMMING_USE_NATIVE_LDMATRIX_DEQUANT 0
 #define HUMMING_BLOCK_SHAPE_M 16
-#define HUMMING_BLOCK_SHAPE_N 256
+#define HUMMING_BLOCK_SHAPE_N 128
 #define HUMMING_BLOCK_SHAPE_K 64
 
 #include <humming/kernel/humming.cuh>
@@ -97,17 +97,17 @@ namespace umminfer::dsv41::kernels {
 
 namespace {
 
-class HummingW2MmaOp {
+class HummingW2W4A8MmaOp {
  public:
-  using ElementB = FloatingPointType<16, 8, 7>;
+  using ElementB = FloatingPointType<8, 4, 3>;
   static constexpr MmaType kMmaType = MmaType::WGMMA;
-  using MmaShape = Shape<16, 64, 16>;
+  using MmaShape = Shape<16, 64, 32>;
 
   using ValTypeC = float;
   using ValTypeD = float;
 
-  static constexpr uint32_t kATypeBits = 16;
-  static constexpr uint32_t kBTypeBits = 16;
+  static constexpr uint32_t kATypeBits = 8;
+  static constexpr uint32_t kBTypeBits = 8;
   static constexpr uint32_t kCTypeBits = 32;
   static constexpr uint32_t kDTypeBits = 32;
   static constexpr bool kNativeMixed = false;
@@ -122,8 +122,8 @@ class HummingW2MmaOp {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %13, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 "
-        "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9, %10, %11}, %12, p, 1, 1, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9, %10, %11}, %12, p, 1, 1;\n"
         "}\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
           "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
@@ -138,8 +138,8 @@ class HummingW2MmaOp {
         "{\n"
         ".reg .pred p;\n"
         "setp.ne.b32 p, %10, 0;\n"
-        "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 "
-        "{%0, %1, %2, %3, %4, %5, %6, %7}, %8, %9, p, 1, 1, 0, 0;\n"
+        "wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, %8, %9, p, 1, 1;\n"
         "}\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
           "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
@@ -147,7 +147,7 @@ class HummingW2MmaOp {
   }
 };
 
-class HummingW2LayerConfig {
+class HummingW2W4A8LayerConfig {
  public:
   static constexpr auto kSmVersion = 90u;
   static constexpr auto kShapeN = 5120u;
@@ -155,14 +155,14 @@ class HummingW2LayerConfig {
   static constexpr auto kPadShapeN = 0u;
   static constexpr auto kPadShapeK = 0u;
   static constexpr auto kNumExperts = 384u;
-  static constexpr auto kInputQuantMode = InputQuantizationMode::Disabled;
+  static constexpr auto kInputQuantMode = InputQuantizationMode::DynamicToken;
   static constexpr auto kInputScaleGroupSize = 0u;
   static constexpr auto kWeightScaleGroupSize = 32u;
   static constexpr auto kWeightScaleGroupSizeN = 0u;
   static constexpr auto kWeightScaleType = WeightScaleType::GROUP;
-  static constexpr auto kWeightScale2Type = WeightScale2Type::NONE;
+  static constexpr auto kWeightScale2Type = WeightScale2Type::TENSOR;
   static constexpr auto kUseIntWeightScale = false;
-  static constexpr auto kUseFusedE8m0Scale = false;
+  static constexpr auto kUseFusedE8m0Scale = true;
   static constexpr auto kHasZeroPoint = false;
   static constexpr auto kIsFpZeroPoint = false;
   static constexpr auto kHasBias = false;
@@ -172,13 +172,13 @@ class HummingW2LayerConfig {
   static constexpr auto kIsGroupWeightScale = true;
   static constexpr auto kIsTensorWeightScale = false;
   static constexpr auto kIsChannelWeightScale2 = false;
-  static constexpr auto kIsTensorWeightScale2 = false;
+  static constexpr auto kIsTensorWeightScale2 = true;
   static constexpr auto kHasChannelWeightScale = false;
-  static constexpr auto kHasTensorWeightScale = false;
-  static constexpr auto kHasInputScale = false;
+  static constexpr auto kHasTensorWeightScale = true;
+  static constexpr auto kHasInputScale = true;
   static constexpr auto kHasInputScale2 = false;
   static constexpr auto kIsGroupInputScale = false;
-  static constexpr auto kIsTokenInputScale = false;
+  static constexpr auto kIsTokenInputScale = true;
   static constexpr auto kIsTensorInputScale = false;
   static constexpr auto kIsTokenInputScale2 = false;
   static constexpr auto kIsTensorInputScale2 = false;
@@ -190,7 +190,7 @@ class HummingW2LayerConfig {
   static constexpr auto kMmaScaleGroupSize = 32u;
 };
 
-class HummingW2ComputeConfig {
+class HummingW2W4A8ComputeConfig {
  public:
   static constexpr auto kUseF16Accum = false;
   static constexpr auto kUseBatchInvariant = false;
@@ -203,7 +203,7 @@ class HummingW2ComputeConfig {
   static constexpr auto kIsGroupedMaskedGemm = false;
 };
 
-class HummingW2TuningConfig {
+class HummingW2W4A8TuningConfig {
  public:
   static constexpr auto kMmaType = MmaType::WGMMA;
   static constexpr auto kUseStreamK = false;
@@ -212,7 +212,7 @@ class HummingW2TuningConfig {
   static constexpr auto kNumStages = 5u;
   static constexpr auto kProducerStageUnroll = 5u;
   static constexpr auto kConsumerStageUnroll = 5u;
-  static constexpr auto kNumCtasPerSm = 2u;
+  static constexpr auto kNumCtasPerSm = 3u;
   static constexpr auto kUmmaNumDequantWarpgroups = 1u;
   static constexpr auto kUmmaCtaGroupSize = 1u;
   static constexpr auto kOutputChunkRows = 0u;
@@ -235,44 +235,44 @@ class HummingW2TuningConfig {
   static constexpr auto kEvictWeightsFirst = false;
   static constexpr auto kMmaTypeId = 1u;
   static constexpr auto kUseUmmaSs = false;
-  static constexpr auto kNumThreads = 256u;
-  static constexpr auto kNumMathThreads = 256u;
-  static constexpr auto kNumLoadThreads = 256u;
+  static constexpr auto kNumThreads = 128u;
+  static constexpr auto kNumMathThreads = 128u;
+  static constexpr auto kNumLoadThreads = 128u;
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
-using W2SharedStorage = SharedStorage<
-    HummingW2MmaOp,
-    Shape<16, 256, 64>,
+using W2W4A8SharedStorage = SharedStorage<
+    HummingW2W4A8MmaOp,
+    Shape<16, 128, 64>,
     Shape<16, 32, 64>,
-    FloatingPointType<16, 8, 7>,
+    FloatingPointType<8, 4, 3>,
     FloatingPointType<4, 2, 1>,
     FloatingPointType<8, 8, 0>,
-    HummingW2LayerConfig,
-    HummingW2ComputeConfig,
-    HummingW2TuningConfig>;
+    HummingW2W4A8LayerConfig,
+    HummingW2W4A8ComputeConfig,
+    HummingW2W4A8TuningConfig>;
 
 }  // namespace
 
 void launch_dsv41_humming_moe_w2_tp4(
-    const void* act_bf16, const void* w2_tc, const void* s2_tc,
-    void* prefill_y_bf16, const uint32_t* sorted_ids,
-    const uint32_t* expert_ids, const uint32_t* num_tokens_padded,
-    int slots, cudaStream_t stream) {
-  constexpr size_t kSmemBytes = sizeof(W2SharedStorage);
+    const void* act_fp8, const float* act_scale, const void* w2_tc,
+    const void* s2_tc, const float* ws2_2, void* prefill_y_bf16,
+    const uint32_t* sorted_ids, const uint32_t* expert_ids,
+    const uint32_t* num_tokens_padded, int slots, cudaStream_t stream) {
+  constexpr size_t kSmemBytes = sizeof(W2W4A8SharedStorage);
   auto kernel_fn = humming<
-      HummingW2MmaOp,
+      HummingW2W4A8MmaOp,
       Shape<0, 5120, 576>,
-      Shape<16, 256, 64>,
+      Shape<16, 128, 64>,
       Shape<16, 32, 64>,
       Shape<0, 0, 0>,
-      FloatingPointType<16, 8, 7>,
+      FloatingPointType<8, 4, 3>,
       FloatingPointType<4, 2, 1>,
       FloatingPointType<16, 8, 7>,
       FloatingPointType<8, 8, 0>,
-      HummingW2LayerConfig,
-      HummingW2ComputeConfig,
-      HummingW2TuningConfig>;
+      HummingW2W4A8LayerConfig,
+      HummingW2W4A8ComputeConfig,
+      HummingW2W4A8TuningConfig>;
 
   static std::atomic<uint32_t> smem_inited{0};
   static int sm_counts[32] = {};
@@ -287,18 +287,26 @@ void launch_dsv41_humming_moe_w2_tp4(
                          static_cast<int>(kSmemBytes));
     smem_inited.fetch_or(bit, std::memory_order_relaxed);
   }
-  const int num_sms = (dev >= 0 && dev < 32 && sm_counts[dev] > 0) ? sm_counts[dev] : 78;
-  const int grid_x = num_sms * 2;  // kNumCtasPerSm = 2
+  const int num_sms =
+      (dev >= 0 && dev < 32 && sm_counts[dev] > 0) ? sm_counts[dev] : 78;
+  const int grid_x = num_sms * 3;  // kNumCtasPerSm = 3
 
-  kernel_fn<<<dim3(grid_x, 1, 1), dim3(256, 1, 1), kSmemBytes, stream>>>(
-      const_cast<void*>(act_bf16),
+  kernel_fn<<<dim3(grid_x, 1, 1), dim3(128, 1, 1), kSmemBytes, stream>>>(
+      const_cast<void*>(act_fp8),
       const_cast<void*>(w2_tc),
       prefill_y_bf16,
-      nullptr, nullptr,
+      const_cast<float*>(act_scale),
+      nullptr,
       const_cast<void*>(s2_tc),
-      nullptr, nullptr, nullptr,
-      sorted_ids, expert_ids, num_tokens_padded, nullptr,
-      nullptr, nullptr,
+      nullptr,
+      nullptr,
+      const_cast<float*>(ws2_2),
+      sorted_ids,
+      expert_ids,
+      num_tokens_padded,
+      nullptr,
+      nullptr,
+      nullptr,
       static_cast<uint32_t>(slots),
       1u,
       false);

@@ -33,10 +33,12 @@ struct Mxfp8TcWeight {
 };
 
 struct Mxfp4MoeTcWeight {
-  uint4* w13_tc = nullptr;     // [E][hidden/16][inter_loc/64 * 2][32]
+  uint4* w13_tc = nullptr;     // [E][hidden/32][inter_loc/64 * 2][2][32]
   uint2* s13_tc = nullptr;     // [E][hidden/32][inter_loc/64 * 2][8]
-  uint4* w2_tc = nullptr;      // [E][inter_loc/16][hidden/64][32]
+  float* ws2_13 = nullptr;     // [E] per-expert W13 scale (2^(s_min_new - 128))
+  uint4* w2_tc = nullptr;      // [E][inter_loc/32][hidden/64][2][32]
   uint2* s2_tc = nullptr;      // [E][inter_loc/32][hidden/64][8]
+  float* ws2_2 = nullptr;      // [E] per-expert W2 scale (2^(s_min_new - 128))
   int num_experts = 0;         // 384 (backbone) or 128 (DSpark)
   int hidden = 5120;
   int inter_loc = 576;         // 2304 / tp_world

@@ -150,6 +150,39 @@ __device__ __forceinline__ void e8m0x8_to_float(uint2 s, float4 (&f)[2]) {
                      e8m0_to_float((s.y >> 24) & 0xFFu));
 }
 
+// Eight packed Humming W4A8 fused-E8M0 bytes (b in 1..12 -> 2^b; Humming
+// fused_dequant produces 2^(b-6) and epilogue_arith applies kExpOffset.x=6
+// (+2^6), so effective scale is 2^b * ws2 = 2^(s_orig - 127) with
+// ws2 = 2^(s_min_new - 128)).
+__device__ __forceinline__ float e8m0_shifted_to_float(uint8_t byte) {
+  return __uint_as_float((static_cast<uint32_t>(byte) + 127u) << 23);
+}
+
+__device__ __forceinline__ void e8m0x8_shifted_to_float(uint2 s,
+                                                        float4 (&f)[2]) {
+  f[0] = make_float4(e8m0_shifted_to_float(s.x & 0xFFu),
+                     e8m0_shifted_to_float((s.x >> 8) & 0xFFu),
+                     e8m0_shifted_to_float((s.x >> 16) & 0xFFu),
+                     e8m0_shifted_to_float((s.x >> 24) & 0xFFu));
+  f[1] = make_float4(e8m0_shifted_to_float(s.y & 0xFFu),
+                     e8m0_shifted_to_float((s.y >> 8) & 0xFFu),
+                     e8m0_shifted_to_float((s.y >> 16) & 0xFFu),
+                     e8m0_shifted_to_float((s.y >> 24) & 0xFFu));
+}
+
+// Un-interleave Humming W4A8 interleave_mode=2 sign bits (bit 3 of each nibble)
+// from [c0,c4,c1,c5,c2,c6,c3,c7] back to [c0,c1,c2,c3,c4,c5,c6,c7].
+__device__ __forceinline__ uint32_t uninterleave_w4a8_sign(uint32_t q) {
+  const uint32_t mag = q & 0x77777777u;
+  const uint32_t s = q & 0x88888888u;
+  const uint32_t s_out =
+      (s & 0x80000008u) |
+      ((s & 0x00000800u) >> 4) | ((s & 0x00080000u) >> 8) |
+      ((s & 0x08000000u) >> 12) | ((s & 0x00000080u) << 12) |
+      ((s & 0x00008000u) << 8) | ((s & 0x00800000u) << 4);
+  return mag | s_out;
+}
+
 // Exact SM90 E4M3x2 -> FP16x2 (1 PTX instruction).
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2(uint16_t raw2) {
   uint32_t out;
@@ -348,6 +381,65 @@ __device__ __forceinline__ float stage_token_slabs_m8(
       const int idx =
           ((s >> 1) * kXSlabStride + token * 4 + c) * 4 + (s & 1) * 2 + hi;
       xw[idx] = *reinterpret_cast<const uint32_t*>(&h2);
+    }
+  }
+  return __uint_as_float(static_cast<uint32_t>(127 - sigma) << 23);
+}
+
+// Wave 167: Stage one token row [0, num_slabs * 16) BF16 -> contiguous 4-wide
+// FP16 quads matching Humming kdiv=32 MXFP4 weight layout (c=0..3 owns
+// [4c..4c+3] in slab 2g and [4c+16..4c+19] in slab 2g+1). Exact lossless FP16.
+__device__ __forceinline__ float stage_token_slabs_k32_m8(
+    uint4* xs, int num_slabs, int token, bool valid,
+    const bf16* __restrict__ row_ptr) {
+  const int lane = threadIdx.x & 31;
+  const int k_len = num_slabs * 16;
+  float amax = 0.f;
+  if (valid) {
+    for (int k = lane * 8; k < k_len; k += 256) {
+      const uint4 raw = ldg_cg_u4(reinterpret_cast<const uint4*>(row_ptr + k));
+      const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(h[i]);
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+      }
+    }
+  }
+  amax = warp_max_f32(amax);
+  int sigma = 0;
+  if (amax > 0.f) {
+    sigma = 14 - (static_cast<int>((__float_as_uint(amax) >> 23) & 0xFFu) - 127);
+    sigma = max(-60, min(60, sigma));
+  }
+  const float up = __uint_as_float(static_cast<uint32_t>(127 + sigma) << 23);
+  uint32_t* xw = reinterpret_cast<uint32_t*>(xs);
+  for (int k = lane * 8; k < k_len; k += 256) {
+    float v[8];
+    if (valid) {
+      const uint4 raw = ldg_cg_u4(reinterpret_cast<const uint4*>(row_ptr + k));
+      const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(h[i]);
+        v[2 * i] = f.x;
+        v[2 * i + 1] = f.y;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = 0.f;
+    }
+    const int s = k >> 4;
+    const int half8 = (k >> 3) & 1;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const int c = half8 * 2 + q;
+      const __half2 h0 = __floats2half2_rn(v[4 * q + 0] * up, v[4 * q + 1] * up);
+      const __half2 h1 = __floats2half2_rn(v[4 * q + 2] * up, v[4 * q + 3] * up);
+      const int base =
+          ((s >> 1) * kXSlabStride + token * 4 + c) * 4 + (s & 1) * 2;
+      xw[base + 0] = *reinterpret_cast<const uint32_t*>(&h0);
+      xw[base + 1] = *reinterpret_cast<const uint32_t*>(&h1);
     }
   }
   return __uint_as_float(static_cast<uint32_t>(127 - sigma) << 23);
