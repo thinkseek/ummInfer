@@ -4,6 +4,44 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 169: Multi-Model Progressive Architectural Refactoring & Multimodal Visual Understanding Hardening (`-1,500+` LOC Deduplication, 8 Clean Modules, `6/6` Live VQA + `4/4` `28/28` SkyDive-Bench v3 PASS)
+
+### Motivation & Findings from Multi-Model Audit
+A full-repository audit (combining internal architecture auditors and `DeepSeek-V4.1-Flash-1214` via `pi`) identified four structural gaps across the serving gateway, native stage adapters, and DeepSeek-V4.1 CUDA engine:
+1. **Computer-Use Heuristic Leaks into Visual Understanding / VQA**: `realtime_api.cpp` matched action keywords as raw substrings (`"type"`, `"run"`, `"open"`, `"打开"`, `"停"`, `"可以了"`), hijacking pure visual questions (`"What type of chart is this?"`, `"为什么这个按钮是打开的？"`, `"这下可以了吗？"`) into tool-use mode or false stops; Hot Thought Steering overwrote `sky.goal` on pure Q&A; and `dsv41` stage swallowed visible replies when a stray `<think>` appeared in `chat` mode (`reasoning_effort=none`).
+2. **Monolithic Gateway Duplication**: `realtime_api.cpp` (7,561 LOC) coupled intent parsing, agent loop state, ZMQ control-plane / NVLink IPC pooling, and 3 hardcoded VLM lanes (leaving lane 3 unwired); `openai_api.cpp` included all 3,614 LOC of `computer_dsl.hpp` just for vision grid metadata; `SkyCmdTtsStripper` was private to `UnifiedEngine::Record` and only stripped `<sky_cmd>`.
+3. **Divergent DeepSeek-V4.1 vs Inkling-2 Native Stage Adapters**: 5 independent visual-memory budget builders, duplicated CLI/param/image-decode/video-frame/stats code, plus P0 parity bugs (`wait_idle`, `spill_to_l3`, `visual_stream_commit` bool parsing, `visual_session_fork` missing on `Dsv41ControlServer`, missing `prev_committed_turns > 0` guard on Inkling).
+4. **CUDA Engine Boundary & KV Lifecycle Hazards (`native/deepseek_v41/`)**: `restore_prefix_live_kv_from` omitted `rope_offset_`, `stream_visual_fork` manually rebuilt only half of `VisualSharedKvController`, `ws_fp32_out` (~60 MiB/GPU) was eagerly allocated even in production, `cached_bicubic_taps` lacked mutex protection, and `Dsv41TpGroup` + duplicated `run_pre_for_graph` inflated `engine.cu`.
+
+### 4 Minimum-Verifiable Refactoring Increments
+1. **Increment 1 (`59ea411a`) — Gateway Intent, VQA Hardening & `SkyCmdTtsStripper`**:
+   - Extracted [`src/serve/sky_intent.hpp`](../src/serve/sky_intent.hpp) (`-270` LOC in `realtime_api.cpp`) with ASCII word-boundary `sky_looks_like_action_goal`, non-question-hijacking `sky_is_explicit_stop_command`, `sky_live_input_pivots_task`, `ServedModelProfile`, and `sky_same_action_limit`.
+   - Lifted & upgraded `SkyCmdTtsStripper` in [`include/umminfer/pipeline/unified.hpp`](../include/umminfer/pipeline/unified.hpp) to stream-strip `<sky_cmd>`, `<tool_call>`, `<think>`, and `<｜DSML｜function_calls>`.
+   - Fixed `ReleaseSafe`-caught pointer comparison bug (`std::string_view(sky_command_channel(c.kind)) == "io"`), guarded `task_active` with `!sky_wants_no_tools`, preserved `sky.goal` on live Q&A, and added `W169_SKY_INTENT_VQA_TTS_STRIPPER` unit coverage.
+2. **Increment 2 (`3c0d56ab`) — Gateway Modularization (`-1,020` LOC in `realtime_api.cpp`, `7,561 → 6,272` LOC)**:
+   - Extracted [`src/serve/sky_vision_grid.hpp`](../src/serve/sky_vision_grid.hpp) (decoupling `openai_api.cpp` from `computer_dsl.hpp`), [`src/serve/sky_agent_loop.hpp`](../src/serve/sky_agent_loop.hpp), and [`src/serve/visual_ctrl_pool.hpp`](../src/serve/visual_ctrl_pool.hpp).
+   - Replaced 3 hardcoded `live_visual_ctrl_*` fields with `std::array<LiveVisualCtrlClient, RealtimeSession::kMaxVlmLanes>` (closing lane 3 gap), deduplicated `make_visual_frame_job` and `cancel_pending_safety`, fixed `start_response` catch block for `dual_interleaved`, and guarded `handle_computer_interrupt`.
+3. **Increment 3 (`f9f0cc1b`) — Native Stage Adapter Convergence**:
+   - Created [`native/stage_cli/stage_cli_util.hpp`](../native/stage_cli/stage_cli_util.hpp), [`native/stage_cli/image_decode_util.hpp`](../native/stage_cli/image_decode_util.hpp), and [`native/stage_cli/visual_stage_common.hpp`](../native/stage_cli/visual_stage_common.hpp) (`VisualBudgetPolicy::deepseek_v41()` / `::inkling2()`).
+   - Converged `umm_native_stage_deepseek_v41.cpp` and `inkling2_stage.cpp` onto the 3 shared headers, fixing all P0 parity & chat-mode `<think>` swallow bugs and expanding `stage_common_test.cpp`.
+4. **Increment 4 (`569139f6`) — DeepSeek-V4.1 CUDA Engine & Vision Hardening**:
+   - Extracted [`native/deepseek_v41/dsv41_tp.cuh`](../native/deepseek_v41/dsv41_tp.cuh) (`Dsv41TpGroup`, mirroring `inkling2_tp.cuh`).
+   - Fixed `rope_offset_` in `restore_prefix_live_kv_from` / `offload_live_visual_session` / `find_best_prefix_hit`; replaced incomplete `stream_visual_fork` rebuild with exact `VisualSharedKvController` copy; deduplicated prefix snapshots, peer slot checks, and `run_pre_for_graph` (`-42` LOC); removed dead `l3_file`, `d_saved_pre_mix_`, `d_dspark_conf_`; guarded empty `forward_logits`.
+   - Made `ws_fp32_out` lazy-allocated in `dsv41_vision.cu` (`-60 MiB/GPU` production VRAM), mutex-protected `cached_bicubic_taps`, and guarded `plan_vision_image_grid`.
+
+### Verification Results (Local + Live 4×H20 Deployment)
+- **Local Contracts & Host Suites**:
+  - `zig build -Doptimize=ReleaseSafe -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl unified-test`: **100% PASS** (incl. `W169_SKY_INTENT_VQA_TTS_STRIPPER=PASS`).
+  - `dsv41_host_tests --self-test`: **PASS**; `native/stage_cli` CTest: **`17/17` PASS** (`1.73 s`).
+- **4×H20 Production Build & Hot-Deploy**:
+  - Built `umm-native-stage-deepseek-v41`, `umm-native-stage-inkling2`, and `ReleaseFast` `umm-infer` cleanly (`0` warnings/errors) and hot-deployed onto `umminfer-dsv41-stage` (4×H20 TP=4, load `63.5 s`) + `:43500/:43501`.
+- **Live 4×H20 Visual Understanding & VQA Suite (`6/6` PASS)**:
+  - `H1_HTTP_EN_Chart_VQA` (`704 ms`), `H2_HTTP_ZH_Badge_VQA` (`649 ms`), `R1_WS_EN_TypeWord_NoToolsFlag` (`181 ms`, `ttft=171.5 ms`, `cmds=0`), `R2_WS_EN_PureVQA_ContainsType` (`267 ms`, `ttft=224.8 ms`, `cmds=0`), `R3_WS_ZH_NoFalseStopOrActionLeak` (`454 ms`, `ttft=182.9 ms`, `cmds=0`), `R4_WS_LiveQA_DuringActiveTask` (`548 ms`, answered `"Q2 的数值是 245"` inline while preserving ongoing Export CSV goal).
+- **Live 4×H20 SkyDive-Bench v3 Ultra-Hard Tier (`T13–T16`)**:
+  - **`4/4` tasks, `28/28` objective checks PASS** (`81.06 s` wall); 4×H20 stage telemetry across all 49 turns of `T14` (`7.5K → 36.2K/128K` KV): `prefill_ms = 94.92–100.50 ms`, `decode_tok_s = 500–562 tok/s`, **`0` GPU freezes**.
+
+---
+
 ## 2026-12-22 — Wave 168: Zero-Freeze `p99` Industrial Smoothness + L1 HBM3 Prefix Cache Cold-Start (`~25×` Server TTFT) + `O(N)` `128K` KV Eviction (`245.5 → 151.2 ms`) + SkyDive-Bench v3 Ultra-Hard Tier (`T13–T16`, `16/16` / `96/96` PASS)
 
 ### Motivation & Bottlenecks Exposed by SkyDive-Bench v2 (`T7–T12`)
