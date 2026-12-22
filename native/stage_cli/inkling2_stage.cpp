@@ -13,9 +13,12 @@
 
 // Host-safe headers (no CUDA dependency) so the zero-CUDA video input test can
 // pull the mapping/conversion helpers through UMM_INKLING2_FLAG_PARSE_ONLY.
+#include "image_decode_util.hpp"
 #include "inkling2/engine.hpp"
 #include "qwen38/video_input.hpp"
+#include "stage_cli_util.hpp"
 #include "stage_common.hpp"
+#include "visual_stage_common.hpp"
 
 // The standalone host test includes this translation unit with
 // UMM_INKLING2_FLAG_PARSE_ONLY to compile the real parse_stage_flag on a
@@ -77,17 +80,11 @@ namespace {
 // SI-4 block Top-K contract caps at 2048; 0 keeps the indexer off.
 constexpr int kSparseIndexerTopkLimit = 2048;
 
-bool parse_bool_flag(const std::string& value, const char* option) {
-  if (value == "1" || value == "true" || value == "on") return true;
-  if (value == "0" || value == "false" || value == "off") return false;
-  throw std::runtime_error(std::string("invalid ") + option + ": " + value);
-}
-
 int parse_sparse_indexer_topk(const std::string& text) {
   const int value = parse_stage_int(text, "--sparse-indexer-topk");
   if (value > kSparseIndexerTopkLimit) {
     throw std::runtime_error("invalid --sparse-indexer-topk: " + text +
-                            " (allowed 0..2048)");
+                             " (allowed 0..2048)");
   }
   return value;
 }
@@ -96,23 +93,7 @@ int parse_sparse_indexer_topk(const std::string& text) {
 // empty entries or trailing commas. Syntax only; topology is resolved by
 // CUDA when P3-3 consumes it.
 std::string parse_tp_gpus_csv(const std::string& text) {
-  if (text.empty()) {
-    throw std::runtime_error("invalid --tp-gpus: empty GPU list");
-  }
-  size_t begin = 0;
-  while (begin <= text.size()) {
-    const size_t comma = text.find(',', begin);
-    const std::string item = text.substr(
-        begin, comma == std::string::npos ? std::string::npos : comma - begin);
-    if (item.empty() ||
-        item.find_first_not_of("0123456789") != std::string::npos) {
-      throw std::runtime_error("invalid --tp-gpus: " + text);
-    }
-    // Reject overflow / absurd ordinals with the shared int parser.
-    (void)parse_stage_int(item, "--tp-gpus");
-    if (comma == std::string::npos) break;
-    begin = comma + 1;
-  }
+  (void)umminfer::stage::parse_tp_gpus_csv(text, {}, "--tp-gpus");
   return text;
 }
 
@@ -164,39 +145,12 @@ bool parse_stage_flag(const std::string& key, const std::string& value,
 // extractor only sees a legal selection.
 qwen38::VideoFrameSelection inkling_video_selection(
     const VideoFrameSelectionWork& selection) {
-  qwen38::VideoFrameSelection out;
-  out.policy = selection.temporal ? qwen38::VideoFramePolicy::kTemporal
-                                  : qwen38::VideoFramePolicy::kUniform;
-  out.max_frames = selection.max_frames;
-  out.motion_threshold = selection.motion_threshold;
-  out.scene_threshold = selection.scene_threshold;
-  return out;
+  return to_video_frame_selection(selection);
 }
 
-// Convert the extractor's raw selected RGB24 frames into Inkling ImageInputs.
-// Frame order is chronological decode order; the chat renderer emits one image
-// placeholder per frame in the same order.
 std::vector<inkling2::ImageInput> inkling_images_from_video_frames(
     const qwen38::DecodedVideoFrames& decoded) {
-  std::vector<inkling2::ImageInput> images;
-  images.reserve(decoded.frames.size());
-  for (const qwen38::VideoFrame& frame : decoded.frames) {
-    if (frame.width <= 0 || frame.height <= 0 ||
-        frame.rgb.size() !=
-            static_cast<size_t>(frame.width) *
-                static_cast<size_t>(frame.height) * 3u) {
-      throw ProtocolError("inkling2 video frame has invalid RGB dimensions");
-    }
-    inkling2::ImageInput image;
-    image.width = frame.width;
-    image.height = frame.height;
-    image.rgb_hwc = frame.rgb;
-    images.push_back(std::move(image));
-  }
-  if (images.empty()) {
-    throw ProtocolError("inkling2 video decode produced zero frames");
-  }
-  return images;
+  return convert_video_frames<inkling2::ImageInput>(decoded, "inkling2");
 }
 
 // Build the Inkling chat messages for one request. visual_count is the number
@@ -266,26 +220,7 @@ constexpr int kDefaultMaxNewTokens = 256;
 constexpr int kDefaultMaxSeq = 4096;
 
 inkling2::ImageInput decode_inkling_image(const std::string& url) {
-  const std::string bytes = load_image_bytes(url);
-  int width = 0;
-  int height = 0;
-  int channels = 0;
-  stbi_uc* pixels = stbi_load_from_memory(
-      reinterpret_cast<const stbi_uc*>(bytes.data()),
-      static_cast<int>(bytes.size()), &width, &height, &channels, 3);
-  if (pixels == nullptr || width <= 0 || height <= 0) {
-    throw ProtocolError(std::string("inkling2 image decode failed: ") +
-                        (stbi_failure_reason() ? stbi_failure_reason()
-                                               : "invalid dimensions"));
-  }
-  inkling2::ImageInput img;
-  img.width = width;
-  img.height = height;
-  const size_t nbytes =
-      static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
-  img.rgb_hwc.assign(pixels, pixels + nbytes);
-  stbi_image_free(pixels);
-  return img;
+  return decode_rgb_image_from_url<inkling2::ImageInput>(url, "inkling2");
 }
 
 void require_inkling2_paths(const std::string& model_dir, bool enable_mtp) {
@@ -627,14 +562,7 @@ class InklingControlServer {
       throw std::runtime_error(
           "--kernel-reload-endpoint must use ipc:// or tcp://127.0.0.1:PORT");
     }
-    if (endpoint_.rfind("ipc://", 0) == 0) {
-      const size_t slash = endpoint_.rfind('/');
-      if (slash != std::string::npos && slash > 6) {
-        std::error_code ec;
-        std::filesystem::create_directories(
-            std::filesystem::path(endpoint_.substr(6, slash - 6)), ec);
-      }
-    }
+    ensure_ipc_parent(endpoint_);
     ctx_ = zmq_ctx_new();
     sock_ = zmq_socket(ctx_, ZMQ_REP);
     const int linger = 0;
@@ -862,28 +790,8 @@ class InklingControlServer {
           const std::string sid = req.value("session_id", "");
           std::lock_guard<std::mutex> lock(*engine_mu_);
           const auto st = engine_->stream_visual_stats(sid);
-          reply = {
-              {"status", st.session_id.empty() ? "not_found" : "ok"},
-              {"session_id", st.session_id},
-              {"frames_ingested", st.frames_ingested},
-              {"cur_tokens", st.cur_tokens},
-              {"prefix_tokens", st.prefix_tokens},
-              {"budget_tokens", st.budget_tokens},
-              {"compactions", st.compactions},
-              {"evicted_tokens", st.evicted_tokens},
-              {"over_base_max", st.over_base_max},
-              {"last_vision_ms", st.last_vision_ms},
-              {"last_prefill_ms", st.last_prefill_ms},
-              {"last_compact_ms", st.last_compact_ms},
-              {"last_entropy_mass", st.last_entropy_mass},
-              {"committed_turns", st.committed_turns},
-              {"resident_tier", st.resident_tier},
-              {"offload_bytes", st.offload_bytes},
-              {"last_offload_ms", st.last_offload_ms},
-              {"last_reload_ms", st.last_reload_ms},
-              {"live_frames_injected", st.live_frames_injected},
-              {"stage", "inkling2"},
-          };
+          reply = visual_stats_to_json_common(st, "inkling2");
+          reply["status"] = st.session_id.empty() ? "not_found" : "ok";
         } else if (op == "visual_live_append") {
           // Wave 140: Full-duplex non-blocking live video append!
           // Decodes the incoming frame on the control thread (never stalling
@@ -920,33 +828,18 @@ class InklingControlServer {
               "(any new alert/text/color/UI) in the user's language and continue responding."
               "<|end_message|><|message_model|><|content_text|>";
           const int64_t frame_seq = req.value("frame_seq", int64_t{0});
-
-          std::unique_lock<std::mutex> lk(*engine_mu_, std::try_to_lock);
+          const bool wait_idle = req.value("wait_idle", false);
+          std::unique_lock<std::mutex> lk(*engine_mu_, std::defer_lock);
+          if (wait_idle) lk.lock();
+          else (void)lk.try_lock();
           if (lk.owns_lock()) {
             if (engine_->stream_visual_stats(sid).session_id.empty()) {
               const auto sys_ids = build_system_prefix_ids(
                   *tokenizer_, sys_prompt, tools_json, effort_);
-              inkling2::Engine::StreamVisualMemoryConfig cfg;
-              int req_budget = req.value("budget_tokens", 8192);
-              const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
-              const bool promote_legacy =
-                  (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
-              if (promote_legacy && req_budget <= 4096) req_budget = 8192;
-              cfg.budget_tokens = std::max(2048, req_budget);
-              cfg.recent_window = (cfg.budget_tokens >= 24576)
-                                      ? 6144
-                                      : ((cfg.budget_tokens >= 16384)
-                                             ? 4608
-                                             : std::clamp(cfg.budget_tokens / 4, 512, 2048));
-              cfg.min_recent_visual_chunks =
-                  (cfg.budget_tokens >= 24576) ? 4
-                                               : ((cfg.budget_tokens >= 8192) ? 2 : 1);
-              cfg.sink_tokens = 8;
-              cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
-              cfg.vnorm_pow = 1.0f;
-              cfg.gate_pow = 1.0f;
-              cfg.snorm_pow = 0.5f;
-              cfg.shared_all = true;
+              const auto cfg = build_visual_memory_config<
+                  inkling2::Engine::StreamVisualMemoryConfig>(
+                  VisualBudgetPolicy::inkling2(),
+                  req.value("budget_tokens", 8192));
               engine_->stream_visual_reset(sid, sys_ids, cfg);
             }
             const auto st = engine_->stream_visual_append_frame(
@@ -1094,15 +987,10 @@ class InklingControlServer {
           if (req.contains("slot_saved_blocks") && req["slot_saved_blocks"].is_array()) {
             desc.slot_saved_blocks = req["slot_saved_blocks"].get<std::vector<int>>();
           }
-          inkling2::Engine::StreamVisualMemoryConfig cfg;
-          cfg.budget_tokens = std::max(2048, req.value("budget_tokens", 8192));
-          cfg.recent_window = (cfg.budget_tokens >= 16384)
-                                  ? 4608
-                                  : std::clamp(cfg.budget_tokens / 4, 512, 2048);
-          cfg.min_recent_visual_chunks = (cfg.budget_tokens >= 8192) ? 2 : 1;
-          cfg.sink_tokens = 8;
-          cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
-          cfg.shared_all = true;
+          const auto cfg = build_visual_memory_config<
+              inkling2::Engine::StreamVisualMemoryConfig>(
+              VisualBudgetPolicy::inkling2(),
+              req.value("budget_tokens", 8192));
           const auto st = engine_->stream_visual_import_ipc(dst_sid, desc, cfg);
           std::cerr << "inkling2 kv_import_ipc sid=" << dst_sid
                     << " src_gpu=" << desc.src_gpu
@@ -1253,88 +1141,30 @@ CancellableComputeFn make_compute(const StageOptions& options) {
 
     // Wave 133: Continuous Streaming Visual KV Memory (PR #1 `visual_shared`)
     // dispatched via strongly-typed `visual_session_op` param.
+    const StageParamReader preader{params};
     auto param_str = [&](const char* k, const std::string& def = "") -> std::string {
-      auto it = params.find(k);
-      if (it != params.end() && it->second.is_str()) return it->second.as_str();
-      return def;
+      return preader.str(k, def);
     };
     auto param_int = [&](const char* k, int def) -> int {
-      auto it = params.find(k);
-      if (it != params.end() && it->second.is_int()) return static_cast<int>(it->second.as_int());
-      return def;
+      return preader.int_val(k, def);
     };
     auto param_float = [&](const char* k, float def) -> float {
-      auto it = params.find(k);
-      if (it != params.end() && (it->second.is_float() || it->second.is_int())) {
-        return static_cast<float>(it->second.as_double());
-      }
-      return def;
+      return preader.float_val(k, def);
     };
     auto param_bool = [&](const char* k, bool def) -> bool {
-      auto it = params.find(k);
-      if (it == params.end()) return def;
-      if (it->second.is_bool()) return it->second.as_bool();
-      if (it->second.is_int()) return it->second.as_int() != 0;
-      return def;
+      return preader.bool_val(k, def);
     };
 
     const std::string vs_op = param_str("visual_session_op");
     if (!vs_op.empty()) {
       const std::string sid = param_str("visual_session_id", req_id);
       auto make_vs_cfg = [&]() {
-        inkling2::Engine::StreamVisualMemoryConfig cfg;
-        const int full_default = std::max(1024, max_seq - 4096);
-        int req_budget = param_int("visual_budget_tokens", 8192);
-        const char* full_ctx_env = std::getenv("UMM_STREAM_FULL_CTX");
-        const bool promote_legacy =
-            (full_ctx_env == nullptr) || (std::string_view(full_ctx_env) != "0");
-        if (promote_legacy && req_budget <= 4096) {
-          // Promote legacy 4K default to 8K rolling window so recent frames +
-          // active conversation stay sharp without unbounded 50K+ frame pileup.
-          req_budget = 8192;
-        }
-        cfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
-        const int default_recent =
-            (cfg.budget_tokens >= 24576)
-                ? 6144
-                : ((cfg.budget_tokens >= 16384)
-                       ? 4608
-                       : std::clamp(cfg.budget_tokens / 4, 512, 2048));
-        cfg.recent_window = param_int("visual_recent_window", default_recent);
-        cfg.min_recent_visual_chunks = param_int(
-            "visual_min_recent_visual_chunks",
-            (cfg.budget_tokens >= 24576) ? 4
-                                         : ((cfg.budget_tokens >= 8192) ? 2 : 1));
-        cfg.sink_tokens = param_int("visual_sink_tokens", 8);
-        cfg.nonvis_scale = param_float("visual_nonvis_scale",
-                                       cfg.budget_tokens >= 8192 ? 1.0f : 0.0f);
-        cfg.vnorm_pow = param_float("visual_vnorm_pow", 1.0f);
-        cfg.gate_pow = param_float("visual_gate_pow", 1.0f);
-        cfg.snorm_pow = param_float("visual_snorm_pow", 0.5f);
-        cfg.shared_all = true;
-        return cfg;
+        return build_visual_memory_config_from_params<
+            inkling2::Engine::StreamVisualMemoryConfig>(
+            VisualBudgetPolicy::inkling2(), preader, max_seq);
       };
       auto stats_to_json = [](const inkling2::Engine::StreamVisualMemoryStats& st) {
-        return nlohmann::json{
-            {"session_id", st.session_id},
-            {"frames_ingested", st.frames_ingested},
-            {"cur_tokens", st.cur_tokens},
-            {"prefix_tokens", st.prefix_tokens},
-            {"budget_tokens", st.budget_tokens},
-            {"compactions", st.compactions},
-            {"evicted_tokens", st.evicted_tokens},
-            {"over_base_max", st.over_base_max},
-            {"last_vision_ms", st.last_vision_ms},
-            {"last_prefill_ms", st.last_prefill_ms},
-            {"last_compact_ms", st.last_compact_ms},
-            {"last_entropy_mass", st.last_entropy_mass},
-            {"committed_turns", st.committed_turns},
-            {"resident_tier", st.resident_tier},
-            {"offload_bytes", st.offload_bytes},
-            {"last_offload_ms", st.last_offload_ms},
-            {"last_reload_ms", st.last_reload_ms},
-            {"live_frames_injected", st.live_frames_injected},
-        }.dump();
+        return visual_stats_to_json_common(st, "inkling2").dump();
       };
       auto build_sys_ids = [&]() {
         std::string sys = param_str("visual_system_prompt", input.text);
@@ -1386,7 +1216,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       }
 
       if (vs_op == "offload") {
-        const bool spill_l3 = param_int("spill_to_l3", 0) != 0;
+        const bool spill_l3 = param_bool("spill_to_l3", false);
         std::lock_guard<std::mutex> lock(*engine_mu);
         const auto st = engine->stream_visual_offload(sid, spill_l3);
         std::cerr << "inkling2 stream_kv offload sid=" << sid
@@ -1399,10 +1229,11 @@ CancellableComputeFn make_compute(const StageOptions& options) {
       }
 
       if (vs_op == "fork") {
-        const std::string src_sid = param_str("visual_fork_src_session_id");
+        const std::string src_sid = preader.str_any(
+            "visual_src_session_id", "visual_fork_src_session_id");
         if (src_sid.empty()) {
           throw ProtocolError(
-              "visual_session_op=fork requires visual_fork_src_session_id");
+              "visual_session_op=fork requires visual_src_session_id");
         }
         std::lock_guard<std::mutex> lock(*engine_mu);
         const auto st = engine->stream_visual_fork(src_sid, sid);
@@ -1501,7 +1332,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
                    turns.back().first != "tool") {
           turns.emplace_back("user", input.text);
         }
-        const bool stream_commit = param_int("visual_stream_commit", 1) != 0;
+        const bool stream_commit = param_bool("visual_stream_commit", true);
         int prev_committed_turns = 0;
         {
           std::lock_guard<std::mutex> lock(*engine_mu);
@@ -1610,7 +1441,7 @@ CancellableComputeFn make_compute(const StageOptions& options) {
         const bool close_aborted_think =
             param_bool("visual_close_aborted_think", false);
         auto prepend_close_aborted = [&](std::vector<int>& dst) {
-          if (!close_aborted_think) return;
+          if (!close_aborted_think || prev_committed_turns <= 0) return;
           std::vector<int> closer;
           if (tok_end_msg >= 0) closer.push_back(tok_end_msg);
           if (tokenizer->eos_id() >= 0) closer.push_back(tokenizer->eos_id());
