@@ -100,4 +100,14 @@ void launch_dsv41_spec_verify_stochastic(
     uint64_t seed, int step_pos, int* accepted_out, int* num_accepted_out,
     cudaStream_t stream);
 
+// Wave 171: TP-vocab-sharded lossless Leviathan/Chen stochastic speculative
+// verification (works identically for TP=1/2/4 with zero full-vocab AllGather,
+// supporting exact target min_p truncation matching tp_sample_logits).
+void launch_dsv41_tp_spec_verify_stochastic(
+    const int* draft_tokens, const float* target_logits_shard,
+    const float* draft_logits_shard, int k, int vocab_start, int shard_vocab,
+    float temperature, float min_p, uint64_t seed, int step_pos,
+    const LamportRankMailbox& mbox, int* accepted_out, int* num_accepted_out,
+    cudaStream_t stream);
+
 }  // namespace umminfer::dsv41::kernels

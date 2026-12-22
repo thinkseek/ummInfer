@@ -636,6 +636,10 @@ void launch_moe_grouped_mxfp8_tp(
     float* moe_partial_scratch, int m, int tp_rank, int tp_world,
     cudaStream_t st);
 
+int launch_moe_grouping(const int* topk_idx, int* g_expert_id, int* g_cnt,
+                        int* g_off, int* g_pairs, int* g_num_uniq, int m,
+                        cudaStream_t st);
+
 void launch_moe_grouped_nvfp4_sconv_res(
     const dev_bf16* mlp_in, const int* topk_idx, const float* topk_w,
     const uint8_t* w13, const uint8_t* w13_scale, const float* w13_amax,
