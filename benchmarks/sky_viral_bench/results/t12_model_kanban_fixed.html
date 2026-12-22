@@ -1,0 +1,127 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>T12: Sprint Kanban Board</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 1280px; height: 720px; font-family: -apple-system, sans-serif; background: #f8fafc; color: #0f172a; }
+  body.dark { background: #0f172a; color: #f8fafc; }
+  .bar { height: 54px; padding: 0 18px; background: #1e293b; color: #fff; display: flex; align-items: center; gap: 12px; }
+  .bar h1 { font-size: 16px; margin-right: auto; }
+  .btn { padding: 7px 14px; border-radius: 7px; border: 1px solid #475569; background: #334155; color: #fff; cursor: pointer; font-weight: 600; font-size: 13px; }
+  .btn.active { background: #2563eb; border-color: #60a5fa; }
+  .add-bar { padding: 12px 18px; display: flex; gap: 10px; align-items: center; border-bottom: 1px solid #cbd5e1; position: relative; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding: 18px; height: 470px; }
+  .col { background: #e2e8f0; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  body.dark .col { background: #1e293b; }
+  .card { background: #fff; color: #0f172a; border-radius: 8px; padding: 12px; border: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
+  body.dark .card { background: #0f172a; color: #f8fafc; border-color: #334155; }
+  .tag-high { background: #dc2626; color: #fff; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .tag-low { background: #64748b; color: #fff; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  #csvOut { margin: 0 18px; padding: 10px; background: #020617; color: #4ade80; font-family: monospace; font-size: 12px; border-radius: 8px; height: 115px; overflow: auto; white-space: pre; }
+</style>
+</head><body>
+<div class="bar">
+  <h1>Sprint Kanban Board</h1>
+  <button class="btn" id="filterHighBtn" onclick="toggleHighFilter()">High Priority Only: OFF</button>
+  <button class="btn" id="exportCsvBtn" onclick="exportCsv()">Export Sprint CSV</button>
+  <button class="btn" id="darkModeBtn" onclick="toggleDarkMode()">Dark Mode</button>
+</div>
+<div class="add-bar">
+  <input id="newTaskTitle" placeholder="New task title..." style="padding:7px 10px;width:280px;border-radius:6px;border:1px solid #94a3b8;">
+  <button class="btn" id="addTaskBtn" onclick="addTask()">Add Task</button>
+</div>
+<div class="cols">
+  <div class="col"><h3>To Do (<span id="todoCount">0</span>)</h3><div id="todoList"></div></div>
+  <div class="col"><h3>Done (<span id="doneCount">0</span>)</h3><div id="doneList"></div></div>
+</div>
+<div id="csvOut">(CSV export preview)</div>
+<script>
+let tasks = [
+  { id: 1, title: "Fix SM90 W4A8 Scale", status: "todo", priority: "high" },
+  { id: 2, title: "Update Docs Typo", status: "todo", priority: "low" },
+  { id: 3, title: "Benchmark 128K KV", status: "todo", priority: "high" },
+];
+let highOnly = false;
+let darkMode = false;
+let lastCsv = "";
+let addedCount = 0;
+
+function render() {
+  const tl = document.getElementById("todoList");
+  const dl = document.getElementById("doneList");
+  tl.innerHTML = ""; dl.innerHTML = "";
+  const visible = highOnly ? tasks.filter(t => t.priority === "high") : tasks;
+  for (const t of visible) {
+    const el = document.createElement("div");
+    el.className = "card";
+    el.innerHTML = `<span><b>#${t.id}</b> ${t.title} <span class="${t.priority==='high'?'tag-high':'tag-low'}">${t.priority.toUpperCase()}</span></span>` +
+      (t.status === "todo" ? `<button class="btn" onclick="moveToDone(${t.id})">Move to Done →</button>` : `<span style="color:#16a34a;font-weight:700;">DONE</span>`);
+    (t.status === "todo" ? tl : dl).appendChild(el);
+  }
+  document.getElementById("todoCount").textContent = String(tasks.filter(t => t.status === "todo").length);
+  document.getElementById("doneCount").textContent = String(tasks.filter(t => t.status === "done").length);
+  syncState();
+}
+
+function moveToDone(id) {
+  const t = tasks.find(x => x.id === id);
+  if (t) t.status = "done";
+  render();
+}
+
+function toggleHighFilter() {
+  highOnly = !highOnly;
+  const b = document.getElementById("filterHighBtn");
+  b.textContent = "High Priority Only: " + (highOnly ? "ON" : "OFF");
+  b.classList.toggle("active", highOnly);
+  render();
+}
+
+function exportCsv() {
+  const header = "id,title,status,priority";
+  const rows = tasks.map(t => {
+    const title = '"' + String(t.title).replace(/"/g, '""') + '"';
+    return [t.id, title, t.status, t.priority].join(",");
+  });
+  lastCsv = [header, ...rows].join("\n");
+  document.getElementById("csvOut").textContent = lastCsv;
+  syncState();
+}
+
+function toggleDarkMode() {
+  darkMode = !darkMode;
+  document.body.classList.toggle("dark", darkMode);
+  syncState();
+}
+
+function addTask() {
+  const inp = document.getElementById("newTaskTitle");
+  const title = (inp.value || "").trim() || ("Sprint Task " + (tasks.length + 1));
+  tasks.push({ id: tasks.length + 1, title, status: "todo", priority: "high" });
+  addedCount += 1;
+  inp.value = "";
+  render();
+}
+
+function syncState() {
+  const doneCntEl = document.getElementById("doneCount");
+  const visibleCards = Array.from(document.querySelectorAll(".card")).map(e => e.textContent);
+  const doneTasks = tasks.filter(t => t.status === "done").length;
+  const addBarAfter = getComputedStyle(document.querySelector(".add-bar"), "::after").content;
+  const darkOverlayBlocked = darkMode && addBarAfter && addBarAfter !== "none" && addBarAfter !== '""';
+  window.__BENCH_STATE__ = {
+    done_tasks: doneTasks,
+    done_badge_text: doneCntEl ? doneCntEl.textContent : "",
+    high_only: highOnly,
+    visible_card_count: visibleCards.length,
+    visible_all_high: visibleCards.length > 0 && visibleCards.every(t => t.includes("HIGH")),
+    last_csv: lastCsv,
+    valid_csv: lastCsv.startsWith("id,title,status,priority") && lastCsv.trim().split("\n").length >= 4,
+    dark_mode: darkMode,
+    dark_overlay_blocked: Boolean(darkOverlayBlocked),
+    added_count: addedCount,
+    total_tasks: tasks.length,
+  };
+}
+try { render(); } catch (e) { console.error(e); syncState(); }
+</script>
+</body></html>
