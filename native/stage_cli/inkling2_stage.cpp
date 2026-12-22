@@ -1022,7 +1022,12 @@ class InklingControlServer {
                  {"error", e.what()}};
       }
 
-      const std::string out = reply.dump();
+      std::string out;
+      try {
+        out = reply.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+      } catch (const std::exception&) {
+        out = R"({"status":"rejected","committed":false,"error":"control reply serialization failed"})";
+      }
       zmq_send(sock_, out.data(), out.size(), 0);
     }
   }

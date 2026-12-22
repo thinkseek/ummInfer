@@ -720,6 +720,7 @@ struct Engine::Impl {
   int* d_draft_tokens_ = nullptr;    // [kDsparkVerifyWidth] ([anchor, d1..d5])
   bf16* d_dspark_prenorm_ = nullptr; // [kDsparkBlockSize, 5120]
   bf16* d_dspark_norm_ = nullptr;    // [kDsparkBlockSize, 5120]
+  float* d_dspark_draft_logits_ = nullptr;  // [kDsparkBlockSize, vocab_loc] FP32 for temp > 0 verify
   int* d_accepted_out_ = nullptr;    // [kDsparkVerifyWidth]
   int* d_num_accepted_ = nullptr;    // [1]
 
@@ -1041,6 +1042,9 @@ struct Engine::Impl {
         &d_dspark_prenorm_, static_cast<size_t>(kDsparkBlockSize) * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(
         &d_dspark_norm_, static_cast<size_t>(kDsparkBlockSize) * kHidden * sizeof(bf16)));
+    DSV41_CUDA_CHECK(cudaMalloc(
+        &d_dspark_draft_logits_,
+        static_cast<size_t>(kDsparkBlockSize) * vocab_loc_ * sizeof(float)));
     DSV41_CUDA_CHECK(
         cudaMalloc(&d_accepted_out_, kDsparkVerifyWidth * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_num_accepted_, sizeof(int)));
@@ -1082,6 +1086,7 @@ struct Engine::Impl {
     cf(d_draft_tokens_);
     cf(d_dspark_prenorm_);
     cf(d_dspark_norm_);
+    cf(d_dspark_draft_logits_);
     cf(d_accepted_out_);
     cf(d_num_accepted_);
     cf(dspark_scratch_.part_keys);
@@ -2240,6 +2245,16 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaGraphLaunch(gs.execs[1], stream_));
     if (gs.greedy_tail) return;
 
+    if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth &&
+        sampling.temperature > 0.0f) {
+      K::launch_dsv41_tp_spec_verify_stochastic(
+          d_draft_tokens_, d_logits_shard_, d_dspark_draft_logits_,
+          kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
+          sampling.min_p, sampling.seed, step_pos, mbox_, d_accepted_out_,
+          d_num_accepted_, stream_);
+      return;
+    }
+
     K::launch_dsv41_tp_sample_logits(
         d_logits_shard_, d_sampled_tokens_, m, vocab_start_, vocab_loc_,
         sampling.temperature, sampling.min_p, sampling.seed, step_pos, mbox_,
@@ -2290,6 +2305,16 @@ struct Engine::Impl {
     K::launch_dsv41_bf16_linear_f32(
         d_x_, kHidden, reinterpret_cast<const bf16*>(weights_->global.head_weight),
         d_logits_shard_, vocab_loc_, m, vocab_loc_, kHidden, stream_);
+
+    if (run_greedy_verify_if_m6 && m == kDsparkVerifyWidth &&
+        sampling.temperature > 0.0f) {
+      K::launch_dsv41_tp_spec_verify_stochastic(
+          d_draft_tokens_, d_logits_shard_, d_dspark_draft_logits_,
+          kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
+          sampling.min_p, sampling.seed, step_pos, mbox_, d_accepted_out_,
+          d_num_accepted_, stream_);
+      return;
+    }
 
     // Vocab-sharded TP4 argmax / Gumbel-max sampling (+ optional greedy verify).
     K::launch_dsv41_tp_sample_logits(
@@ -2827,9 +2852,10 @@ struct Engine::Impl {
         K::launch_dsv41_dspark_markov_5step(
             d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
             reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
-            d_draft_tokens_, nullptr, dspark_scratch_.markov_embeds,
-            kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
-            sampling.seed, anchor_pos + 1, mbox_, dspark_scratch_, stream_);
+            d_draft_tokens_, d_dspark_draft_logits_,
+            dspark_scratch_.markov_embeds, kDsparkBlockSize, vocab_start_,
+            vocab_loc_, sampling.temperature, sampling.seed, anchor_pos + 1,
+            mbox_, dspark_scratch_, stream_);
       }
     } else {
       run_dspark_body_and_base_logits(/*include_greedy_markov=*/greedy);
@@ -2837,9 +2863,10 @@ struct Engine::Impl {
         K::launch_dsv41_dspark_markov_5step(
             d_logits_shard_, reinterpret_cast<const bf16*>(ds.markov_embed),
             reinterpret_cast<const bf16*>(ds.markov_head), d_dspark_anchor_,
-            d_draft_tokens_, nullptr, dspark_scratch_.markov_embeds,
-            kDsparkBlockSize, vocab_start_, vocab_loc_, sampling.temperature,
-            sampling.seed, anchor_pos + 1, mbox_, dspark_scratch_, stream_);
+            d_draft_tokens_, d_dspark_draft_logits_,
+            dspark_scratch_.markov_embeds, kDsparkBlockSize, vocab_start_,
+            vocab_loc_, sampling.temperature, sampling.seed, anchor_pos + 1,
+            mbox_, dspark_scratch_, stream_);
       }
     }
 
@@ -2892,8 +2919,7 @@ struct Engine::Impl {
     }
 
     const bool can_dspark = use_dspark && enable_dspark_ &&
-                            weights_->dspark.loaded &&
-                            sampling.temperature <= 0.0f;
+                            weights_->dspark.loaded;
     const bool has_eng = (engram_ && engram_->tables_loaded());
     const bool greedy = (sampling.temperature <= 0.0f);
     init_text_decode_masks(can_dspark ? kDsparkVerifyWidth : 1);
@@ -4671,8 +4697,7 @@ struct Engine::FullTpCluster {
     }
 
     const bool can_dspark = use_dspark && ranks[0]->enable_dspark_ &&
-                            ranks[0]->weights_->dspark.loaded &&
-                            sampling.temperature <= 0.0f;
+                            ranks[0]->weights_->dspark.loaded;
     const bool has_eng =
         (ranks[0]->engram_ && ranks[0]->engram_->tables_loaded());
     const bool greedy = (sampling.temperature <= 0.0f);

@@ -481,9 +481,14 @@ struct Engine::Impl {
   bool moe_tc_prefill_ = false;
   void* bf16_expand_arena_ = nullptr;
   bool use_moe_tc_m8_ = true;
+  bool use_moe_tc_prefill_grouped_ = true;
   void* moe_tc_arena_ = nullptr;
   uint4* moe_x_slabs_ = nullptr;
   float* moe_x_inv_ = nullptr;
+  __half* moe_pf_x_fp16_ = nullptr;
+  float* moe_pf_x_inv_ = nullptr;
+  __half* moe_pf_inter_fp16_ = nullptr;
+  float* moe_pf_inter_inv_ = nullptr;
   float* g_rank_f32_ = nullptr;  // [3, 8, 64] FP32 Split-K TC MessageGate scratch
   dev_bf16* tc_gather_ = nullptr;  // [cap*8, H]
   float* tc_y_ = nullptr;          // [cap*8, 2I] F32
@@ -859,10 +864,15 @@ struct Engine::Impl {
         (ftp_world_ > 1) ||
         (!force_bf16_dense && !env_flag("UMM_INKLING2_BF16_LMHEAD", false) &&
          env_flag("UMM_INKLING2_FP8_LMHEAD", true));
-    // Skip 38 GiB BF16 pre-scale arena on TP ranks to stay lean (~17 GiB/GPU).
-    moe_tc_prefill_ =
-        (ftp_world_ == 1) && env_flag("UMM_INKLING2_MOE_TC_PREFILL", true);
     use_moe_tc_m8_ = env_flag("UMM_INKLING2_MOE_TC_M8", true);
+    use_moe_tc_prefill_grouped_ =
+        use_moe_tc_m8_ && env_flag("UMM_INKLING2_MOE_TC_PREFILL_GROUPED", true);
+    // Wave 171: When the zero-overhead TensorCore grouped prefill kernel is
+    // enabled (reusing w13_tc/w2_tc with 0 extra weight VRAM), skip the legacy
+    // 38 GiB BF16 pre-scale arena by default (opt-in via env=1).
+    moe_tc_prefill_ =
+        (ftp_world_ == 1) &&
+        env_flag("UMM_INKLING2_MOE_TC_PREFILL", !use_moe_tc_prefill_grouped_);
     suffix_draft_enabled_ = env_flag("UMM_INKLING2_SUFFIX_DRAFT", true);
     adaptive_mtp_enabled_ = env_flag("UMM_INKLING2_ADAPTIVE_MTP", true);
 
@@ -1803,6 +1813,10 @@ struct Engine::Impl {
     cf(tc_y_);
     cf(tc_inter_);
     cf(tc_z_);
+    cf(moe_pf_x_fp16_);
+    cf(moe_pf_x_inv_);
+    cf(moe_pf_inter_fp16_);
+    cf(moe_pf_inter_inv_);
     cf(mtp_taps_);
     cf(mtp_mix_tmp_);
     cf(mtp_kv_tmp_);
@@ -1853,6 +1867,14 @@ struct Engine::Impl {
     INK_CUDA_CHECK(
         cudaMalloc(&moe_partial_, M * kTopK * kHidden * sizeof(float)));
     INK_CUDA_CHECK(cudaMalloc(&moe_out_, M * kHidden * sizeof(dev_bf16)));
+    if (use_moe_tc_prefill_grouped_) {
+      INK_CUDA_CHECK(cudaMalloc(&moe_pf_x_fp16_, M * kHidden * sizeof(__half)));
+      INK_CUDA_CHECK(cudaMalloc(&moe_pf_x_inv_, M * sizeof(float)));
+      INK_CUDA_CHECK(cudaMalloc(
+          &moe_pf_inter_fp16_,
+          M * kTopK * (kMoeInter / std::max(1, ftp_world_)) * sizeof(__half)));
+      INK_CUDA_CHECK(cudaMalloc(&moe_pf_inter_inv_, M * kTopK * sizeof(float)));
+    }
     if (ftp_world_ > 1) {
       INK_CUDA_CHECK(cudaMalloc(&tp_partial_f32_, M * kHidden * sizeof(float)));
     }
@@ -2635,6 +2657,28 @@ struct Engine::Impl {
               lw.experts.w2_tc, lw.experts.s2_tc, moe_x_slabs_, moe_x_inv_,
               moe_inter_, moe_partial_, m, ftp_world_, stream_,
               /*skip_stage=*/true);
+        } else if (use_moe_tc_prefill_grouped_ && m > kMtpBlockSize &&
+                   lw.experts.w13_tc != nullptr) {
+          const int max_uniq = launch_moe_grouping(
+              topk_idx_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+              moe_g_pairs_, moe_g_num_uniq_, m, stream_);
+          if (lw.experts.nvfp4) {
+            moetc::launch_moe_nvfp4_tc_prefill_grouped(
+                mlp_in_, topk_w_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+                moe_g_pairs_, moe_g_num_uniq_, max_uniq, lw.experts.w13_tc,
+                lw.experts.s13_tc, lw.experts.w13_amax, lw.experts.w13_denom,
+                lw.experts.w2_tc, lw.experts.s2_tc, lw.experts.w2_amax,
+                lw.experts.w2_denom, moe_pf_x_fp16_, moe_pf_x_inv_, moe_inter_,
+                moe_pf_inter_fp16_, moe_pf_inter_inv_, moe_partial_, m,
+                ftp_world_, stream_);
+          } else {
+            moetc::launch_moe_mxfp8_tc_prefill_grouped(
+                mlp_in_, topk_w_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+                moe_g_pairs_, moe_g_num_uniq_, max_uniq, lw.experts.w13_tc,
+                lw.experts.s13_tc, lw.experts.w2_tc, lw.experts.s2_tc,
+                moe_pf_x_fp16_, moe_pf_x_inv_, moe_inter_, moe_pf_inter_fp16_,
+                moe_pf_inter_inv_, moe_partial_, m, ftp_world_, stream_);
+          }
         } else if (lw.experts.nvfp4) {
           launch_moe_grouped_nvfp4_tp(
               mlp_in_, topk_idx_, topk_w_, lw.experts.w13, lw.experts.w13_scale,
@@ -2704,10 +2748,34 @@ struct Engine::Impl {
       const bool fused_tail = (m <= kMtpBlockSize);
       // Per-expert cuBLAS calls only win once counts are dense (A/B sweep on
       // H20: m=102 -> 0.93x, m=141 -> 1.09x, m=188 -> 1.23x, m=540 -> 1.74x).
+      const bool use_tc_prefill_grouped =
+          use_moe_tc_prefill_grouped_ && m > kMtpBlockSize &&
+          lw.experts.w13_tc != nullptr;
       const bool use_tc_prefill =
-          moe_tc_prefill_ && !tp_enabled_ && m >= 160 &&
-          lw.experts.nvfp4 && lw.experts.w13_bf16_ps != nullptr;
-      if (lw.experts.nvfp4 && use_tc_prefill) {
+          !use_tc_prefill_grouped && moe_tc_prefill_ && !tp_enabled_ &&
+          m >= 160 && lw.experts.nvfp4 && lw.experts.w13_bf16_ps != nullptr;
+      if (use_tc_prefill_grouped) {
+        const int max_uniq = launch_moe_grouping(
+            topk_idx_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_, moe_g_pairs_,
+            moe_g_num_uniq_, m, stream_);
+        if (lw.experts.nvfp4) {
+          moetc::launch_moe_nvfp4_tc_prefill_grouped(
+              mlp_in_, topk_w_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+              moe_g_pairs_, moe_g_num_uniq_, max_uniq, lw.experts.w13_tc,
+              lw.experts.s13_tc, lw.experts.w13_amax, lw.experts.w13_denom,
+              lw.experts.w2_tc, lw.experts.s2_tc, lw.experts.w2_amax,
+              lw.experts.w2_denom, moe_pf_x_fp16_, moe_pf_x_inv_, moe_inter_,
+              moe_pf_inter_fp16_, moe_pf_inter_inv_, moe_partial_, m,
+              /*tp_world=*/1, stream_);
+        } else {
+          moetc::launch_moe_mxfp8_tc_prefill_grouped(
+              mlp_in_, topk_w_, moe_g_expert_id_, moe_g_cnt_, moe_g_off_,
+              moe_g_pairs_, moe_g_num_uniq_, max_uniq, lw.experts.w13_tc,
+              lw.experts.s13_tc, lw.experts.w2_tc, lw.experts.s2_tc,
+              moe_pf_x_fp16_, moe_pf_x_inv_, moe_inter_, moe_pf_inter_fp16_,
+              moe_pf_inter_inv_, moe_partial_, m, /*tp_world=*/1, stream_);
+        }
+      } else if (lw.experts.nvfp4 && use_tc_prefill) {
         launch_moe_grouped_bf16tc_nvfp4(
             cublas_, mlp_in_, topk_idx_, topk_w_, lw.experts.w13_bf16_ps,
             lw.experts.w13_amax, lw.experts.w13_denom, lw.experts.w2_bf16_ps,

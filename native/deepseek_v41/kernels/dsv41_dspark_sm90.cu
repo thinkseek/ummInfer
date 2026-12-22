@@ -200,6 +200,38 @@ __device__ __forceinline__ int tp_exchange_winner(
   return decode_cand_id(tp_exchange_max_key(local_best, slot_idx, mbox));
 }
 
+// Deterministic cross-rank sum of two FP32 scalars packed into one uint64 slot.
+__device__ __forceinline__ float2 tp_exchange_sum_f32_pair(
+    float a, float b, int slot_idx, const LamportRankMailbox& mbox) {
+  if (mbox.tp_world <= 1) return make_float2(a, b);
+  const uint32_t epoch = mbox.arg_epoch[slot_idx] + 1u;
+  const uint32_t parity = epoch & 1u;
+  const int slot_off = (static_cast<int>(parity) * 8 + slot_idx) * kMaxTpWorld;
+  const uint64_t packed =
+      static_cast<uint64_t>(__float_as_uint(a)) |
+      (static_cast<uint64_t>(__float_as_uint(b)) << 32);
+
+  for (int r = 0; r < mbox.tp_world; ++r) {
+    mbox.arg_keys[r][slot_off + mbox.tp_rank] = packed;
+    st_rel_sys_u32(&mbox.arg_tags[r][slot_off + mbox.tp_rank], epoch);
+  }
+  float sum_a = 0.0f;
+  float sum_b = 0.0f;
+  for (int r = 0; r < mbox.tp_world; ++r) {
+    if (r != mbox.tp_rank) {
+      while (ld_acq_sys_u32(&mbox.arg_tags[mbox.tp_rank][slot_off + r]) <
+             epoch) {
+      }
+    }
+    const uint64_t v =
+        (r == mbox.tp_rank) ? packed : mbox.arg_keys[mbox.tp_rank][slot_off + r];
+    sum_a += __uint_as_float(static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    sum_b += __uint_as_float(static_cast<uint32_t>(v >> 32));
+  }
+  mbox.arg_epoch[slot_idx] = epoch;
+  return make_float2(sum_a, sum_b);
+}
+
 // ---- DSpark Markov Single-Step Vocab-Sharded GEMV + Argmax/Gumbel -----------
 //
 // Grid: 256 CTAs (matches DsparkScratch::part_keys[256] contract, saturates all
@@ -706,6 +738,212 @@ void launch_dsv41_spec_verify_greedy(const int* draft_tokens,
       draft_tokens, target_tokens, k, accepted_out, num_accepted_out);
 }
 
+// Wave 171: TP-vocab-sharded lossless Leviathan/Chen stochastic speculative
+// verification (TP=1/2/4 bitwise-identical, exact target min_p support, zero
+// full-vocab AllGather — exchanges only 2-4 uint64 scalars over NVSwitch!).
+__global__ void tp_spec_verify_stochastic_kernel(
+    const int* __restrict__ draft_tokens,
+    const float* __restrict__ target_logits_shard,
+    const float* __restrict__ draft_logits_shard, int k, int vocab_start,
+    int shard_vocab, float temperature, float min_p, uint64_t seed,
+    int step_pos, LamportRankMailbox mbox, int* __restrict__ accepted_out,
+    int* __restrict__ num_accepted_out) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float safe_temp = fmaxf(temperature, 1e-4f);
+  const float inv_t = 1.0f / safe_temp;
+  const bool use_min_p = (min_p > 0.0f && min_p < 1.0f);
+
+  __shared__ float sm_red[8];
+  __shared__ uint64_t sm_best_w[8];
+  __shared__ float sm_tmax_glob;
+  __shared__ float sm_dmax_glob;
+  __shared__ float sm_tsum;
+  __shared__ float sm_dsum;
+  __shared__ int sm_stop;
+
+  auto block_max = [&](float x) -> float {
+    x = warp_max_f32(x);
+    if (lane == 0) sm_red[warp] = x;
+    __syncthreads();
+    float r = sm_red[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) r = fmaxf(r, sm_red[w]);
+    __syncthreads();
+    return r;
+  };
+  auto block_sum = [&](float x) -> float {
+    x = warp_sum_f32(x);
+    if (lane == 0) sm_red[warp] = x;
+    __syncthreads();
+    float r = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) r += sm_red[w];
+    __syncthreads();
+    return r;
+  };
+  auto block_max_u64 = [&](uint64_t x) -> uint64_t {
+    x = warp_max_u64(x);
+    if (lane == 0) sm_best_w[warp] = x;
+    __syncthreads();
+    uint64_t r = 0ull;
+    if (warp == 0) {
+      uint64_t v = (lane < 8) ? sm_best_w[lane] : 0ull;
+      v = warp_max_u64(v);
+      if (lane == 0) sm_best_w[0] = v;
+    }
+    __syncthreads();
+    r = sm_best_w[0];
+    __syncthreads();
+    return r;
+  };
+
+  if (tid == 0) sm_stop = 0;
+  __syncthreads();
+
+  for (int i = 0; i < k; ++i) {
+    const float* t_row =
+        target_logits_shard + static_cast<size_t>(i) * shard_vocab;
+    const float* d_row =
+        draft_logits_shard + static_cast<size_t>(i) * shard_vocab;
+
+    float tmax_loc = -FLT_MAX;
+    float dmax_loc = -FLT_MAX;
+    for (int v = tid; v < shard_vocab; v += blockDim.x) {
+      tmax_loc = fmaxf(tmax_loc, t_row[v]);
+      dmax_loc = fmaxf(dmax_loc, d_row[v]);
+    }
+    tmax_loc = block_max(tmax_loc);
+    dmax_loc = block_max(dmax_loc);
+
+    if (tid == 0) {
+      sm_tmax_glob = decode_cand_score(
+          tp_exchange_max_key(encode_cand_key(tmax_loc, 0), 0, mbox));
+      sm_dmax_glob = decode_cand_score(
+          tp_exchange_max_key(encode_cand_key(dmax_loc, 0), 0, mbox));
+    }
+    __syncthreads();
+
+    const float tmax_g = sm_tmax_glob;
+    const float dmax_g = sm_dmax_glob;
+    const float t_cutoff =
+        use_min_p ? (tmax_g + safe_temp * logf(min_p)) : -FLT_MAX;
+    const float tmax_s = tmax_g * inv_t;
+    const float dmax_s = dmax_g * inv_t;
+
+    float tsum_loc = 0.0f;
+    float dsum_loc = 0.0f;
+    for (int v = tid; v < shard_vocab; v += blockDim.x) {
+      const float tv = t_row[v];
+      if (!use_min_p || tv >= t_cutoff) {
+        tsum_loc += expf(tv * inv_t - tmax_s);
+      }
+      dsum_loc += expf(d_row[v] * inv_t - dmax_s);
+    }
+    tsum_loc = block_sum(tsum_loc);
+    dsum_loc = block_sum(dsum_loc);
+
+    const int d_tok = draft_tokens[i + 1];
+    if (tid == 0) {
+      const float2 sums = tp_exchange_sum_f32_pair(tsum_loc, dsum_loc, 0, mbox);
+      sm_tsum = sums.x;
+      sm_dsum = sums.y;
+
+      const int lv = d_tok - vocab_start;
+      const bool own = (lv >= 0 && lv < shard_vocab);
+      const float pt_num_loc =
+          (own && (!use_min_p || t_row[lv] >= t_cutoff))
+              ? expf(t_row[lv] * inv_t - tmax_s)
+              : 0.0f;
+      const float pd_num_loc =
+          own ? expf(d_row[lv] * inv_t - dmax_s) : 0.0f;
+      const float2 nums =
+          tp_exchange_sum_f32_pair(pt_num_loc, pd_num_loc, 0, mbox);
+
+      const float pt_d = (sums.x > 0.0f) ? (nums.x / sums.x) : 0.0f;
+      const float pd_d = (sums.y > 0.0f) ? (nums.y / sums.y) : 0.0f;
+      const float ratio =
+          (pd_d > 0.0f) ? fminf(1.0f, pt_d / pd_d) : ((pt_d > 0.0f) ? 1.0f : 0.0f);
+      const float u = uniform_01_keyed(seed ^ 0x55AA55AA55AA55AAull,
+                                       step_pos + i, d_tok);
+      if (u <= ratio) {
+        accepted_out[i] = d_tok;
+        sm_stop = 0;
+      } else {
+        sm_stop = 1;
+        *num_accepted_out = i;
+      }
+    }
+    __syncthreads();
+
+    if (sm_stop) {
+      const float inv_tsum = (sm_tsum > 0.0f) ? (1.0f / sm_tsum) : 0.0f;
+      const float inv_dsum = (sm_dsum > 0.0f) ? (1.0f / sm_dsum) : 0.0f;
+      uint64_t best_res = 0ull;
+      uint64_t best_fb = 0ull;
+      for (int v = tid; v < shard_vocab; v += blockDim.x) {
+        const float tv = t_row[v];
+        if (use_min_p && tv < t_cutoff) continue;
+        const int gid = vocab_start + v;
+        const float pt = expf(tv * inv_t - tmax_s) * inv_tsum;
+        const float pd = expf(d_row[v] * inv_t - dmax_s) * inv_dsum;
+        const float diff = pt - pd;
+        if (diff > 0.0f) {
+          const float sc =
+              logf(diff) + gumbel_noise(seed ^ 0xA5A5A5A5ull, step_pos + i, gid);
+          const uint64_t key = encode_cand_key(sc, gid);
+          if (key > best_res) best_res = key;
+        }
+        const float fb_sc =
+            tv * inv_t + gumbel_noise(seed ^ 0xA5A5A5A5ull, step_pos + i, gid);
+        const uint64_t fb_key = encode_cand_key(fb_sc, gid);
+        if (fb_key > best_fb) best_fb = fb_key;
+      }
+      best_res = block_max_u64(best_res);
+      best_fb = block_max_u64(best_fb);
+      if (tid == 0) {
+        const uint64_t g_res = tp_exchange_max_key(best_res, 0, mbox);
+        const uint64_t g_fb = tp_exchange_max_key(best_fb, 0, mbox);
+        accepted_out[i] = decode_cand_id(g_res != 0ull ? g_res : g_fb);
+      }
+      return;
+    }
+  }
+
+  // All k draft tokens accepted -> sample bonus token from target_logits[k]
+  const float* b_row =
+      target_logits_shard + static_cast<size_t>(k) * shard_vocab;
+  float bmax_loc = -FLT_MAX;
+  for (int v = tid; v < shard_vocab; v += blockDim.x) {
+    bmax_loc = fmaxf(bmax_loc, b_row[v]);
+  }
+  bmax_loc = block_max(bmax_loc);
+  if (tid == 0) {
+    sm_tmax_glob = decode_cand_score(
+        tp_exchange_max_key(encode_cand_key(bmax_loc, 0), 0, mbox));
+  }
+  __syncthreads();
+  const float b_cutoff =
+      use_min_p ? (sm_tmax_glob + safe_temp * logf(min_p)) : -FLT_MAX;
+
+  uint64_t best = 0ull;
+  for (int v = tid; v < shard_vocab; v += blockDim.x) {
+    const float bv = b_row[v];
+    if (use_min_p && bv < b_cutoff) continue;
+    const int gid = vocab_start + v;
+    const float sc =
+        bv * inv_t + gumbel_noise(seed ^ 0xCAFEBABEull, step_pos + k, gid);
+    const uint64_t key = encode_cand_key(sc, gid);
+    if (key > best) best = key;
+  }
+  best = block_max_u64(best);
+  if (tid == 0) {
+    accepted_out[k] = tp_exchange_winner(best, 0, mbox);
+    *num_accepted_out = k;
+  }
+}
+
 void launch_dsv41_spec_verify_stochastic(
     const int* draft_tokens, const float* target_logits,
     const float* draft_logits, int k, int vocab_size, float temperature,
@@ -714,6 +952,18 @@ void launch_dsv41_spec_verify_stochastic(
   spec_verify_stochastic_kernel<<<1, 256, 0, stream>>>(
       draft_tokens, target_logits, draft_logits, k, vocab_size, temperature,
       seed, step_pos, accepted_out, num_accepted_out);
+}
+
+void launch_dsv41_tp_spec_verify_stochastic(
+    const int* draft_tokens, const float* target_logits_shard,
+    const float* draft_logits_shard, int k, int vocab_start, int shard_vocab,
+    float temperature, float min_p, uint64_t seed, int step_pos,
+    const LamportRankMailbox& mbox, int* accepted_out, int* num_accepted_out,
+    cudaStream_t stream) {
+  tp_spec_verify_stochastic_kernel<<<1, 256, 0, stream>>>(
+      draft_tokens, target_logits_shard, draft_logits_shard, k, vocab_start,
+      shard_vocab, temperature, min_p, seed, step_pos, mbox, accepted_out,
+      num_accepted_out);
 }
 
 }  // namespace umminfer::dsv41::kernels
