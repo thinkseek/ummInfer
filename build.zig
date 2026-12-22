@@ -1,6 +1,6 @@
 const std = @import("std");
 
-fn configure(mod: *std.Build.Module, b: *std.Build, deps_prefix: ?[]const u8, curl_prefix: ?[]const u8, cuda_prefix: ?[]const u8, cuda: bool, link_deps: bool, include_private_src: bool) void {
+fn configure(mod: *std.Build.Module, b: *std.Build, deps_prefix: ?[]const u8, curl_prefix: ?[]const u8, cuda_prefix: ?[]const u8, cuda: bool, gdr_rdma: bool, link_deps: bool, include_private_src: bool) void {
     mod.addIncludePath(b.path("include"));
     if (include_private_src) mod.addIncludePath(b.path("src"));
     if (curl_prefix) |prefix| {
@@ -22,6 +22,7 @@ fn configure(mod: *std.Build.Module, b: *std.Build, deps_prefix: ?[]const u8, cu
         mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib64" }) });
     }
     if (cuda) mod.addCMacro("UMMINFER_WITH_CUDA", "1");
+    if (gdr_rdma) mod.addCMacro("UMMINFER_WITH_GDR_RDMA", "1");
     // The metrics module dlopen()s libnvidia-ml. glibc before 2.34 keeps
     // dlopen in libdl; macOS has it in libSystem, so only Linux links it.
     if (mod.resolved_target) |resolved| {
@@ -49,7 +50,8 @@ fn configure(mod: *std.Build.Module, b: *std.Build, deps_prefix: ?[]const u8, cu
         mod.linkSystemLibrary("msgpackc", .{ .use_pkg_config = .no });
         mod.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
         mod.linkSystemLibrary("websockets", .{ .use_pkg_config = .no });
-        if (cuda) mod.linkSystemLibrary("cudart", .{ .use_pkg_config = .no });
+        if (cuda or gdr_rdma) mod.linkSystemLibrary("cudart", .{ .use_pkg_config = .no });
+        if (gdr_rdma) mod.linkSystemLibrary("ibverbs", .{ .use_pkg_config = .no });
     }
 }
 
@@ -68,6 +70,7 @@ pub fn build(b: *std.Build) void {
     const curl_prefix = b.option([]const u8, "curl-prefix", "Prefix of a libcurl build with WebSocket support");
     const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA prefix containing include/ and lib64/");
     const cuda = b.option(bool, "cuda", "Enable the CUDA IPC relay") orelse (cuda_prefix != null);
+    const gdr_rdma = b.option(bool, "gdr-rdma", "Enable GPUDirect RDMA (libibverbs + CUDA) relay") orelse false;
     const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer") orelse false;
 
     const core = b.addLibrary(.{
@@ -75,7 +78,7 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .root_module = module(b, target, optimize),
     });
-    configure(core.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, false, true);
+    configure(core.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, false, true);
     core.root_module.sanitize_thread = tsan;
     core.root_module.addCSourceFiles(.{
         .files = &.{
@@ -86,6 +89,8 @@ pub fn build(b: *std.Build) void {
             "src/obs/request_telemetry.cpp",
             "src/obs/behavior_evidence.cpp",
             "src/relay/relay.cpp",
+            "src/relay/gdr_transport.cpp",
+            "src/relay/gdr_rdma_relay.cpp",
             "src/comm/comm.cpp",
             "src/scheduling/simple_scheduler.cpp",
             "src/pipeline/pipeline.cpp",
@@ -120,7 +125,7 @@ pub fn build(b: *std.Build) void {
         .name = "umm-infer",
         .root_module = module(b, target, optimize),
     });
-    configure(exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, true);
+    configure(exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, true, true);
     exe.root_module.sanitize_thread = tsan;
     exe.root_module.linkLibrary(core);
     exe.root_module.addCSourceFiles(.{
@@ -136,7 +141,7 @@ pub fn build(b: *std.Build) void {
     });
     // The contract suite also covers private server headers (serve/energy_vad.hpp),
     // so it needs the same `src` include path as the library it links.
-    configure(test_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, true);
+    configure(test_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, true, true);
     test_exe.root_module.sanitize_thread = tsan;
     test_exe.root_module.linkLibrary(core);
     test_exe.root_module.addCSourceFiles(.{
@@ -215,7 +220,7 @@ pub fn build(b: *std.Build) void {
         .name = "voice_client_test",
         .root_module = module(b, target, optimize),
     });
-    configure(voice_test_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, true);
+    configure(voice_test_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, true, true);
     voice_test_exe.root_module.sanitize_thread = tsan;
     voice_test_exe.root_module.linkLibrary(core);
     voice_test_exe.root_module.addCSourceFiles(.{
@@ -231,7 +236,7 @@ pub fn build(b: *std.Build) void {
         .name = "realtime_stress_test",
         .root_module = module(b, target, optimize),
     });
-    configure(realtime_stress_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, true);
+    configure(realtime_stress_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, true, true);
     realtime_stress_exe.root_module.sanitize_thread = tsan;
     realtime_stress_exe.root_module.linkLibrary(core);
     realtime_stress_exe.root_module.addCSourceFiles(.{
@@ -250,7 +255,7 @@ pub fn build(b: *std.Build) void {
             .name = "cuda_bench",
             .root_module = module(b, target, optimize),
         });
-        configure(bench_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, false);
+        configure(bench_exe.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda or gdr_rdma, gdr_rdma, true, false);
         bench_exe.root_module.linkLibrary(core);
         bench_exe.root_module.addCSourceFiles(.{
             .files = &.{"tests/cuda_bench.cpp"},
