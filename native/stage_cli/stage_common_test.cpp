@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host checks for the engine-free stage adapters: image backend selection,
 // TTS request parsing, CJK language detection, and the TTS artifact descriptor.
+#include "stage_cli_util.hpp"
 #include "stage_common.hpp"
+#include "visual_stage_common.hpp"
 
 #include "pipeline/narrative_parser.hpp"
 #include "umminfer/obs/behavior_evidence.hpp"
@@ -441,6 +443,68 @@ void test_behavior_alignment_and_tokenizer_identity() {
         "an unclosed reserved directive fails closed at EOF");
 }
 
+void test_stage_cli_util_and_visual_budget_policy() {
+  using namespace umminfer;
+  using namespace umminfer::stage;
+  check(parse_bool_flag("true", "--flag") && parse_bool_flag("1", "--flag") &&
+            parse_bool_flag("on", "--flag"),
+        "parse_bool_flag accepts true/1/on");
+  check(!parse_bool_flag("false", "--flag") && !parse_bool_flag("0", "--flag") &&
+            !parse_bool_flag("off", "--flag"),
+        "parse_bool_flag accepts false/0/off");
+  const auto gpus = parse_tp_gpus_csv("3,4,5,6", {1, 2, 4}, "--tp-gpus");
+  check(gpus.size() == 4 && gpus[0] == 3 && gpus[3] == 6,
+        "parse_tp_gpus_csv parses 4 GPUs");
+  bool threw = false;
+  try {
+    (void)parse_tp_gpus_csv("0,1,2", {1, 2, 4}, "--tp-gpus");
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  check(threw, "parse_tp_gpus_csv rejects disallowed cardinality");
+
+  Value::Map params;
+  params["spill_to_l3"] = Value(true);
+  params["visual_stream_commit"] = Value(false);
+  params["flag_str"] = Value("true");
+  params["visual_src_session_id"] = Value("s1");
+  params["visual_min_recent_visual_chunks"] = Value(int64_t{6});
+  StageParamReader reader{params};
+  check(reader.bool_val("spill_to_l3", false),
+        "StageParamReader reads JSON bool true for spill_to_l3");
+  check(!reader.bool_val("visual_stream_commit", true),
+        "StageParamReader reads JSON bool false for visual_stream_commit");
+  check(reader.bool_val("flag_str", false),
+        "StageParamReader reads string bool 'true'");
+  check(reader.str_any("visual_src_session_id", "visual_fork_src_session_id") == "s1",
+        "StageParamReader resolves canonical fork key");
+  check(reader.int_any("visual_min_recent_frames", "visual_min_recent_visual_chunks", 2) == 6,
+        "StageParamReader resolves alias min_recent key");
+
+  struct DummyCfg {
+    int budget_tokens = 0;
+    int recent_window = 0;
+    int min_recent_visual_chunks = 0;
+    int sink_tokens = 0;
+    float nonvis_scale = 0.0f;
+    float vnorm_pow = 0.0f;
+    float gate_pow = 0.0f;
+    float snorm_pow = 0.0f;
+    bool shared_all = false;
+  };
+  const auto ds_cfg = build_visual_memory_config_from_params<DummyCfg>(
+      VisualBudgetPolicy::deepseek_v41(), reader, 1048576);
+  check(ds_cfg.budget_tokens == 131072 && ds_cfg.recent_window == 32768 &&
+            ds_cfg.min_recent_visual_chunks == 6 && ds_cfg.nonvis_scale == 1.0f &&
+            ds_cfg.snorm_pow == 0.5f && ds_cfg.shared_all,
+        "VisualBudgetPolicy::deepseek_v41 builds canonical 128K config");
+  const auto ink_cfg = build_visual_memory_config<DummyCfg>(
+      VisualBudgetPolicy::inkling2(), 24576, 32768);
+  check(ink_cfg.budget_tokens == 24576 && ink_cfg.recent_window == 6144 &&
+            ink_cfg.min_recent_visual_chunks == 4 && ink_cfg.shared_all,
+        "VisualBudgetPolicy::inkling2 builds canonical 24K config");
+}
+
 }  // namespace
 
 int main() {
@@ -451,6 +515,7 @@ int main() {
   test_sampling_params();
   test_bounded_tts_max_frames();
   test_behavior_alignment_and_tokenizer_identity();
+  test_stage_cli_util_and_visual_budget_policy();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

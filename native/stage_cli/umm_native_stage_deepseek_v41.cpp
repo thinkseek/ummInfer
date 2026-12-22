@@ -36,10 +36,13 @@
 #include <vector>
 
 #include "deepseek_v41/engine.hpp"
+#include "image_decode_util.hpp"
 #include "qwen38/video_input.hpp"
 #include "serve/computer_dsl.hpp"
+#include "stage_cli_util.hpp"
 #include "stage_common.hpp"
 #include "stage_kind.hpp"
+#include "visual_stage_common.hpp"
 
 #ifndef UMM_DSV41_FLAG_PARSE_ONLY
 #include <cuda_runtime.h>
@@ -78,35 +81,11 @@ struct Dsv41StageConfig {
 enum class ParseResult { kOk, kHelp, kError };
 
 inline bool parse_bool_flag(const std::string& value, const char* option) {
-  if (value == "1" || value == "true" || value == "on") return true;
-  if (value == "0" || value == "false" || value == "off") return false;
-  throw std::runtime_error(std::string("invalid ") + option + ": " + value);
+  return umminfer::stage::parse_bool_flag(value, option);
 }
 
 inline std::vector<int> parse_tp_gpus_list(const std::string& text) {
-  if (text.empty()) {
-    throw std::runtime_error("invalid --tp-gpus: empty GPU list");
-  }
-  std::vector<int> out;
-  size_t begin = 0;
-  while (begin <= text.size()) {
-    const size_t comma = text.find(',', begin);
-    const std::string item = text.substr(
-        begin, comma == std::string::npos ? std::string::npos : comma - begin);
-    if (item.empty() ||
-        item.find_first_not_of("0123456789") != std::string::npos) {
-      throw std::runtime_error("invalid --tp-gpus: " + text);
-    }
-    out.push_back(parse_stage_int(item, "--tp-gpus"));
-    if (comma == std::string::npos) break;
-    begin = comma + 1;
-  }
-  if (out.size() != 1 && out.size() != 2 && out.size() != 4) {
-    throw std::runtime_error(
-        "invalid --tp-gpus: DeepSeek-V4.1 supports 1, 2, or 4 GPUs, got " +
-        std::to_string(out.size()));
-  }
-  return out;
+  return umminfer::stage::parse_tp_gpus_csv(text, {1, 2, 4}, "--tp-gpus");
 }
 
 inline void print_usage(std::ostream& out) {
@@ -203,35 +182,13 @@ inline ParseResult parse_cli_flags(const std::vector<std::string>& args,
 // Map shared frame_selection wire spec onto bounded FFmpeg video extractor.
 inline qwen38::VideoFrameSelection dsv41_video_selection(
     const VideoFrameSelectionWork& selection) {
-  qwen38::VideoFrameSelection out;
-  out.policy = selection.temporal ? qwen38::VideoFramePolicy::kTemporal
-                                  : qwen38::VideoFramePolicy::kUniform;
-  out.max_frames = selection.max_frames;
-  out.motion_threshold = selection.motion_threshold;
-  out.scene_threshold = selection.scene_threshold;
-  return out;
+  return umminfer::stage::to_video_frame_selection(selection);
 }
 
 inline std::vector<deepseek_v41::ImageInput> dsv41_images_from_video_frames(
     const qwen38::DecodedVideoFrames& decoded) {
-  std::vector<deepseek_v41::ImageInput> images;
-  images.reserve(decoded.frames.size());
-  for (const qwen38::VideoFrame& frame : decoded.frames) {
-    if (frame.width <= 0 || frame.height <= 0 ||
-        frame.rgb.size() != static_cast<size_t>(frame.width) *
-                                static_cast<size_t>(frame.height) * 3u) {
-      throw ProtocolError("deepseek-v41 video frame has invalid RGB dimensions");
-    }
-    deepseek_v41::ImageInput img;
-    img.width = frame.width;
-    img.height = frame.height;
-    img.rgb_hwc = frame.rgb;
-    images.push_back(std::move(img));
-  }
-  if (images.empty()) {
-    throw ProtocolError("deepseek-v41 video decode produced zero frames");
-  }
-  return images;
+  return umminfer::stage::convert_video_frames<deepseek_v41::ImageInput>(
+      decoded, "deepseek-v41");
 }
 
 }  // namespace umminfer::stage::dsv41_cli
@@ -248,41 +205,8 @@ namespace dsv = umminfer::deepseek_v41;
 std::atomic<bool> g_running{true};
 void on_signal(int) { g_running.store(false, std::memory_order_release); }
 
-void ensure_ipc_parent(const std::string& endpoint) {
-  constexpr std::string_view kPrefix = "ipc://";
-  if (endpoint.rfind(kPrefix, 0) != 0) return;
-  const size_t slash = endpoint.rfind('/');
-  if (slash == std::string::npos || slash <= kPrefix.size()) return;
-  const std::filesystem::path dir(
-      endpoint.substr(kPrefix.size(), slash - kPrefix.size()));
-  std::error_code ec;
-  const bool existed = std::filesystem::exists(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  if (!existed && !ec) {
-    std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
-                                 std::filesystem::perm_options::replace, ec);
-  }
-}
-
 dsv::ImageInput decode_dsv41_image(const std::string& url) {
-  const std::string bytes = load_image_bytes(url);
-  int width = 0, height = 0, channels = 0;
-  stbi_uc* pixels = stbi_load_from_memory(
-      reinterpret_cast<const stbi_uc*>(bytes.data()),
-      static_cast<int>(bytes.size()), &width, &height, &channels, 3);
-  if (pixels == nullptr || width <= 0 || height <= 0) {
-    throw ProtocolError(std::string("deepseek-v41 image decode failed: ") +
-                        (stbi_failure_reason() ? stbi_failure_reason()
-                                               : "invalid dimensions"));
-  }
-  dsv::ImageInput img;
-  img.width = width;
-  img.height = height;
-  const size_t nbytes =
-      static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
-  img.rgb_hwc.assign(pixels, pixels + nbytes);
-  stbi_image_free(pixels);
-  return img;
+  return decode_rgb_image_from_url<dsv::ImageInput>(url, "deepseek-v41");
 }
 
 void require_dsv41_paths(const std::string& model_dir) {
@@ -477,28 +401,7 @@ std::vector<int> build_live_mid_decode_ids(const dsv::Dsv41Tokenizer& tokenizer,
 
 nlohmann::json visual_stats_to_json(
     const dsv::Engine::StreamVisualMemoryStats& st) {
-  return nlohmann::json{
-      {"session_id", st.session_id},
-      {"frames_ingested", st.frames_ingested},
-      {"cur_tokens", st.cur_tokens},
-      {"rope_offset", st.rope_offset},
-      {"prefix_tokens", st.prefix_tokens},
-      {"budget_tokens", st.budget_tokens},
-      {"compactions", st.compactions},
-      {"evicted_tokens", st.evicted_tokens},
-      {"over_base_max", st.over_base_max},
-      {"last_vision_ms", st.last_vision_ms},
-      {"last_prefill_ms", st.last_prefill_ms},
-      {"last_compact_ms", st.last_compact_ms},
-      {"last_entropy_mass", st.last_entropy_mass},
-      {"committed_turns", st.committed_turns},
-      {"resident_tier", st.resident_tier},
-      {"offload_bytes", st.offload_bytes},
-      {"last_offload_ms", st.last_offload_ms},
-      {"last_reload_ms", st.last_reload_ms},
-      {"live_frames_injected", st.live_frames_injected},
-      {"stage", "deepseek-v41"},
-  };
+  return visual_stats_to_json_common(st, "deepseek-v41");
 }
 
 // Background ZMQ REP control listener matching `InklingControlServer` 100%:
@@ -634,19 +537,10 @@ class Dsv41ControlServer {
               }
               const auto sys_ids = build_visual_system_prefix_ids(
                   *tokenizer_, sys_prompt, tools_json, append_rc);
-              dsv::Engine::StreamVisualMemoryConfig cfg;
-              int req_budget = req.value("budget_tokens", 131072);
-              cfg.budget_tokens = std::max(2048, req_budget);
-              cfg.recent_window = std::clamp(cfg.budget_tokens / 4, 1024, 32768);
-              cfg.min_recent_visual_chunks =
-                  (cfg.budget_tokens >= 131072)
-                      ? 16
-                      : ((cfg.budget_tokens >= 32768)
-                             ? 8
-                             : ((cfg.budget_tokens >= 8192) ? 2 : 1));
-              cfg.sink_tokens = 8;
-              cfg.nonvis_scale = (cfg.budget_tokens >= 8192) ? 1.0f : 0.0f;
-              cfg.shared_all = true;
+              const auto cfg = build_visual_memory_config<
+                  dsv::Engine::StreamVisualMemoryConfig>(
+                  VisualBudgetPolicy::deepseek_v41(),
+                  req.value("budget_tokens", 131072));
               engine_->stream_visual_reset(sid, sys_ids, cfg);
               session_needs_eos_->erase(sid);
             } else if (session_needs_eos_->erase(sid) > 0) {
@@ -685,6 +579,17 @@ class Dsv41ControlServer {
               {"last_offload_ms", st.last_offload_ms},
               {"stage", "deepseek-v41"},
           };
+        } else if (op == "visual_session_fork") {
+          const std::string src_sid = req.value("src_session_id", "");
+          const std::string dst_sid = req.value("dst_session_id", "");
+          if (src_sid.empty() || dst_sid.empty()) {
+            throw std::runtime_error(
+                "visual_session_fork requires non-empty src_session_id and dst_session_id");
+          }
+          std::lock_guard<std::mutex> lock(*engine_mu_);
+          const auto st = engine_->stream_visual_fork(src_sid, dst_sid);
+          reply = visual_stats_to_json(st);
+          reply["status"] = "ok";
         } else {
           reply = {{"status", "rejected"},
                    {"committed", false},
@@ -897,37 +802,19 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
     sampling.has_seed = sp.has_seed;
     const dsv::ReasoningControl rc = resolve_request_reasoning(params, default_rc);
 
+    const StageParamReader preader{params};
     auto param_str = [&](const char* k,
                          const std::string& def = "") -> std::string {
-      auto it = params.find(k);
-      if (it != params.end() && it->second.is_str()) return it->second.as_str();
-      return def;
+      return preader.str(k, def);
     };
     auto param_int = [&](const char* k, int def) -> int {
-      auto it = params.find(k);
-      if (it != params.end() && it->second.is_int()) {
-        return static_cast<int>(it->second.as_int());
-      }
-      return def;
+      return preader.int_val(k, def);
     };
     auto param_bool = [&](const char* k, bool def) -> bool {
-      auto it = params.find(k);
-      if (it == params.end()) return def;
-      if (it->second.is_bool()) return it->second.as_bool();
-      if (it->second.is_int()) return it->second.as_int() != 0;
-      if (it->second.is_str()) {
-        const std::string& s = it->second.as_str();
-        return s == "1" || s == "true" || s == "on";
-      }
-      return def;
+      return preader.bool_val(k, def);
     };
     auto param_float = [&](const char* k, float def) -> float {
-      auto it = params.find(k);
-      if (it != params.end() &&
-          (it->second.is_float() || it->second.is_int())) {
-        return static_cast<float>(it->second.as_double());
-      }
-      return def;
+      return preader.float_val(k, def);
     };
 
     const bool stream_thinking = param_bool("stream_thinking", false);
@@ -954,29 +841,9 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
     if (!vs_op.empty()) {
       const std::string sid = param_str("visual_session_id", req_id);
       auto make_vs_cfg = [&]() {
-        dsv::Engine::StreamVisualMemoryConfig vcfg;
-        const int full_default = std::max(1024, max_seq - 4096);
-        int req_budget = param_int("visual_budget_tokens", 131072);
-        vcfg.budget_tokens = std::clamp(req_budget, 2048, full_default);
-        const int default_recent =
-            std::clamp(vcfg.budget_tokens / 4, 1024, 32768);
-        vcfg.recent_window = param_int("visual_recent_window", default_recent);
-        const int default_min_frames =
-            (vcfg.budget_tokens >= 131072)
-                ? 16
-                : ((vcfg.budget_tokens >= 32768)
-                       ? 8
-                       : ((vcfg.budget_tokens >= 8192) ? 2 : 1));
-        vcfg.min_recent_visual_chunks = param_int(
-            "visual_min_recent_frames", default_min_frames);
-        vcfg.sink_tokens = param_int("visual_sink_tokens", 8);
-        vcfg.nonvis_scale = param_float("visual_nonvis_scale",
-                                        vcfg.budget_tokens >= 8192 ? 1.0f : 0.0f);
-        vcfg.vnorm_pow = param_float("visual_vnorm_pow", 1.0f);
-        vcfg.gate_pow = param_float("visual_gate_pow", 1.0f);
-        vcfg.snorm_pow = param_float("visual_snorm_pow", 0.5f);
-        vcfg.shared_all = true;
-        return vcfg;
+        return build_visual_memory_config_from_params<
+            dsv::Engine::StreamVisualMemoryConfig>(
+            VisualBudgetPolicy::deepseek_v41(), preader, max_seq);
       };
       auto build_sys_ids = [&]() {
         std::string sys = param_str("visual_system_prompt", input.text);
@@ -1010,7 +877,8 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                            st.last_offload_ms, 0.0, "stop");
       }
       if (vs_op == "fork") {
-        const std::string src_sid = param_str("visual_src_session_id");
+        const std::string src_sid = preader.str_any(
+            "visual_src_session_id", "visual_fork_src_session_id");
         if (src_sid.empty()) {
           throw ProtocolError("visual_session_op=fork requires visual_src_session_id");
         }
@@ -1147,7 +1015,11 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
         auto emit_token = [&](int id) -> bool {
           if (tracker()) return false;
           if (id == dsv::kThinkStartId) {
-            in_thinking = true;
+            // Guard chat / reasoning_effort=none mode so a stray <think> never
+            // enters an uncapped thinking state and swallows the visible reply.
+            if (rc.thinking_mode != "chat" || rc.max_thinking_tokens > 0) {
+              in_thinking = true;
+            }
             return true;
           }
           if (id == dsv::kThinkEndId) {
@@ -1267,7 +1139,9 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
                                        const std::string& body) {
           if (role == "assistant") {
             dst.push_back(dsv::kAssistantTokenId);
-            dst.push_back(dsv::kThinkEndId);
+            if (rc.thinking_mode != "chat") {
+              dst.push_back(dsv::kThinkEndId);
+            }
             append_encoded(dst, *tokenizer, body, /*match_added_tokens=*/false);
             dst.push_back(dsv::kEosTokenId);
           } else if (role == "tool") {
@@ -1748,7 +1622,9 @@ CancellableComputeFn make_dsv41_compute(const Dsv41StageConfig& cfg) {
       if (tracker()) return false;
       all_gen_ids.push_back(id);
       if (id == dsv::kThinkStartId) {
-        in_thinking = true;
+        if (rc.thinking_mode != "chat" || rc.max_thinking_tokens > 0) {
+          in_thinking = true;
+        }
         return true;
       }
       if (id == dsv::kThinkEndId) {
