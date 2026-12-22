@@ -12,6 +12,7 @@
 #include "umminfer/duplex/speaker_verifier.hpp"
 #include "serve/computer_dsl.hpp"
 #include "serve/computer_safety.hpp"
+#include "serve/sky_intent.hpp"
 
 namespace umminfer {
 namespace uctest {
@@ -1807,11 +1808,101 @@ void run_w130_preroll_and_speaker_wire_subtest(Harness& h,
 }
 
 
+void run_w169_sky_intent_and_tts_stripper_unit_subtest() {
+  using namespace serve_detail;
+  // 1. Visual understanding / VQA questions must NEVER be hijacked into action
+  //    goals even when containing substrings like "type", "run", "open", "画", "改".
+  check(!sky_looks_like_action_goal("What type of chart is this?"),
+        "W169 VQA 'What type of chart is this?' misclassified as action goal");
+  check(!sky_looks_like_action_goal("What is running on the left?"),
+        "W169 VQA 'What is running' misclassified as action goal");
+  check(!sky_looks_like_action_goal("What does the open dialog say?"),
+        "W169 VQA 'open dialog' misclassified as action goal");
+  check(!sky_looks_like_action_goal("Compare these two photos"),
+        "W169 VQA 'Compare these two photos' misclassified as action goal");
+  check(!sky_looks_like_action_goal("这幅画是谁画的？"),
+        "W169 ZH VQA '这幅画是谁画的？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("为什么这个按钮是打开的？"),
+        "W169 ZH VQA '打开的？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("这个界面怎么修改字体？"),
+        "W169 ZH VQA '怎么修改字体？' misclassified as action goal");
+  check(!sky_looks_like_action_goal("不要调用工具，打开看看这是什么"),
+        "W169 explicit no-tools phrase ignored");
+
+  // Genuine action imperatives remain action goals.
+  check(sky_looks_like_action_goal("帮我打开浏览器并搜索天气"),
+        "W169 ZH action goal missed");
+  check(sky_looks_like_action_goal("Open Chrome and click Submit"),
+        "W169 EN action goal missed");
+  check(sky_looks_like_action_goal("Draw a red circle on the canvas"),
+        "W169 EN draw action goal missed");
+  check(sky_looks_like_action_goal("帮我打开设置好吗？"),
+        "W169 polite imperative missed");
+
+  // 2. Stop detection must NOT trigger on questions or compound nouns with "停".
+  check(!sky_is_explicit_stop_command("这个停车场叫什么？"),
+        "W169 '停车场' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("为什么视频暂停了？"),
+        "W169 '暂停了？' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("这下可以了吗？"),
+        "W169 '可以了吗？' falsely triggered stop");
+  check(!sky_is_explicit_stop_command("不要停，继续"),
+        "W169 negated stop falsely triggered stop");
+  check(sky_is_explicit_stop_command("停下"), "W169 '停下' missed");
+  check(sky_is_explicit_stop_command("停！"), "W169 '停！' missed");
+  check(sky_is_explicit_stop_command("stop"), "W169 'stop' missed");
+  check(sky_is_explicit_stop_command("好了"), "W169 '好了' missed");
+
+  // 3. Mixed live Q&A during active tasks must NOT pivot or wipe task state.
+  check(!sky_live_input_pivots_task("为什么不要点那个？"),
+        "W169 live Q&A '为什么不要点那个？' falsely pivoted task");
+  check(!sky_live_input_pivots_task("怎么改字体？"),
+        "W169 live Q&A '怎么改字体？' falsely pivoted task");
+  check(!sky_live_input_pivots_task("Who sent that message?"),
+        "W169 EN live Q&A falsely pivoted task");
+  check(sky_live_input_pivots_task("不要画了，帮我打开终端"),
+        "W169 real ZH task pivot missed");
+  check(sky_live_input_pivots_task("Switch to dark mode instead"),
+        "W169 real EN task pivot missed");
+
+  // 4. ServedModelProfile resolves consistently across model vs served_model_name.
+  const auto ds_prof =
+      resolve_served_model_profile("vlm", "deepseek-v41-native");
+  check(ds_prof.is_deepseek_v41 && ds_prof.default_visual_budget_tokens == 131072 &&
+            ds_prof.ctrl_socket_basename == "dsv41-ctrl",
+        "W169 DeepSeek served_model_name profile mismatch");
+  const auto ink_prof =
+      resolve_served_model_profile("inkling2-native", "my-custom-alias");
+  check(ink_prof.is_inkling2 && ink_prof.default_visual_budget_tokens == 24576 &&
+            ink_prof.ctrl_socket_basename == "inkling2-ctrl",
+        "W169 Inkling model profile mismatch");
+  check(sky_same_action_limit("workspace", true) == 5 &&
+            sky_same_action_limit("rts", true) == 3,
+        "W169 sky_same_action_limit mismatch");
+
+  // 5. SkyCmdTtsStripper strips <think>, <tool_call>, <sky_cmd>, and DSML
+  //    even when delivered 1 byte at a time.
+  const std::string raw =
+      "<think>internal plan</think>Hello "
+      "<｜DSML｜function_calls><｜DSML｜invoke name=\"click\"/></｜DSML｜function_calls>"
+      "world <tool_call>{\"name\":\"click\"}</tool_call>"
+      "<sky_cmd>click 10,20</sky_cmd>!";
+  SkyCmdTtsStripper stripper;
+  std::string spoken;
+  for (char c : raw) {
+    spoken += stripper.feed(std::string_view(&c, 1));
+  }
+  spoken += stripper.flush();
+  const std::string msg = "W169 SkyCmdTtsStripper leaked markup into TTS: [" + spoken + "]";
+  check(spoken == "Hello world !", msg.c_str());
+  std::cout << "W169_SKY_INTENT_VQA_TTS_STRIPPER=PASS\n";
+}
+
 void run_w133_sky_computer_use_wire_subtest(Harness& h4, RealtimeApi& rt4);
 void run_w155_tri_lane_reflex_subtest();
-void run_w157_action_cancel_preempt_subtest();
 
 void test_realtime_spoken_audio_format_and_leg_error() {
+  run_w169_sky_intent_and_tts_stripper_unit_subtest();
   run_w130_speaker_verifier_unit_subtest();
   Harness h("rtspoken");
   ApiConfig rt_config;

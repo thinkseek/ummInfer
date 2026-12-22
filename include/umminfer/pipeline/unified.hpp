@@ -97,6 +97,80 @@ inline constexpr size_t kMaxSseFrameWireBytes = 3u << 20;
 // instead of being coalesced into one oversized final Talker request.
 inline constexpr size_t kMaxStreamedTtsLegs = 32;
 
+// Streaming markup stripper for spoken TTS feeds when computer_use=true:
+// removes <sky_cmd>, <tool_call>, <think>, and <｜DSML｜function_calls>
+// spans cleanly across arbitrary chunk boundaries so raw markup is never spoken.
+struct SkyCmdTtsStripper {
+  static constexpr size_t kNumTagPairs = 4;
+  static constexpr std::string_view kOpens[kNumTagPairs] = {
+      "<sky_cmd>", "<tool_call>", "<think>",
+      "<｜DSML｜function_calls>"};
+  static constexpr std::string_view kCloses[kNumTagPairs] = {
+      "</sky_cmd>", "</tool_call>", "</think>",
+      "</｜DSML｜function_calls>"};
+  int active_tag = -1;
+  std::string carry;
+
+  std::string feed(std::string_view chunk) {
+    carry.append(chunk);
+    std::string out;
+    while (!carry.empty()) {
+      if (active_tag < 0) {
+        size_t best_pos = std::string::npos;
+        int best_idx = -1;
+        for (int i = 0; i < static_cast<int>(kNumTagPairs); ++i) {
+          const size_t pos = carry.find(kOpens[i]);
+          if (pos != std::string::npos &&
+              (best_pos == std::string::npos || pos < best_pos)) {
+            best_pos = pos;
+            best_idx = i;
+          }
+        }
+        if (best_idx >= 0) {
+          out.append(carry, 0, best_pos);
+          carry.erase(0, best_pos + kOpens[best_idx].size());
+          active_tag = best_idx;
+          continue;
+        }
+        size_t keep = 0;
+        for (int i = 0; i < static_cast<int>(kNumTagPairs); ++i) {
+          const size_t max_k = std::min(carry.size(), kOpens[i].size() - 1);
+          for (size_t k = max_k; k > keep; --k) {
+            if (kOpens[i].compare(0, k, carry, carry.size() - k, k) == 0) {
+              keep = k;
+              break;
+            }
+          }
+        }
+        out.append(carry, 0, carry.size() - keep);
+        carry.erase(0, carry.size() - keep);
+        break;
+      } else {
+        const std::string_view close_tag = kCloses[active_tag];
+        const size_t pos = carry.find(close_tag);
+        if (pos != std::string::npos) {
+          carry.erase(0, pos + close_tag.size());
+          active_tag = -1;
+          continue;
+        }
+        if (carry.size() > close_tag.size() - 1) {
+          carry.erase(0, carry.size() - (close_tag.size() - 1));
+        }
+        break;
+      }
+    }
+    return out;
+  }
+
+  std::string flush() {
+    std::string out;
+    if (active_tag < 0) out = std::move(carry);
+    carry.clear();
+    active_tag = -1;
+    return out;
+  }
+};
+
 // One event of a unified request. The sequence number is gap-free per request
 // and starts at 0, so a consumer verifies ordering directly.
 struct UnifiedEvent {
@@ -463,57 +537,7 @@ class UnifiedEngine {
     bool tts_stream = false;
     bool strip_sky_cmd_for_tts = false;
     bool tts_sky_fed = false;
-    struct SkyCmdTtsStripper {
-      bool in_tag = false;
-      std::string carry;
-      std::string feed(std::string_view chunk) {
-        constexpr std::string_view kOpen = "<sky_cmd>";
-        constexpr std::string_view kClose = "</sky_cmd>";
-        carry.append(chunk);
-        std::string out;
-        while (!carry.empty()) {
-          if (!in_tag) {
-            const size_t pos = carry.find(kOpen);
-            if (pos != std::string::npos) {
-              out.append(carry, 0, pos);
-              carry.erase(0, pos + kOpen.size());
-              in_tag = true;
-              continue;
-            }
-            size_t keep = 0;
-            const size_t max_k = std::min(carry.size(), kOpen.size() - 1);
-            for (size_t k = max_k; k > 0; --k) {
-              if (kOpen.compare(0, k, carry, carry.size() - k, k) == 0) {
-                keep = k;
-                break;
-              }
-            }
-            out.append(carry, 0, carry.size() - keep);
-            carry.erase(0, carry.size() - keep);
-            break;
-          } else {
-            const size_t pos = carry.find(kClose);
-            if (pos != std::string::npos) {
-              carry.erase(0, pos + kClose.size());
-              in_tag = false;
-              continue;
-            }
-            if (carry.size() > kClose.size() - 1) {
-              carry.erase(0, carry.size() - (kClose.size() - 1));
-            }
-            break;
-          }
-        }
-        return out;
-      }
-      std::string flush() {
-        std::string out;
-        if (!in_tag) out = std::move(carry);
-        carry.clear();
-        in_tag = false;
-        return out;
-      }
-    } sky_tts_stripper;
+    SkyCmdTtsStripper sky_tts_stripper;
     std::string sentence_buf;
     // Raw vlm_text byte offset consumed by the ordered TTS sentence fan-out.
     size_t tts_text_cursor = 0;

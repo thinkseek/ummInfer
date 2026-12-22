@@ -34,6 +34,7 @@
 #include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
+#include "sky_intent.hpp"
 #include "umminfer/audio/audio.hpp"
 #include "umminfer/duplex/speaker_verifier.hpp"
 #include "umminfer/pipeline/unified.hpp"
@@ -526,7 +527,15 @@ class KvIpcSyncPool {
   std::thread worker_;
 };
 
-inline bool sky_looks_like_action_goal(std::string_view text);
+using serve_detail::sky_is_continuation_utterance;
+using serve_detail::sky_is_early_preview_stop_command;
+using serve_detail::sky_is_explicit_stop_command;
+using serve_detail::sky_is_question_utterance;
+using serve_detail::sky_join_live_utterances;
+using serve_detail::sky_live_input_pivots_task;
+using serve_detail::sky_looks_like_action_goal;
+using serve_detail::sky_looks_like_unexecuted_action_promise;
+using serve_detail::sky_wants_no_tools;
 
 struct RealtimeSession {
   std::string incoming;
@@ -1206,251 +1215,7 @@ struct RealtimeSession {
   } sky;
 };
 
-inline bool sky_is_continuation_utterance(std::string_view raw) {
-  std::string s = serve_detail::trim_ascii(raw);
-  std::string low = serve_detail::lower_ascii(s);
-  if (low == "continue" || low == "go on" || low == "keep going" ||
-      low == "next" || low == "resume") {
-    return true;
-  }
-  static const char* kCont[] = {
-      "继续", "继续呀", "继续啊", "继续吧", "接着做", "接着画", "继续画",
-      "往下走", "继续操作", "接着来"};
-  for (const char* p : kCont) {
-    if (s == p || (s.size() <= 18 && s.find(p) != std::string::npos)) {
-      return true;
-    }
-  }
-  return false;
-}
 
-// High-precision stop detector for streaming Partial-ASR previews (~150 ms):
-// triggers immediate sub-200ms halt ONLY on unambiguous explicit stops with
-// zero negation and zero pivot follow-up verb.
-inline bool sky_is_early_preview_stop_command(std::string_view raw) {
-  const std::string s = serve_detail::trim_ascii(raw);
-  if (s.empty() || s.size() > 36) return false;
-  const std::string low = serve_detail::lower_ascii(s);
-  static const char* kNegations[] = {
-      "不要停", "别停", "不停", "don't stop", "don’t stop",
-      "dont stop", "do not stop", "keep going"};
-  for (const char* neg : kNegations) {
-    if (s.find(neg) != std::string::npos ||
-        low.find(neg) != std::string::npos) {
-      return false;
-    }
-  }
-  static const char* kPivotFollowup[] = {
-      "把", "打开", "关掉", "关闭", "换", "搞个", "帮我", "重录",
-      "重新", "再打开", "切到", "切回", "搜索", "改画", "改成", "画个",
-      "open ", "close ", "switch ", "instead", "search ", "draw "};
-  for (const char* pf : kPivotFollowup) {
-    if (s.find(pf) != std::string::npos ||
-        low.find(pf) != std::string::npos) {
-      return false;
-    }
-  }
-  static const char* kHardZhStops[] = {
-      "停下", "停一下", "停下来", "停一停", "停止", "先停", "停手", "打住",
-      "别动", "不要动", "别画了", "不要画了", "别点了", "不要点了",
-      "别关了", "不要关了", "别玩了", "不要玩了", "不玩了", "取消", "暂停"};
-  if (s == "停" || s == "停！" || s == "停。" || s == "停!") return true;
-  for (const char* kw : kHardZhStops) {
-    if (s.find(kw) != std::string::npos) return true;
-  }
-  static const char* kHardEnStops[] = {"stop", "cancel", "halt", "abort", "freeze"};
-  for (const char* kw : kHardEnStops) {
-    const std::string_view k(kw);
-    size_t pos = 0;
-    while ((pos = low.find(k, pos)) != std::string::npos) {
-      const bool left_ok =
-          (pos == 0 ||
-           !std::isalnum(static_cast<unsigned char>(low[pos - 1])));
-      const size_t end = pos + k.size();
-      const bool right_ok =
-          (end == low.size() ||
-           !std::isalnum(static_cast<unsigned char>(low[end])));
-      if (left_ok && right_ok) return true;
-      pos += 1;
-    }
-  }
-  return false;
-}
-
-inline bool sky_is_explicit_stop_command(std::string_view raw) {
-  const std::string s = serve_detail::trim_ascii(raw);
-  if (s.empty()) return false;
-  const std::string low = serve_detail::lower_ascii(s);
-  static const char* kNegations[] = {
-      "不要停", "别停", "不停", "don't stop", "don’t stop",
-      "dont stop", "do not stop", "keep going"};
-  for (const char* neg : kNegations) {
-    if (s.find(neg) != std::string::npos ||
-        low.find(neg) != std::string::npos) {
-      return false;
-    }
-  }
-  // If the utterance combines a stop/abandon phrase WITH a new concrete action
-  // imperative (e.g. "停止吧不要玩儿了把那个多余的 tab 都关掉",
-  // "行了不要录飞书了打开chrome"), treat it as a TASK PIVOT rather than a full
-  // halt so Sky immediately switches to the new instruction!
-  static const char* kPivotFollowup[] = {
-      "把", "打开", "关掉", "关闭", "换", "搞个", "帮我", "重录",
-      "重新", "再打开", "切到", "切回", "搜索", "改画", "改成", "画个", "画一",
-      "open ", "close ", "switch ", "instead", "search ", "draw "};
-  const bool has_followup_action = [&]() {
-    for (const char* pf : kPivotFollowup) {
-      if (s.find(pf) != std::string::npos ||
-          low.find(pf) != std::string::npos) {
-        return true;
-      }
-    }
-    return false;
-  }();
-  static const char* kZhStops[] = {
-      "停", "停下", "停一下", "停一停", "停止", "先停", "停手", "打住",
-      "别画了", "不要画了", "别乱画", "别动", "不要动", "别点了", "不要点了",
-      "别关了", "不要关了", "别玩了", "不要玩了", "不玩了", "别操作了",
-      "暂停", "取消", "不要操作", "结束吧"};
-  for (const char* kw : kZhStops) {
-    if (s == kw) return true;
-    if (!has_followup_action && s.size() <= 48 &&
-        s.find(kw) != std::string::npos) {
-      return true;
-    }
-  }
-  // Short casual completion/stop acknowledgments (e.g. "行了 ok 了", "好了",
-  // "够了", "不用了", "算了") — only trigger pure stop when short and without
-  // a new follow-up command.
-  static const char* kCasualStops[] = {
-      "行了", "好了", "够了", "可以了", "不用了", "算了", "ok了", "ok 了",
-      "行了行了", "好了好了"};
-  if (!has_followup_action && s.size() <= 30) {
-    for (const char* kw : kCasualStops) {
-      if (s == kw || low == kw ||
-          s.find(kw) != std::string::npos ||
-          low.find(kw) != std::string::npos) {
-        return true;
-      }
-    }
-  }
-  static const char* kEnStops[] = {
-      "stop", "pause", "cancel", "halt", "abort", "freeze", "never mind"};
-  for (const char* kw : kEnStops) {
-    const std::string_view k(kw);
-    if (low == k) return true;
-    if (!has_followup_action && low.size() <= 40) {
-      size_t pos = 0;
-      while ((pos = low.find(k, pos)) != std::string::npos) {
-        const bool left_ok =
-            (pos == 0 ||
-             !std::isalnum(static_cast<unsigned char>(low[pos - 1])));
-        const size_t end = pos + k.size();
-        const bool right_ok =
-            (end == low.size() ||
-             !std::isalnum(static_cast<unsigned char>(low[end])));
-        if (left_ok && right_ok) return true;
-        pos += 1;
-      }
-    }
-  }
-  return false;
-}
-
-inline std::string sky_join_live_utterances(
-    const std::vector<std::string>& items) {
-  std::string out;
-  for (const std::string& u : items) {
-    if (u.empty()) continue;
-    if (!out.empty()) out += "；";
-    out += u;
-  }
-  return out;
-}
-
-inline bool sky_wants_no_tools(std::string_view text) {
-  std::string low = serve_detail::lower_ascii(text);
-  return text.find("不要调用工具") != std::string_view::npos ||
-         text.find("别调用工具") != std::string_view::npos ||
-         text.find("不用调用工具") != std::string_view::npos ||
-         text.find("只回答") != std::string_view::npos ||
-         low.find("do not call") != std::string::npos ||
-         low.find("no tool") != std::string::npos;
-}
-
-inline bool sky_looks_like_action_goal(std::string_view text) {
-  if (sky_wants_no_tools(text)) return false;
-  std::string low = serve_detail::lower_ascii(text);
-  // Pure visual Q&A questions (e.g. "你能看见你画的东西吗", "你觉得像吗")
-  // must NOT be forced into action nudges even if they contain the noun "画".
-  static const char* kPureQuestionKw[] = {
-      "你能看见", "你觉得", "像不像", "像吗", "是什么", "有什么",
-      "画得怎么样", "画的好吗", "几个", "多少个", "can you see",
-      "what is on", "what do you see", "does it look"};
-  bool has_explicit_imperative =
-      text.find("帮我") != std::string_view::npos ||
-      text.find("请打开") != std::string_view::npos ||
-      text.find("打开") != std::string_view::npos ||
-      text.find("重新画") != std::string_view::npos ||
-      text.find("重画") != std::string_view::npos ||
-      text.find("搜索") != std::string_view::npos ||
-      text.find("对比一下") != std::string_view::npos ||
-      low.find("open ") != std::string::npos ||
-      low.find("draw ") != std::string::npos ||
-      low.find("search ") != std::string::npos ||
-      low.find("click ") != std::string::npos;
-  if (!has_explicit_imperative) {
-    for (const char* q : kPureQuestionKw) {
-      if (low.find(q) != std::string::npos ||
-          text.find(q) != std::string_view::npos) {
-        return false;
-      }
-    }
-  }
-  static const char* kActionKw[] = {
-      "打开", "画", "重画", "点击", "点一下", "搜索", "搜一下", "查一下", "查找",
-      "对比", "填色", "上色", "修改", "改一下", "输入", "填", "滚动", "切换",
-      "关闭", "新建", "运行", "执行", "帮我", "找一个", "找个", "继续",
-      "open", "click", "draw", "sketch", "search", "compare", "type", "fill",
-      "scroll", "launch", "run", "navigate"};
-  for (const char* kw : kActionKw) {
-    if (low.find(kw) != std::string::npos ||
-        text.find(kw) != std::string_view::npos) {
-      return true;
-    }
-  }
-  return false;
-}
-
-inline bool sky_looks_like_unexecuted_action_promise(std::string_view reply) {
-  std::string low = serve_detail::lower_ascii(reply);
-  // Explicit idle/standby/stop acknowledgments (e.g. "好的，我不动了，你继续。",
-  // "好的，我保持不动") are NOT unexecuted action promises and must NEVER
-  // trigger an unwanted agent_loop nudge!
-  static const char* kStandbyAckKw[] = {
-      "不动", "停下", "停手", "保持不动", "不操作", "已暂停", "已停止",
-      "等你", "有需要", "随时叫我", "你继续", "i won't touch", "i'll stay still",
-      "i will stay", "standing by", "paused"};
-  for (const char* ack : kStandbyAckKw) {
-    if (low.find(ack) != std::string::npos ||
-        reply.find(ack) != std::string_view::npos) {
-      return false;
-    }
-  }
-  static const char* kPromiseKw[] = {
-      "我来帮你", "我先帮你", "我先打开", "我来打开", "我来点", "我先点",
-      "我来画", "我先画", "我来搜索", "接下来我", "好的，我来", "好的,我来",
-      "好的，我先", "好的,我先", "好的，我马上", "好的,我马上",
-      "马上帮你", "现在帮你", "我帮你", "继续画", "继续操作",
-      "i will ", "i'll ", "let me ", "next, i"};
-  for (const char* kw : kPromiseKw) {
-    if (low.find(kw) != std::string::npos ||
-        reply.find(kw) != std::string_view::npos) {
-      return true;
-    }
-  }
-  return false;
-}
 
 std::string header(lws* wsi, lws_token_indexes token) {
   const int length = lws_hdr_total_length(wsi, token);
@@ -1642,14 +1407,15 @@ class RealtimeApi::Impl {
     }
     // Wave 140: Connect to InklingControlServer (`visual_live_append`) for
     // full-duplex non-blocking mid-decode streaming video injection!
+    const auto model_profile = serve_detail::resolve_served_model_profile(
+        config_.model, config_.served_model_name);
     std::string vis_ctrl_ep;
     if (const char* env_ep = std::getenv("UMM_VLM_CONTROL_ENDPOINT");
         env_ep != nullptr && *env_ep != '\0') {
       vis_ctrl_ep = env_ep;
     } else if (!config_.vlm_ctrl_endpoint.empty()) {
       vis_ctrl_ep = config_.vlm_ctrl_endpoint;
-    } else if (serve_detail::lower_ascii(config_.model).find("inkling") !=
-               std::string::npos) {
+    } else if (model_profile.is_inkling2) {
       if (const char* env_ep = std::getenv("UMM_INKLING2_CONTROL_ENDPOINT");
           env_ep != nullptr && *env_ep != '\0') {
         vis_ctrl_ep = env_ep;
@@ -1657,7 +1423,8 @@ class RealtimeApi::Impl {
         const size_t slash = config_.atd_endpoint.rfind('/');
         if (slash != std::string::npos && slash > 6) {
           const std::string cand_path =
-              config_.atd_endpoint.substr(6, slash - 5) + "inkling2-ctrl";
+              config_.atd_endpoint.substr(6, slash - 5) +
+              model_profile.ctrl_socket_basename;
           std::error_code ec;
           if (std::filesystem::exists(cand_path, ec)) {
             vis_ctrl_ep = "ipc://" + cand_path;
@@ -1970,13 +1737,9 @@ class RealtimeApi::Impl {
     // lossless HD frames; 24K on 32K-ctx Inkling-2-Mini) without overriding
     // explicit tight benchmark budgets (<= 8192).
     if (!compact_prompt && budget == 16384) {
-      const std::string ml = serve_detail::lower_ascii(config_.model);
-      if (ml.find("deepseek") != std::string::npos ||
-          ml.find("dsv41") != std::string::npos) {
-        budget = 131072;
-      } else if (ml.find("inkling") != std::string::npos) {
-        budget = 24576;
-      }
+      const auto prof = serve_detail::resolve_served_model_profile(
+          config_.model, config_.served_model_name);
+      budget = prof.default_visual_budget_tokens;
     }
     return budget;
   }
@@ -4225,21 +3988,32 @@ class RealtimeApi::Impl {
         !session->response_early_dispatched &&
         session->sky_filter.commands().empty() &&
         !interleaved_dual_active(session)) {
+      const bool live_pure_q =
+          sky_is_question_utterance(trimmed) &&
+          !sky_looks_like_action_goal(trimmed);
       std::cerr << "realtime sky_hot_thought_steer sid="
-                << session->unified_session << " text=\"" << trimmed << "\"\n";
+                << session->unified_session
+                << " pure_q=" << (live_pure_q ? 1 : 0)
+                << " text=\"" << trimmed << "\"\n";
       barge_in_response(wsi, session);
       session->visual_close_aborted_think = true;
-      session->sky.goal = trimmed;
-      session->sky.reset_batch_guards();
+      if (!live_pure_q) {
+        session->sky.goal = trimmed;
+        session->sky.reset_batch_guards();
+      }
       session->sky.pending_live_utterances.clear();
       send(wsi, session,
            {{"type", "computer.thought_steered"},
             {"text", trimmed},
             {"segment_id", session->segment_id}});
       const std::string steer_prompt =
-          "[USER INTERRUPTED THINKING — PIVOT IMMEDIATELY]: " + trimmed +
-          "\nStop the previous line of thought and act directly on this new "
-          "user instruction right now.";
+          live_pure_q
+              ? ("[USER ASKED LIVE QUESTION]: " + trimmed +
+                 "\nAnswer the user's visual question clearly and directly "
+                 "right now without abandoning the ongoing task.")
+              : ("[USER INTERRUPTED THINKING — PIVOT IMMEDIATELY]: " + trimmed +
+                 "\nStop the previous line of thought and act directly on this "
+                 "new user instruction right now.");
       start_response(wsi, session, steer_prompt, /*role_override=*/"user");
       return true;
     }
@@ -4312,25 +4086,16 @@ class RealtimeApi::Impl {
     const bool board_valid_move =
         session->computer_skill_profile == "board" &&
         session->sky.last_batch_screen_changed;
-    const bool animated_game_profile =
-        session->computer_skill_profile == "rts" ||
-        session->computer_skill_profile == "reflex";
-    // Wave 168: Only animated game profiles (rts/reflex) need the tight 3-click
-    // repeat guard; desktop/workspace UIs legitimately click pagination/Next
-    // buttons at the same (x,y) while the screen genuinely advances!
-    const int same_action_limit =
-        animated_game_profile ? (session->computer_async_tools ? 3 : 5) : 6;
+    const int same_action_limit = serve_detail::sky_same_action_limit(
+        session->computer_skill_profile, session->computer_async_tools);
     const bool animation_masked_repeat =
         !board_valid_move &&
         (session->sky.consecutive_same_action_streak >= same_action_limit ||
          session->sky.consecutive_pingpong_streak >= 6 ||
          session->sky.consecutive_short_cycle_streak >= 6) &&
         !session->sky.last_batch_is_scroll;
-    // Desktop focus/dropdown clicks often cause small/zero pixel diffs for 1
-    // turn before typing/selecting; require 2 consecutive zero-change turns in
-    // workspace/general async mode to eliminate false >1000ms p99 spikes.
-    const int no_change_think_limit =
-        (!animated_game_profile && session->computer_async_tools) ? 2 : 1;
+    const int no_change_think_limit = serve_detail::sky_no_change_think_limit(
+        session->computer_skill_profile, session->computer_async_tools);
     if (tool_name == "tool_error" ||
         session->sky.last_async_had_error ||
         session->sky.consecutive_no_change_batches >= no_change_think_limit ||
@@ -4420,7 +4185,7 @@ class RealtimeApi::Impl {
       std::vector<serve_detail::SkyCommand> io_cmds;
       std::vector<serve_detail::SkyCommand> non_io_cmds;
       for (const auto& c : exec_cmds) {
-        if (serve_detail::sky_command_channel(c.kind) == "io") {
+        if (std::string_view(serve_detail::sky_command_channel(c.kind)) == "io") {
           io_cmds.push_back(c);
         } else {
           non_io_cmds.push_back(c);
@@ -5194,11 +4959,8 @@ class RealtimeApi::Impl {
         !session->sky.last_batch_is_zoom_hotkey;
     const bool board_valid_move =
         session->computer_skill_profile == "board" && screen_changed;
-    const bool animated_game_profile =
-        session->computer_skill_profile == "rts" ||
-        session->computer_skill_profile == "reflex";
-    const int same_action_limit =
-        animated_game_profile ? (session->computer_async_tools ? 3 : 5) : 6;
+    const int same_action_limit = serve_detail::sky_same_action_limit(
+        session->computer_skill_profile, session->computer_async_tools);
     const bool animation_masked_repeat =
         !board_valid_move &&
         (session->sky.consecutive_same_action_streak >= same_action_limit ||
@@ -5290,49 +5052,14 @@ class RealtimeApi::Impl {
       session->sky.pending_live_utterances.clear();
     }
     if (!live_msg.empty()) {
-      const std::string lm_low = serve_detail::lower_ascii(live_msg);
-      const bool live_pivots_task =
-          live_msg.find("不要") != std::string::npos ||
-          live_msg.find("别") != std::string::npos ||
-          live_msg.find("停止") != std::string::npos ||
-          live_msg.find("算了") != std::string::npos ||
-          live_msg.find("不玩了") != std::string::npos ||
-          live_msg.find("不登录") != std::string::npos ||
-          live_msg.find("换") != std::string::npos ||
-          live_msg.find("再打开") != std::string::npos ||
-          live_msg.find("打开") != std::string::npos ||
-          live_msg.find("搞个") != std::string::npos ||
-          live_msg.find("关掉") != std::string::npos ||
-          live_msg.find("退出") != std::string::npos ||
-          live_msg.find("切回") != std::string::npos ||
-          live_msg.find("清空") != std::string::npos ||
-          live_msg.find("重新") != std::string::npos ||
-          live_msg.find("重画") != std::string::npos ||
-          live_msg.find("改") != std::string::npos ||
-          lm_low.find("clear") != std::string::npos ||
-          lm_low.find("instead") != std::string::npos ||
-          lm_low.find("switch to") != std::string::npos ||
-          lm_low.find("open ") != std::string::npos ||
-          lm_low.find("draw ") != std::string::npos;
+      const bool live_is_question = sky_is_question_utterance(live_msg);
+      const bool live_pivots_task = sky_live_input_pivots_task(live_msg);
       if (live_pivots_task) {
         session->sky.canvas_clear_count = 0;
         session->sky.drawn_stroke_sigs.clear();
         session->sky.reset_batch_guards();
         session->sky.executed_steps.clear();
       }
-      const bool live_is_question =
-          live_msg.find("什么") != std::string::npos ||
-          live_msg.find("啥") != std::string::npos ||
-          live_msg.find("干嘛") != std::string::npos ||
-          live_msg.find("干什么") != std::string::npos ||
-          live_msg.find("为什么") != std::string::npos ||
-          live_msg.find("在哪") != std::string::npos ||
-          live_msg.find("吗") != std::string::npos ||
-          live_msg.find("？") != std::string::npos ||
-          live_msg.find('?') != std::string::npos ||
-          lm_low.find("what") != std::string::npos ||
-          lm_low.find("why") != std::string::npos ||
-          lm_low.find("how") != std::string::npos;
       if (session->sky.goal.empty() || live_pivots_task) {
         // Replace stale abandoned goals cleanly on explicit task pivots so
         // periodic step%20 active_goal re-anchors NEVER drag Sky back to an
@@ -5340,7 +5067,8 @@ class RealtimeApi::Impl {
         std::string fresh_goal = live_msg;
         utf8_truncate_safe(fresh_goal, 400);
         session->sky.goal = std::move(fresh_goal);
-      } else if (session->sky.goal.find(live_msg) == std::string::npos) {
+      } else if (!live_is_question &&
+                 session->sky.goal.find(live_msg) == std::string::npos) {
         std::string merged_goal = session->sky.goal + "；" + live_msg;
         utf8_truncate_safe(merged_goal, 400);
         session->sky.goal = std::move(merged_goal);
@@ -5438,9 +5166,10 @@ class RealtimeApi::Impl {
     }
     session->sky.last_async_had_error = completed_async_has_error;
     const bool ultra_lean_tick =
-        (session->computer_fuse_frame_query ||
-         session->computer_compact_action_tags ||
-         session->computer_single_token_action) &&
+        (session->computer_compact_action_tags ||
+         session->computer_single_token_action ||
+         session->computer_skill_profile == "board" ||
+         session->computer_skill_profile == "reflex") &&
         !completed_async_has_error &&
         session->sky.pending_live_utterances.empty();
     json obs = ultra_lean_tick
@@ -5745,7 +5474,8 @@ class RealtimeApi::Impl {
             (session->computer_skill_profile == "rts" ||
              session->computer_skill_profile == "reflex" ||
              session->computer_skill_profile == "board");
-        if (dual_interleaved || is_benchmark_loop_profile) {
+        if ((dual_interleaved || is_benchmark_loop_profile) &&
+            !sky_wants_no_tools(clean_goal)) {
           session->sky.task_active = true;
         }
         if (dual_interleaved) {
