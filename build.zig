@@ -96,6 +96,7 @@ pub fn build(b: *std.Build) void {
             "src/pipeline/unified.cpp",
             "src/pipeline/unified_anchor.cpp",
             "src/pipeline/unified_tts.cpp",
+            "src/serve/api_stage.cpp",
             "src/serve/upstream_proxy.cpp",
             "src/serve/online_attestation.cpp",
             "src/serve/openai_helpers.cpp",
@@ -164,6 +165,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_test.step);
     const unified_test = b.step("unified-test", "Run unified orchestration contract tests");
     unified_test.dependOn(&run_test.step);
+
+    const api_test = b.addExecutable(.{
+        .name = "api_stage_test",
+        .root_module = module(b, target, optimize),
+    });
+    configure(api_test.root_module, b, deps_prefix, curl_prefix, cuda_prefix, cuda, true, true);
+    api_test.root_module.sanitize_thread = tsan;
+    api_test.root_module.linkLibrary(core);
+    api_test.root_module.addCSourceFiles(.{
+        .files = &.{"tests/api_stage_test.cpp"},
+        .flags = &.{"-std=c++20"},
+    });
+    const run_api_test = b.addRunArtifact(api_test);
+    test_step.dependOn(&run_api_test.step);
+    b.step("api-stage-test", "Run remote VLM stage contracts").dependOn(&run_api_test.step);
 
     const online_attestation = b.addSystemCommand(&.{ "python3", "-I" });
     online_attestation.addFileArg(b.path("tests/online_attestation_test.py"));

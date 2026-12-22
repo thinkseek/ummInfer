@@ -333,6 +333,7 @@ void OpenAIApi::Impl::handle_behavior_stream(
         const auto& event = std::get<UnifiedEvent>(item);
         json delta = json::object();
         if (event.kind == UnifiedEvent::Kind::kVlmDelta) delta["content"] = event.text;
+        if (event.kind == UnifiedEvent::Kind::kVlmThinkingDelta) delta["reasoning_content"] = event.text;
         chunk_body["choices"] = {{{"index", 0},
                                   {"delta", std::move(delta)},
                                   {"finish_reason", nullptr}}};
@@ -544,7 +545,7 @@ void OpenAIApi::Impl::handle_chat(const httplib::Request& req, httplib::Response
       "model", "messages", "stream", "temperature", "max_tokens",
       "max_completion_tokens", "top_p", "seed", "stop", "response_format",
       "stream_options", "session_id", "session_history", "modalities",
-      "image", "audio", "video", "narrative", "telemetry", "behavior"};
+      "image", "audio", "video", "narrative", "telemetry", "behavior", "vlm_lane"};
   for (auto it = body.begin(); it != body.end(); ++it) {
     if (!kAllowedFields.count(it.key()) && !it.value().is_null()) {
       reject("unsupported field: " + it.key());
@@ -784,6 +785,15 @@ void OpenAIApi::Impl::handle_chat(const httplib::Request& req, httplib::Response
   }
   payload.request.inputs = Value(std::move(inputs));
   Value::Map params;
+  if (body.contains("vlm_lane")) {
+    const auto& lane = body["vlm_lane"];
+    if (!unified_engine_ || !lane.is_number_integer() || lane < 0 ||
+        lane >= unified_engine_->vlm_lane_count()) {
+      reject("vlm_lane must select a configured VLM stage");
+      return;
+    }
+    params["vlm_lane"] = Value(lane.get<int>());
+  }
   if (token_limit) params["max_new_tokens"] = Value(token_limit->get<int64_t>());
   if (body.contains("temperature") && !body["temperature"].is_null()) {
     params["temperature"] = Value(body["temperature"].get<double>());
@@ -1004,6 +1014,8 @@ void OpenAIApi::Impl::handle_chat(const httplib::Request& req, httplib::Response
               json delta = json::object();
               if (event.kind == UnifiedEvent::Kind::kVlmDelta) {
                 delta["content"] = event.text;
+              } else if (event.kind == UnifiedEvent::Kind::kVlmThinkingDelta) {
+                delta["reasoning_content"] = event.text;
               }
               chunk_body["choices"] = {{{"index", 0},
                                         {"delta", std::move(delta)},
@@ -1029,6 +1041,10 @@ void OpenAIApi::Impl::handle_chat(const httplib::Request& req, httplib::Response
             if (frame_payload.size() + 8 > kMaxSseFrameWireBytes) {
               stream_error = "artifact SSE frame exceeds its size limit";
               break;
+            }
+            {
+              std::lock_guard lock(sink->mu);
+              if (sink->terminal && sink->terminal->kind == UnifiedEvent::Kind::kCancelled) continue;
             }
             if (!send_chunk(chunk_body)) {
               disconnected = true;

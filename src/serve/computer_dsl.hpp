@@ -2270,7 +2270,7 @@ inline std::string sky_native_tool_specs_json() {
            {{"batch_id", {{"description", "Specific in-flight batch_id to cancel (e.g. sky-12)"}, {"type", "string"}}},
             {"channel", {{"enum", {"motor", "io", "build", "all"}}, {"type", "string"}}},
             {"reason", {{"description", "Why the action is cancelled (e.g. unit_died, target_moved, superseded)"}, {"type", "string"}}}},
-           {}),
+           nlohmann::json::array()),
         fn("finish_task", "Call when the user's goal is visually confirmed complete or cannot proceed further.",
            {{"summary", {{"description", "Concise summary of what was completed"}, {"type", "string"}}}},
            {"summary"}),

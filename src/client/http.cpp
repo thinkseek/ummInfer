@@ -675,6 +675,7 @@ HttpResponse perform(const HttpRequest& request) {
   int running = 0;
   CURLMcode multi_result = curl_multi_perform(multi, &running);
   while (multi_result == CURLM_OK && running > 0) {
+    if (request.poll_cancel) request.poll_cancel();
     if (progress(&transfer, 0, 0, 0, 0) != 0) {
       result = CURLE_ABORTED_BY_CALLBACK;
       break;

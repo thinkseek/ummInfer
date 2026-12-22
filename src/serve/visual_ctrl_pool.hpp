@@ -426,6 +426,9 @@ class KvIpcSyncPool {
             {"budget_tokens", job.budget_tokens},
             {"wait_idle", false},
         };
+        if (exp_rep.contains("logical_snapshot")) {
+          imp_req["logical_snapshot"] = exp_rep.at("logical_snapshot");
+        }
         if (exp_rep.contains("slot_saved_blocks")) {
           imp_req["slot_saved_blocks"] = exp_rep["slot_saved_blocks"];
         }

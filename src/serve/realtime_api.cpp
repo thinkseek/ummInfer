@@ -34,6 +34,7 @@
 #include "early_warmup.hpp"
 #include "echo_robust_vad.hpp"
 #include "energy_vad.hpp"
+#include "openai_internal.hpp"
 #include "sky_agent_loop.hpp"
 #include "sky_intent.hpp"
 #include "visual_ctrl_pool.hpp"
@@ -530,7 +531,7 @@ class RealtimeApi::Impl {
                 << lane << " endpoint=" << ctrl_eps[lane] << "\n";
     }
     if (kv_ipc_sync_.start(ipc_eps)) {
-      std::cerr << "realtime same-model NVLink CUDA IPC physical KV sync pool enabled\n";
+      std::cerr << "realtime interleaved KV sync pool enabled\n";
     }
   }
 
@@ -3041,6 +3042,14 @@ class RealtimeApi::Impl {
       throw ProtocolError("input_text requires a non-empty text string");
     }
     const std::string text = event["text"].get<std::string>();
+    int lane = 0;
+    if (event.contains("vlm_lane")) {
+      const auto& index = event.at("vlm_lane");
+      if (!interleaved_dual_active(session) || !index.is_number_integer() ||
+          index < 0 || index >= num_vlm_lanes())
+        throw ProtocolError("vlm_lane requires a configured interleaved lane");
+      lane = index.get<int>();
+    }
     session->segment_id += 1;
     if (handle_sky_live_user_input(wsi, session, text)) {
       return;
@@ -3067,7 +3076,7 @@ class RealtimeApi::Impl {
       notes_block += "]\n";
       user_prompt = notes_block + text;
     }
-    start_response(wsi, session, user_prompt);
+    start_response(wsi, session, user_prompt, "user", "", 0.0, false, lane);
   }
 
   static bool sky_needs_compact_thinking(const RealtimeSession* session,
@@ -4405,7 +4414,7 @@ class RealtimeApi::Impl {
                       const std::string& role_override = "user",
                       const std::string& tool_name = "",
                       double temperature_override = 0.0,
-                      bool is_retry = false) {
+                      bool is_retry = false, int user_lane = 0) {
     const bool stream_all =
         std::getenv("UMM_STREAM_ALL_MODALITIES") != nullptr &&
         std::string_view(std::getenv("UMM_STREAM_ALL_MODALITIES")) == "1";
@@ -4419,7 +4428,7 @@ class RealtimeApi::Impl {
     if (dual_interleaved) {
       if (role_override == "user" && !is_retry) {
         barge_in_response(wsi, session);
-        chosen_lane = 0;
+        chosen_lane = user_lane;
       } else {
         chosen_lane = pick_free_dual_lane(session);
         if (chosen_lane < 0) {
@@ -5266,17 +5275,24 @@ class RealtimeApi::Impl {
                       session->shared_kv_epoch);
                 }
               }
-              send(wsi, session,
-                   {{"type", "response.completed"},
-                    {"response_id", event.request_id},
-                    {"segment_id", lseg},
-                    {"lane", matched_lane},
-                    {"interleave_seq", lseq},
-                    {"shared_kv_epoch", session->shared_kv_epoch},
-                    {"superseded", superseded}});
+              json completed = {{"type", "response.completed"},
+                                {"response_id", event.request_id},
+                                {"segment_id", lseg},
+                                {"lane", matched_lane},
+                                {"interleave_seq", lseq},
+                                {"shared_kv_epoch", session->shared_kv_epoch},
+                                {"superseded", superseded}};
+              auto usage = openai_detail::result_usage(event.result);
+              if (!usage.is_null()) completed["usage"] = std::move(usage);
+              send(wsi, session, completed);
               if (unified_ != nullptr) unified_->release(event.request_id);
               disown_unified_response(event.request_id);
               lane.reset();
+              // A text-only answer has no tool result to wake the next user turn.
+              if (cmds.empty() && !already_early && !any_dual_lane_active(session) &&
+                  !session->sky.task_active &&
+                  session->sky.phase == RealtimeSession::SkyAgentLoop::Phase::kThinking)
+                session->sky.stop_task();
               if (!superseded) {
                 if (session->computer_speculative_verify &&
                     !dispatched_bid.empty() && !dispatched_has_done) {

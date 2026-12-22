@@ -619,6 +619,7 @@ void OpenAIApi::Impl::on_unified_event(const UnifiedEvent& event) {
   if (!sink) return;
   if (event.kind == UnifiedEvent::Kind::kAsrPartial ||
       event.kind == UnifiedEvent::Kind::kAsrFinal ||
+      event.kind == UnifiedEvent::Kind::kVlmThinkingDelta ||
       event.kind == UnifiedEvent::Kind::kVlmDelta ||
       event.kind == UnifiedEvent::Kind::kVisualSlot ||
       event.kind == UnifiedEvent::Kind::kArtifact ||
@@ -633,6 +634,7 @@ void OpenAIApi::Impl::on_unified_event(const UnifiedEvent& event) {
   {
     std::lock_guard<std::mutex> lock(sink->mu);
     sink->terminal = event;
+    if (event.kind == UnifiedEvent::Kind::kCancelled) sink->chunks.clear();
   }
   if (event.kind == UnifiedEvent::Kind::kComplete) {
     bool has_deltas;

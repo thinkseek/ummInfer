@@ -144,6 +144,9 @@ json result_usage(const Value& result) {
     return value->as_int();
   };
   const auto prompt = read("prompt_tokens");
+  if (auto cached = read("cached_tokens")) {
+    usage["prompt_tokens_details"] = {{"cached_tokens", *cached}};
+  }
   const auto completion = read("generated_token_count");
   if (prompt) usage["prompt_tokens"] = *prompt;
   if (completion) usage["completion_tokens"] = *completion;

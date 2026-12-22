@@ -18,6 +18,7 @@
 #include "umminfer/serve/openai_api.hpp"
 #include "umminfer/serve/realtime_api.hpp"
 #include "client/cli.hpp"
+#include "serve/api_stage.hpp"
 
 namespace {
 
@@ -49,12 +50,17 @@ struct CommandOptions {
 };
 
 CommandOptions command_options(const std::string& command) {
+  if (command == "api-stage") {
+    return {{"name", "recv", "coordinator", "abort", "ctrl-endpoint", "api-base-url",
+             "api-model", "api-key-env", "max-concurrency", "reasoning-effort",
+             "max-visual-frames", "http-timeout-ms"}, {}, {}};
+  }
   if (command == "serve") {
     return {{"port", "host", "model", "api-key", "entry", "entry-endpoint", "completion",
              "abort", "realtime-port", "ipc-dir", "upstream-kind", "upstream-base-url",
              "upstream-model", "upstream-api-key", "upstream-variant",
              "upstream-cb-failures", "upstream-cb-cooldown", "vlm-entry",
-             "vlm-entry-endpoint", "vlm-secondary-entry",
+             "vlm-entry-endpoint", "vlm-ctrl-endpoint", "vlm-secondary-entry",
              "vlm-secondary-entry-endpoint", "vlm-secondary-ctrl-endpoint",
              "vlm-tertiary-entry", "vlm-tertiary-entry-endpoint",
              "vlm-tertiary-ctrl-endpoint",
@@ -225,6 +231,9 @@ void print_usage(std::ostream& out) {
          "      [--web-root DIR]  serve DIR as static files at / (off by default)\n"
          "      [--online-rollout-config PATH]  trusted plan + native identity attestation (off by default)\n"
       << "      [--demo]  run one in-process echo stage (development only)\n"
+      << "  umm-infer api-stage --recv EP --coordinator EP --abort EP [--name vlm]\n"
+         "      [--api-base-url URL --api-model MODEL --api-key-env NAME] [--ctrl-endpoint EP]\n"
+         "      [--max-concurrency 4 --reasoning-effort MODE --max-visual-frames 4 --http-timeout-ms 60000]\n"
       << "  umm-infer stage --name N --recv EP --coordinator EP --abort EP "
          "[--next name=EP ...] [--peer name=EP ...]\n"
          "      [--gpu-id N --peer-gpu name=N ...]  staged CUDA IPC\n"
@@ -600,9 +609,9 @@ int run_serve(const Flags& flags) {
   return server_failed ? 1 : 0;
 }
 
-int run_stage(const Flags& flags) {
+int run_stage(const Flags& flags, bool api) {
   Stage::Config config;
-  config.name = flag(flags, "name");
+  config.name = flag(flags, "name", api ? "vlm" : "");
   config.recv_endpoint = flag(flags, "recv");
   config.coordinator_endpoint = flag(flags, "coordinator");
   config.abort_endpoint = flag(flags, "abort");
@@ -647,7 +656,27 @@ int run_stage(const Flags& flags) {
   if (!config.stage_gpu_ids.empty() && !config.gpu_id) {
     throw ProtocolError("--peer-gpu requires --gpu-id");
   }
-  Stage stage(std::move(config), echo_compute);
+  CancellableComputeFn compute = [](const Value& v, const AbortCheck&) {
+    return echo_compute(v);
+  };
+  if (api) {
+    ApiStageOptions options;
+    options.base_url = flag(flags, "api-base-url", options.base_url);
+    options.model = flag(flags, "api-model", options.model);
+    options.key_env = flag(flags, "api-key-env");
+    options.reasoning_effort = flag(flags, "reasoning-effort");
+    options.ctrl_endpoint = flag(flags, "ctrl-endpoint");
+    ensure_ipc_parent(options.ctrl_endpoint);
+    options.max_visual_frames = parse_positive_int(
+        flag(flags, "max-visual-frames", "4"), "--max-visual-frames");
+    options.http_timeout_ms = parse_positive_int(
+        flag(flags, "http-timeout-ms", "60000"), "--http-timeout-ms");
+    config.max_concurrency = parse_positive_int(
+        flag(flags, "max-concurrency", "4"), "--max-concurrency");
+    config.engine_contract = EngineContract::kThreadSafe;
+    compute = make_api_stage(std::move(options));
+  }
+  Stage stage(std::move(config), std::move(compute));
   stage.start();
   std::atomic<bool> stage_done{false};
   std::atomic<bool> stage_failed{false};
@@ -677,14 +706,14 @@ int main(int argc, char** argv) {
   if (argc < 2) return usage();
   const std::string command = argv[1];
   try {
-    if (command == "serve" || command == "stage") {
+    if (command == "serve" || command == "stage" || command == "api-stage") {
       const ParsedFlags options = parse_flags(command, argc, argv, 2);
       if (options.help) {
         print_usage(std::cout);
         return 0;
       }
       if (command == "serve") return run_serve(options.flags);
-      return run_stage(options.flags);
+      return run_stage(options.flags, command == "api-stage");
     }
     if (command == "chat" || command == "speech" || command == "render" ||
         command == "transcribe" || command == "realtime" || command == "voice" ||

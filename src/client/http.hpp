@@ -75,6 +75,8 @@ struct HttpRequest {
   Milliseconds timeout{0};
   Milliseconds connect_timeout{10000};
   CancelFlag cancel = nullptr;
+  // Invoked by the existing 10 ms multi poll even during a silent prefill.
+  std::function<void()> poll_cancel;
   Progress* progress = nullptr;
   bool no_proxy = false;
   size_t body_limit = 32u << 20;
