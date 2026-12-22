@@ -120,10 +120,14 @@ FlatTaps compute_bicubic_taps_flat(int src_len, int dst_len) {
 
 // Taps depend only on (src_len, dst_len); identical video frames reuse them.
 const FlatTaps& cached_bicubic_taps(int src_len, int dst_len) {
+  static std::mutex mu;
   static std::map<std::pair<int, int>, FlatTaps> cache;
   const std::pair<int, int> key{src_len, dst_len};
+  std::lock_guard<std::mutex> lk(mu);
   auto it = cache.find(key);
-  if (it == cache.end()) it = cache.emplace(key, compute_bicubic_taps_flat(src_len, dst_len)).first;
+  if (it == cache.end()) {
+    it = cache.emplace(key, compute_bicubic_taps_flat(src_len, dst_len)).first;
+  }
   return it->second;
 }
 
@@ -1207,8 +1211,8 @@ VisionImagePlan plan_vision_image_grid(int width, int height,
       const double beta =
           std::min(std::floor(max_w_f) * cell / static_cast<double>(w),
                    std::floor(max_h_f) * cell / static_cast<double>(h));
-      best_h = static_cast<int>(std::floor(h * beta / p)) * p;
-      best_w = static_cast<int>(std::floor(w * beta / p)) * p;
+      best_h = std::max(p, static_cast<int>(std::floor(h * beta / p)) * p);
+      best_w = std::max(p, static_cast<int>(std::floor(w * beta / p)) * p);
     }
     std::tie(n_llm_h, n_llm_w) = llm_grid(best_h, best_w);
   }
@@ -1375,7 +1379,8 @@ struct Dsv41VisionEncoder::Impl {
   __nv_bfloat16* ws_align_mid = nullptr;   // [M_llm, 5120]
   __nv_bfloat16* ws_align_out = nullptr;   // [M_llm, 5120]
   __nv_bfloat16* ws_span_out = nullptr;    // [M_span, 5120]
-  float* ws_fp32_out = nullptr;            // [M_llm, 5120]
+  float* ws_fp32_out = nullptr;            // [M_llm, 5120] (lazy-allocated)
+  size_t ws_fp32_out_elems = 0;
 
   std::unordered_map<GemmKey, CachedGemmPlan, GemmKeyHash> gemm_cache;
 
@@ -1686,7 +1691,8 @@ struct Dsv41VisionEncoder::Impl {
     dalloc(ws_align_mid, nl * Ldim_loc);
     dalloc(ws_align_out, nl * Ldim);
     dalloc(ws_span_out, ns * Ldim);
-    dalloc(ws_fp32_out, nl * Ldim);
+    // ws_fp32_out (~60 MiB/GPU) is only used by offline FP32 host-parity tests;
+    // allocate it lazily inside encode_patches_to_host_fp32().
   }
 
   // Row-major Y[M, N] = X[M, K] @ W[N, K]^T via cached col-major cuBLASLt plan.
@@ -2194,6 +2200,15 @@ std::vector<float> Dsv41VisionEncoder::encode_patches_to_host_fp32(
                                            nullptr);
   const size_t total =
       static_cast<size_t>(res.num_rows) * static_cast<size_t>(res.hidden_size);
+  if (impl_->ws_fp32_out == nullptr || impl_->ws_fp32_out_elems < total) {
+    if (impl_->ws_fp32_out) {
+      cudaFree(impl_->ws_fp32_out);
+      impl_->ws_fp32_out = nullptr;
+      impl_->ws_fp32_out_elems = 0;
+    }
+    DSV41_CUDA_CHECK(cudaMalloc(&impl_->ws_fp32_out, total * sizeof(float)));
+    impl_->ws_fp32_out_elems = total;
+  }
   bf16_to_fp32_kernel<<<(total + 255) / 256, 256, 0, impl_->own_stream>>>(
       impl_->ws_align_out, impl_->ws_fp32_out, total);
   std::vector<float> host_out(total);
