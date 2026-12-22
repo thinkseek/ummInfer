@@ -179,11 +179,14 @@ struct MlaWorkspace {
 
 struct IndexerWorkspace {
   float* logits = nullptr;         // [max_m, max_comp_len_aligned]
+  float* block_max = nullptr;      // [max_m, ceil(logits_stride / 8)] (Wave 166)
+  float* masked_logits = nullptr;  // [max_m, kCandTopkBlocks * kCandBlockSize] compact L2 buffer
   int* cand_blocks = nullptr;      // [max_m, kCandTopkBlocks]
   uint32_t* cand_bits = nullptr;   // [max_m, ceil(max_comp_len / 256)]
   int* topk_indices = nullptr;     // [max_m, kIndexTopk]
   int max_m = 0;
   int logits_stride = 0;           // multiple of 64
+  int block_max_stride = 0;        // ceil(logits_stride / 8), multiple of 8
   int cand_bits_stride = 0;        // words per row
 };
 

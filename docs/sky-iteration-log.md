@@ -4,6 +4,50 @@ Living record of every major Sky desktop agent & full-duplex realtime iteration,
 
 ---
 
+## 2026-12-22 — Wave 166: SM90 FP8 WGMMA Indexer (`BQ=8` + O(1) Masked `cand_blocks` Gather + Exact 2-Stage Block-Max Top-512) + GPU Separable Bicubic Resize/Patchify + Default `DeepSeek-V4.1` Visual Window Expanded `64K → 128K` + TP=4 `cuBLASLt` Deadlock Fix
+
+### Motivation & Live 4×H20 KV Scaling Discovery
+Profiling the live `DeepSeek-V4.1` TP=4 cluster (`--max-seq 1048576` already pre-allocated on GPUs 0–3 with `9.4–23.3 GiB` free VRAM/GPU) across `4K → 256K` KV exposed two concrete bottlenecks:
+1. **Long-KV Indexer Tax (`+35 / +63 / +120 ms` prefill @ `64K / 128K / 256K`, `+1.45 / +2.66 / +5.11 ms` decode `M=6`)**: All 8 FP8 Indexer layers ran warp-scalar loops (`unmask_logits` `21.7 ms/L @ 256K`, `cand_sel` `5.79 ms`, `topk512` `6.53 ms/L`, `mask_logits` `4.84 ms/L` scanning all `262K` keys instead of only the `2048` candidate blocks).
+2. **Host CPU Bicubic Resize & Patchify (`~8–10 ms`)**: `preprocess_rgb_to_vision_patches` ran CPU `RowPool` bicubic resize + `ImageOps.pad(127)` + BF16 patchify before H2D upload on every frame.
+3. **TP=4 `cuBLASLt` Dynamic Reallocation Deadlock (Caught via `gdb` on Live Sweep)**: `get_dense_cublas_ctx` in `dsv41_dense_fp8_sm90.cu` previously held a cross-GPU global mutex and called blocking `cudaFree` when `x_f32` grew past `4M` elems (`1536×5120`), which implicitly synced GPU 0 against an in-flight Lamport NVSwitch AllReduce while peer ranks waited on the mutex.
+
+### 4 Pure C++/CUDA Upgrades Implemented & Verified on 4×H20 (Zero Python, Zero Quality Loss)
+1. **SM90 FP8 WGMMA Indexer + O(1) Masked Gather + Exact 2-Stage Block-Max Top-512 (`native/deepseek_v41/kernels/dsv41_kernel_types.hpp`, `dsv41_indexer_sm90.cuh`, `dsv41_mla_indexer_sm90.cu`, `engine.cu`)**:
+   - `indexer_logits_wgmma_bq8_kernel`: pure SM90 PTX `wgmma.m64n128k32.f32.e4m3.e4m3`, 3-stage `cp.async.cg`, coalesced `float4` stores, free in-register 8-key `block_max` emission, and per-device atomic `s_wgmma_smem_dev_mask`.
+   - `indexer_logits_masked_gather_kernel` + `indexer_select_masked_topk_kernel`: pure SM90 PTX `wgmma.m64n32k32.f32.e4m3.e4m3` O(1) gather over only the `<= 2048` `cand_blocks` into a dedicated L2-resident `4 MB` `idx_ws_.masked_logits` buffer (preserving unmasked Layer-20 `idx_ws_.logits` for `feed_indexer_scores_to_controller`!) for both Prefill and Decode CUDA Graphs.
+   - Exact 2-stage Block-Max pruning inside `indexer_select_kernel` (`cand_sel` reads `block_max` 8× faster; `topk512` prunes to `<= 1024` blocks in single-pass registers with automatic tie-plateau fallback) + `bmax_out` wired into `indexer_logits_fp8_persistent_kernel<false>` for Decode CUDA Graphs.
+   - **Kernel Parity & Micro-Bench (H20 GPU 6)**: Unmasked Top-512 exact match **`8192/8192 (100.0000%)`**, masked WGMMA parity **`cos=0.9999999964, max_abs=2.83e-02, nbad(>0.05)=0`**; 8-layer Prefill (`M=591`) Indexer **`~125 ms → 33.40 ms @ 256K` (`3.74×`)**, **`~67 ms → 20.60 ms @ 128K`**, **`~39 ms → 14.19 ms @ 64K`**; 8-layer Decode (`M=6`) Indexer **`5.11 → 1.78 ms @ 256K` (`2.87×`)**, **`2.66 → 1.00 ms @ 128K`**, **`1.45 → 0.63 ms @ 64K`**.
+2. **GPU Separable Catmull-Rom Bicubic Resize + Gray-127 Pad + BF16 Normalize/Patchify (`native/deepseek_v41/dsv41_vision.cu`, `engine.cu`)**:
+   - Added `gpu_bicubic_horiz_u8_to_f32_kernel`, `gpu_bicubic_vert_pad_patchify_bf16_kernel`, `preprocess_rgb_on_gpu`, and `encode_rgb_span_to_device_bf16` sharing the cached TP=4 ViT CUDA Graph; `FullTpCluster::prepare_vision_inputs_tp` now runs GPU preprocess + TP=4 ViT in parallel across all 4 GPUs (halving H2D transfer size and cutting `1280×720` vision `35.5 → 28.2 ms` and `1722×966` vision `68.9 → 59.5 ms`).
+3. **Default `DeepSeek-V4.1` Visual Window Expanded `64K → 128K` (`src/serve/realtime_api.cpp`, `native/stage_cli/umm_native_stage_deepseek_v41.cpp`)**:
+   - Raised default interactive budget `65,536 → 131,072` tokens (`recent_window` cap `16,384 → 32,768`, `min_recent_visual_chunks=16` = **200+ lossless HD frames** in hot KV) with **zero extra VRAM** (`--max-seq 1048576` already resident).
+4. **Eliminated TP=4 `cuBLASLt` Dynamic Reallocation Deadlock (`native/deepseek_v41/kernels/dsv41_dense_fp8_sm90.cu`)**:
+   - Replaced the cross-GPU mutex with per-device mutexes/maps (`kMaxDevs=16`), pre-sized `w_bf16` (`32M` BF16 = 64 MiB) and `x_f32` (`16M` FP32 = 64 MiB), and retired old buffers without blocking `cudaFree` mid-collective.
+
+### Live 4×H20 Verification (Wave 165 → Wave 166)
+- **Live 4×H20 `1280×720 HD` KV Scaling Sweep (`dsv41-ctrl`, `4K → 256K` KV)**:
+  - `4K` (`3,525` tok): `168.8 ms (5.92 FPS)` → **`158.2 ms (6.32 FPS)`** (`vision 28.2 + prefill 124.5 ms`)
+  - `16K` (`20,371` tok): `180.3 ms (5.55 FPS)` → **`165.7 ms (6.03 FPS)`** (`vision 28.1 + prefill 132.2 ms`)
+  - `32K` (`37,219` tok): `189.0 ms (5.29 FPS)` → **`167.6 ms (5.97 FPS)`** (`vision 28.3 + prefill 133.6 ms`)
+  - `64K` (`70,915` tok): `203.8 ms (4.91 FPS)` → **`170.2 ms (5.88 FPS)`** (`-33.6 ms`, `vision 28.2 + prefill 136.2 ms`)
+  - **`128K` (`138,307` tok, new default)**: `232.0 ms (4.31 FPS)` → **`174.5 ms (5.73 FPS)`** (**`-57.5 ms` / `1.33×`**, `vision 28.1 + prefill 140.3 ms` — only `+4.1 ms` over `64K` and `+15.8 ms` over `4K`!)
+  - **`256K` (`273,127` tok)**: `296.9 ms (3.37 FPS)` → **`184.8 ms (5.41 FPS)`** (**`-112.1 ms` / `1.61×`**, `vision 28.1 + prefill 149.8 ms`, `4K→256K` prefill tax cut **`4.74×`**: `+120.0 → +25.3 ms`!)
+- **Live 4×H20 Vision Stream FPS (`dsv41-ctrl`, Wave 165 → Wave 166)**:
+  - `448×448`: `70.1 ms (14.26 FPS)` → **`66.9 ms (14.96 FPS)`** (`vision 9.3 + prefill 56.1 ms`)
+  - `896×504`: `91.8 ms (10.90 FPS)` → **`88.2 ms (11.33 FPS)`** (`vision 12.9 + prefill 72.5 ms`)
+  - `1280×720 HD`: `168.7 ms (5.93 FPS)` → **`159.2 ms (6.28 FPS)`** (`vision 28.2 + prefill 125.3 ms`)
+  - `1722×966 Retina`: `277.1 ms (3.61 FPS)` → **`264.6 ms (3.78 FPS)`** (`vision 59.5 + prefill 195.7 ms`)
+- **Live 4×H20 `:43501` End-to-End WS Action Latency (Local Loopback, `128K` Default Window, Wave 165 → Wave 166)**:
+  - `1280×720` full desktop: `316.8 ms (3.16 FPS)` → **`267.5 ms (3.74 Action FPS)`** (**`-49.3 ms`**, `1.61×` vs W163 `430.5 ms`)
+  - `1722×966` Retina desktop: `432.3 ms (2.31 FPS)` → **`372.5 ms (2.68 Action FPS)`** (**`-59.8 ms`**, `1.81×` vs W163 `674.9 ms`)
+  - `1176×672` workspace steady-state: **`238.0–241.6 ms (4.18 Action FPS)`**
+- **Lossless End-to-End & Contract Verification**:
+  - **SkyDive-Bench (`T1`–`T6`)**: **`6/6` tasks, `30/30` objective checks PASS** (100% lossless quality with GPU Bicubic + WGMMA Indexer + `128K` default KV; `T4` authored a 540-line zero-error standalone clone).
+  - **`zig build unified-test`**: **100% PASS** (including `W164_DSV41_DUPLEX_ASYNC_SPLIT_DEFER_WAKE=PASS`).
+
+---
+
 ## 2026-12-22 — Wave 165: SOTA Pure C++/CUDA Hopper SM90 Acceleration for `DeepSeek-V4.1` TP=4 (`Humming 0.1.18` WGMMA MXFP4 MoE + 4-GPU TP ViT P2P AllReduce + `cuBLASLt` WGMMA Dense/Router/Compressor + Single-Pass Online FlashMLA)
 
 ### Motivation & Architectural Principle

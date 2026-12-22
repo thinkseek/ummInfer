@@ -297,6 +297,137 @@ std::vector<uint8_t> resize_rgb_bicubic(const uint8_t* src, int src_h,
   return out;
 }
 
+// ---- Wave 166 GPU Separable Catmull-Rom Bicubic Resize + Pad + Patchify -----
+//
+// Exact GPU mirror of CPU `resize_rgb_bicubic` + `ImageOps.pad(127)` +
+// `((u / 255.0) - 0.5) / 0.5` BF16 normalize + 14x14 patchify. Eliminates
+// ~8-14 ms of host CPU resize/patchify on 1280x720 / 1722x966 frames while
+// halving H2D transfer size (raw uint8 RGB vs BF16 patches).
+
+__device__ __forceinline__ double gpu_bicubic_filter(double x) {
+  x = fabs(x);
+  if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
+  if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+  return 0.0;
+}
+
+__global__ void gpu_bicubic_horiz_u8_to_f32_kernel(
+    const uint8_t* __restrict__ src, float* __restrict__ tmp, int src_h,
+    int src_w, int dst_w) {
+  const int x = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int y = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (x >= dst_w || y >= src_h) return;
+
+  const uint8_t* srow = src + static_cast<size_t>(y) * src_w * 3;
+  float* dpx = tmp + (static_cast<size_t>(y) * dst_w + x) * 3;
+  if (src_w == dst_w) {
+    dpx[0] = static_cast<float>(srow[x * 3 + 0]);
+    dpx[1] = static_cast<float>(srow[x * 3 + 1]);
+    dpx[2] = static_cast<float>(srow[x * 3 + 2]);
+    return;
+  }
+
+  const double scale = static_cast<double>(src_w) / static_cast<double>(dst_w);
+  const double filter_scale = fmax(1.0, scale);
+  const double support = 2.0 * filter_scale;
+  const double center = (static_cast<double>(x) + 0.5) * scale;
+  int xmin = max(0, static_cast<int>(floor(center - support)));
+  int xmax = min(src_w, static_cast<int>(ceil(center + support)));
+  if (xmax <= xmin) {
+    xmin = max(0, min(src_w - 1, static_cast<int>(center)));
+    xmax = xmin + 1;
+  }
+
+  double wsum = 0.0;
+  double r = 0.0, g = 0.0, b = 0.0;
+  for (int sx = xmin; sx < xmax; ++sx) {
+    const double w =
+        gpu_bicubic_filter(((static_cast<double>(sx) + 0.5) - center) /
+                           filter_scale);
+    wsum += w;
+    const uint8_t* spx = srow + static_cast<size_t>(sx) * 3;
+    r += w * static_cast<double>(spx[0]);
+    g += w * static_cast<double>(spx[1]);
+    b += w * static_cast<double>(spx[2]);
+  }
+  const double inv = (wsum != 0.0) ? (1.0 / wsum) : 1.0;
+  dpx[0] = static_cast<float>(r * inv);
+  dpx[1] = static_cast<float>(g * inv);
+  dpx[2] = static_cast<float>(b * inv);
+}
+
+__global__ void gpu_bicubic_vert_pad_patchify_bf16_kernel(
+    const float* __restrict__ tmp, __nv_bfloat16* __restrict__ patches_out,
+    int src_h, int rw, int rh, int bw, int bh, int off_x, int off_y,
+    int patch_size, int n_vit_w) {
+  const int sx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int sy = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (sx >= bw || sy >= bh) return;
+
+  uint8_t u0 = 127u, u1 = 127u, u2 = 127u;
+  if (sx >= off_x && sx < off_x + rw && sy >= off_y && sy < off_y + rh) {
+    const int rx = sx - off_x;
+    const int ry = sy - off_y;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (src_h == rh) {
+      const float* spx = tmp + (static_cast<size_t>(ry) * rw + rx) * 3;
+      r = spx[0];
+      g = spx[1];
+      b = spx[2];
+    } else {
+      const double scale =
+          static_cast<double>(src_h) / static_cast<double>(rh);
+      const double filter_scale = fmax(1.0, scale);
+      const double support = 2.0 * filter_scale;
+      const double center = (static_cast<double>(ry) + 0.5) * scale;
+      int ymin = max(0, static_cast<int>(floor(center - support)));
+      int ymax = min(src_h, static_cast<int>(ceil(center + support)));
+      if (ymax <= ymin) {
+        ymin = max(0, min(src_h - 1, static_cast<int>(center)));
+        ymax = ymin + 1;
+      }
+      double wsum = 0.0;
+      double dr = 0.0, dg = 0.0, db = 0.0;
+      for (int y = ymin; y < ymax; ++y) {
+        const double w =
+            gpu_bicubic_filter(((static_cast<double>(y) + 0.5) - center) /
+                               filter_scale);
+        wsum += w;
+        const float* spx = tmp + (static_cast<size_t>(y) * rw + rx) * 3;
+        dr += w * static_cast<double>(spx[0]);
+        dg += w * static_cast<double>(spx[1]);
+        db += w * static_cast<double>(spx[2]);
+      }
+      const double inv = (wsum != 0.0) ? (1.0 / wsum) : 1.0;
+      r = static_cast<float>(dr * inv);
+      g = static_cast<float>(dg * inv);
+      b = static_cast<float>(db * inv);
+    }
+    auto clamp_u8 = [](float v) -> uint8_t {
+      int iv = static_cast<int>(floorf(v + 0.5f));
+      return static_cast<uint8_t>(max(0, min(255, iv)));
+    };
+    u0 = clamp_u8(r);
+    u1 = clamp_u8(g);
+    u2 = clamp_u8(b);
+  }
+
+  const int ph = sy / patch_size;
+  const int py = sy - ph * patch_size;
+  const int pw = sx / patch_size;
+  const int px = sx - pw * patch_size;
+  const int pp = patch_size * patch_size;
+  const size_t patch_base =
+      static_cast<size_t>(ph * n_vit_w + pw) * static_cast<size_t>(3 * pp) +
+      static_cast<size_t>(py * patch_size + px);
+  patches_out[patch_base + 0 * pp] =
+      __float2bfloat16(((static_cast<float>(u0) / 255.0f) - 0.5f) / 0.5f);
+  patches_out[patch_base + 1 * pp] =
+      __float2bfloat16(((static_cast<float>(u1) / 255.0f) - 0.5f) / 0.5f);
+  patches_out[patch_base + 2 * pp] =
+      __float2bfloat16(((static_cast<float>(u2) / 255.0f) - 0.5f) / 0.5f);
+}
+
 // ---- CUDA Kernels -----------------------------------------------------------
 
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
@@ -1255,6 +1386,14 @@ struct Dsv41VisionEncoder::Impl {
   uint16_t* pinned_patches = nullptr;
   size_t pinned_patches_elems = 0;
 
+  // Wave 166 GPU preprocess scratch buffers (raw RGB H2D + separable bicubic).
+  uint8_t* pinned_rgb = nullptr;
+  size_t pinned_rgb_bytes = 0;
+  uint8_t* ws_rgb_u8 = nullptr;
+  size_t ws_rgb_bytes = 0;
+  float* ws_resize_tmp = nullptr;
+  size_t ws_resize_tmp_elems = 0;
+
   struct GraphEntry {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
@@ -1281,7 +1420,26 @@ struct Dsv41VisionEncoder::Impl {
         cudaHostAlloc(reinterpret_cast<void**>(&pinned_patches),
                       elems * sizeof(uint16_t), cudaHostAllocDefault));
     pinned_patches_elems = elems;
-    clear_vit_graphs();  // captured H2D source address changes
+  }
+
+  void ensure_gpu_preprocess(size_t rgb_bytes, size_t tmp_elems) {
+    if (rgb_bytes > pinned_rgb_bytes) {
+      if (pinned_rgb) cudaFreeHost(pinned_rgb);
+      DSV41_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&pinned_rgb),
+                                     rgb_bytes, cudaHostAllocDefault));
+      pinned_rgb_bytes = rgb_bytes;
+    }
+    if (rgb_bytes > ws_rgb_bytes) {
+      if (ws_rgb_u8) cudaFree(ws_rgb_u8);
+      DSV41_CUDA_CHECK(cudaMalloc(&ws_rgb_u8, rgb_bytes));
+      ws_rgb_bytes = rgb_bytes;
+    }
+    if (tmp_elems > ws_resize_tmp_elems) {
+      if (ws_resize_tmp) cudaFree(ws_resize_tmp);
+      DSV41_CUDA_CHECK(
+          cudaMalloc(&ws_resize_tmp, tmp_elems * sizeof(float)));
+      ws_resize_tmp_elems = tmp_elems;
+    }
   }
 
   ~Impl() {
@@ -1300,6 +1458,9 @@ struct Dsv41VisionEncoder::Impl {
     if (d_p2p_flags) cudaFree(d_p2p_flags);
     if (d_local_gen) cudaFree(d_local_gen);
     if (pinned_patches) cudaFreeHost(pinned_patches);
+    if (pinned_rgb) cudaFreeHost(pinned_rgb);
+    if (ws_rgb_u8) cudaFree(ws_rgb_u8);
+    if (ws_resize_tmp) cudaFree(ws_resize_tmp);
     for (void* p : weight_allocs) {
       if (p) cudaFree(p);
     }
@@ -1609,11 +1770,8 @@ struct Dsv41VisionEncoder::Impl {
           peer_flags[3], tp_rank, tp_world);
     };
 
-    // 1. Copy pinned patches to device & run PatchEmbed (Linear 588 -> 1024 + bias)
-    DSV41_CUDA_CHECK(cudaMemcpyAsync(
-        ws_patches, pinned_patches,
-        static_cast<size_t>(N) * Pdim * sizeof(uint16_t),
-        cudaMemcpyHostToDevice, stream));
+    // 1. PatchEmbed (Linear 588 -> 1024 + bias) reading ws_patches directly
+    // (populated by caller via H2D or Wave 166 GPU bicubic+patchify).
     gemm_bf16(ws_patches, patch_w, ws_hidden, N, D, Pdim, stream);
     {
       const int total = N * D;
@@ -1717,9 +1875,9 @@ struct Dsv41VisionEncoder::Impl {
     }
   }
 
-  // Stage patches into pinned memory, then replay a compact per-shape graph
-  // covering H2D + PatchEmbed + 32 blocks + Aligner. Graphs are cached by grid
-  // shape and invalidated when workspace/pinned buffers are reallocated.
+  // Replay a compact per-shape graph covering PatchEmbed + 32 blocks + Aligner.
+  // When patches_bf16_host != nullptr, stages & copies patches into ws_patches
+  // first; when nullptr, ws_patches is already populated on GPU!
   void run_vit_and_aligner(const uint16_t* patches_bf16_host, int n_vit_h,
                            int n_vit_w, cudaStream_t stream) {
     const auto& vc = cfg.vision_config;
@@ -1732,9 +1890,14 @@ struct Dsv41VisionEncoder::Impl {
     const size_t patch_elems = static_cast<size_t>(N) * vc.patch_in_dim();
 
     ensure_workspace(N, M_llm, M_span);
-    ensure_pinned(patch_elems);
-    std::memcpy(pinned_patches, patches_bf16_host,
-                patch_elems * sizeof(uint16_t));
+    if (patches_bf16_host != nullptr) {
+      ensure_pinned(patch_elems);
+      std::memcpy(pinned_patches, patches_bf16_host,
+                  patch_elems * sizeof(uint16_t));
+      DSV41_CUDA_CHECK(cudaMemcpyAsync(
+          ws_patches, pinned_patches, patch_elems * sizeof(uint16_t),
+          cudaMemcpyHostToDevice, stream));
+    }
 
     const uint64_t key = shape_key(n_vit_h, n_vit_w);
     auto it = vit_graphs.find(key);
@@ -1749,6 +1912,59 @@ struct Dsv41VisionEncoder::Impl {
       it = vit_graphs.emplace(key, entry).first;
     }
     DSV41_CUDA_CHECK(cudaGraphLaunch(it->second.exec, stream));
+  }
+
+  // Wave 166 GPU preprocess: H2D raw uint8 RGB -> separable GPU Catmull-Rom
+  // bicubic resize -> gray-127 pad -> [-1,1] BF16 normalize & 14x14 patchify
+  // directly into ws_patches (0.15 ms on H20, zero CPU RowPool latency!).
+  VisionImagePlan preprocess_rgb_on_gpu(const uint8_t* rgb_hwc_host, int height,
+                                        int width, cudaStream_t stream) {
+    const auto& vc = cfg.vision_config;
+    VisionImagePlan plan = plan_vision_image_grid(width, height, vc);
+    const int bw = plan.best_width;
+    const int bh = plan.best_height;
+    const int p = vc.patch_size;
+    const int r = vc.downsample_ratio;
+    const int N = plan.num_vit_patches();
+    const int M_llm = plan.num_aligner_tokens();
+    const int M_span = plan.num_span_tokens();
+    ensure_workspace(N, M_llm, M_span);
+
+    int rw = bw, rh = bh, off_x = 0, off_y = 0;
+    if (!(vc.max_wh_ratio.has_value() &&
+          static_cast<double>(width) >= (*vc.max_wh_ratio) * height)) {
+      const double x_ratio = static_cast<double>(bw) / static_cast<double>(width);
+      const double y_ratio = static_cast<double>(bh) / static_cast<double>(height);
+      if (x_ratio < y_ratio) {
+        rw = bw;
+        rh = std::max(1, std::min(bh, static_cast<int>(std::llround(height * x_ratio))));
+      } else {
+        rh = bh;
+        rw = std::max(1, std::min(bw, static_cast<int>(std::llround(width * y_ratio))));
+      }
+      off_x = (bw - rw) / 2;
+      off_y = (bh - rh) / 2;
+    }
+
+    const size_t rgb_bytes =
+        static_cast<size_t>(height) * static_cast<size_t>(width) * 3u;
+    const size_t tmp_elems =
+        static_cast<size_t>(height) * static_cast<size_t>(rw) * 3u;
+    ensure_gpu_preprocess(rgb_bytes, tmp_elems);
+
+    std::memcpy(pinned_rgb, rgb_hwc_host, rgb_bytes);
+    DSV41_CUDA_CHECK(cudaMemcpyAsync(ws_rgb_u8, pinned_rgb, rgb_bytes,
+                                     cudaMemcpyHostToDevice, stream));
+    const dim3 blk(16, 16);
+    const dim3 grd_h((rw + 15) / 16, (height + 15) / 16);
+    gpu_bicubic_horiz_u8_to_f32_kernel<<<grd_h, blk, 0, stream>>>(
+        ws_rgb_u8, ws_resize_tmp, height, width, rw);
+    const dim3 grd_v((bw + 15) / 16, (bh + 15) / 16);
+    gpu_bicubic_vert_pad_patchify_bf16_kernel<<<grd_v, blk, 0, stream>>>(
+        ws_resize_tmp, ws_patches, height, rw, rh, bw, bh, off_x, off_y, p,
+        plan.n_vit_w);
+    (void)r;
+    return plan;
   }
 };
 
@@ -1940,10 +2156,35 @@ VisionEncodeOutput Dsv41VisionEncoder::encode_patches_span_to_device_bf16(
 
 VisionEncodeOutput Dsv41VisionEncoder::encode_rgb_span_to_device_bf16(
     const uint8_t* rgb_hwc_host, int height, int width, void* cuda_stream) {
-  auto pre = preprocess_rgb_to_vision_patches(rgb_hwc_host, height, width,
-                                              impl_->cfg.vision_config);
-  return encode_patches_span_to_device_bf16(pre.patches_bf16.data(), pre.plan,
-                                            cuda_stream);
+  if (!has_delimiter_embeddings()) {
+    throw std::runtime_error(
+        "encode_rgb_span_to_device_bf16 requires image_{start,newline,end} tensors");
+  }
+  DSV41_CUDA_CHECK(cudaSetDevice(impl_->device_id));
+  cudaStream_t stream =
+      cuda_stream ? static_cast<cudaStream_t>(cuda_stream) : impl_->own_stream;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const VisionImagePlan plan =
+      impl_->preprocess_rgb_on_gpu(rgb_hwc_host, height, width, stream);
+  impl_->run_vit_and_aligner(nullptr, plan.n_vit_h, plan.n_vit_w, stream);
+  const int Ldim = impl_->cfg.text_config.hidden_size;
+  const int n_span = plan.num_span_tokens();
+  build_image_span_bf16_kernel<<<n_span, 256, 0, stream>>>(
+      impl_->ws_align_out, impl_->image_start, impl_->image_newline,
+      impl_->image_end, impl_->ws_span_out, plan.n_llm_h, plan.n_llm_w, Ldim);
+  if (!cuda_stream) {
+    DSV41_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+
+  VisionEncodeOutput res;
+  res.plan = plan;
+  res.hidden_size = Ldim;
+  res.embeddings_bf16_dev = impl_->ws_span_out;
+  res.num_rows = n_span;
+  res.vit_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  return res;
 }
 
 std::vector<float> Dsv41VisionEncoder::encode_patches_to_host_fp32(
