@@ -51,6 +51,7 @@
 #include "dsv41_config.hpp"
 #include "dsv41_engram.hpp"
 #include "dsv41_safetensors.hpp"
+#include "dsv41_tp.cuh"
 #include "dsv41_vision.cuh"
 #include "dsv41_weights.hpp"
 #include "kernels/dsv41_dense_fp8_sm90.cuh"
@@ -452,86 +453,7 @@ __global__ void dsv41_unslice_heads_kernel(
   d[tid] = s[tid];
 }
 
-// ---- NVSwitch P2P Symmetric Group across TP ranks ---------------------------
-
-struct Dsv41TpGroup {
-  int world = 1;
-  int dev_id[K::kMaxTpWorld] = {0, 1, 2, 3};
-  K::LamportRankMailbox mbox[K::kMaxTpWorld]{};
-
-  void init(const std::vector<int>& gpus) {
-    world = static_cast<int>(gpus.size());
-    if (world < 1 || world > K::kMaxTpWorld) {
-      throw std::invalid_argument("dsv41 TP requires 1..4 GPUs");
-    }
-    for (int r = 0; r < world; ++r) dev_id[r] = gpus[r];
-    for (int r = 0; r < world; ++r) {
-      DSV41_CUDA_CHECK(cudaSetDevice(dev_id[r]));
-      for (int q = 0; q < world; ++q) {
-        if (q == r) continue;
-        int can = 0;
-        DSV41_CUDA_CHECK(cudaDeviceCanAccessPeer(&can, dev_id[r], dev_id[q]));
-        if (!can) {
-          throw std::runtime_error("dsv41 NVLink P2P unavailable between GPU " +
-                                   std::to_string(dev_id[r]) + " and " +
-                                   std::to_string(dev_id[q]));
-        }
-        cudaError_t e = cudaDeviceEnablePeerAccess(dev_id[q], 0);
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-          DSV41_CUDA_CHECK(e);
-        }
-      }
-    }
-
-    const size_t lam_elems = static_cast<size_t>(K::kLamportGens) * world *
-                             kLamportCapM * kHidden;
-    const size_t arg_slots = 2u * 8u * K::kMaxTpWorld;
-
-    uint16_t* locals[K::kMaxTpWorld]{};
-    uint64_t* akeys[K::kMaxTpWorld]{};
-    uint32_t* atags[K::kMaxTpWorld]{};
-
-    for (int r = 0; r < world; ++r) {
-      DSV41_CUDA_CHECK(cudaSetDevice(dev_id[r]));
-      DSV41_CUDA_CHECK(cudaMalloc(&locals[r], lam_elems * sizeof(uint16_t)));
-      DSV41_CUDA_CHECK(cudaMalloc(&mbox[r].stage_state, 2 * sizeof(uint32_t)));
-      DSV41_CUDA_CHECK(cudaMalloc(&akeys[r], arg_slots * sizeof(uint64_t)));
-      DSV41_CUDA_CHECK(cudaMalloc(&atags[r], arg_slots * sizeof(uint32_t)));
-      DSV41_CUDA_CHECK(cudaMalloc(&mbox[r].arg_epoch, 8 * sizeof(uint32_t)));
-      DSV41_CUDA_CHECK(cudaMemset(akeys[r], 0, arg_slots * sizeof(uint64_t)));
-      DSV41_CUDA_CHECK(cudaMemset(atags[r], 0, arg_slots * sizeof(uint32_t)));
-      DSV41_CUDA_CHECK(cudaMemset(mbox[r].arg_epoch, 0, 8 * sizeof(uint32_t)));
-    }
-    for (int r = 0; r < world; ++r) {
-      mbox[r].local = locals[r];
-      mbox[r].mcast = nullptr;  // P2P unicast peers[] over NVSwitch
-      mbox[r].tp_world = world;
-      mbox[r].tp_rank = r;
-      mbox[r].capacity_m = kLamportCapM;
-      for (int q = 0; q < world; ++q) {
-        mbox[r].peers[q] = locals[q];
-        mbox[r].arg_keys[q] = akeys[q];
-        mbox[r].arg_tags[q] = atags[q];
-      }
-      DSV41_CUDA_CHECK(cudaSetDevice(dev_id[r]));
-      K::launch_dsv41_lamport_init(mbox[r], nullptr);
-      DSV41_CUDA_CHECK(cudaDeviceSynchronize());
-    }
-  }
-
-  void destroy() noexcept {
-    for (int r = 0; r < world; ++r) {
-      cudaSetDevice(dev_id[r]);
-      if (mbox[r].local) cudaFree(mbox[r].local);
-      if (mbox[r].stage_state) cudaFree(mbox[r].stage_state);
-      if (mbox[r].arg_keys[r]) cudaFree(mbox[r].arg_keys[r]);
-      if (mbox[r].arg_tags[r]) cudaFree(mbox[r].arg_tags[r]);
-      if (mbox[r].arg_epoch) cudaFree(mbox[r].arg_epoch);
-      mbox[r] = K::LamportRankMailbox{};
-    }
-    world = 0;
-  }
-};
+// Dsv41TpGroup lives in dsv41_tp.cuh (NVSwitch P2P Lamport group).
 
 // Snapshot of live KV state (for PrefixCache and visual_shared L1/L2/L3 offload).
 struct Dsv41KvSnapshot {
@@ -541,7 +463,6 @@ struct Dsv41KvSnapshot {
   bool has_dspark = false;
   bool host_pinned = false;
   size_t total_bytes = 0;
-  std::string l3_file;
   bool has_first_tok = false;
   int first_gen_tok = 0;
 
@@ -575,7 +496,6 @@ struct Dsv41KvSnapshot {
       has_dspark = o.has_dspark;
       host_pinned = o.host_pinned;
       total_bytes = o.total_bytes;
-      l3_file = std::move(o.l3_file);
       has_first_tok = o.has_first_tok;
       first_gen_tok = o.first_gen_tok;
       swa = o.swa; o.swa = nullptr;
@@ -753,7 +673,6 @@ struct Engine::Impl {
   bf16* d_h_a_ = nullptr;            // [max_m, 4, 5120]
   bf16* d_h_b_ = nullptr;            // [max_m, 4, 5120]
   float* d_pre_mix_ = nullptr;       // [max_m, 4]
-  float* d_saved_pre_mix_ = nullptr; // [max_m, 4]
   bf16* d_x_ = nullptr;              // [max_m, 5120]
   bf16* d_qkv_ = nullptr;            // [max_m, 1792]
   bf16* d_qr_ = nullptr;             // [max_m, 1280]
@@ -801,7 +720,6 @@ struct Engine::Impl {
   int* d_draft_tokens_ = nullptr;    // [kDsparkVerifyWidth] ([anchor, d1..d5])
   bf16* d_dspark_prenorm_ = nullptr; // [kDsparkBlockSize, 5120]
   bf16* d_dspark_norm_ = nullptr;    // [kDsparkBlockSize, 5120]
-  float* d_dspark_conf_ = nullptr;   // [kDsparkBlockSize]
   int* d_accepted_out_ = nullptr;    // [kDsparkVerifyWidth]
   int* d_num_accepted_ = nullptr;    // [1]
 
@@ -1124,8 +1042,6 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaMalloc(
         &d_dspark_norm_, static_cast<size_t>(kDsparkBlockSize) * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(
-        cudaMalloc(&d_dspark_conf_, kDsparkBlockSize * sizeof(float)));
-    DSV41_CUDA_CHECK(
         cudaMalloc(&d_accepted_out_, kDsparkVerifyWidth * sizeof(int)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_num_accepted_, sizeof(int)));
 
@@ -1166,7 +1082,6 @@ struct Engine::Impl {
     cf(d_draft_tokens_);
     cf(d_dspark_prenorm_);
     cf(d_dspark_norm_);
-    cf(d_dspark_conf_);
     cf(d_accepted_out_);
     cf(d_num_accepted_);
     cf(dspark_scratch_.part_keys);
@@ -1291,7 +1206,6 @@ struct Engine::Impl {
     cf(d_h_a_);
     cf(d_h_b_);
     cf(d_pre_mix_);
-    cf(d_saved_pre_mix_);
     cf(d_x_);
     cf(d_qkv_);
     cf(d_qr_);
@@ -1459,7 +1373,6 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaMalloc(&d_h_a_, M * kHcMult * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_h_b_, M * kHcMult * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_pre_mix_, M * kHcMult * sizeof(float)));
-    DSV41_CUDA_CHECK(cudaMalloc(&d_saved_pre_mix_, M * kHcMult * sizeof(float)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_x_, M * kHidden * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_qkv_, M * (kQLoraRank + kHeadDim) * sizeof(bf16)));
     DSV41_CUDA_CHECK(cudaMalloc(&d_qr_, M * kQLoraRank * sizeof(bf16)));
@@ -1800,18 +1713,22 @@ struct Engine::Impl {
         d_positions_, rope_tbl, n_heads_loc_, dense_ws_, stream_);
   }
 
-  // Run one backbone layer `L` (`0..39`) pre-attention block eagerly.
+  // Run one backbone layer `L` (`0..39`) pre-attention block (shared by eager
+  // prefill and CUDA-Graph capture; `wait_engram_event=false` inside graph capture).
   void run_backbone_layer_pre_attn(int L, int m, int start_pos,
                                    bool has_engram_staged, bf16*& h_cur,
-                                   float* pre_cur, float* pre_next) {
+                                   float* pre_cur, float* pre_next,
+                                   bool wait_engram_event = true) {
     (void)start_pos;
     const auto& lw = weights_->layers[static_cast<size_t>(L)];
     // (a) Engram at layers 1 & 14 (BEFORE DSpark capture & BEFORE attention!)
     if (lw.has_engram && has_engram_staged) {
       const int eslot = lw.engram_layer_idx;
       if (eslot >= 0 && eslot < 2) {
-        DSV41_CUDA_CHECK(
-            cudaStreamWaitEvent(stream_, engram_ready_ev_[eslot], 0));
+        if (wait_engram_event) {
+          DSV41_CUDA_CHECK(
+              cudaStreamWaitEvent(stream_, engram_ready_ev_[eslot], 0));
+        }
         K::launch_dsv41_mxfp8_gemm(
             d_engram_staged_[eslot], kEngramEmbedDim, lw.engram_wkv,
             d_engram_kv_, (kHcMult + 1) * kHidden, m, dense_ws_, stream_);
@@ -2251,47 +2168,8 @@ struct Engine::Impl {
     };
 
     auto run_pre_for_graph = [&](int L) {
-      const auto& lw = weights_->layers[static_cast<size_t>(L)];
-      if (lw.has_engram && has_eng) {
-        const int eslot = lw.engram_layer_idx;
-        if (eslot >= 0 && eslot < 2) {
-          K::launch_dsv41_mxfp8_gemm(
-              d_engram_staged_[eslot], kEngramEmbedDim, lw.engram_wkv,
-              d_engram_kv_, (kHcMult + 1) * kHidden, m, dense_ws_, stream_);
-          K::launch_dsv41_engram_gate(
-              h_cur, d_engram_kv_,
-              reinterpret_cast<const bf16*>(lw.engram_q_weight),
-              reinterpret_cast<const bf16*>(lw.engram_k_weight), d_engram_mask_,
-              kRmsNormEps, h_cur, m, stream_);
-        }
-      }
-      if (enable_dspark_ && weights_->dspark.loaded &&
-          L >= kDsparkTargetLayers[0] && L <= kDsparkTargetLayers[2]) {
-        K::launch_dsv41_capture_hc_mean(h_cur, d_main_hidden_,
-                                        L - kDsparkTargetLayers[0], m, stream_);
-      }
-      DSV41_CUDA_CHECK(cudaEventRecord(main_to_mhc_ev_, stream_));
-      DSV41_CUDA_CHECK(cudaStreamWaitEvent(mhc_stream_, main_to_mhc_ev_, 0));
-      K::MhcWorkspace mws = mhc_ws_;
-      mws.pre = pre_next;
-      K::launch_dsv41_hc_mixes(h_cur, lw.hc_attn_fn, lw.hc_attn_scale,
-                               lw.hc_attn_base, m, kRmsNormEps, kHcEps,
-                               kHcSinkhornIters, mws, mhc_stream_);
-      DSV41_CUDA_CHECK(cudaEventRecord(mhc_to_main_ev_, mhc_stream_));
-
-      K::launch_dsv41_hc_pre_rmsnorm(
-          h_cur, pre_cur, reinterpret_cast<const bf16*>(lw.attn_norm),
-          kRmsNormEps, d_x_, nullptr, m, stream_);
-      const float* rope_tbl = (lw.compress_ratio > 0) ? cos_sin_yarn_ : cos_sin_base_;
-      K::launch_dsv41_mxfp8_gemm(d_x_, kHidden, lw.wqa_wkv, d_qkv_,
-                                 kQLoraRank + kHeadDim, m, dense_ws_, stream_);
-      K::launch_dsv41_qkv_norm_rope_insert(
-          d_qkv_, kQLoraRank + kHeadDim, d_qr_, kQLoraRank,
-          reinterpret_cast<const bf16*>(lw.q_norm),
-          reinterpret_cast<const bf16*>(lw.kv_norm), kRmsNormEps,
-          swa_cache_ + static_cast<size_t>(L) * kSwaRingSlots, d_swa_slots_,
-          d_positions_, rope_tbl, m, stream_);
-      run_wq_b_qrope(L, m, rope_tbl);
+      run_backbone_layer_pre_attn(L, m, 0, has_eng, h_cur, pre_cur, pre_next,
+                                  /*wait_engram_event=*/false);
     };
 
     // Seg 0: Embed + L0 (reads `d_draft_tokens_` directly for M=6 verify -> zero copy!)
@@ -3612,6 +3490,7 @@ struct Engine::Impl {
     sess.stats.resident_tier =
         spill_to_l3 ? "L3_NVME" : (keep_hbm3 ? "L1_HBM3_POOL" : "L2_PINNED_RAM");
     live_visual_session_id_.clear();
+    rope_offset_ = 0;
   }
 
   void ensure_visual_session_resident(const std::string& session_id) {
@@ -3985,23 +3864,10 @@ struct Engine::Impl {
     dst.live_len = cur_pos_;
     dst.live_rope_offset = rope_offset_;
     dst.track_dspark = src.track_dspark;
+    // Clone full VisualSharedKvController state (token history, chunks, facl,
+    // recent_window clamp) so forked sessions evict & track budget bit-identically.
     if (src.ctrl) {
-      kv_cache::VisualSharedConfig vc;
-      vc.algo = kv_cache::StreamingKvAlgo::kVisualShared;
-      vc.num_full_layers = kNumKvSourceSlots;
-      vc.num_kv_heads = 1;
-      vc.visual_token_id = kImgTokenId;
-      vc.budget_tokens = dst.cfg.budget_tokens;
-      vc.sink_tokens = dst.cfg.sink_tokens;
-      vc.recent_window = dst.cfg.recent_window;
-      vc.min_recent_visual_chunks = dst.cfg.min_recent_visual_chunks;
-      vc.prefix_tokens = src.stats.prefix_tokens;
-      vc.nonvis_scale = dst.cfg.nonvis_scale;
-      vc.vnorm_pow = 0.0f;
-      vc.gate_pow = 0.0f;
-      vc.snorm_pow = dst.cfg.snorm_pow;
-      vc.shared_all = true;
-      dst.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(vc);
+      dst.ctrl = std::make_unique<kv_cache::VisualSharedKvController>(*src.ctrl);
     }
     // Pure HBM3 D2D snapshot (<0.15 ms on H20) — zero ViT, zero 40-layer prefill!
     snapshot_live_kv_into(dst.snapshot, cur_pos_, src.track_dspark,
@@ -4036,7 +3902,7 @@ struct Engine::Impl {
     for (int i = 0; i < static_cast<int>(prefix_cache_.size()); ++i) {
       const auto& pe = prefix_cache_[static_cast<size_t>(i)];
       if (need_dspark && !pe.has_dspark) continue;
-      if (pe.len <= 0) continue;
+      if (pe.len <= 0 || pe.rope_offset != 0) continue;
       // LCP is bounded by the new prompt; a snapshot longer than the query is
       // still a valid partial hit (the shared prefix is the reusable part).
       int match = 0;
@@ -4084,6 +3950,7 @@ struct Engine::Impl {
     DSV41_CUDA_CHECK(cudaMemsetAsync(comp_sc_state_, 0, st_bytes, stream_));
     DSV41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     cur_pos_ = restore_len;
+    rope_offset_ = snap.rope_offset;
 
     engram_hist_ids_.assign(
         snap.engram_history_ids.begin(),
@@ -4112,6 +3979,18 @@ struct Engine::Impl {
   void save_prefix_snapshot(const std::vector<int>& prompt_ids, bool has_dspark,
                             bool has_first, int first_tok) {
     if (prompt_ids.size() < 16) return;
+    // Deduplicate identical prefix snapshots so repeated resets never FIFO-evict
+    // older distinct system/tool prefixes out of the 16-slot HBM3 pool.
+    for (auto& existing : prefix_cache_) {
+      if (existing.has_dspark == has_dspark && existing.rope_offset == rope_offset_ &&
+          existing.token_ids == prompt_ids) {
+        if (has_first && !existing.has_first_tok) {
+          existing.has_first_tok = true;
+          existing.first_gen_tok = first_tok;
+        }
+        return;
+      }
+    }
     if (prefix_cache_.size() >= kMaxPrefixEntries) {
       prefix_cache_.erase(prefix_cache_.begin());
     }
@@ -4487,7 +4366,7 @@ struct Engine::FullTpCluster {
     if (world != 2 && world != 4) {
       throw std::invalid_argument("dsv41 FullTpCluster requires 2 or 4 GPUs");
     }
-    group.init(gpus);
+    group.init(gpus, kLamportCapM, kHidden);
     ranks.resize(static_cast<size_t>(world), nullptr);
     peers.resize(static_cast<size_t>(world - 1));
     rank_exc.resize(static_cast<size_t>(world));
@@ -5248,10 +5127,24 @@ struct Engine::FullTpCluster {
 
     const auto t_pre = std::chrono::steady_clock::now();
     int best_lcp = 0;
-    const int hit_idx =
+    int hit_idx =
         images.empty()
             ? ranks[0]->find_best_prefix_hit(pv.expanded_ids, run_ds, &best_lcp)
             : -1;
+    // Verify every TP peer holds the identical snapshot slot before restoring.
+    if (hit_idx >= 0) {
+      const int expected_len =
+          ranks[0]->prefix_cache_[static_cast<size_t>(hit_idx)].len;
+      for (int r = 1; r < world; ++r) {
+        const auto& pc = ranks[static_cast<size_t>(r)]->prefix_cache_;
+        if (static_cast<size_t>(hit_idx) >= pc.size() ||
+            pc[static_cast<size_t>(hit_idx)].len != expected_len) {
+          hit_idx = -1;
+          best_lcp = 0;
+          break;
+        }
+      }
+    }
     int first_tok = 0;
 
     if (hit_idx >= 0 && sampling.temperature <= 0.0f) {
@@ -5333,7 +5226,9 @@ struct Engine::FullTpCluster {
   std::vector<float> forward_logits(const std::vector<int>& ids,
                                     const std::vector<ImageInput>& images,
                                     bool first_call) {
+    if (ids.empty()) return {};
     const PreparedVision pv = prepare_vision_inputs_tp(ids, images);
+    if (pv.expanded_ids.empty()) return {};
     std::vector<std::vector<float>> shards(static_cast<size_t>(world));
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
@@ -5373,6 +5268,9 @@ struct Engine::FullTpCluster {
         use_dspark && ranks[0]->enable_dspark_ && ranks[0]->weights_->dspark.loaded;
     run_parallel([&](int r) {
       auto* impl = ranks[static_cast<size_t>(r)];
+      if (!impl->live_visual_session_id_.empty()) {
+        impl->offload_live_visual_session(/*spill_to_l3=*/false);
+      }
       impl->reset_cache();
       impl->prefill_slice(prefix_ids.data(), nullptr, nullptr, 0, n, run_ds,
                           /*compute_last_logits=*/true, SamplingOptions{},
@@ -5689,8 +5587,12 @@ struct Engine::FullTpCluster {
         auto& sr = impl->visual_sessions_.at(session_id);
         if (sr.snapshot.len != sr.live_len ||
             sr.snapshot.rope_offset != sr.live_rope_offset) {
+          size_t free_b = 0, total_b = 0;
+          const bool keep_hbm3 =
+              (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+              free_b > (4ULL << 30);
           impl->snapshot_live_kv_into(sr.snapshot, impl->cur_pos_,
-                                      sr.track_dspark, /*to_host=*/true);
+                                      sr.track_dspark, /*to_host=*/!keep_hbm3);
           sr.stats.offload_bytes = sr.snapshot.total_bytes;
         }
         impl->live_visual_session_id_.clear();
@@ -5967,6 +5869,9 @@ int Engine::preload_prefix(const std::vector<int>& prefix_ids, bool use_dspark) 
   if (n <= 0 || n >= impl_->max_seq_) return 0;
   const bool run_ds =
       use_dspark && impl_->enable_dspark_ && impl_->weights_->dspark.loaded;
+  if (!impl_->live_visual_session_id_.empty()) {
+    impl_->offload_live_visual_session(/*spill_to_l3=*/false);
+  }
   impl_->reset_cache();
   impl_->prefill_slice(prefix_ids.data(), nullptr, nullptr, 0, n, run_ds,
                        /*compute_last_logits=*/true, SamplingOptions{}, nullptr,
