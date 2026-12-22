@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "computer_dsl.hpp"
+#include "sky_vision_grid.hpp"
 #include "openai_internal.hpp"
 
 #include <algorithm>
