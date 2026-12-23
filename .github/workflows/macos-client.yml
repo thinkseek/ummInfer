@@ -1,0 +1,26 @@
+name: macOS Client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'clients/ummmlx/**'
+      - '.github/workflows/macos-client.yml'
+  pull_request:
+    paths:
+      - 'clients/ummmlx/**'
+      - '.github/workflows/macos-client.yml'
+  workflow_dispatch:
+
+jobs:
+  macos-client:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Swift client tests
+        working-directory: clients/ummmlx
+        env:
+          UMM_SKIP_HARDWARE_AUDIO_TESTS: "1"
+        run: swift test

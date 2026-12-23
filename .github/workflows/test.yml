@@ -89,15 +89,3 @@ jobs:
           assert not broken, f"Broken links: {broken}"
           print("All docs and README links verified (0 broken).")
           '
-
-  macos-client:
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run Swift client tests
-        working-directory: clients/ummmlx
-        env:
-          UMM_SKIP_HARDWARE_AUDIO_TESTS: "1"
-        run: swift test
