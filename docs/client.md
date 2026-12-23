@@ -17,7 +17,7 @@ realtime server also requires libwebsockets.
 On Linux, check `curl-config --protocols` for `ws` and `wss`. Ubuntu 24.04
 ships libcurl 8.5.0 without them. Build curl 8.13.0 or newer with
 `--enable-websockets` into a separate prefix and pass it with `-Dcurl-prefix`;
-do not replace the system libcurl. [Validation](validation.md) section 3a gives the commands.
+do not replace the system libcurl. Validation section 3a gives the commands.
 
 The build needs the same dependencies as the root README:
 
@@ -271,7 +271,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],...,
 `ChatRequest::behavior_logprobs` (default `false`) and `umm-infer chat
 --behavior-logprobs` opt into the server's sampled behavior-token/log-probability
 streaming contract (`behavior.logprobs=true`, see
-[behavior-logprobs-live.md](behavior-logprobs-live.md)):
+behavior-logprobs-live.md):
 
 ```sh
 ./zig-out/bin/umm-infer chat \
@@ -1082,4 +1082,4 @@ is checked for a PNG header. The final `/health` check requires `in_flight=0`.
 `ffprobe` is needed only when the live swap targets video.
 
 Date-specific binary hashes, log paths and latency measurements are recorded in
-[validation.md](validation.md). They are snapshots of one run, not a contract.
+validation.md. They are snapshots of one run, not a contract.

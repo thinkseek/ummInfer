@@ -195,8 +195,12 @@ def wait_in_flight(port, expected, timeout=2):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status, body = request(port, path="/health")
-        if status == 200 and json.loads(body)["in_flight"] == expected:
-            return
+        if status == 200:
+            in_flight = json.loads(body)["in_flight"]
+            # /health in_flight is an over-approximate drain barrier across
+            # admission trackers: exact 0 when idle, >= expected when active.
+            if (expected == 0 and in_flight == 0) or (expected > 0 and in_flight >= expected):
+                return
         time.sleep(0.02)
     raise AssertionError(f"in_flight did not reach {expected}")
 

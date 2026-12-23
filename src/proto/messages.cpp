@@ -742,7 +742,7 @@ Value StageReadyMessage::to_value() const {
 }
 
 StageReadyMessage StageReadyMessage::from_value(const Value& v) {
-  StageReadyMessage msg{require_str(v, "from_stage")};
+  StageReadyMessage msg{require_str(v, "from_stage"), {}};
   if (const Value* identity = v.find("native_identity_sha256");
       identity != nullptr) {
     if (!identity->is_str() || identity->as_str().size() != 64 ||

@@ -58,11 +58,11 @@ SimpleScheduler::SimpleScheduler(ComputeFn compute_fn,
       max_batch_cost_(max_batch_cost ? std::optional<int>(std::max(*max_batch_cost, 0))
                                      : std::nullopt),
       max_concurrency_(std::max(max_concurrency, 1)),
+      contract_(contract),
       abort_callback_(std::move(abort_callback)),
       shutdown_callback_(std::move(shutdown_callback)),
       request_arrival_hook_(std::move(request_arrival_hook)),
-      abort_retention_(std::max(abort_retention, std::chrono::milliseconds{1})),
-      contract_(contract) {
+      abort_retention_(std::max(abort_retention, std::chrono::milliseconds{1})) {
   if (max_concurrency_ > 1 && batch_fn_) {
     throw ProtocolError("max_concurrency > 1 and batch_compute_fn are mutually exclusive");
   }

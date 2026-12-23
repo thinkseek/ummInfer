@@ -1161,4 +1161,23 @@ struct SkyLiveTests {
         #expect(SkyLiveController.classifyPostActionSettle([arrowRight]) == .fast)
         #expect(SkyLiveController.classifyPostActionSettle([dragCmd]) == .fast)
     }
+
+    @Test("Diagnostic log report captures lastError, endpoint, and system/action logs for clipboard copy")
+    @MainActor
+    func diagnosticLogReportIncludesErrorAndLogs() {
+        let controller = SkyLiveController(
+            userDefaults: UserDefaults(suiteName: "SkyDiagnosticCopyTest.\(UUID().uuidString)")!
+        )
+        controller.lastError = "WebSocket closed: code=1006 unexpected EOF"
+        controller.logs = [
+            SkyLogEntry(role: .system, text: "connecting ws://127.0.0.1:43501/v1/realtime"),
+            SkyLogEntry(role: .action, text: "click 420,310"),
+        ]
+        let report = controller.diagnosticLogReport()
+        #expect(report.contains("=== ummmlx Sky Diagnostic Log ==="))
+        #expect(report.contains("endpoint: "))
+        #expect(report.contains("lastError: WebSocket closed: code=1006 unexpected EOF"))
+        #expect(report.contains("[system] connecting ws://127.0.0.1:43501/v1/realtime"))
+        #expect(report.contains("[action] click 420,310"))
+    }
 }

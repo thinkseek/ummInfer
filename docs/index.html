@@ -3,16 +3,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ummInfer — 一套引擎，五种模态</title>
-<meta name="description" content="ummInfer 统一多模态推理引擎：语音转写、看图理解、图像生成、语音合成、视频生成，C++ 核心与 ZeroMQ 编排，原生 macOS 客户端。">
+<title>ummInfer — Pure C++/CUDA Full-Duplex Multimodal Engine</title>
+<meta name="description" content="ummInfer: Pure C++/CUDA full-duplex real-time vision, speech, and multimodal inference engine on Hopper SM90. 7.5 ms visual reflex, 16/16 SkyDive-Bench v3, 1.79M-token endurance, 390.3 Gbps GPUDirect RDMA.">
 <link rel="icon" href="assets/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32x32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16x16.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta name="theme-color" content="#fdf9f1">
 <meta property="og:type" content="website">
-<meta property="og:title" content="ummInfer — 一套引擎，五种模态">
-<meta property="og:description" content="统一多模态推理引擎：语音转写、看图理解、图像生成、语音合成、视频生成，真实基线 54/54 全通过。">
+<meta property="og:title" content="ummInfer — Pure C++/CUDA Full-Duplex Multimodal Engine">
+<meta property="og:description" content="Pure C++/CUDA full-duplex real-time vision, speech, and computer-use inference engine: 7.5 ms visual reflex, 16/16 SkyDive-Bench v3, 1.79M-token endurance, 390.3 Gbps GDR RDMA.">
 <meta property="og:url" content="https://thinkseek.github.io/ummInfer/">
 <meta property="og:image" content="https://thinkseek.github.io/ummInfer/assets/og-card.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -222,108 +222,108 @@
   </nav>
 
   <header>
-    <p class="eyebrow">统一多模态推理引擎</p>
-    <h1>一套引擎，五种模态</h1>
-    <p class="modalities">语音转写 · 看图理解 · 图像生成 · 语音合成 · 视频生成</p>
+    <p class="eyebrow">PURE C++/CUDA FULL-DUPLEX ENGINE</p>
+    <h1>实时看见，边想边做</h1>
+    <p class="modalities">全双工实时视觉 · 异步可打断工具 · 语音转写与合成 · 图视生成 · 400G GDR KV 池</p>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/thinkseek/ummInfer" target="_blank" rel="noopener">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" stroke-linejoin="round"/></svg>
         Star on GitHub<span data-star-count></span>
       </a>
-      <a class="btn btn-ghost" href="#film">观看宣传片 ↓</a>
+      <a class="btn btn-ghost" href="#showcases">观看实拍演示 ↓</a>
     </div>
   </header>
 
   <div class="film" id="film">
     <div class="film-frame">
-      <video id="hero-video" src="assets/umminfer-launch-16x9.mp4" poster="assets/umminfer-launch-poster.jpg" width="1920" height="1080" muted loop playsinline controls preload="metadata"></video>
+      <video id="hero-video" src="media/showcase_60fps_reflex.mp4" poster="media/showcase_60fps_reflex_poster.png" width="1920" height="1080" muted loop playsinline controls preload="metadata"></video>
     </div>
     <div class="film-note">
-      <span>一套引擎，五种模态 · C++20 / CUDA 架构与实测 · 16 秒</span>
+      <span>1.0× 原速 60 FPS 实时纯像素反射实拍 · 7.5 ms p50（133.3 FPS）· Inkling-2-Mini on ummInfer</span>
       <span>
-        <a href="assets/umminfer-launch-9x16.mp4" target="_blank" rel="noopener">竖屏版 ↗</a>
+        <a href="media/showcase_60fps_reflex.mp4" target="_blank" rel="noopener">原片直链 ↗</a>
       </span>
     </div>
   </div>
 
   <section class="reveal" id="showcases">
-    <h2>理想态 SHOWCASE · 概念片</h2>
+    <h2>1.0× 原速真机实拍 SHOWCASES</h2>
     <p class="showcase-sub">
-      源于 <a href="https://github.com/thinkseek/ummInfer/blob/main/docs/vision.md" target="_blank" rel="noopener">终局愿景蓝图（vision.md）↗</a>：以原生统一多模态引擎，呈现“看、听、想、说、画、动”一体的交互范式。
+      所有演示均为 100% 纯像素视觉输入、无 DOM/状态透传、全流程录屏与原始 JSON 日志可复核（见 <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/eval_suite/README.md" target="_blank" rel="noopener">6 轴评测总榜 ↗</a>）。
     </p>
-    <div class="showcase-tabs" role="tablist" aria-label="理想态 Showcase 场景">
+    <div class="showcase-tabs" role="tablist" aria-label="1.0x 原速实拍场景">
       <button class="sc-tab active" type="button" role="tab" aria-selected="true" data-sc="0">
         <span class="sc-idx">SHOWCASE 01</span>
-        <span class="sc-title">活教材 · 纪录片式实时讲解</span>
-        <span class="sc-tag">黑洞吸积盘与引力透镜 · 原位静图动画化</span>
+        <span class="sc-title">植物大战僵尸 Level 1-8 通关</span>
+        <span class="sc-tag">1.0× 原速 10/10 波全胜 · 5/5 推车完好</span>
       </button>
       <button class="sc-tab" type="button" role="tab" aria-selected="false" data-sc="1">
         <span class="sc-idx">SHOWCASE 02</span>
-        <span class="sc-title">看视频 + 全双工语音实时共创</span>
-        <span class="sc-tag">19 ms 插话打断 · 雨夜一键转清晨暖光</span>
+        <span class="sc-title">3D 动作游戏自研、调试到 Boss 首杀</span>
+        <span class="sc-tag">V1→V2→V3 零手写代码 · 0 阵亡通关</span>
       </button>
       <button class="sc-tab" type="button" role="tab" aria-selected="false" data-sc="2">
         <span class="sc-idx">SHOWCASE 03</span>
-        <span class="sc-title">交互式分镜 · 产品推演</span>
-        <span class="sc-tag">草图到 3D 动态运镜 · 首帧锚定与旁白</span>
+        <span class="sc-title">命令与征服 Brutal 18 目标全歼</span>
+        <span class="sc-tag">30 FPS 全双工异步 · 18/18 Nod 清除</span>
       </button>
     </div>
     <div class="film-frame showcase-frame">
-      <video id="sc-video" data-src="assets/umminfer-showcase-documentary.mp4" poster="assets/umminfer-showcase-documentary-poster.jpg" width="1920" height="1080" muted loop playsinline controls preload="none"></video>
+      <video id="sc-video" data-src="media/showcase_pvz_hard_1_8.mp4" poster="media/showcase_pvz_hard_1_8_poster.png" width="1920" height="1080" muted loop playsinline controls preload="none"></video>
     </div>
     <div class="showcase-meta">
       <div>
-        <strong>用户输入</strong>
-        <span id="sc-input">语音或文字提问：“讲清黑洞吸积盘与引力透镜”</span>
+        <strong>任务设定</strong>
+        <span id="sc-input">经典《植物大战僵尸》Level 1-8，关闭自动收阳光，纯像素实时画面输入 + 鼠标点击操控。</span>
       </div>
       <div>
-        <strong>原生统一体验（对比传统多轮 Agent）</strong>
-        <span id="sc-diff">亚秒级开启流式语音与结构化 Markdown 正文，讲到关键节点由模型自主路由原位插入视觉与 Wan2.2 I2V 动态模拟，单流并行无多轮工具调用停顿。</span>
+        <strong>全双工实测表现</strong>
+        <span id="sc-diff">DeepSeek-V4.1 在 448.1 ms p50 下完成 208 轮实时决策，部署 6 类共 25 株植物，第 10 波用樱桃炸弹瞬间四杀，10/10 波胜利解锁双发射手。</span>
       </div>
     </div>
     <div class="film-note">
-      <span id="sc-caption">理想态概念演示 · 16 秒 · 1920×1080</span>
+      <span id="sc-caption">Showcase 01 · Plants vs. Zombies Level 1-8 VICTORY · 1080p @ 30 FPS</span>
       <span>
-        <a id="sc-direct" href="assets/umminfer-showcase-documentary.mp4" target="_blank" rel="noopener">新窗口观看 ↗</a>
+        <a id="sc-direct" href="media/showcase_pvz_hard_1_8.mp4" target="_blank" rel="noopener">新窗口观看 ↗</a>
       </span>
     </div>
   </section>
 
   <section class="reveal">
-    <h2>引擎</h2>
+    <h2>核心架构</h2>
     <div class="grid">
       <div class="cell">
-        <h3>统一编排</h3>
-        <p>同一引擎内运行 VLM、ASR、图像、语音与视频生成：共享会话、任务编排、流式事件，文本行为保持兼容，多模态输出按需启用。</p>
+        <h3>100% 纯 C++/CUDA</h3>
+        <p>服务端零 Python 推理阶段：DeepSeek-V4.1、Inkling-2-Mini、FireRedASR2、Qwen3-TTS 与 MiniMax-H3 全部以原生 Hopper SM90 CUDA Kernel 运行。</p>
       </div>
       <div class="cell">
-        <h3>流式与取消</h3>
-        <p>C++ 核心与 ZeroMQ / MessagePack 通信，HTTP JSON、SSE、WebSocket 与 CLI 公开接口，统一的回调顺序、取消与错误语义。</p>
+        <h3>全双工流式视觉</h3>
+        <p>30–60 FPS 视频流持续写入滚动 Visual-Shared KV Cache，推理、长耗时工具执行与语音/视觉抢占并发推进，可随时中断并重定向。</p>
       </div>
       <div class="cell">
-        <h3>原生客户端</h3>
-        <p>macOS SwiftUI 原生客户端，流式对话、录音与播放、原生过渡动效；另有单文件 Web 客户端便于快速验证。</p>
+        <h3>400G GPUDirect RDMA</h3>
+        <p>基于 libibverbs 与 nvidia_peermem 的零拷贝 GPU 间 KV 池传输，实测 390.3 Gbps（97.6% 线速）与零像素偏差迁移。</p>
       </div>
       <div class="cell">
-        <h3>真实基线</h3>
-        <p>统一 benchmark 覆盖转写、数学推理、视觉问答与音图联合输入，全部指标来自真实模型实测，可复跑、可核对。</p>
+        <h3>原生客户端与安全闸门</h3>
+        <p>提供 macOS SwiftUI 原生桌面客户端与浏览器 Studio，内置 Guardian 安全审批（支持语音与按钮确认）和 CAM++ 声纹锁。</p>
       </div>
     </div>
   </section>
 
   <section class="reveal">
-    <h2>真实多模态基线</h2>
+    <h2>实测核心指标</h2>
     <div class="metrics">
-      <div class="metric"><div class="num">54/54</div><div class="label">多模态用例通过</div></div>
-      <div class="metric"><div class="num">2.74%</div><div class="label">中文 ASR 字错率</div></div>
-      <div class="metric"><div class="num">100%</div><div class="label">GSM8K 数学推理</div></div>
-      <div class="metric"><div class="num">89.6%</div><div class="label">VQA 视觉问答</div></div>
+      <div class="metric"><div class="num">7.5 ms</div><div class="label">60 FPS 视觉决策 p50</div></div>
+      <div class="metric"><div class="num">16/16</div><div class="label">SkyDive-Bench v3 (96/96)</div></div>
+      <div class="metric"><div class="num">1.79M</div><div class="label">单会话无漂移 Token 续航</div></div>
+      <div class="metric"><div class="num">390.3G</div><div class="label">400G RoCEv2 GDR 实测带宽</div></div>
     </div>
   </section>
 
   <div class="poem reveal">
     <p class="line">万流归一</p>
-    <p class="sub">语音、图像与文字，在同一引擎中相会</p>
+    <p class="sub">视觉、语音与行动，在同一条低延迟流中实时交汇</p>
   </div>
 
   <div class="bottom-star reveal">
@@ -334,10 +334,10 @@
   </div>
 
   <footer>
-    <span>真实模型实测 · 2026-11 · ummInfer</span>
+    <span>Pure C++/CUDA Verified Benchmarks · 2026-12 · ummInfer</span>
     <span>
       <a href="https://github.com/thinkseek/ummInfer#readme">README</a>
-      <a href="https://github.com/thinkseek/ummInfer/tree/main/docs">文档</a>
+      <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/eval_suite/README.md">Benchmarks</a>
       <a href="https://github.com/thinkseek/ummInfer">GitHub ↗</a>
     </span>
   </footer>
@@ -363,28 +363,28 @@
   }, { threshold: 0.12 });
   document.querySelectorAll('.reveal').forEach(function (el) { io.observe(el); });
 
-  // ideal-state vision showcases switcher
+  // live verified showcases switcher
   var SHOWCASES = [
     {
-      src: 'assets/umminfer-showcase-documentary.mp4',
-      poster: 'assets/umminfer-showcase-documentary-poster.jpg',
-      input: '语音或文字提问：“讲清黑洞吸积盘与引力透镜”',
-      diff: '亚秒级开启流式语音与结构化 Markdown 正文，讲到关键节点由模型自主路由原位插入视觉与 Wan2.2 I2V 动态模拟，单流并行无多轮工具调用停顿。',
-      caption: 'Showcase 01 · 活教材纪录片式实时讲解 · 16 秒'
+      src: 'media/showcase_pvz_hard_1_8.mp4',
+      poster: 'media/showcase_pvz_hard_1_8_poster.png',
+      input: '经典《植物大战僵尸》Level 1-8，关闭自动收阳光，纯像素实时画面输入 + 鼠标点击操控。',
+      diff: 'DeepSeek-V4.1 在 448.1 ms p50 下完成 208 轮实时决策，部署 6 类共 25 株植物，第 10 波用樱桃炸弹瞬间四杀，10/10 波胜利解锁双发射手。',
+      caption: 'Showcase 01 · Plants vs. Zombies Level 1-8 VICTORY · 1080p @ 30 FPS'
     },
     {
-      src: 'assets/umminfer-showcase-duplex.mp4',
-      poster: 'assets/umminfer-showcase-duplex-poster.jpg',
-      input: '上传/实时输入视频 + 语音随时插话：“等等——把镜头拉近，换成清晨暖光。”',
-      diff: '边理解视频时空内容边实时语音反馈；插话瞬间 19 ms 中止旧播报并保留已消费上下文，直接原位生成修改后的清晨暖光推镜，无需等整轮跑完。',
-      caption: 'Showcase 02 · 看视频 + 全双工语音实时共创 · 16 秒'
+      src: 'media/showcase_3d_action_dev_play.mp4',
+      poster: 'media/showcase_3d_action_dev_play_poster.png',
+      input: '零手写代码：自主编写 Three.js WebGL2 3D 动作游戏，实机试玩并多轮看图改代码，最终击败 Boss。',
+      diff: 'DeepSeek-V4.1 从 0 写出 854 行 V1，经 V2(+192L) 与 V3(+168L) 实机画面审查修补，全程 0 控制台报错、60 fps，30 FPS 实时试玩 0 阵亡击杀 Boss。',
+      caption: 'Showcase 02 · Solstice Vanguard 3D (V1→V2→V3 → Boss Victory) · 1080p @ 30 FPS'
     },
     {
-      src: 'assets/umminfer-showcase-storyboard.mp4',
-      poster: 'assets/umminfer-showcase-storyboard-poster.jpg',
-      input: '工业设计草图 + 语音描述分镜节奏：“从手绘草图推演暖白晨光三镜动态预告”',
-      diff: '单流连续产出分镜脚本、FLUX.2 关键帧画面、Wan2.2 原生 I2V 首帧锚定运镜与 24 kHz 同步旁白，保持跨槽位材质与光影风格一致。',
-      caption: 'Showcase 03 · 交互式分镜与产品推演 · 16 秒'
+      src: 'media/showcase_cnc_rts_async.mp4',
+      poster: 'media/showcase_cnc_rts_async_poster.png',
+      input: '1.0× 原速《命令与征服》Brutal 难度（18 个 Nod 敌方目标），纯像素小地图与战场操控。',
+      diff: '30 FPS 持续推流 18,933 帧，io 与 motor 异步并发重叠 118 轮，主动抢占 25 次、环境失效拦截 32 次，326 轮全歼 18/18 敌方目标获胜。',
+      caption: 'Showcase 03 · Command & Conquer Brutal 18/18 MISSION ACCOMPLISHED · 1080p @ 30 FPS'
     }
   ];
   var heroVideo = document.getElementById('hero-video');

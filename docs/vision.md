@@ -2,7 +2,7 @@
 
 > 本文记录 ummInfer 从「多模态原生推理引擎」迈向「原生全双工、自主模态选择、训推消融闭环的统一多模态系统（UMM）」的终局目标、核心场景与分阶段演进路线。
 >
-> 当前已落地能力的逐行代码锚点见 [feature-map.md](feature-map.md)，理想态端到端标杆用例与进度计分板见 [north-star-cases.md](north-star-cases.md)，当前工程架构见 [architecture.md](architecture.md)，既有阶段门禁与实测边界见 [roadmap.md](roadmap.md) 与 [rl-phase2.md](rl-phase2.md)。
+> 当前已落地能力的逐行代码锚点见 [feature-map.md](feature-map.md)，理想态端到端标杆用例与进度计分板见 north-star-cases.md，当前工程架构见 [architecture.md](architecture.md)，既有阶段门禁与实测边界见 [roadmap.md](roadmap.md) 与 rl-phase2.md。
 
 ---
 
@@ -57,7 +57,7 @@
 
 ### Stage C — 联合训练、联合后训练与可消融实验套件（Joint Training & Ablation Suite）
 
-遵循 [roadmap.md](roadmap.md#phase-6--rl-rollout-trajectory-reward-and-training) 与 [rl-phase2.md](rl-phase2.md) 的架构原则：**推理引擎（`ummInfer`）不耦合优化器状态，而是作为高吞吐、可复现的 Rollout 与在线评测目标**，通过标准轨迹导出与权重热加载边界对接独立训练套件。
+遵循 [roadmap.md](roadmap.md#phase-6--rl-rollout-trajectory-reward-and-training) 与 rl-phase2.md 的架构原则：**推理引擎（`ummInfer`）不耦合优化器状态，而是作为高吞吐、可复现的 Rollout 与在线评测目标**，通过标准轨迹导出与权重热加载边界对接独立训练套件。
 
 #### 3.1 联合训练与后训练逻辑
 1. **联合 SFT（冷启动与格式内化）**：

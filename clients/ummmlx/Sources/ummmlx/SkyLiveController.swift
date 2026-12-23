@@ -2314,6 +2314,40 @@ final class SkyLiveController: ObservableObject {
         syncOverlay()
     }
 
+    static func copyToClipboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func diagnosticLogReport(maxEntries: Int = 60) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var lines: [String] = []
+        lines.append("=== ummmlx Sky Diagnostic Log ===")
+        lines.append("time: \(iso.string(from: Date()))")
+        lines.append("endpoint: \(currentEndpoint)")
+        lines.append("model: \(resolvedModelName.isEmpty ? "(auto)" : resolvedModelName)")
+        lines.append("active: \(isActive) | status: \(status) | busy: \(isBusy)")
+        lines.append("permissions: screen=\(hasScreenPermission) accessibility=\(hasAccessibilityPermission)")
+        if let err = lastError, !err.isEmpty {
+            lines.append("lastError: \(err)")
+        }
+        if !memoryHUD.compactSummary.isEmpty {
+            lines.append("memory: \(memoryHUD.compactSummary)")
+        }
+        let tail = logs.suffix(max(1, maxEntries))
+        if !tail.isEmpty {
+            lines.append("--- recent logs (\(tail.count)) ---")
+            for entry in tail {
+                let ts = iso.string(from: entry.timestamp)
+                let body = entry.text.replacingOccurrences(of: "\n", with: "\\n")
+                lines.append("[\(ts)] [\(entry.role.rawValue)] \(body)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func handleMicLevel(_ level: Double) {
         micLevel = level
         if isMicEnabled && (isUserSpeaking || level > 0.045) {
@@ -2724,6 +2758,7 @@ struct SkyLivePanelView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showSettingsPopover = false
+    @State private var copiedErrorKind: String? = nil
     @FocusState private var composerFocused: Bool
 
     private var theme: Theme { Theme(dark: colorScheme == .dark) }
@@ -2791,11 +2826,13 @@ struct SkyLivePanelView: View {
                     Text(guardian.reason)
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.text)
+                        .textSelection(.enabled)
                     if !guardian.commands.isEmpty {
                         Text(guardian.commands.map(\.raw).joined(separator: "\n"))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(theme.secondary)
-                            .lineLimit(4)
+                            .textSelection(.enabled)
+                            .lineLimit(6)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(theme.background)
@@ -2822,23 +2859,62 @@ struct SkyLivePanelView: View {
             }
 
             if let err = sky.lastError, !err.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.danger)
-                    Text(err)
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.danger)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        sky.lastError = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(theme.danger.opacity(0.75))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.danger)
+                            .padding(.top, 2)
+                        ScrollView(.vertical, showsIndicators: true) {
+                            Text(err)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(theme.danger)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 96)
+                        .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            sky.lastError = nil
+                            copiedErrorKind = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(theme.danger.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("关闭错误提示")
                     }
-                    .buttonStyle(.plain)
+                    HStack(spacing: 8) {
+                        Button {
+                            SkyLiveController.copyToClipboard(err)
+                            copiedErrorKind = "err"
+                        } label: {
+                            Label(
+                                copiedErrorKind == "err" ? "已复制错误" : "复制错误",
+                                systemImage: copiedErrorKind == "err" ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(theme.danger)
+
+                        Button {
+                            SkyLiveController.copyToClipboard(sky.diagnosticLogReport())
+                            copiedErrorKind = "log"
+                        } label: {
+                            Label(
+                                copiedErrorKind == "log" ? "已复制诊断日志" : "复制诊断日志",
+                                systemImage: copiedErrorKind == "log" ? "checkmark" : "doc.text"
+                            )
+                            .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Spacer()
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -3600,32 +3676,56 @@ private struct SkyActionChipView: View {
     }
 
     var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                expanded.toggle()
-            }
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    expanded.toggle()
+                }
+            } label: {
                 Image(systemName: iconName)
                     .font(.system(size: 10.5))
                     .foregroundStyle(theme.tertiary)
-                Text(text)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(theme.secondary)
-                    .lineLimit(expanded ? nil : 1)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.leading)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(theme.surface.opacity(0.75))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(theme.line, lineWidth: 1)
-            )
+            .buttonStyle(.plain)
+
+            Text(text)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(theme.secondary)
+                .lineLimit(expanded ? nil : 1)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        expanded.toggle()
+                    }
+                }
+
+            if expanded {
+                Button {
+                    SkyLiveController.copyToClipboard(text)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("复制日志")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(theme.surface.opacity(0.75))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(theme.line, lineWidth: 1)
+        )
+        .contextMenu {
+            Button("复制") {
+                SkyLiveController.copyToClipboard(text)
+            }
+        }
     }
 }
 
@@ -3641,6 +3741,7 @@ private struct SkySettingsPopoverView: View {
     let onDismiss: () -> Void
 
     @State private var showDeveloperOptions: Bool = false
+    @State private var copiedDiagnosticLogs: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3806,7 +3907,19 @@ private struct SkySettingsPopoverView: View {
                             }
                         }
 
-                        HStack {
+                        HStack(spacing: 8) {
+                            Button {
+                                SkyLiveController.copyToClipboard(sky.diagnosticLogReport())
+                                copiedDiagnosticLogs = true
+                            } label: {
+                                Label(
+                                    copiedDiagnosticLogs ? "已复制诊断日志" : "复制诊断日志",
+                                    systemImage: copiedDiagnosticLogs ? "checkmark" : "doc.on.doc"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
                             Spacer()
                             Button("清空对话", role: .destructive) {
                                 sky.clearHistory()
@@ -3912,6 +4025,7 @@ private struct SkySettingsPopoverView: View {
                                 Text(sky.memoryHUD.compactSummary)
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
                                     .lineLimit(2)
                             }
                             .padding(.top, 4)

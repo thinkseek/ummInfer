@@ -36,8 +36,8 @@ implicit requests and the public schema are unchanged. Fresh remote and local
 verification passed 39 evidence files and GPU 1 returned to 3 MiB. This isolated
 result does not change or claim a resident deployment. Full public VLM narrative
 orchestration and perceptual quality remain `NOT_RUN`. See
-[flux2-i2v-continuity.md](flux2-i2v-continuity.md) and the
-[hash-only evidence](evidence/flux2-i2v-continuity-sm90.json).
+flux2-i2v-continuity.md and the
+hash-only evidence.
 
 ### Task #65 isolated public narrative source-slot gate (not deployed)
 
@@ -52,8 +52,8 @@ remote/local replays all passed. Source/video SHA-256 were
 `49c6ae4e5460a17a387fb5e31f821a0739cf5e789a21419fc125a63194110b60`; frozen
 RGB proxies were `2.259115 / 5.124479`. GPU 1 returned to 3 MiB. This isolated
 result changes no resident process or deployment claim. See
-[public-narrative-i2v.md](public-narrative-i2v.md) and
-[hash-only evidence](evidence/public-narrative-i2v-sm90.json). Perceptual
+public-narrative-i2v.md and
+hash-only evidence. Perceptual
 quality and generalized performance remain unverified.
 
 ### Task #67 isolated real Wan cancellation/fault gate (not deployed)
@@ -69,7 +69,7 @@ acknowledgment is not immediate CUDA preemption: denoise cooperative exit was
 432.578–433.578 ms after abort send. VAE-interior cancellation remains `NOT_RUN`.
 All native terminals, raw messages, timing intervals, process/GPU ownership,
 268 checksums, and fresh remote/local verification are recorded in
-[native-wan-cancel-fault.md](native-wan-cancel-fault.md). The resident service
+native-wan-cancel-fault.md. The resident service
 was untouched and no deployment is claimed.
 
 ### Task #74 isolated public I2V geometry/latency gate (not deployed)
@@ -89,7 +89,7 @@ has zero candidate-related performance change and retains only focused phase
 instrumentation. Remote and local fresh-process verification passed the 292-file
 profile and 1,076-file historical candidate manifests; a fresh final-tree raw
 baseline replay also passed without GPU execution. GPU 1 closed at 3 MiB/0% with
-no compute process. See [i2v-geometry-latency.md](i2v-geometry-latency.md).
+no compute process. See i2v-geometry-latency.md.
 Perceptual quality,
 character/style consistency, deployment, and resident-service validation remain
 `NOT_RUN`; the resident service was not contacted.
@@ -108,14 +108,14 @@ verification passed the 439-file self-excluded manifest. All task processes
 returned 0 and GPU 7 closed at 3 MiB/0% with zero compute processes. This changes
 no resident process or deployment claim. Human/perceptual character or style
 review remains `NOT_RUN`. See
-[cross-slot-visual-continuity.md](cross-slot-visual-continuity.md) and the
-[compact evidence](evidence/cross-slot-visual-continuity-sm90.json). The paired
+cross-slot-visual-continuity.md and the
+compact evidence. The paired
 NS-06/NS-08 follow-up used the untouched parent `91310b3` and candidate `a37a84a`
 with identical frozen inputs: 1 versus 3 completed keyframes/I2V, exact source bytes,
 identical ASR/prose/PCM, and no export/clear/import/reconnect regression. The frozen
 three-native-narration-leg target is NOT_MET at four; raw media/PCM import remains
 unsupported, so no full NS-06/NS-08 PASS or score increase is claimed. See the
-[paired scorecard](evidence/ns06-paired-76-sm90.json). All 14 paired task processes
+paired scorecard. All 14 paired task processes
 returned 0 and both GPU 7 closeouts reached 3 MiB/0% with zero compute processes.
 
 Stages talk to the server over ZeroMQ and MessagePack, with payloads in POSIX
@@ -448,7 +448,7 @@ unchanged by the two subsequent live-harness-only commits.
   cleanup. **73/73 `SHA256SUMS` PASS**, manifest SHA-256
   `6345f6e2894cc71c4532e2fedaafe7c61c9883eb2b28499045ede0eb7b65282b`.
   The compact machine-readable record is
-  [asr-request-allocator-sm90.json](evidence/asr-request-allocator-sm90.json).
+  asr-request-allocator-sm90.json.
   An initial independent-verifier epoch-order disagreement is preserved there:
   the verifier had grouped failed epoch 21 before SSE epochs 19/20; raw request
   order proved the verifier defect, and its complete rerun passed without
@@ -538,7 +538,7 @@ nested opt-in artifact telemetry key, while all six produced PNGs already had th
 same hash. Only harness normalization was corrected before a fresh cold rerun;
 no image quality, sampler, schema, or attribution code was changed to obtain the
 result. The compact record, exact model/config/binary/source hashes, and limits
-are in [image2-request-allocator-sm90.json](evidence/image2-request-allocator-sm90.json).
+are in image2-request-allocator-sm90.json.
 Image/perceptual quality, production deployment, generalized performance, native
 2512/Omni, batched/overlapping attribution, and host/driver/library internals
 remain `NOT_RUN` or `NOT_COVERED` as declared.
@@ -605,7 +605,7 @@ log.
   recreated. The config must then be updated.
 - Model revisions stay `UNKNOWN`; the model directories carry no `.git`
   metadata. See
-  [performance baseline](performance-baseline.md#model-snapshot-and-provenance).
+  performance baseline.
 - `service/native-service.sh` does no supervision: it writes pid files,
   and `stop` signals those pids. Use the supervisor when restart matters.
 - Neither launcher cleans up other users' processes. Each signals only the PIDs
@@ -889,7 +889,7 @@ and `--web-root`:
     had 0/24. `PERCEPTUAL_QUALITY: NOT_RUN`, generalized improvement `false`,
     budgets 4/16 remain CPU-oracle-only. Exact identities, answers, n=12
     latency/resource aggregates, and evidence paths are in
-    [video-temporal-long.md](video-temporal-long.md).
+    video-temporal-long.md.
 
 - Wave 51 Stage C Opt-In Exported-Token Joint-DPO Data/Preflight Path & Fresh-Process Bundle Verifier (`8122604`):
   - Harvested accepted Task #43 (`revisions=0`, CPU-only DPO data/preflight

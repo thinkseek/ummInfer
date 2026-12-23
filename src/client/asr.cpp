@@ -52,7 +52,7 @@ TranscribeResponse ASRClient::transcribe(const TranscribeRequest& request) const
 
   detail::HttpRequest http;
   auto add_field = [&](std::string name, std::string value) {
-    http.mime_parts.push_back({std::move(name), std::move(value), {}, {}});
+    http.mime_parts.push_back({std::move(name), std::move(value), {}, {}, {}, 0});
   };
 
   add_field("model", config_.model);
@@ -68,7 +68,7 @@ TranscribeResponse ASRClient::transcribe(const TranscribeRequest& request) const
   // a missing count as zero.
   add_field("include_generation_metadata", "true");
   if (!request.audio_layout.empty()) add_field("audio_layout", request.audio_layout);
-  http.mime_parts.push_back({"file", std::move(wav), "audio.wav", "application/octet-stream"});
+  http.mime_parts.push_back({"file", std::move(wav), "audio.wav", "application/octet-stream", {}, 0});
 
   detail::Progress progress;
   progress.activity = request.stall_timeout.count() > 0 ? request.stall_timeout

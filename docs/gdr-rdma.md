@@ -4,11 +4,11 @@ Side-branch experiment (`feat/gdr-rdma-relay`) implementing a **100% pure C++/CU
 
 ## 1. Architecture & Code Layout
 
-- **[gdr_transport.hpp](file:///Users/bytedance/code/ummInfer/include/umminfer/relay/gdr_transport.hpp)** / **[gdr_transport.cpp](file:///Users/bytedance/code/ummInfer/src/relay/gdr_transport.cpp)**: Dependency-free C++20 GPUDirect RDMA core (no `libzmq` / `libmsgpackc` required, so native CUDA inference stages and standalone Hopper benchmarks link it directly):
+- **[gdr_transport.hpp](../include/umminfer/relay/gdr_transport.hpp)** / **[gdr_transport.cpp](../src/relay/gdr_transport.cpp)**: Dependency-free C++20 GPUDirect RDMA core (no `libzmq` / `libmsgpackc` required, so native CUDA inference stages and standalone Hopper benchmarks link it directly):
   - `GdrDeviceBuffer` & `GdrRegisteredRegion`: registers `cudaMalloc` HBM3 memory directly via `ibv_reg_mr` (`nvidia_peermem`). Enforces `cudaPointerGetAttributes() == cudaMemoryTypeDevice` (`strict_device_memory = true`) — **zero silent fallback to host bounce**.
   - `GdrRdmaChannel`: Reliable-Connected (`IBV_QPT_RC`) RoCEv2 transport with 4096-byte MTU, auto-detected sysfs lossless PFC `traffic_class` (`/sys/class/infiniband/<dev>/tc/1/traffic_class`), multi-QP 4 KiB-aligned striping (`plan_gdr_stripes`), one-sided `RDMA_WRITE`, `RDMA_WRITE_WITH_IMM` doorbell notifications, one-sided `RDMA_READ`, and chained multi-layer scatter/gather batches (`rdma_write_batch_sync` / `rdma_read_batch_sync`).
-- **[gdr_rdma.hpp](file:///Users/bytedance/code/ummInfer/include/umminfer/relay/gdr_rdma.hpp)** / **[gdr_rdma_relay.cpp](file:///Users/bytedance/code/ummInfer/src/relay/gdr_rdma_relay.cpp)**: `GdrRdmaRelay : public Relay` wired into `create_relay("gdr_rdma", config)` ([relay.cpp](file:///Users/bytedance/code/ummInfer/src/relay/relay.cpp)) with `CreditAllocator` bounded pre-registered GPU slots, native zero-copy `put_device`/`get_device`, and MessagePack `Value` endpoint handshake serialization (`gdr_endpoint_to_value` / `gdr_endpoint_from_value`).
-- **[gdr_rdma_bench.cu](file:///Users/bytedance/code/ummInfer/tests/gdr_rdma_bench.cu)**: Standalone pure C++/CUDA hardware proof & 5-suite benchmark binary.
+- **[gdr_rdma.hpp](../include/umminfer/relay/gdr_rdma.hpp)** / **[gdr_rdma_relay.cpp](../src/relay/gdr_rdma_relay.cpp)**: `GdrRdmaRelay : public Relay` wired into `create_relay("gdr_rdma", config)` ([relay.cpp](../src/relay/relay.cpp)) with `CreditAllocator` bounded pre-registered GPU slots, native zero-copy `put_device`/`get_device`, and MessagePack `Value` endpoint handshake serialization (`gdr_endpoint_to_value` / `gdr_endpoint_from_value`).
+- **[gdr_rdma_bench.cu](../tests/gdr_rdma_bench.cu)**: Standalone pure C++/CUDA hardware proof & 5-suite benchmark binary.
 
 ## 2. Measured Hardware Topology (Live 8×H20 Host)
 

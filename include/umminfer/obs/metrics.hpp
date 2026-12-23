@@ -180,6 +180,6 @@ class Metrics {
 // The value a stage result carries under key, in milliseconds. Returns a
 // negative value when the key is absent or not numeric, so a caller never
 // records a fabricated zero.
-double result_ms(const struct Value& result, const char* key);
+double result_ms(const class Value& result, const char* key);
 
 }  // namespace umminfer::obs

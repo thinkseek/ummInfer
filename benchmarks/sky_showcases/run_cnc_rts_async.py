@@ -45,11 +45,11 @@ from cdp_recorder import CdpRecorder
 CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_CNC_DIR = Path(os.environ.get(
     "SHOWCASE_CNC_DIR",
-    "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/games/command-and-conquer",
+    "/tmp/umminfer_command_and_conquer",
 ))
 DEFAULT_OUT_DIR = Path(os.environ.get(
     "SHOWCASE_CNC_OUT",
-    "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_cnc_rts_async",
+    "/tmp/umminfer_run_cnc_rts_async",
 ))
 
 CANVAS_W, CANVAS_H = 640, 535

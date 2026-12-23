@@ -322,13 +322,13 @@ public HTTP fields. Direct
 `/v1/visual/render` continues to reject unknown anchor metadata, and omitted
 anchor metadata preserves legacy direct T2V/I2V behavior. The Task #62 real
 FLUX.2/native-Wan gate and negative controls are recorded in
-[flux2-i2v-continuity.md](flux2-i2v-continuity.md). The Task #65 real public
+flux2-i2v-continuity.md. The Task #65 real public
 VLM narrative, exact per-leg speech join, cancellation regression, and fresh
 replay evidence are recorded in
-[public-narrative-i2v.md](public-narrative-i2v.md). The Task #76 three-slot
+public-narrative-i2v.md. The Task #76 three-slot
 image-establishment → exact image-edit → exact edited-image-I2V chain, native
 negative controls, cancellation/retry, and raw-evidence verification are recorded
-in [cross-slot-visual-continuity.md](cross-slot-visual-continuity.md).
+in cross-slot-visual-continuity.md.
 
 ### Partial failure
 
@@ -462,4 +462,4 @@ Coordinator pump callback.
   worker registered is a healthy text server.
 
 Task #81's deterministic red/green and real SM90 Before/After evidence for these
-lifecycle boundaries is in [ns01-tts-lifecycle.md](ns01-tts-lifecycle.md).
+lifecycle boundaries is in ns01-tts-lifecycle.md.

@@ -48,7 +48,7 @@ BUDGET_TOKENS = int(os.environ.get("SKY_BUDGET_TOKENS", "16384"))
 OUT_DIR = Path(
     os.environ.get(
         "SKY_LONGBENCH_OUT",
-        "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/sky_longbench",
+        "/tmp/umminfer_sky_longbench",
     )
 )
 OUT_DIR.mkdir(parents=True, exist_ok=True)

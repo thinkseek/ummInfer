@@ -586,8 +586,7 @@ HttpResponse perform(const HttpRequest& request) {
       }
     }
   }
-  Transfer transfer{request};
-  transfer.curl = curl.get();
+  Transfer transfer{request, curl.get(), {}, {}, false, false, 0};
   curl_slist* headers = nullptr;
   struct HeaderCleanup {
     curl_slist*& value;

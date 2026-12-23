@@ -145,7 +145,7 @@ The same prompt, temperature 0 and image seed 0 are replayed at every level.
   repetition-penalty race; its focused direct/stage A/A evidence is byte
   identical, but does not retroactively rewrite this historical observation or
   replace the unrun full R4 gate (see
-  [realtime-first-audio](realtime-first-audio.md#task-59-native-continuation-determinism-closeout)).
+  realtime-first-audio).
 
 ## Capacity
 

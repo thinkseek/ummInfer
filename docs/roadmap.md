@@ -32,7 +32,7 @@ complete only when every gate row passes on the named hardware. A partial or
 unrun case is recorded as `BLOCKED`, `NOT_RUN`, or `NOT_COVERED`, never as
 passed. `NOT_RUN` means no run was attempted; `BLOCKED` means a required
 external dependency, such as hardware access or credentials, is missing.
-[Validation](validation.md) uses `BLOCKED` and `NOT_COVERED` for the same
+Validation uses `BLOCKED` and `NOT_COVERED` for the same
 purpose.
 
 ### Current integration status — 2026-11-14
@@ -43,7 +43,7 @@ a grouping label by default; with `--session-history` and the per-request
 prepended to the next VLM prompt. The store bounds, eviction, HTTP 400 contracts,
 and the full rule set are tracked in [feature-map.md](feature-map.md#5-会话);
 deterministic contract coverage and the real SM90 validation are in
-[validation 5d](validation.md#5d-optional-multi-turn-session-history). SM90
+validation 5d. SM90
 multi-turn validation passed on 2026-11-14, including cancel/error exclusion and
 the default-off gate; evidence is in
 `/tmp/umminfer-phase5-final-sm90-evidence/live/`. Remote `http(s)` image URLs
@@ -68,22 +68,22 @@ streaming, the realtime route forwards cumulative partials, the real client
 sends PING control frames during the stream, and cancellation asks SGLang to
 abort and records its `finish_reason=abort`. On 2026-11-13 the unified chat
 route also passed opt-in ASR partials and a VLM-leg GPU abort; that evidence is
-in `/tmp/umminfer-phase5-streaming-abort-evidence/` and [validation
-5c](validation.md#5c-unified-asr-partials-and-vlm-gpu-abort).
+in `/tmp/umminfer-phase5-streaming-abort-evidence/` and validation
+5c.
 
 Later runs extended this record and are documented in their single fact entries,
 not restated here: scheduler-counter and GPU-hardware decode-stop evidence
-reached PASS on 2026-11-14 ([validation
-5e](validation.md#5e-backend-decode-stop-scheduler-sse-and-gpu-hardware-evidence));
-a real decode NaN injection passed the same day ([validation
-5f](validation.md#5f-real-model-compute-nan-failure-recorded-on-2026-11-14));
+reached PASS on 2026-11-14 (validation
+5e);
+a real decode NaN injection passed the same day (validation
+5f);
 CUDA build, IPC, sanitizer, and stress passed on dedicated GPUs 2 and 3 (see
 [SM90 status](#sm90-status)).
 
 As of this 2026-11-13 snapshot the full Phase 3 Mac profile, weights hashes, full
 resource attribution, and output reproducibility were not a complete record. The
-Mac low-resource profile later passed on 2026-11-13 ([validation
-5b](validation.md#5b-mac-unified-low-resource-profile)); model revisions stay
+Mac low-resource profile later passed on 2026-11-13 (validation
+5b); model revisions stay
 `UNKNOWN`. No full Phase 2 or Phase 3 gate claim is made.
 
 ### Phase 0 — Contract and orchestration
@@ -202,7 +202,7 @@ models, on the named hardware, with the Phase 0 contract in force.
 | Status honesty | Any unrun modality or model is recorded `BLOCKED` or `NOT_RUN`. |
 
 The recorded-run fields and the anti-simulator rules are in
-[validation section 7](validation.md#7-future-model-acceptance-gates).
+validation section 7.
 
 ### Phase 4 — Optional image and video
 
@@ -241,7 +241,7 @@ coverage and independent fresh-process pixel/hash verification. The public
 schema and implicit defaults are unchanged. Full public VLM narrative
 orchestration, perceptual quality, and deployment remain `NOT_RUN`; exact hashes,
 all per-run values, negative controls, and cleanup are in
-[flux2-i2v-continuity](flux2-i2v-continuity.md).
+flux2-i2v-continuity.
 
 **Phase 4 held-out temporal-selector evaluation (Task #66, 2026-11-27).** Ten new
 preregistered synthetic long-video quality questions ran on sequential isolated
@@ -254,7 +254,7 @@ scored 24/60. Historical Task #61 cases/scores and its Japanese miss remain
 unchanged and outside the held-out denominator. Natural-video and perceptual
 quality are `NOT_COVERED`/`NOT_RUN`; no runtime change followed the retained
 regressions. Exact raw answers, misses, outliers, hashes, and cleanup are in
-[video-temporal-heldout](video-temporal-heldout.md).
+video-temporal-heldout.
 
 **Phase 4 natural-footage temporal-understanding gate (Task #72, 2026-11-27).**
 Eight preregistered non-overlapping excerpts of the repository's existing
@@ -270,7 +270,7 @@ source-PTS/B-frame order, first/last anchors, temporal-2/mRoPE, all checksums, a
 the unchanged Task #66 control. A timing-oracle r1 attempt is retained but
 excluded. Generalized natural-video improvement and perceptual quality remain
 unsupported/`NOT_RUN`; the selector and runtime are unchanged. Exact evidence is
-in [video-temporal-natural](video-temporal-natural.md).
+in video-temporal-natural.
 
 **Phase 4 real public narrative source-slot gate (Task #65, 2026-11-27).** On
 isolated physical GPU 1, one real public VLM request emitted a FLUX.2 image
@@ -284,7 +284,7 @@ reconstruction passed, `in_flight=0`, and GPU 1 returned to 3 MiB. A raw
 cancellation regression also fixed running narrative slots remaining
 nonterminal; pending/running slots now both become `aborted` without changing
 the public schema or implicit fallback behavior. Exact evidence and limits are
-in [public-narrative-i2v](public-narrative-i2v.md). Perceptual quality,
+in public-narrative-i2v. Perceptual quality,
 generalization, performance baselines, and deployment remain
 `NOT_RUN`/`NOT_COVERED`.
 
@@ -301,7 +301,7 @@ public terminal, native terminal, and cooperative CUDA-boundary exit are
 separately timed; immediate device preemption is not claimed, and VAE-interior
 cancellation remains `NOT_RUN`. Exact hashes, quantized timing intervals,
 independent remote/local verification, failed attempts, and cleanup are in
-[native-wan-cancel-fault](native-wan-cancel-fault.md).
+native-wan-cancel-fault.
 
 **Phase 4/5 public I2V geometry and bounded latency gate (Task #74,
 2026-11-27).** On isolated physical GPU 1, real public `/v1/visual/render`
@@ -322,7 +322,7 @@ default call site; the final runtime retains only geometry validation and focuse
 phase instrumentation, with zero candidate-related performance change. Complete
 cold/warm decomposition, corrections, non-promotion rationale, and fresh
 remote/local verification are in
-[i2v-geometry-latency](i2v-geometry-latency.md). Perceptual quality remains
+i2v-geometry-latency. Perceptual quality remains
 `NOT_RUN`.
 
 **Phase 4 optional MiniMax-H3-Image external-stage contract (Task #93,
@@ -337,7 +337,7 @@ image, FLUX.2 and Wan2.2 defaults and public native orchestration are unchanged.
 Real H3 loading/inference, model quality, latency, human character/style
 consistency, and the paired FLUX.2-versus-H3 NS-06 gate are `NOT_RUN`; this is a
 contract milestone, not an NS-06 promotion. See
-[h3-image-external-stage](h3-image-external-stage.md).
+h3-image-external-stage.
 
 ### Phase 5 — Unified performance baseline and joint optimization
 
@@ -371,7 +371,7 @@ updates. Pristine direct-native replay reproduced generated-frame and PCM A/A
 mismatches; the fixed 108-request fresh-process A/A and two native-stage runs
 are byte-identical, including stream/terminal, nonstream/stream and
 cancel/retry checks. Exact records are in
-[realtime-first-audio](realtime-first-audio.md#task-59-native-continuation-determinism-closeout).
+realtime-first-audio.
 The full two-GPU R4 replay, fair-priority reconsideration, generalized latency
 acceptance, and perceptual quality remain `NOT_RUN`/`NOT_COVERED`.
 
@@ -394,15 +394,15 @@ Image quality, deployment, generalized performance, batching/overlap, host and
 library internals remain unclaimed.
 
 The existing MLX text-chat optimization record keeps its own convention; it is
-not a unified-engine baseline. [docs/mlx.md](mlx.md) gives the
+not a unified-engine baseline. docs/mlx.md gives the
 number and its conditions.
 
 The first real SM90 unified baseline is recorded in
-[performance-baseline.md](performance-baseline.md): 10 scenario blocks, 200
+performance-baseline.md: 10 scenario blocks, 200
 successful requests, and unified concurrency 1/2/4. In that pre-change baseline
 one serial Omni worker delivered about 20 output tokens/s and concurrency 2/4
 added queueing rather than throughput. The joint worker-concurrency change
-removed the queueing ([joint-optimization.md](joint-optimization.md): at
+removed the queueing (joint-optimization.md: at
 concurrency 4 total p95 fell from 55.2 s to 14.9 s, aggregate throughput 3.6×).
 A complete Phase 5 Mac unified baseline remains unmeasured; low-resource
 latency and RSS are recorded in [mac-unified.md](mac-unified.md). Per-worker
@@ -442,7 +442,7 @@ causal LM, real GSM8K rollouts, a verifiable exact-match reward, and real
 REINFORCE/AdamW updates in the separate worker process. This validates the
 training architecture, not a business model-training result. The measured
 evidence, scope, limits, and replay precision boundary are in
-[rl-phase2](rl-phase2.md).
+rl-phase2.
 
 **Phase 6 recorded raw-SSE replay (2026-11-26).** Schema-v2 exports can now bind
 normalized events to exact source-frame hashes and monotonic arrival/logical
@@ -456,7 +456,7 @@ cancelled captures with observed `monotonic_ns` ticks, byte-identical
 fresh-process JSONL/raw/media replay, split/coalesced reads, and altered
 frame/tick rejection. Visual bytes are explicitly marked contract fixtures.
 This satisfies the recorded-transport replay contract only; exact hashes and
-cleanup are in [sse-replay-live.md](sse-replay-live.md). Model quality,
+cleanup are in sse-replay-live.md. Model quality,
 generalized performance, and sampled token-id recovery remain unclaimed. The
 phase-2 boundary-token precision limit is unchanged.
 
@@ -469,7 +469,7 @@ hashes, and fail-closed compatibility checks. The CPU-only local-file gate passe
 multilingual, emoji, combining-mark, spoken, visual-slot, explicit-anchor, and
 cancelled records, plus independent fresh-process export and strong validation
 with `transformers 5.6.0` / `tokenizers 0.22.2`. Exact identities, hashes, and
-limitations are in [token-export-real-qwen](token-export-real-qwen.md). No GPU,
+limitations are in token-export-real-qwen. No GPU,
 model inference, sampled decode-id recovery, serving, online rollout, or model
 quality is claimed.
 
@@ -482,7 +482,7 @@ visual examples produced exact-equal ids, labels, masks, losses, gradients, and
 updates through legacy and export-driven paths, plus byte-identical
 fresh-process export checkpoint resume. Exported post-hoc ids are not sampled
 online behavior ids. Commands, hashes, rejection evidence, cleanup, and scope
-are in [exported-token-sft-live](exported-token-sft-live.md).
+are in exported-token-sft-live.
 
 **Phase 6 exported-token joint-DPO CPU preflight gate (2026-11-26).** The DPO
 adapter now has explicit `--token-source token_export` and `--preflight-only`
@@ -494,7 +494,7 @@ fixtures cover multilingual/NFC/emoji/spoken/visual/explicit-anchor pairs,
 exact sigmoid/reference-mask arithmetic, invalid-input no-output/no-ML gates,
 and split/resume equivalence. Legacy unexported pack bytes and the historical
 real DPO evidence remain unchanged. Commands and hashes are in
-[exported-token-dpo-preflight](exported-token-dpo-preflight.md). The designated
+exported-token-dpo-preflight. The designated
 real local Qwen2.5 tokenizer gate passed two v2 preference pairs, exact
 policy/reference field checks, byte-identical fresh-process reconstruction, and
 five fail-closed negative cases with Torch isolated. No GPU, inference, serving,
@@ -505,7 +505,7 @@ The Stage C joint-SFT, joint-DPO, and joint-GRPO optimizer gates are separately
 bounded to deterministic schema-v2 text/visual-slot fixtures and one small local
 Qwen2 model. Their commands, fail-closed input/mask contracts, checkpoint
 equivalence procedures, and measured SM90 status are in
-[joint-training](joint-training.md). The DPO gate records real sigmoid-DPO
+joint-training. The DPO gate records real sigmoid-DPO
 policy/reference log-probabilities. The GRPO gate records complete export-bound
 groups, normalized advantages, clipped policy ratios, Schulman KL, and two finite
 AdamW updates on GPU 7. These architecture gates do not satisfy or substitute for
@@ -527,10 +527,10 @@ attestation. The isolated SM90 GPU 7 gate passed text and interleaved visual
 coverage, truncation/cancellation/default-off behavior, exact fresh-process
 forward recomputation (61/61 tokens, maximum absolute difference `0.0`), and
 byte-identical raw replay; see
-[behavior-logprobs-live](behavior-logprobs-live.md). Online optimizer execution,
+behavior-logprobs-live. Online optimizer execution,
 batch/audio/video evidence, and model-quality outcomes remain
 `NOT_RUN`/`NOT_COVERED` as applicable; see
-[joint-training](joint-training.md#online-grpo-rollout-generation-and-validation-contract).
+joint-training.
 
 **Phase 6 first real online-rollout generation gate (2026-11-26).** The accepted
 native-stage v2 identity document is written only after the real Qwen load and is
@@ -546,7 +546,7 @@ passed. Fresh native forwards matched all 192 sampled ids/masks with maximum
 absolute logprob difference `0.0`; default, truncated, cancelled, and unsupported
 responses stayed separate and `not_exposed`. Exact hashes, failed attempts,
 commands, independent verification, and GPU 7 cleanup are in
-[online-rollout-live](online-rollout-live.md). The visual PNG is a CPU contract
+online-rollout-live. The visual PNG is a CPU contract
 fixture. Online optimizer execution and model-quality evaluation remain `NOT_RUN`.
 
 **Phase 6 sampled-behavior/token-export CPU alignment gate (2026-11-26).** An
@@ -561,7 +561,7 @@ five tamper cases with no output. The visual clean stream legitimately
 re-encodes to 24 context-dependent ids rather than the 25 masked sampled ids;
 this is reported, never silently substituted. Exact hashes and future online
 optimizer requirements are in
-[behavior-token-alignment](behavior-token-alignment.md). New inference,
+behavior-token-alignment. New inference,
 numerical logprob recomputation, online optimization, and model-quality outcomes
 remain `NOT_RUN`.
 
@@ -577,7 +577,7 @@ byte-identical files and rejected stale and consistently rehashed tampering with
 no output or ML imports. The frozen-offline adapter and legacy pack bytes remain
 unchanged. Exact source/document hashes, commands, negative gates, and future real
 acceptance requirements are in
-[online-grpo-preflight](online-grpo-preflight.md). Real online generation,
+online-grpo-preflight. Real online generation,
 current/reference forwards, optimizer execution, GPU, serving, and model quality
 remain `NOT_RUN`.
 
@@ -598,7 +598,7 @@ producer and independent post-fix bundles are byte-identical with zero
 disagreements. Source-fingerprint/run-id changes are documented without aliasing.
 Serving/trainer isolation and default legacy pack hashes pass. Exact commands,
 before/after hashes, and `NOT_RUN`/unretained boundaries are in
-[online-evidence-audit](online-evidence-audit.md).
+online-evidence-audit.
 
 **Phase 6 real-model online-GRPO preflight and sampled/logprob alignment
 (2026-11-27).** The exact 18-shard Qwen3.8 model now has a real Stage C
@@ -616,7 +616,7 @@ to `3 MiB`. The independent audit also gained focused retry-attempt, streaming
 model-file, and Qwen EOS-key fixes without changing Task #52's sealed pre-fix
 checkpoint history. Exact run/policy/process identities, tolerances, failed
 pre-GPU attempts, and evidence hashes are in
-[online-grpo-real-model](online-grpo-real-model.md). The final integration base
+online-grpo-real-model. The final integration base
 is Wave 86 `27c584e`. Real optimizer execution, exact optimizer resume/update,
 new online generation, model quality, and generalized improvement remain
 `NOT_RUN`; no training-quality gain is claimed.
@@ -633,7 +633,7 @@ or subgroup-repeat bypass is allowed. Real gradients, parameter deltas,
 checkpoints, and uninterrupted/resumed second updates are **NOT_RUN**. R1–R6 and
 their hashes remain negative evidence; deterministic tests and GPU 7 cleanup
 pass. Exact identities and scope are in
-[online-grpo-optimizer](online-grpo-optimizer.md). No quality or generalized
+online-grpo-optimizer. No quality or generalized
 improvement is claimed.
 
 **Phase 6 real online-GRPO optimizer and exact checkpoint/resume gate
@@ -653,7 +653,7 @@ resume tensor rows and the harness's gradient-norm diagnostic matcher, each with
 red/green deterministic regression evidence and no new rollout. Final run id is
 `398b867627358015c903e8e42a5368bc76c21d95b358eeafea5bc7ce6cc99843`; the final
 integrated base is Wave 93 `413cc9b`. Exact hashes, failed-attempt lineage, tests,
-and cleanup are in [online-grpo-optimizer](online-grpo-optimizer.md). Model
+and cleanup are in online-grpo-optimizer. Model
 quality, generalized improvement, production training, and deployment remain
 `NOT_RUN`/unclaimed.
 
@@ -669,7 +669,7 @@ native-minus-public audio events, then requires lossless drain and cleanup.
 HTTP passed independently; the final no-serving-change capture released exactly
 4,125−29=4,096 audio events but completed only 17 responses while 12 reset, so
 full realtime parity is blocked. Commands, binary/model/config/source hashes, measured results, and evidence
-checksums are in [public-speech-pcm-gate](public-speech-pcm-gate.md). Full
+checksums are in public-speech-pcm-gate. Full
 ASR/two-GPU R4, fair-priority, physical playback, perceptual quality, and any
 latency improvement remain `NOT_RUN` or unclaimed.
 
@@ -681,7 +681,7 @@ completes with exact PCM/final ACK while the unchanged 10-second application
 stall and idle-only cleanup still fire. The live verifier requires exactly 29
 paused readers and exactly 4,096 audio-only pending events. Preregistration,
 red/green hashes, and real GPU 0 evidence are linked from
-[public-speech-pcm-gate](public-speech-pcm-gate.md). R2 completed all 29
+public-speech-pcm-gate. R2 completed all 29
 responses with final ACKs and exact per-leg PCM joins (493 legs, 4,176 chunks,
 115,034,880 bytes), while all 25 HTTP controls passed. The exact release was
 4,125−29=4,096 with all readers paused. Two fresh verifier reports matched at
@@ -701,7 +701,7 @@ zero PCM mismatches. The long-named alternate arm remains unchanged, native
 compute overlap costs are retained, and no physical/perceptual/generalized claim
 is made. Exact binaries, raw evidence hashes, paired misses, ACK-anchored virtual
 playback timing, and negative attempts are in
-[realtime-r4-post-determinism](realtime-r4-post-determinism.md).
+realtime-r4-post-determinism.
 The same candidate also passed the real six-session network/reconnect gate (30
 server responses, nine barge-ins) and the complete public HTTP + 29/29 delayed
 reader gate with exact PCM/final ACKs. HTTP, realtime parity, digital ACK timing,
@@ -709,25 +709,25 @@ physical playback, and perceptual quality remain separate claims.
 
 **North-Star NS-01…NS-08 Before/After evaluation & engineering sprint (Tasks #75–#83, 2026-11-27/28).**
 Every candidate was tested paired Before vs After directly against
-[north-star-cases.md](north-star-cases.md) with zero new Stage C training:
+north-star-cases.md with zero new Stage C training:
 
-- **Task #76 (NS-06 cross-slot visual continuity, PROMOTED):** Extended `source=slot-N` to FLUX.2 image editing (`slot-0` PNG → `slot-1` edited PNG → `slot-2` native Wan2.2 I2V) with exact binary SHA-256 verification and transitive cancellation/failure settlement. On isolated SM90 GPU 7, paired frozen NS-06 café runs improved completed keyframes/I2V previews from `1/1` to `3/3` with 2 exact image-edit links and 3 exact keyframe→I2V links ([cross-slot-visual-continuity](cross-slot-visual-continuity.md)). Human perceptual character review remains `NOT_RUN`.
-- **Task #77 (NS-06/NS-08 interactive storyboard & raw replay, PROMOTED):** Zero-manual-control Web UI (Advanced collapsed by default) fixed natural 3-shot streaming preservation, directive leakage, source-bound Revise, and lossless default JSON export/import/reconnect (`14/18 → 19/19` browser checks, `2 → 0` omitted media; [storyboard-showcase](storyboard-showcase.md)). Real macOS/human NS-08 remains `NOT_RUN`.
-- **Task #81 (NS-01/NS-04 Chinese Markdown & long-stream TTS lifecycle, PROMOTED_CORRECTNESS):** Strips supported Markdown presentation delimiters from native speech input while keeping public UTF-8 text/cursors intact, suppresses truncated EOF reserved directives, releases the 32-active streamed TTS slot cap on child completion, keeps independent PCM chunks outside the 60 MiB terminal aggregate cap, and preserves bounded lossless realtime slow-reader requeue. Frozen Chinese NS-01 long run moved from nonterminal 627.5 s timeout to 43/43 natural-EOS legs at 87.658 s ([ns01-tts-lifecycle](ns01-tts-lifecycle.md)); NS-01/NS-04 latency gates remain `NOT_MET`.
+- **Task #76 (NS-06 cross-slot visual continuity, PROMOTED):** Extended `source=slot-N` to FLUX.2 image editing (`slot-0` PNG → `slot-1` edited PNG → `slot-2` native Wan2.2 I2V) with exact binary SHA-256 verification and transitive cancellation/failure settlement. On isolated SM90 GPU 7, paired frozen NS-06 café runs improved completed keyframes/I2V previews from `1/1` to `3/3` with 2 exact image-edit links and 3 exact keyframe→I2V links (cross-slot-visual-continuity). Human perceptual character review remains `NOT_RUN`.
+- **Task #77 (NS-06/NS-08 interactive storyboard & raw replay, PROMOTED):** Zero-manual-control Web UI (Advanced collapsed by default) fixed natural 3-shot streaming preservation, directive leakage, source-bound Revise, and lossless default JSON export/import/reconnect (`14/18 → 19/19` browser checks, `2 → 0` omitted media; storyboard-showcase). Real macOS/human NS-08 remains `NOT_RUN`.
+- **Task #81 (NS-01/NS-04 Chinese Markdown & long-stream TTS lifecycle, PROMOTED_CORRECTNESS):** Strips supported Markdown presentation delimiters from native speech input while keeping public UTF-8 text/cursors intact, suppresses truncated EOF reserved directives, releases the 32-active streamed TTS slot cap on child completion, keeps independent PCM chunks outside the 60 MiB terminal aggregate cap, and preserves bounded lossless realtime slow-reader requeue. Frozen Chinese NS-01 long run moved from nonterminal 627.5 s timeout to 43/43 natural-EOS legs at 87.658 s (ns01-tts-lifecycle); NS-01/NS-04 latency gates remain `NOT_MET`.
 - **Tasks #75, #78, #79, #80, #82, #83, #86 (NS-01…NS-08 diagnostic gates, `NOT_PROMOTED`, runtime unchanged):** Preserved executable harnesses, `tools/umminfer_ns_scorecard.py`, `VideoDecodeProfile`, and compact evidence while reverting non-passing candidates:
-  - **Task #75 (NS-05):** 120 s / 3,600-frame CC-BY-4.0 natural video achieved p95 first-text `1.92 s` and first-voice `2.14 s` (`< 3 s`), but exposed `0/16` model comprehension misses on default 8-frame prompts; 16-frame resize candidate had no statistically robust gain ([ns05-video-before-after](ns05-video-before-after.md)).
-  - **Task #78 (NS-03):** 40-case 4-class autonomous routing baseline measured `80%` (32/40) routing accuracy and `2.5%` redundant visuals on default `main`, but exposed a first-turn `session_history` recording defect (`4/10` follow-up context); prompt candidate regressed follow-up context to `1/10` ([ns03-autonomous-routing](ns03-autonomous-routing.md)).
-  - **Task #79 (NS-01/NS-02):** Automatic I2V TeaCache `0.25` cut 15-pair warm NS-02 median latency `11.04 s → 4.10 s` (`-62.8%`, all geometries `< 5 s`), but failed exact first-frame RGB parity and tall SSIM (`0.894 < 0.90`); single-GPU serial NS-01 exposed TTFA `17.4 s` / first image `7.1 s` ([ns-interactive-preview](ns-interactive-preview.md)).
-  - **Task #86 (NS-02):** Boundary2 TeaCache preserved full DiT at steps 0/1/18/19 and cut 15-pair warm public median/p95 `11.187/11.299 s → 4.584/4.628 s` (`-58.9%`), with every wide/tall/square artifact `<5 s` and all cancellation/recovery controls passing. It still failed exact first-frame RGB on 15/15 pairs and tall SSIM (`0.896092 <0.90`), so candidate `b4c92ac1` was reverted by `c804a1d0`; final runtime is unchanged ([ns02-fidelity-speedup](ns02-fidelity-speedup.md)).
-  - **Task #80 (NS-07/NS-08):** 30-minute 6-way mixed-modality GPU 0 soak processed 2,211–2,290 requests with 0 crashes, 0 device memory growth, and 344/344 fault recoveries, but caught 1 terminal-free timeout per arm plus a candidate timed playback-ACK mismatch; resident 5-GPU soak remains `NOT_RUN` ([ns07-ns08-readiness](ns07-ns08-readiness.md)).
-  - **Tasks #82 & #83 (NS-04):** Full replay-inclusive two-interruption voice journey (`2.96 s` spoken barge-in + `400 ms` VAD silence + ASR/VLM/TTS) measured `2.879 s` baseline and `2.718 s` under 3-preview incremental early response — both above the strict `800 ms` gate ([ns04-replay-lifecycle](ns04-replay-lifecycle.md), [ns04-incremental-early-response](ns04-incremental-early-response.md)).
-- **Task #85 (NS-07 30-min 6-way soak + NS-08 Web/macOS zero-control defaults, PROMOTED_ISOLATED_ENGINEERING_ONLY):** Isolated all three Task #80 soak defects to harness/verifier behavior (FIFO stage handoff, trace-rotation tracking, forwarded-native-terminal drain before TTS switch, and pre-send ACK clock ordering — zero serving C++/CUDA runtime bugs). Full 1,800-second paired 6-way soak passed both arms (`1,998 / 1,999` requests, `371/371` recoveries, `0` unexpected errors / timeouts / ACK mismatches / crashes / PCM mismatches / device growth, p95 `5,714 → 5,704 ms`) and promoted Web + macOS `ummmlx` zero-control defaults (`2 → 0` visible developer controls; [ns07-ns08-readiness](ns07-ns08-readiness.md)). Resident 5-GPU soak and real human/macOS walkthrough remain `NOT_RUN`.
-- **Task #84 (NS-03/NS-08 default first-turn `session_history: true`, PROMOTED_HISTORY_FIX_ONLY):** Enabled default first-turn `session_history: true` on stateful Web and macOS clients without altering stateless API omission/server semantics. On the frozen 40-case NS-03 benchmark, follow-up context jumped from **`4/10` to `10/10`** (`2/5 → 5/5` dev, `2/5 → 5/5` held-out) with zero routing (`32/40 = 80%`) or redundancy (`1/40 = 2.5%`) regression, and passed same-process `export → clear → import → reconnect → follow-up` plus byte-exact re-export ([ns03-autonomous-routing](ns03-autonomous-routing.md), [storyboard-showcase](storyboard-showcase.md)).
+  - **Task #75 (NS-05):** 120 s / 3,600-frame CC-BY-4.0 natural video achieved p95 first-text `1.92 s` and first-voice `2.14 s` (`< 3 s`), but exposed `0/16` model comprehension misses on default 8-frame prompts; 16-frame resize candidate had no statistically robust gain (ns05-video-before-after).
+  - **Task #78 (NS-03):** 40-case 4-class autonomous routing baseline measured `80%` (32/40) routing accuracy and `2.5%` redundant visuals on default `main`, but exposed a first-turn `session_history` recording defect (`4/10` follow-up context); prompt candidate regressed follow-up context to `1/10` (ns03-autonomous-routing).
+  - **Task #79 (NS-01/NS-02):** Automatic I2V TeaCache `0.25` cut 15-pair warm NS-02 median latency `11.04 s → 4.10 s` (`-62.8%`, all geometries `< 5 s`), but failed exact first-frame RGB parity and tall SSIM (`0.894 < 0.90`); single-GPU serial NS-01 exposed TTFA `17.4 s` / first image `7.1 s` (ns-interactive-preview).
+  - **Task #86 (NS-02):** Boundary2 TeaCache preserved full DiT at steps 0/1/18/19 and cut 15-pair warm public median/p95 `11.187/11.299 s → 4.584/4.628 s` (`-58.9%`), with every wide/tall/square artifact `<5 s` and all cancellation/recovery controls passing. It still failed exact first-frame RGB on 15/15 pairs and tall SSIM (`0.896092 <0.90`), so candidate `b4c92ac1` was reverted by `c804a1d0`; final runtime is unchanged (ns02-fidelity-speedup).
+  - **Task #80 (NS-07/NS-08):** 30-minute 6-way mixed-modality GPU 0 soak processed 2,211–2,290 requests with 0 crashes, 0 device memory growth, and 344/344 fault recoveries, but caught 1 terminal-free timeout per arm plus a candidate timed playback-ACK mismatch; resident 5-GPU soak remains `NOT_RUN` (ns07-ns08-readiness).
+  - **Tasks #82 & #83 (NS-04):** Full replay-inclusive two-interruption voice journey (`2.96 s` spoken barge-in + `400 ms` VAD silence + ASR/VLM/TTS) measured `2.879 s` baseline and `2.718 s` under 3-preview incremental early response — both above the strict `800 ms` gate (ns04-replay-lifecycle, ns04-incremental-early-response).
+- **Task #85 (NS-07 30-min 6-way soak + NS-08 Web/macOS zero-control defaults, PROMOTED_ISOLATED_ENGINEERING_ONLY):** Isolated all three Task #80 soak defects to harness/verifier behavior (FIFO stage handoff, trace-rotation tracking, forwarded-native-terminal drain before TTS switch, and pre-send ACK clock ordering — zero serving C++/CUDA runtime bugs). Full 1,800-second paired 6-way soak passed both arms (`1,998 / 1,999` requests, `371/371` recoveries, `0` unexpected errors / timeouts / ACK mismatches / crashes / PCM mismatches / device growth, p95 `5,714 → 5,704 ms`) and promoted Web + macOS `ummmlx` zero-control defaults (`2 → 0` visible developer controls; ns07-ns08-readiness). Resident 5-GPU soak and real human/macOS walkthrough remain `NOT_RUN`.
+- **Task #84 (NS-03/NS-08 default first-turn `session_history: true`, PROMOTED_HISTORY_FIX_ONLY):** Enabled default first-turn `session_history: true` on stateful Web and macOS clients without altering stateless API omission/server semantics. On the frozen 40-case NS-03 benchmark, follow-up context jumped from **`4/10` to `10/10`** (`2/5 → 5/5` dev, `2/5 → 5/5` held-out) with zero routing (`32/40 = 80%`) or redundancy (`1/40 = 2.5%`) regression, and passed same-process `export → clear → import → reconnect → follow-up` plus byte-exact re-export (ns03-autonomous-routing, storyboard-showcase).
 - **Tasks #87, #88, #89, #90 (NS-01 / NS-02 / NS-05 diagnostic gates, `NOT_PROMOTED`, runtime restored):**
-  - **Task #87 (NS-01):** Prompt candidate for streaming opening failed hard gates and was removed; baseline traces confirm clean prose starts at `0.56 s` and first TTS submit at `0.60–0.79 s`, while fallback visual waits until VLM EOF (`15.67 s`, image ready `17.16 s`; [ns01-streaming-opening](ns01-streaming-opening.md)).
-  - **Task #89 (NS-02):** Fixed cuBLASLt Wan DiT candidate saved only `65.9 ms` (`11.10 s → 11.01 s`, `-0.59%`) and still broke exact bitwise RGB parity (SSIM `0.964–0.989`), proving pure cuBLASLt GEMM tuning cannot reach `< 5 s` ([ns02-exact-cuda-speedup](ns02-exact-cuda-speedup.md)).
-  - **Tasks #88 & #90 (NS-05):** Duration-aware default 16-frame decoding boosted 120 s shot-change accuracy **`0/16 → 16/16`** but pushed first-voice p95 to `3.18–3.21 s > 3 s`; first-dynamic establish→animate director candidate fixed video `slot-0` self-reference into real FLUX→Wan I2V (`slot-0 → slot-1`) but regressed frozen Chinese long-form narration `43 → 24` legs — both cleanly reverted ([ns05-video-voice-cocreation](ns05-video-voice-cocreation.md), [ns05-first-video](ns05-first-video.md)).
-- **Task #92 (NS-01 three-GPU parallel residency, `NOT_PROMOTED_DIAGNOSTIC`, runtime unchanged):** The frozen ASR+TTS GPU 0 / VLM GPU 1 / FLUX+Wan GPU 7 topology eliminated every measured output-stage switch and cut pooled median TTFA **`27.407 s → 0.593 s` (−97.835%)** with exact text/directives/source/per-leg PCM and about 15 s of VLM/TTS overlap. First image only moved **`17.136 s → 16.755 s` (−2.223%)**, missing the frozen 10% engineering gate; cold Chinese TTFA `885.599 ms`, all first-image, and absent-I2V hard gates remain NOT_MET. No default runtime or deployment change follows ([ns01-three-gpu-parallel](ns01-three-gpu-parallel.md)).
+  - **Task #87 (NS-01):** Prompt candidate for streaming opening failed hard gates and was removed; baseline traces confirm clean prose starts at `0.56 s` and first TTS submit at `0.60–0.79 s`, while fallback visual waits until VLM EOF (`15.67 s`, image ready `17.16 s`; ns01-streaming-opening).
+  - **Task #89 (NS-02):** Fixed cuBLASLt Wan DiT candidate saved only `65.9 ms` (`11.10 s → 11.01 s`, `-0.59%`) and still broke exact bitwise RGB parity (SSIM `0.964–0.989`), proving pure cuBLASLt GEMM tuning cannot reach `< 5 s` (ns02-exact-cuda-speedup).
+  - **Tasks #88 & #90 (NS-05):** Duration-aware default 16-frame decoding boosted 120 s shot-change accuracy **`0/16 → 16/16`** but pushed first-voice p95 to `3.18–3.21 s > 3 s`; first-dynamic establish→animate director candidate fixed video `slot-0` self-reference into real FLUX→Wan I2V (`slot-0 → slot-1`) but regressed frozen Chinese long-form narration `43 → 24` legs — both cleanly reverted (ns05-video-voice-cocreation, ns05-first-video).
+- **Task #92 (NS-01 three-GPU parallel residency, `NOT_PROMOTED_DIAGNOSTIC`, runtime unchanged):** The frozen ASR+TTS GPU 0 / VLM GPU 1 / FLUX+Wan GPU 7 topology eliminated every measured output-stage switch and cut pooled median TTFA **`27.407 s → 0.593 s` (−97.835%)** with exact text/directives/source/per-leg PCM and about 15 s of VLM/TTS overlap. First image only moved **`17.136 s → 16.755 s` (−2.223%)**, missing the frozen 10% engineering gate; cold Chinese TTFA `885.599 ms`, all first-image, and absent-I2V hard gates remain NOT_MET. No default runtime or deployment change follows (ns01-three-gpu-parallel).
 
 **Task #94 (NS-02 optional MiniMax-H3 external-stage contract, CONTRACT_ONLY).**
 Added `python/umminfer_h3_video_stage.py` on the existing Python
@@ -739,24 +739,24 @@ passed without GPU or weights. The resident Wan2.2/FLUX.2 defaults and native
 runtime are unchanged. Real model execution, paired Wan/H3 speed, first-frame
 RGB/SSIM, audio/perceptual quality, human review, and deployment are `NOT_RUN`;
 this is not an NS-02 promotion. See
-[ns02-h3-video-contract](ns02-h3-video-contract.md).
+ns02-h3-video-contract.
 
 ## Model support plan
 
 These entries are not current deliverables. Their acceptance procedure,
 precision rules, artifact checks, and the quantized-versus-official distinction
-are in [validation section 7](validation.md#7-future-model-acceptance-gates).
+are in validation section 7.
 
 | Model | Status | Target and constraints |
 | --- | --- | --- |
 | `Qwen3.5-Omni` | **PLANNED** | Authorized official API only. The documented model IDs are `qwen3.5-omni-plus` and `qwen3.5-omni-flash`; their documented interface accepts text, image, audio, and video input and returns text or streaming speech. Authorized access is unverified, so every execution case is `NOT_COVERED`. Do not claim image or video generation. |
 | `MiniMaxAI/MiniMax-H3` | **CONTRACT_ONLY — optional external stage** | Offline T2VA/FL2VA ZMQ stage and 32 kHz/24 fps mux contracts are implemented and CPU-stub tested; real full-stack BF16 SM90 generation and paired NS-02 evaluation remain `NOT_RUN`. The open H3-Base path is limited to 768p; 2K needs hosted Context-IR/Regenerate-2K modules that are not fully open. |
 | `MiniMaxAI/MiniMax-H3-Image` | **CONTRACT_IMPLEMENTED — real model NOT_RUN** | Optional local-only external stage with 6-step CFG-free generation and editing with up to 16 references. Full-stack BF16 SM90 acceptance and paired FLUX.2/NS-06 quality gate remain for a later task. |
-| `thinkingmachines/Inkling-2-Mini` | **CONTRACT_IMPLEMENTED — SM90 probe in progress (W5)** | Optional `python/umminfer_inkling2_stage.py` VLM stage (`kind="inkling2"`) with transformers / loopback-openai / mlx backends, aligned to the MLX/qwen38 ZMQ+MessagePack streaming and abort contract. 32 CPU contract tests and 16 supervisor tests pass on the remote SM90 host; `zig build test` is green including `inkling2-stage-test`. The local 19.5 GB mixed NVFP4/MXFP8 checkpoint and the `transformers>=5.24` venv are validated on one free SM90 GPU (never GPUs 0/1/7); real load/first-token results are recorded in [inkling2-mini-stage.md](inkling2-mini-stage.md). Shipped config stays `vlm_stage="qwen38"`. |
+| `thinkingmachines/Inkling-2-Mini` | **CONTRACT_IMPLEMENTED — SM90 probe in progress (W5)** | Optional `python/umminfer_inkling2_stage.py` VLM stage (`kind="inkling2"`) with transformers / loopback-openai / mlx backends, aligned to the MLX/qwen38 ZMQ+MessagePack streaming and abort contract. 32 CPU contract tests and 16 supervisor tests pass on the remote SM90 host; `zig build test` is green including `inkling2-stage-test`. The local 19.5 GB mixed NVFP4/MXFP8 checkpoint and the `transformers>=5.24` venv are validated on one free SM90 GPU (never GPUs 0/1/7); real load/first-token results are recorded in inkling2-mini-stage.md. Shipped config stays `vlm_stage="qwen38"`. |
 
 The BF16 scope, the 144.05 GB / 135.38 GB disk-size figures (not VRAM), the
 no-official-quantized-checkpoint rule, and the final-acceptance path all live in
-[validation section 7](validation.md#7-future-model-acceptance-gates).
+validation section 7.
 
 ## Verification split
 
@@ -786,14 +786,14 @@ logs, cancellation and failure checks, GPU snapshot, and `SHA256SUMS`. The run
 is local evidence, not a committed result artifact. Within this audio-only
 directory's scope it does not establish a full BF16 baseline. Joint image input
 and same-session reuse were covered by the separate `phase4-joint` run later the
-same date (see README), and the Mac low-resource profile by [validation
-5b](validation.md#5b-mac-unified-low-resource-profile).
+same date (see README), and the Mac low-resource profile by validation
+5b.
 
 A separate window on 2026-11-14 covered the CUDA path in the same container.
 It used `CUDA_VISIBLE_DEVICES=2,3`, so the SGLang workers on GPUs 0 and 1 were
 not touched, and no benchmark ran at the same time. The CUDA build, IPC tests,
 compute-sanitizer, and a 10/10 stress run all passed; the commands and result
-table are in [validation section 8](validation.md#8-cuda-build-ipc-sanitizer-and-stress-on-sm90),
+table are in validation section 8,
 with the run record in README. The window needed two Linux build fixes (the
 dependency prefix now precedes distro headers, and `src/client/openai.cpp`
 names the `std::min` type). Evidence is in
@@ -804,7 +804,7 @@ A third window on 2026-11-14 covered realtime live in the same container. The
 real CLI, realtime server and Qwen3-ASR stage passed incremental partials,
 PING/PONG interleaving, cancel, GPU abort, and a later request. Evidence is in
 `/tmp/umminfer-phase6-realtime-sm90-evidence/`; the libcurl build recipe and
-result table are in [validation section 3a](validation.md#3a-sm90-realtime-live-run).
+result table are in validation section 3a.
 
 ### W5 — optional Inkling-2-Mini VLM stage (2026-12-02)
 
@@ -836,13 +836,13 @@ was restored on GPUs 2–6 during the window (qwen38 on GPU 3, H3 on 4/5, Wan on
 6, asr/tts on 2; GPUs 0/1/7 are other tenants), the task's contingency applied:
 the real single-card load and image/text first-token probe were not run against
 the occupied cards; the staged probe and commands are recorded in
-`/tmp/ns-seed-dev-w5-done.md` and [inkling2-mini-stage.md](inkling2-mini-stage.md).
+`/tmp/ns-seed-dev-w5-done.md` and inkling2-mini-stage.md.
 
 ## Next priorities
 
 1. Record model revisions, reproducibility, and complete Phase 3 resource
    attribution. Weights hashes and HF byte-identity are already recorded in
-   [performance-baseline.md](performance-baseline.md#model-snapshot-and-provenance);
+   performance-baseline.md;
    the SGLang `revision` field stays `UNKNOWN`.
 2. Repeat the SM90 CUDA window under real model load, and add zero-copy
    device-tensor transfer and multi-host IPC if a use case needs them.
@@ -863,7 +863,7 @@ the occupied cards; the staged probe and commands are recorded in
   are recorded for SM90 on 2026-11-14.
 - The full Phase 3 Mac profile and trained-ASR recognition quality. The
   low-resource Mac unified profile passed with the TinyCTC inference test model
-  ([validation 5b](validation.md#5b-mac-unified-low-resource-profile)); TinyCTC
+  (validation 5b); TinyCTC
   recognition quality stays `NOT_COVERED`.
 - A first-party HTTP 429 with `Retry-After` from this server.
 - A successful upstream forward through the proxy. The in-tree tests prove

@@ -999,10 +999,20 @@ struct RootView: View {
                 .foregroundStyle(theme.danger)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                SkyLiveController.copyToClipboard(text)
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .tint(theme.danger)
+            .help("复制错误信息")
         }
         .padding(12)
         .background(theme.danger.opacity(0.08))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("error")
     }
 

@@ -28,11 +28,11 @@ from cdp_recorder import CdpRecorder
 CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_2048_DIR = Path(os.environ.get(
     "SHOWCASE_2048_DIR",
-    "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/2048",
+    "/tmp/umminfer_2048",
 ))
 DEFAULT_OUT_ROOT = Path(os.environ.get(
     "SHOWCASE_B_OUT",
-    "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_b_2048",
+    "/tmp/umminfer_run_b_2048",
 ))
 
 KEY_MAP = {

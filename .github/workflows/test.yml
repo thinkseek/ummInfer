@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp-and-host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C++ and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ca-certificates curl xz-utils python3 \
+            libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
+            libwebsockets-dev nlohmann-json3-dev
+
+      - name: Install Zig 0.16.0
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz \
+            https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+          sudo tar -C /opt -xJf /tmp/zig.tar.xz
+          echo /opt/zig-x86_64-linux-0.16.0 >> "$GITHUB_PATH"
+
+      - name: Pin cpp-httplib 0.65.0
+        run: |
+          sudo mkdir -p /opt/umminfer/include
+          sudo curl -fsSL -o /opt/umminfer/include/httplib.h \
+            https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.65.0/httplib.h
+          sudo ln -sfn /usr/include/nlohmann /opt/umminfer/include/nlohmann
+
+      - name: Build and run Zig contract and smoke tests
+        run: |
+          zig build -Ddeps-prefix=/opt/umminfer
+          zig build test -Ddeps-prefix=/opt/umminfer
+          zig build smoke -Ddeps-prefix=/opt/umminfer
+
+      - name: Build and run native stage host CTest
+        run: |
+          cmake -S native/stage_cli -B build-host-stage_cli -DUMM_STAGE_CUDA=OFF
+          cmake --build build-host-stage_cli -j
+          ctest --test-dir build-host-stage_cli --output-on-failure
+
+      - name: Verify benchmark aggregation and docs links
+        run: |
+          python3 benchmarks/eval_suite/run_eval_suite.py --aggregate
+          python3 -c '
+          import os, re, glob
+          broken = []
+          for mf in ["README.md"] + sorted(glob.glob("benchmarks/*/README.md") + glob.glob("docs/*.md") + glob.glob("docs/articles/*/*.md")):
+              if mf in ("docs/feature-map.md", "docs/sky-iteration-log.md"): continue
+              base = os.path.dirname(mf) or "."
+              clean = re.sub(r"```.*?```", "", open(mf).read(), flags=re.S)
+              clean = re.sub(r"`[^`]+`", "", clean)
+              for m in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", clean):
+                  lk = m.group(1).strip()
+                  if lk.startswith(("http://", "https://", "#", "mailto:")): continue
+                  if lk.startswith("file://"):
+                      broken.append((mf, lk)); continue
+                  lp = lk.split("#")[0]
+                  if lp and not os.path.exists(os.path.normpath(os.path.join(base, lp))):
+                      broken.append((mf, lk))
+          assert not broken, f"Broken links: {broken}"
+          print("All docs and README links verified (0 broken).")
+          '
+
+  macos-client:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Swift client tests
+        working-directory: clients/ummmlx
+        run: swift test

@@ -40,13 +40,13 @@ std::vector<LegSnapshot> UnifiedEngine::legs_snapshot_locked(
   std::vector<LegSnapshot> out;
   if (record.has_audio) {
     out.push_back({UnifiedModality::kAudio, kAsrStageId, record.asr_state,
-                   record.asr_error});
+                   record.asr_error, {}});
   }
   out.push_back({UnifiedModality::kText, kVlmStageId, record.vlm_state,
-                 record.vlm_error});
+                 record.vlm_error, {}});
   if (record.image_leg.enabled && !record.narrative_enabled) {
     out.push_back({record.image_leg.modality, record.image_leg.stage_id,
-                   record.image_leg.state, record.image_leg.error});
+                   record.image_leg.state, record.image_leg.error, {}});
   }
   if (record.tts_enabled) {
     LegState tts_state = LegState::kPending;
@@ -70,11 +70,11 @@ std::vector<LegSnapshot> UnifiedEngine::legs_snapshot_locked(
                               : LegState::kCompleted;
     }
     out.push_back({UnifiedModality::kAudio, kTtsStageId, tts_state,
-                   record.tts_failed ? record.tts_error : std::string{}});
+                   record.tts_failed ? record.tts_error : std::string{}, {}});
   }
   if (record.video_leg.enabled && !record.narrative_enabled) {
     out.push_back({record.video_leg.modality, record.video_leg.stage_id,
-                   record.video_leg.state, record.video_leg.error});
+                   record.video_leg.state, record.video_leg.error, {}});
   }
   for (const OutputLeg& leg : record.slot_legs) {
     out.push_back({leg.modality, leg.stage_id, leg.state, leg.error,

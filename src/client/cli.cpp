@@ -588,7 +588,7 @@ int chat(int argc, char** argv, std::atomic<bool>* cancel) {
   ChatRequest request;
   std::string prompt = options.get("prompt");
   if (!options.has("prompt")) prompt = read_stream(std::cin);
-  if (options.has("system")) request.messages.push_back({"system", options.get("system")});
+  if (options.has("system")) request.messages.push_back({"system", options.get("system"), {}});
 
   const std::vector<std::string> image_urls = options.all("image-url");
   const std::vector<std::string> video_urls = options.all("video-url");
@@ -638,7 +638,7 @@ int chat(int argc, char** argv, std::atomic<bool>* cancel) {
   }
   const bool input_audio = options.has("audio");
   if (image_urls.empty() && video_urls.empty() && !video_input && !input_audio) {
-    request.messages.push_back({"user", std::move(prompt)});
+    request.messages.push_back({"user", std::move(prompt), {}});
   } else {
     Message message;
     message.role = "user";

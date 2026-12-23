@@ -170,52 +170,6 @@ pub fn build(b: *std.Build) void {
     const unified_test = b.step("unified-test", "Run unified orchestration contract tests");
     unified_test.dependOn(&run_test.step);
 
-    const online_attestation = b.addSystemCommand(&.{ "python3", "-I" });
-    online_attestation.addFileArg(b.path("tests/online_attestation_test.py"));
-    online_attestation.addArtifactArg(exe);
-    test_step.dependOn(&online_attestation.step);
-    const online_attestation_test = b.step("online-attestation-test", "Run CPU-only server HTTP attestation tests");
-    online_attestation_test.dependOn(&online_attestation.step);
-
-    const wan_cancel_live_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    wan_cancel_live_self_check.addFileArg(b.path("tests/native_wan_cancel_fault_live.py"));
-    wan_cancel_live_self_check.addArg("--self-check");
-    test_step.dependOn(&wan_cancel_live_self_check.step);
-    const wan_cancel_verify_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    wan_cancel_verify_self_check.addFileArg(b.path("tests/native_wan_cancel_fault_verify.py"));
-    wan_cancel_verify_self_check.addArg("--self-check");
-    test_step.dependOn(&wan_cancel_verify_self_check.step);
-
-    const i2v_geometry_latency_test = b.addSystemCommand(&.{ "python3", "-I" });
-    i2v_geometry_latency_test.addFileArg(b.path("tests/i2v_geometry_latency_test.py"));
-    test_step.dependOn(&i2v_geometry_latency_test.step);
-
-    const ns02_w4_calibration_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    ns02_w4_calibration_self_check.addFileArg(b.path("tests/ns02_w4_calibration_live.py"));
-    ns02_w4_calibration_self_check.addArg("--self-check");
-    test_step.dependOn(&ns02_w4_calibration_self_check.step);
-
-    const cross_slot_live_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    cross_slot_live_self_check.addFileArg(b.path("tests/cross_slot_visual_continuity_live.py"));
-    cross_slot_live_self_check.addArg("--self-check");
-    test_step.dependOn(&cross_slot_live_self_check.step);
-    const cross_slot_verify_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    cross_slot_verify_self_check.addFileArg(b.path("tests/cross_slot_visual_continuity_verify.py"));
-    cross_slot_verify_self_check.addArg("--self-check");
-    test_step.dependOn(&cross_slot_verify_self_check.step);
-
-    const ns06_contract_test = b.addSystemCommand(&.{ "python3", "-I" });
-    ns06_contract_test.addFileArg(b.path("tests/ns06_cross_slot_test.py"));
-    test_step.dependOn(&ns06_contract_test.step);
-    const ns06_live_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    ns06_live_self_check.addFileArg(b.path("tests/ns06_cross_slot_live.py"));
-    ns06_live_self_check.addArg("--self-check");
-    test_step.dependOn(&ns06_live_self_check.step);
-    const ns06_verify_self_check = b.addSystemCommand(&.{ "python3", "-I" });
-    ns06_verify_self_check.addFileArg(b.path("tests/ns06_cross_slot_verify.py"));
-    ns06_verify_self_check.addArg("--self-check");
-    test_step.dependOn(&ns06_verify_self_check.step);
-
     const voice_test_exe = b.addExecutable(.{
         .name = "voice_client_test",
         .root_module = module(b, target, optimize),

@@ -269,7 +269,7 @@ struct RealtimeSession::Impl {
     std::lock_guard send_lock(send_mu);
     {
       std::lock_guard lock(mu);
-      if (finished || reader_done && completed) {
+      if (finished || (reader_done && completed)) {
         throw Error(ErrorCode::kBadRequest, "the realtime stream has ended");
       }
       if (cancelled) throw Error(ErrorCode::kCancelled, "request cancelled");

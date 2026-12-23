@@ -34,7 +34,7 @@ from cdp_recorder import CdpRecorder
 CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_OUT = Path(os.environ.get(
     "SHOWCASE_C_OUT",
-    "/Users/bytedance/.gemini/antigravity-cli/brain/7854e4f3-8951-4e4b-a060-7f6772171196/scratch/showcases/run_c_code_debug_play",
+    "/tmp/umminfer_run_c_code_debug_play",
 ))
 HTTP_BASE = os.environ.get("SKY_DSV41_HTTP", "http://127.0.0.1:43500")
 WS_URL = os.environ.get("SKY_DSV41_WS", "ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=deepseek-v41-native")

@@ -104,7 +104,7 @@ H3 modular pipeline 当前没有普通 `callback_on_step_end`，因此 Stage 在
 拥有 `cancelled` 终态，Stage 不再发竞争终态或晚到 artifact。FFmpeg 不使用
 `-shortest`，完整保留原生音轨时间线，超过 48 MiB 直接失败。IPC/TCP、离载、
 条件输入、失败恢复、取消/关停及解码媒体契约见
-[ns02-h3-video-contract.md](ns02-h3-video-contract.md)。真实权重前向、速度、
+ns02-h3-video-contract.md。真实权重前向、速度、
 首帧/SSIM、音频质量与人评均 `NOT_RUN`，本接入不构成 NS-02 晋级。
 
 ---
@@ -162,7 +162,7 @@ H.264 源与逐帧内容/包序证据，独立 CPU oracle 覆盖预算 4/8/16；
 `77215ce` 用隔离 SM90 GPU 0/1 完成 96/96 请求、冷前缀、serial/batch-four、源内容/
 PTS/temporal-2/mRoPE 与完整证据门禁，获 `CONTROLLED_LIVE`；default/uniform/temporal
 显式答案命中分别仅 6/24、6/24、0/24，感知质量与泛化提升仍 `NOT_RUN`；该历史 R4 的
-预算 4/16 仅 CPU-oracle。详见 [video-temporal-long.md](video-temporal-long.md)；fake
+预算 4/16 仅 CPU-oracle。详见 video-temporal-long.md；fake
 endpoint 只验证合同。
 
 Task #47 的官方根因审计进一步证明：R4 default/uniform 选择缺少原预期答案锚点、
@@ -173,7 +173,7 @@ R4/R5 或 native runtime：仅用 shape/pattern/luminance 语义，预注册并 
 准确率之外。隔离 SM90 GPU 0 serial / GPU 1 batch-four 完成 192/192 请求和 208/208
 parity；default/uniform/temporal 质量用例命中为 18/24、18/24、12/24，所有 miss 与
 control 原始答案均保留且未新增别名。证据支持有界模型局限，未证明运行时缺陷；
-`PERCEPTUAL_QUALITY: NOT_RUN`。详见 [video-temporal-clean.md](video-temporal-clean.md)。
+`PERCEPTUAL_QUALITY: NOT_RUN`。详见 video-temporal-clean.md。
 
 Task #54 在不改冻结 R4/R5/clean 字节、prompt、答案或评分的前提下加入显式 4/8/16：
 default 与 uniform-8 逐字节等价；uniform 4/16 以 rounded source-index `select` 覆盖首末
@@ -181,7 +181,7 @@ default 与 uniform-8 逐字节等价；uniform 4/16 以 rounded source-index `s
 batch-four 完成 448/448 请求（112 热身 + 336 实测），400/400 parity、全冷前缀、精确 RGB/
 源序号/PTS/temporal-2/mRoPE、948 项 SHA-256 与双端新进程验证通过。4 帧降低时延但命中
 下降；16 帧提高部分 temporal 命中但增加 prefill/ViT 时延，不能据此声称泛化质量。详见
-[video-temporal-clean.md](video-temporal-clean.md#task-54-explicit-4816-frame-budgets)。
+video-temporal-clean.md。
 
 Task #61 的受控单因子扩展只改变显式 temporal 的运动优先级：相邻超阈值 motion
 候选先合并为一个事件，每个 run 以 motion、scene、最早解码序选出唯一代表，再沿用冻结
@@ -191,7 +191,7 @@ default/uniform 均不变。在同一空闲 SM90 物理 GPU 1 上顺序运行 se
 冻结质量命中从 12/24 提升到 18/24，仅追平 default/uniform-8，4/16 无回退，时延门禁通过。
 两个无 producer scoring import 的新进程独立重解码 1,796 源帧并复核全部记录。配对符号检验
 `p=0.5`，故仅为四例合成夹具的受控改进，感知质量与泛化仍 `NOT_RUN`/`NOT_COVERED`。
-详见 [video-temporal-motion-run.md](video-temporal-motion-run.md)。
+详见 video-temporal-motion-run.md。
 
 Task #66 随后在不改 accepted selector、阈值或 runtime 的前提下，冻结 8 个新 procedural
 synthetic 449 帧源与 10 个多语言质量问题，在同一空闲 SM90 物理 GPU 1 顺序运行 serial 与
@@ -201,7 +201,7 @@ batch-four，完成 560/560 请求和 500/500 parity。primary temporal-8 与 un
 用例及分数保持不变且不进入新分母，历史日文 `円` miss 不新增别名。独立新进程重解码
 3,592 帧并复核全部 RGB/source/PTS/temporal-2/mRoPE、答案、聚合与校验和。该结果不支持
 泛化提升；自然视频与感知质量仍 `NOT_COVERED`/`NOT_RUN`，最终 runtime 不变。详见
-[video-temporal-heldout.md](video-temporal-heldout.md)。
+video-temporal-heldout.md。
 
 Task #72 在不改 accepted selector 或 runtime 的前提下，将同一仓库历史 Apache-2.0
 real-footage 源切成 8 个不重叠自然视频片段，冻结 8 种语言的视觉可判定问题、源帧范围、
@@ -212,7 +212,7 @@ budget-4 双臂均 48/48。`natural-07` 的 18 个八帧 `Pappina` miss 全部�
 latency outlier 为 0。双端独立新进程重解码 165 帧并复核全部 RGB/source/PTS、首末锚点、
 temporal-2/mRoPE、Task #66 控制与校验和。早期 duration oracle r1 被排除但完整保留；
 自然视频结果仍限于单源三类场景，感知质量 `NOT_RUN`，不支持泛化提升。详见
-[video-temporal-natural.md](video-temporal-natural.md)。
+video-temporal-natural.md。
 
 ---
 
@@ -258,7 +258,7 @@ PNG bytes/SHA-256、原生 `i2v=1/0` 日志与完整模型/二进制/请求/媒�
 64×40 center-cover RGB 代理的 I2V 首帧 MAE 为 `2.286328`、首尾运动 MAE 为
 `3.466276`（T2V 分别 `85.225521` / `15.288021`）；wrong-hash 与 tampered-source
 均在生成前拒绝，新进程独立复核通过。Task #62 当时的完整公共 VLM 叙事编排和感知质量
-均 `NOT_RUN`，详见 [flux2-i2v-continuity.md](flux2-i2v-continuity.md)。
+均 `NOT_RUN`，详见 flux2-i2v-continuity.md。
 
 Task #65 已在同一官方基线的隔离物理 GPU 1 上补齐真实公共 VLM 叙事门禁：一次文本
 请求产生 `slot-0` FLUX.2 PNG、显式 `source=slot-0` 的原生 Wan I2V 与干净流式语音。
@@ -270,7 +270,7 @@ MAE 为 `2.259115` / `5.124479`，新进程双端重放通过，GPU 1 清理至 
 此外，原始取消回归先暴露 running source 在 terminal 中未结算，最小修复让 cancellation
 同时将 pending/running slot 置为 aborted；late bytes/events 仍被抑制。隐式 off、
 prompt_anchor 与 default fallback 不变。完整证据见
-[public-narrative-i2v.md](public-narrative-i2v.md)；感知质量与泛化仍 `NOT_RUN`/`NOT_COVERED`。
+public-narrative-i2v.md；感知质量与泛化仍 `NOT_RUN`/`NOT_COVERED`。
 
 Task #67 在官方 Wave 91 基线的隔离物理 GPU 7 上完成真实原生 Wan2.2 取消/故障门禁：
 1 个先生成的有效控制、4 个取消窗口（serial queued、denoise step 4/20、MP4 emission、
@@ -280,7 +280,7 @@ native abort terminal 的缺陷，`Stage::abort_request` 现以有界 10 分钟�
 确定性回归由 6 个重复终态降为 1 个且后续请求成功。公开 ACK/terminal 与 CUDA cooperative
 exit 分开计时，实测 denoise 退出区间为 432.578–433.578 ms，不声称即时设备抢占。
 VAE 内部取消仍 `NOT_RUN`。完整原始证据、0 late event/artifact、`in_flight=0`、双端新进程
-复核和清理见 [native-wan-cancel-fault.md](native-wan-cancel-fault.md)。
+复核和清理见 native-wan-cancel-fault.md。
 
 Task #74 在官方 `a4320e7` 基线的隔离 GPU 1 上通过真实公共
 `/v1/visual/render` 覆盖 FLUX.2 宽幅 704×480、竖幅 480×704 与方形
@@ -293,7 +293,7 @@ public A/B 及 profile MP4 全部字节一致，但公共完整产物配对中�
 candidate IQR/MAD 增大，不能证明用户可感知收益。因此该候选 **NOT_PROMOTED**；
 `56ddc30` 已移除 candidate-only API、copy switch、测试夹具与默认调用点，最终运行时
 仅保留几何验证和低开销分项计时，不声明任何性能提升。双端新进程复核及最终原始
-baseline 复验见 [i2v-geometry-latency.md](i2v-geometry-latency.md)；感知质量、
+baseline 复验见 i2v-geometry-latency.md；感知质量、
 角色/风格一致性与部署均未验证。
 
 ---
@@ -364,8 +364,8 @@ gather/scatter 语义且不改变公开请求、流式 PCM/WAV、allocator、取
 108-request direct-native A/A 的 codec frames 与 PCM 全部逐字节一致，两轮真实
 native-stage replay 同时验证 stream/terminal、nonstream/stream、cancel/retry 和
 seeded fragmentation。完整双 GPU R4、fair-priority 候选、感知质量均未重跑或
-解锁。根因、哈希与独立校验见 [realtime-first-audio](realtime-first-audio.md#task-59-native-continuation-determinism-closeout)
-及 [证据](evidence/tts-continuation-determinism-sm90.json)。
+解锁。根因、哈希与独立校验见 realtime-first-audio
+及 证据。
 
 ---
 
@@ -389,7 +389,7 @@ realtime 4,096 audio backlog 达成但仅 17 completed/12 reset，完整 parity 
 `in_flight=0` 全部成立，否则证据 fail closed。实现仅新增验证驱动、独立校验器与
 回归测试，未改变 serving schema、scheduler、阈值或 native TTS kernel。完整双 GPU
 R4、物理播放与听评仍 `NOT_RUN`。详见
-[public-speech-pcm-gate](public-speech-pcm-gate.md)。
+public-speech-pcm-gate。
 
 Task #70 将 12 个 reset 精确定位到 libwebsockets 默认 300/310 秒
 connection-validity hangup：client PING 不会确认 validity，延迟读取在响应仍活跃时
@@ -401,8 +401,8 @@ idle-only close 均保持原语义。执行提交 `2b49b5b` 合入 Wave 94。真
 最终达到 4,125−29=4,096 精确 audio backlog，29/29 responses 均一个终态与最终 ACK，
 493 legs / 4,176 chunks / 115,034,880 PCM bytes 逐字节闭合，25 个 HTTP 控制保持通过。
 两个新进程验证与 1,266 文件 SHA256SUMS 均通过，GPU 0 清理至 3 MiB。结果与证据哈希见
-[public-speech-pcm-gate](public-speech-pcm-gate.md#task-70-real-sm90-outcome-pass) 及
-[机器证据](evidence/realtime-transport-validity-sm90.json)。
+public-speech-pcm-gate 及
+机器证据。
 
 ### 2.6 原生 TTS 首音公平交替与双 GPU R4
 
@@ -421,16 +421,16 @@ Task #73 在新冻结合约下为串行 native TTS 增加内部 `request_priorit
 reader 公共 PCM 门禁，终态、最终 ACK 与 4,125−29=4,096 精确释放均保持。
 ACK-anchored cancel→silence 是数字虚拟播放队列清空时间，不是物理扬声器实测。
 完整实现边界、逐臂数据、原始证据哈希和负结果见
-[realtime-r4-post-determinism](realtime-r4-post-determinism.md)。
+realtime-r4-post-determinism。
 
 ### 2.7 跨槽位视觉连续性、无损 Web 分镜与原生 TTS 长流生命周期（Tasks #76, #77, #81）
 
-- **跨槽位引用（Task #76）**：`UnifiedEngine` 将 `source=slot-N` 从显式 I2V 扩展到 FLUX.2 图像编辑（`slot-0` 静图 → `slot-1` 编辑图 → `slot-2` Wan2.2 I2V），基于不可变 CAS 字节与 SHA-256 绑定，失败源递归结算传递依赖，取消/主失败同时终结 `pending/running` 槽位；详见 [cross-slot-visual-continuity](cross-slot-visual-continuity.md)。
-- **零手工控制 Web 交互分镜与无损回放（Task #77）**：Web UI 默认折叠高级控件，支持源字节绑定 Revise、取消/重试终态精确落地以及默认 raw-SSE/media 无损 JSON 导出与导入重建；详见 [storyboard-showcase](storyboard-showcase.md)。
-- **原生 TTS Markdown 过滤与 32-active 长流无损背压（Task #81）**：`sentence_split.hpp` 在送入 native Talker 前剥离所支持的 Markdown 表现分隔符并保留公开文本/UTF-8 游标不变，EOF 抑制未闭合保留指令，32 活跃 TTS 子请求按终态释放且独立流式 PCM 不计入 60 MiB 终态聚合上限，`realtime_api.cpp` 在既有 1,024/4,096 边界下保序重排队；详见 [ns01-tts-lifecycle](ns01-tts-lifecycle.md)。
-- **Web/macOS 零控制默认界面、首轮历史保留与 30 分钟 6 路长稳通过（Tasks #84, #85）**：Web UI 与 macOS `ummmlx` 默认隐藏全部开发者控件至折叠 Advanced 面板且首轮自动携带 `session_history: true`（追问上下文 `4/10 → 10/10`、零路由回归）；隔离 GPU 0 30 分钟 6 路混合压测双臂 `1,998/1,999` 请求全绿（`371/371` 故障恢复、0 超时/ACK/crash/显存增长）；详见 [ns07-ns08-readiness](ns07-ns08-readiness.md) 与 [ns03-autonomous-routing](ns03-autonomous-routing.md)。
-- **统一 NS-01…NS-08 自动化评测与诊断基线（Tasks #75, #78, #79, #80, #82, #83, #86, #87, #88, #89, #90）**：落地统一注册与机器计分板 `tools/umminfer_ns_scorecard.py`、`VideoDecodeProfile` 分项计时以及 NS-01…NS-08 冻结配对实测套件；未达硬门槛的候选全部严格 `NOT_PROMOTED` 并从默认运行时移除，仅保留可复现评测与紧凑证据。T86 三几何逐次 `<5 s`、取消/恢复全过，但 15/15 首帧 RGB 不精确且竖屏 SSIM `0.896092<0.90`，详见 [ns02-fidelity-speedup](ns02-fidelity-speedup.md)。
-- **NS-01 三卡并行驻留诊断（Task #92）**：测试拓扑将 ASR+TTS 固定在 GPU 0、Qwen3.8 VLM 固定在 GPU 1、FLUX+Wan 固定在 GPU 7，所有 Stage 在首个公开请求前 ready 且 cold/warm 请求间不重载；相对 GPU 7 串行切换，池中位 TTFA `27.407 s→0.593 s`、总完成 `99.410 s→73.069 s`，native VLM/TTS 重叠约 15 s，文本/指令/图像/逐 leg PCM 精确一致。首图仍等待 VLM EOF（`17.136 s→16.755 s`，仅 −2.223%），不满足冻结 10% 工程晋级门槛，冷中文 TTFA 与 I2V 也保持 NOT_MET；最终仅保留诊断与验证工具，不新增服务端设备控制或默认拓扑，详见 [ns01-three-gpu-parallel](ns01-three-gpu-parallel.md)。
+- **跨槽位引用（Task #76）**：`UnifiedEngine` 将 `source=slot-N` 从显式 I2V 扩展到 FLUX.2 图像编辑（`slot-0` 静图 → `slot-1` 编辑图 → `slot-2` Wan2.2 I2V），基于不可变 CAS 字节与 SHA-256 绑定，失败源递归结算传递依赖，取消/主失败同时终结 `pending/running` 槽位；详见 cross-slot-visual-continuity。
+- **零手工控制 Web 交互分镜与无损回放（Task #77）**：Web UI 默认折叠高级控件，支持源字节绑定 Revise、取消/重试终态精确落地以及默认 raw-SSE/media 无损 JSON 导出与导入重建；详见 storyboard-showcase。
+- **原生 TTS Markdown 过滤与 32-active 长流无损背压（Task #81）**：`sentence_split.hpp` 在送入 native Talker 前剥离所支持的 Markdown 表现分隔符并保留公开文本/UTF-8 游标不变，EOF 抑制未闭合保留指令，32 活跃 TTS 子请求按终态释放且独立流式 PCM 不计入 60 MiB 终态聚合上限，`realtime_api.cpp` 在既有 1,024/4,096 边界下保序重排队；详见 ns01-tts-lifecycle。
+- **Web/macOS 零控制默认界面、首轮历史保留与 30 分钟 6 路长稳通过（Tasks #84, #85）**：Web UI 与 macOS `ummmlx` 默认隐藏全部开发者控件至折叠 Advanced 面板且首轮自动携带 `session_history: true`（追问上下文 `4/10 → 10/10`、零路由回归）；隔离 GPU 0 30 分钟 6 路混合压测双臂 `1,998/1,999` 请求全绿（`371/371` 故障恢复、0 超时/ACK/crash/显存增长）；详见 ns07-ns08-readiness 与 ns03-autonomous-routing。
+- **统一 NS-01…NS-08 自动化评测与诊断基线（Tasks #75, #78, #79, #80, #82, #83, #86, #87, #88, #89, #90）**：落地统一注册与机器计分板 `tools/umminfer_ns_scorecard.py`、`VideoDecodeProfile` 分项计时以及 NS-01…NS-08 冻结配对实测套件；未达硬门槛的候选全部严格 `NOT_PROMOTED` 并从默认运行时移除，仅保留可复现评测与紧凑证据。T86 三几何逐次 `<5 s`、取消/恢复全过，但 15/15 首帧 RGB 不精确且竖屏 SSIM `0.896092<0.90`，详见 ns02-fidelity-speedup。
+- **NS-01 三卡并行驻留诊断（Task #92）**：测试拓扑将 ASR+TTS 固定在 GPU 0、Qwen3.8 VLM 固定在 GPU 1、FLUX+Wan 固定在 GPU 7，所有 Stage 在首个公开请求前 ready 且 cold/warm 请求间不重载；相对 GPU 7 串行切换，池中位 TTFA `27.407 s→0.593 s`、总完成 `99.410 s→73.069 s`，native VLM/TTS 重叠约 15 s，文本/指令/图像/逐 leg PCM 精确一致。首图仍等待 VLM EOF（`17.136 s→16.755 s`，仅 −2.223%），不满足冻结 10% 工程晋级门槛，冷中文 TTFA 与 I2V 也保持 NOT_MET；最终仅保留诊断与验证工具，不新增服务端设备控制或默认拓扑，详见 ns01-three-gpu-parallel。
 
 ---
 
@@ -458,7 +458,7 @@ Stage 在 pipeline 执行前核验 `inputs.image` 或有序 `inputs.images`（�
 `tests/h3_image_stage_test.py` 仅以 stub pipeline 和本地 IPC/TCP socket 验证上述合同。
 真实 H3 权重加载、生成、质量、时延、FLUX.2 配对比较及人工角色/画风一致性均
 `NOT_RUN`；这不是 NS-06 晋级或分数更新。详见
-[h3-image-external-stage.md](h3-image-external-stage.md)。
+h3-image-external-stage.md。
 
 ---
 
