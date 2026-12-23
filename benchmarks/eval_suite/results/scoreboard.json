@@ -1,11 +1,11 @@
 {
   "suite": "ummInfer Unified 6-Axis Hard Benchmark Suite",
   "version": "1.1",
-  "generated_utc": "2026-12-21T03:28:56Z",
+  "generated_utc": "2026-12-23T04:43:40Z",
   "headline": {
-    "peak_decision_ms_p50": 18.4,
-    "peak_speedup_vs_live_baseline": 94.8,
-    "peak_speedup_vs_localhost_baseline": 73.2,
+    "peak_decision_ms_p50": 7.5,
+    "peak_speedup_vs_live_baseline": 232.7,
+    "peak_speedup_vs_localhost_baseline": 179.7,
     "2048_pure_vision_solved": true,
     "2048_exact_pixel_ocr_pct": 100.0,
     "office_marathon_steps": 67,
@@ -108,7 +108,59 @@
         "video_fps": 30.0,
         "t_to_64_s": null,
         "t_to_128_s": null,
-        "notes": "3 GPUs peak cadence (94.8x vs live median / 110.8x vs early live)"
+        "notes": "3 GPUs peak cadence (Wave 155, 30 FPS vid)"
+      },
+      {
+        "config": "Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 60 FPS vid)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 25.9,
+        "valid_interval_ms_p50": 28.1,
+        "speedup_vs_localhost_baseline": 52.0,
+        "speedup_vs_live_chrome_baseline": 67.4,
+        "valid_rate_pct": 82.2,
+        "video_fps": 60.0,
+        "t_to_64_s": 3.248,
+        "t_to_128_s": 3.8,
+        "notes": "Wave 170 60 FPS video, 28.1 ms valid interval"
+      },
+      {
+        "config": "Inkling-2-Mini (Split-KV FA2 3-GPU, 112px 60 FPS vid)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 7.5,
+        "valid_interval_ms_p50": 10.6,
+        "speedup_vs_localhost_baseline": 179.7,
+        "speedup_vs_live_chrome_baseline": 232.7,
+        "valid_rate_pct": 81.4,
+        "video_fps": 60.0,
+        "t_to_64_s": 1.227,
+        "t_to_128_s": 1.66,
+        "notes": "Wave 172 Split-KV FA2: 133.3 Action FPS, T->128 in 1.85s wall"
+      },
+      {
+        "config": "Inkling-2-Mini (Split-KV FA2 3-GPU, 336px HD 60 FPS vid)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 18.1,
+        "valid_interval_ms_p50": 20.1,
+        "speedup_vs_localhost_baseline": 74.5,
+        "speedup_vs_live_chrome_baseline": 96.4,
+        "valid_rate_pct": 84.8,
+        "video_fps": 60.0,
+        "t_to_64_s": 1.443,
+        "t_to_128_s": 2.492,
+        "notes": "Wave 172 9x pixels HD: 55.2 Action FPS, 84.8% valid, T->128 in 2.74s"
+      },
+      {
+        "config": "Inkling-2-Mini (Split-KV FA2 3-GPU, 512px Super-HD 60 FPS vid)",
+        "model": "inkling2-native",
+        "decision_ms_p50": 35.4,
+        "valid_interval_ms_p50": 39.0,
+        "speedup_vs_localhost_baseline": 38.1,
+        "speedup_vs_live_chrome_baseline": 49.3,
+        "valid_rate_pct": 55.7,
+        "video_fps": 60.0,
+        "t_to_64_s": 2.678,
+        "t_to_128_s": 6.055,
+        "notes": "Wave 172 20.9x pixels Super-HD: 28.2 Action FPS, T->128 in 6.59s"
       },
       {
         "config": "DeepSeek-V4.1 (Baseline)",
@@ -391,13 +443,13 @@
       "model": "deepseek-v41-native",
       "passed": true,
       "turns": 67,
-      "wall_seconds": 73.57,
+      "wall_seconds": 102.66,
       "video_fps": 30.0,
-      "live_video_frames_sent": 2082,
+      "live_video_frames_sent": 1622,
       "checks_passed": 34,
       "checks_total": 34,
       "deliverables_exported": 4,
-      "latency_ms_p50": 759.3
+      "latency_ms_p50": 472.1
     },
     "axis3b_multimedia_keynote": {
       "benchmark": "10-Slide Multi-Media Keynote Studio (Terminal FFmpeg + Matplotlib + Drag-and-Drop + PPTX + LibreOffice Visual QA)",

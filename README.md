@@ -25,9 +25,21 @@ Every number below is measured end-to-end on real models and real applications, 
 
 ## Live Demos (100% Real Applications, Pixels Only)
 
-Every recording below runs live against real models — no hidden game memory, no faked clips, and no pausing the clock while thinking. Both our **native macOS desktop app (`clients/ummmlx`)** and **Browser Realtime Studio (`web/live.html`)** ship with the exact same single-pass fused vision, non-blocking async tool queue, and full-duplex voice steering out of the box.
+Every recording below runs live against real models — no hidden game memory, no faked clips, and no pausing the clock while thinking. All showcase videos are `1080p` `H.264` (`yuv420p`, `30–60 FPS`, `+faststart`).
 
-### 1. 10-Slide Multi-Media Keynote Production (Terminal Coding + FFmpeg + Charts + Live Drag-and-Drop + LibreOffice Visual QA)
+### 1. Live `60 FPS` Visual Reflex (`112 px` Sub-10 ms & `336 px` HD `55 FPS`)
+
+[![Live 60 FPS Full-Duplex Visual Reflex on 3xH20 — 112px and 336px HD side by side](docs/media/showcase_60fps_reflex_poster.png)](docs/media/showcase_60fps_reflex.mp4)
+
+Real `1.0×` live capture (followed by `0.25×` slow-motion inspection) on 3×H20 `Inkling-2-Mini` under continuous `60 FPS` video, pure pixels only:
+
+- **`112 px` Fast Reflex**: Peak **`7.5 ms` p50 (`133.3 Action FPS`, `T→128 = 1.85 s`)**; live recorded run reaches **Tile `128` (`score 1,060`) in `2.30 s`** at `14.9 ms` p50 (`67 FPS`).
+- **`336 px` HD Reflex (`9×` Pixels)**: Sustains **`18.1 ms` p50 (`55.2 Action FPS`)** with **`20.1–20.7 ms`** valid-action interval and up to **`84.8%`** valid move accuracy (`T→128 = 2.74 s`).
+- Watch: [1080p@60fps Video (MP4)](docs/media/showcase_60fps_reflex.mp4) · [Preview (GIF)](docs/media/showcase_60fps_reflex.gif) · [112px Raw Log](benchmarks/bench_2048_time/results/report_inkling2-native_w172_splitkv_112px_60fps.json) · [336px HD Raw Log](benchmarks/bench_2048_time/results/report_inkling2-native_w172_splitkv_336px_60fps.json)
+
+---
+
+### 2. 10-Slide Multi-Media Keynote Production (Terminal Coding + FFmpeg + Charts + Live Drag-and-Drop + LibreOffice Visual QA)
 
 [![10-Slide Multi-Media Executive Keynote built via Terminal FFmpeg, Matplotlib, Mouse Drag-and-Drop & LibreOffice Visual QA](docs/media/showcase_multimedia_keynote_poster.png)](docs/media/showcase_multimedia_keynote.mp4)
 
@@ -40,7 +52,7 @@ Pushing full-computer + visual control to the limit in one continuous autonomous
 
 ---
 
-### 2. Autonomous 3D WebGL Action Game (`V1 → V2 → V3` Multi-Round Visual Debug → Live `30 FPS` Boss Victory)
+### 3. Autonomous 3D WebGL Action Game (`V1 → V2 → V3` Multi-Round Visual Debug → Live `30 FPS` Boss Victory)
 
 [![Solstice Vanguard 3D — 3-round model-authored Three.js WebGL2 action game debugged visually and cleared live to Boss Victory](docs/media/showcase_3d_action_dev_play_poster.png)](docs/media/showcase_3d_action_dev_play.mp4)
 
@@ -53,7 +65,7 @@ Zero hand-written game code — `DeepSeek-V4.1` builds, playtests, visually debu
 
 ---
 
-### 3. Winning Classic `1×` *Plants vs. Zombies* (`Level 1-8`, 10 Waves + Huge Flag Wave, Pure Pixels)
+### 4. Winning Classic `1×` *Plants vs. Zombies* (`Level 1-8`, 10 Waves + Huge Flag Wave, Pure Pixels)
 
 [![Plants vs. Zombies Level 1-8 played live at 1.0x real time from pure pixels to Repeater Unlock Victory with 25 plants and 5/5 lawnmowers intact](docs/media/showcase_pvz_hard_1_8_poster.png)](docs/media/showcase_pvz_hard_1_8.mp4)
 
@@ -65,7 +77,7 @@ Full open-source classic **Plants vs. Zombies Level 1-8** (`900×600` 5×9 lawn,
 
 ---
 
-### 4. Winning Brutal `1×` Real-Time Strategy (`Command & Conquer` 18-Target Fortress Assault, `30 FPS`)
+### 5. Winning Brutal `1×` Real-Time Strategy (`Command & Conquer` 18-Target Fortress Assault, `30 FPS`)
 
 [![Command & Conquer Brutal 18-target fortress assault played live at 1x real time to MISSION ACCOMPLISHED](docs/media/showcase_cnc_rts_async_poster.png)](docs/media/showcase_cnc_rts_async.mp4)
 
@@ -77,12 +89,23 @@ A full **Brutal Fortress Assault** (`18` active enemy Nod targets: `4` buildings
 
 ---
 
-### 4. Pure-Vision `2048` Clear (`Tile 2048`) & 5. 2D Write, Visually Debug & Clear (*Terracotta Bastion*, `30 FPS`)
+### 6. SkyDive-Bench v3 (`16 / 16` Single-Computer Tasks · `96 / 96` Checks · `0.0%` Freezes)
 
-| 3. Pure-Vision `2048` Clear (`Tile 2048`, Zero Hidden State) | 4. Write, Visually Debug & Play Its Own Game (*Terracotta Bastion*, `30 FPS`) |
+[![SkyDive-Bench 6 Viral X Showcases Replicated on 1 Computer — plus Hard and Ultra Industrial Tiers](docs/media/showcase_skydive_viral_bench_poster.png)](docs/media/showcase_skydive_viral_bench.mp4)
+
+Reproduces the viral real-time screen-agent archetypes on a single computer with zero external SaaS (`T1–T6`), then escalates into Industrial Hard (`T7–T12`) and Ultra (`T13–T16`):
+
+- **`16 / 16` Tasks · `96 / 96` Objective Checks PASSED (`0.0%` Freezes)**: Lava bucket clutch, `1×` NLE video edit with live voice override + `ffmpeg` export, unpaused fact-check overlay, Notes clone (`553` lines, `0` errors), DAW voice mix, app folder + Swiss clock pivot, 3-file SQLite/HTTP/HTML bugfix in **`5.5 s`** (`480–572 tok/s`), 48-step endurance (`-0.6 ms` drift), and `0%` phishing compromise.
+- Watch: [1080p@30fps Highlight Reel (MP4)](docs/media/showcase_skydive_viral_bench.mp4) · [Suite Docs](benchmarks/sky_viral_bench/README.md) · [Viral Log](benchmarks/sky_viral_bench/results/viral_bench_report.json) · [Ultra Log](benchmarks/sky_viral_bench/results/viral_bench_ultra_report.json)
+
+---
+
+### 7. Pure-Vision `2048` Clear (`Tile 2048`) & 2D Write, Visually Debug & Clear (*Terracotta Bastion*, `30 FPS`)
+
+| Pure-Vision `2048` Clear (`Tile 2048`, `1080p@30fps`) | Write, Visually Debug & Play Its Own Game (*Terracotta Bastion*, `30 FPS`) |
 | :---: | :---: |
 | [![2048 cleared purely from raw pixels](docs/media/showcase_b_2048_fast_poster.png)](docs/media/showcase_b_2048_fast.mp4) | [![Model writes, visually debugs, and plays its own game at 30 FPS](docs/media/showcase_c_code_debug_play_poster.png)](docs/media/showcase_c_code_debug_play.mp4) |
-| **Tile `2048` genuinely cleared from raw screen pixels.**<br>• `DeepSeek-V4.1` authors & compiles its own 332-line C99 bitboard planner from scratch, verifies it on separate seeds, then plays unseen `seed=2048` **purely by reading every rendered JPEG frame** — the hidden grid is never exposed.<br>• **`967 / 967` (`100.00%`) exact 16/16 visual OCR**, **`100.0%`** valid moves, **Score `20,328`**, **`T→2048 = 210.3 s`** (`218.6 ms` vision + `0.27 ms` tool).<br>• For direct neural reflex, 3-GPU interleaved `Inkling-2-Mini` hits **`18.4 ms` p50** under live `30 FPS` video (`T→128 = 4.38 s`).<br>[Solved Video (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Preview GIF](docs/media/showcase_b_2048_fast.gif) · [Model C99 Code](benchmarks/bench_2048_time/results/model_authored_2048_planner.c) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) | **Zero hand-written game code — played to full Stage Clear.**<br>• `DeepSeek-V4.1` writes a multi-wave HTML5 arcade game from scratch with 2-HP armored bricks, a moving patrol bumper, and falling power-ups (**`338` lines in `27.0 s`**, **`0`** console errors).<br>• It opens the game in Chrome, inspects a real screenshot, critiques contrast & paddle proportions, and patches **`+210` real diff lines** (`507` lines in `44.4 s`).<br>• Then it plays its own upgraded game live at **`30 FPS` (`3,354` frames streamed)** for **`241` turns at `336.4 ms` p50**, catches a brass power-up orb, and **clears all `21/21` Wave 1 bricks → `Wave 2` (`STAGE CLEARED`, score `548`)**.<br>[Stage Clear Video (MP4)](docs/media/showcase_c_code_debug_play.mp4) · [Preview GIF](docs/media/showcase_c_code_debug_play.gif) · [V1 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
+| **Tile `2048` genuinely cleared from raw screen pixels.**<br>• `DeepSeek-V4.1` authors & compiles its own 332-line C99 bitboard planner from scratch, verifies it on separate seeds, then plays unseen `seed=2048` **purely by reading every rendered JPEG frame** — the hidden grid is never exposed.<br>• **`967 / 967` (`100.00%`) exact 16/16 visual OCR**, **`100.0%`** valid moves, **Score `20,328`**, **`T→2048 = 210.3 s`** (`218.6 ms` vision + `0.27 ms` tool).<br>• For direct neural reflex, 3-GPU Split-KV `Inkling-2-Mini` hits **`7.5 ms` p50 (`133.3 FPS`)** at `112 px` and **`18.1 ms` (`55.2 FPS`)** at `336 px` HD under live `60 FPS` video.<br>[1080p Solved Video (MP4)](docs/media/showcase_b_2048_fast.mp4) · [Preview GIF](docs/media/showcase_b_2048_fast.gif) · [Model C99 Code](benchmarks/bench_2048_time/results/model_authored_2048_planner.c) · [Raw Log](benchmarks/bench_2048_time/results/report_deepseek-v41-native_vision_agent_2048.json) | **Zero hand-written game code — played to full Stage Clear.**<br>• `DeepSeek-V4.1` writes a multi-wave HTML5 arcade game from scratch with 2-HP armored bricks, a moving patrol bumper, and falling power-ups (**`338` lines in `27.0 s`**, **`0`** console errors).<br>• It opens the game in Chrome, inspects a real screenshot, critiques contrast & paddle proportions, and patches **`+210` real diff lines** (`507` lines in `44.4 s`).<br>• Then it plays its own upgraded game live at **`30 FPS` (`3,354` frames streamed)** for **`241` turns at `336.4 ms` p50**, catches a brass power-up orb, and **clears all `21/21` Wave 1 bricks → `Wave 2` (`STAGE CLEARED`, score `548`)**.<br>[Stage Clear Video (MP4)](docs/media/showcase_c_code_debug_play.mp4) · [Preview GIF](docs/media/showcase_c_code_debug_play.gif) · [V1 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_model_authored.html) · [V2 Code](benchmarks/sky_showcases/results/showcase_c_artifacts/v2_model_upgraded.html) · [Diff](benchmarks/sky_showcases/results/showcase_c_artifacts/v1_to_v2.diff) |
 
 ---
 
@@ -245,7 +268,9 @@ docs/                      Architecture notes, supported models, and deployment 
 
 ## Further Reading
 
-- **SkyDive-Bench (6 Viral X Showcases on 1 Computer)**: [benchmarks/sky_viral_bench/README.md](benchmarks/sky_viral_bench/README.md)
+- **Full-Duplex Design Note**: [Why Full-Duplex Changes How Smart a Screen Agent Looks](docs/articles/umminfer_x_article_v3/article.md)
+- **400G GPUDirect RDMA KV Pool**: [docs/gdr-rdma.md](docs/gdr-rdma.md)
+- **SkyDive-Bench v3 (`16/16` Tasks on 1 Computer)**: [benchmarks/sky_viral_bench/README.md](benchmarks/sky_viral_bench/README.md)
 - **Unified 6-Axis Hard Benchmark Suite**: [benchmarks/eval_suite/README.md](benchmarks/eval_suite/README.md)
 - **Real-World Office & Productivity Workflows**: [benchmarks/sky_office_workflows/README.md](benchmarks/sky_office_workflows/README.md)
 - **Live Demos & Raw Logs**: [benchmarks/sky_showcases/README.md](benchmarks/sky_showcases/README.md)

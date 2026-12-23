@@ -50,6 +50,10 @@ def build_scoreboard() -> dict:
     ink_3gpu_1tok_160 = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w155_3gpu_1tok_160px.json")
     ink_3gpu_1tok_112 = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w155_3gpu_1tok_112px_free.json")
     ink_3gpu_512kv = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w155_3gpu_1tok_112px_512kv.json")
+    ink_w170_60fps = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w170_3gpu_112px_60fps_vid.json")
+    ink_w172_112 = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w172_splitkv_112px_60fps.json")
+    ink_w172_336 = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w172_splitkv_336px_60fps.json")
+    ink_w172_512 = _load("benchmarks/bench_2048_time/results/report_inkling2-native_w172_splitkv_512px_60fps.json")
     ds_base = _load("benchmarks/bench_2048_time/results/report_deepseek-v41-native.json")
     ds_fused = _load("benchmarks/bench_2048_time/results/report_deepseek-v41-native_w154_2_fused_252.json")
     ds_1tok = _load("benchmarks/bench_2048_time/results/report_deepseek-v41-native_w155_dsv41_1tok_160px.json")
@@ -57,7 +61,7 @@ def build_scoreboard() -> dict:
 
     orig_chrome_ms = (chrome_ink_orig or {}).get("latency_ms_p50", 2038.0)
     base_ink_ms = (ink_base or {}).get("best_attempt_decision_ms_p50", 1348.0)
-    fastest_ms = (ink_3gpu_1tok_112 or {}).get("best_attempt_decision_ms_p50") or 18.4
+    fastest_ms = (ink_w172_112 or ink_3gpu_1tok_112 or {}).get("best_attempt_decision_ms_p50") or 7.5
 
     speed_rows = []
     def add_speed(label, rep, notes):
@@ -86,7 +90,11 @@ def build_scoreboard() -> dict:
     add_speed("Inkling-2-Mini (1-Token Reflex, 1 GPU)", ink_1gpu_1tok, "max_new_tokens=1 (0 ms decode), 30 FPS video")
     add_speed("Inkling-2-Mini (3-GPU 1-Token Reflex, 160px)", ink_3gpu_1tok_160, "3 GPUs interleaved, T->64 in 3.47s")
     add_speed("Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 512KV)", ink_3gpu_512kv, "3 GPUs, T->128 in 4.38s (21.2 moves/s)")
-    add_speed("Inkling-2-Mini (3-GPU 1-Token Reflex, 112px Peak)", ink_3gpu_1tok_112, "3 GPUs peak cadence (94.8x vs live median / 110.8x vs early live)")
+    add_speed("Inkling-2-Mini (3-GPU 1-Token Reflex, 112px Peak)", ink_3gpu_1tok_112, "3 GPUs peak cadence (Wave 155, 30 FPS vid)")
+    add_speed("Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 60 FPS vid)", ink_w170_60fps, "Wave 170 60 FPS video, 28.1 ms valid interval")
+    add_speed("Inkling-2-Mini (Split-KV FA2 3-GPU, 112px 60 FPS vid)", ink_w172_112, "Wave 172 Split-KV FA2: 133.3 Action FPS, T->128 in 1.85s wall")
+    add_speed("Inkling-2-Mini (Split-KV FA2 3-GPU, 336px HD 60 FPS vid)", ink_w172_336, "Wave 172 9x pixels HD: 55.2 Action FPS, 84.8% valid, T->128 in 2.74s")
+    add_speed("Inkling-2-Mini (Split-KV FA2 3-GPU, 512px Super-HD 60 FPS vid)", ink_w172_512, "Wave 172 20.9x pixels Super-HD: 28.2 Action FPS, T->128 in 6.59s")
     add_speed("DeepSeek-V4.1 (Baseline)", ds_base, "2-pass ingest+query")
     add_speed("DeepSeek-V4.1 (Single-Pass Fused)", ds_fused, "Fused frame+query")
     add_speed("DeepSeek-V4.1 (1-Token Reflex, 30 FPS)", ds_1tok, "max_new_tokens=1 (0 ms decode), 86.6% valid")

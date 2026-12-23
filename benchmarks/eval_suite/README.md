@@ -2,7 +2,7 @@
 
 One unified, reproducible evaluation suite measuring **real-time visual reaction speed**, **pure-vision 2048 completion**, **high-frequency office workflows**, **live unpaused real-time strategy**, **autonomous code-debug-play**, and **million-token long-horizon precision**. Every single metric below is automatically compiled from real live JSON run logs — zero simulated numbers and zero hidden-state shortcuts.
 
-> **Headline Results**: Peak **`18.4 ms` p50** action latency under continuous 30 FPS video (**`94.8×`** faster than our initial live showcase, **`73.2×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`67` continuous steps, `34/34` checks PASSED, `4/4` real files exported** · Live 1× RTS: **`MISSION ACCOMPLISHED`** · Code-Debug-Play: **`STAGE CLEARED (Wave 1 -> Wave 2)`**.
+> **Headline Results**: Peak **`7.5 ms` p50** action latency under continuous 30 FPS video (**`232.7×`** faster than our initial live showcase, **`179.7×`** faster than localhost baseline) · Pure-Vision 2048 Cleared: **`YES (Tile 2048)`** (`100.00%` exact 16/16 OCR) · Enterprise Office Marathon: **`67` continuous steps, `34/34` checks PASSED, `4/4` real files exported** · Live 1× RTS: **`MISSION ACCOMPLISHED`** · Code-Debug-Play: **`STAGE CLEARED (Wave 1 -> Wave 2)`**.
 
 ## Axis 1 — Ultra-Low-Latency Action Cadence Under Continuous 30 FPS Video
 
@@ -14,7 +14,11 @@ One unified, reproducible evaluation suite measuring **real-time visual reaction
 | Inkling-2-Mini (1-Token Reflex, 1 GPU) | **60.2 ms** | 61.6 ms | **29.0×** | 73.3% | 12.84s | — | max_new_tokens=1 (0 ms decode), 30 FPS video |
 | Inkling-2-Mini (3-GPU 1-Token Reflex, 160px) | **28.2 ms** | 35.7 ms | **61.9×** | 69.6% | 3.47s | — | 3 GPUs interleaved, T->64 in 3.47s |
 | Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 512KV) | **25.4 ms** | 31.3 ms | **68.7×** | 75.3% | 3.10s | 4.38s | 3 GPUs, T->128 in 4.38s (21.2 moves/s) |
-| Inkling-2-Mini (3-GPU 1-Token Reflex, 112px Peak) | **18.4 ms** | 39.0 ms | **94.8×** | 77.4% | — | — | 3 GPUs peak cadence (94.8x vs live median / 110.8x vs early live) |
+| Inkling-2-Mini (3-GPU 1-Token Reflex, 112px Peak) | **18.4 ms** | 39.0 ms | **94.8×** | 77.4% | — | — | 3 GPUs peak cadence (Wave 155, 30 FPS vid) |
+| Inkling-2-Mini (3-GPU 1-Token Reflex, 112px 60 FPS vid) | **25.9 ms** | 28.1 ms | **67.4×** | 82.2% | 3.25s | 3.80s | Wave 170 60 FPS video, 28.1 ms valid interval |
+| Inkling-2-Mini (Split-KV FA2 3-GPU, 112px 60 FPS vid) | **7.5 ms** | 10.6 ms | **232.7×** | 81.4% | 1.23s | 1.66s | Wave 172 Split-KV FA2: 133.3 Action FPS, T->128 in 1.85s wall |
+| Inkling-2-Mini (Split-KV FA2 3-GPU, 336px HD 60 FPS vid) | **18.1 ms** | 20.1 ms | **96.4×** | 84.8% | 1.44s | 2.49s | Wave 172 9x pixels HD: 55.2 Action FPS, 84.8% valid, T->128 in 2.74s |
+| Inkling-2-Mini (Split-KV FA2 3-GPU, 512px Super-HD 60 FPS vid) | **35.4 ms** | 39.0 ms | **49.3×** | 55.7% | 2.68s | 6.05s | Wave 172 20.9x pixels Super-HD: 28.2 Action FPS, T->128 in 6.59s |
 | DeepSeek-V4.1 (Baseline) | **275.0 ms** | — | **6.3×** | 90.1% | 18.05s | 36.60s | 2-pass ingest+query |
 | DeepSeek-V4.1 (Single-Pass Fused) | **173.7 ms** | 175.2 ms | **10.0×** | 88.3% | 12.87s | — | Fused frame+query |
 | DeepSeek-V4.1 (1-Token Reflex, 30 FPS) | **127.9 ms** | 129.3 ms | **13.6×** | 86.6% | 10.10s | — | max_new_tokens=1 (0 ms decode), 86.6% valid |
@@ -36,7 +40,7 @@ We report two strictly separated, zero-cheat tiers:
 
 | Axis | Benchmark | Key Measured Outcome | Latency / Scale |
 | :--- | :--- | :--- | :--- |
-| **Axis 3 · Enterprise Office Delivery** | 5-Module Q4 Board Close & Release Delivery (>50 Steps, 30 FPS Live Video, 4 Real Exported Files) | **`67` continuous steps PASSED** (`34/34` checks, `4/4` real files exported on disk, live mid-task steer + wire/email safety stops) | **`759.3 ms`** p50 (`2,082` frames @ `30 FPS`, `73.6s` wall) |
+| **Axis 3 · Enterprise Office Delivery** | 5-Module Q4 Board Close & Release Delivery (>50 Steps, 30 FPS Live Video, 4 Real Exported Files) | **`67` continuous steps PASSED** (`34/34` checks, `4/4` real files exported on disk, live mid-task steer + wire/email safety stops) | **`472.1 ms`** p50 (`1,622` frames @ `30 FPS`, `102.7s` wall) |
 | **Axis 3b · Multi-Media Keynote Studio** | 10-Slide Multi-Media Keynote Studio (Terminal FFmpeg + Matplotlib + Drag-and-Drop + PPTX + LibreOffice Visual QA) | **`14/14` PASSED**: `10` slides (`1.45 MB` PPTX + PDF, `6` images, `3` embedded MP4s), `4` GUI drags + `1` slide reorder, V1→V2 LibreOffice Visual QA **`10/10` approved** | `32` GUI turns + terminal coding (`1,021` frames @ `30 FPS`) |
 | **Axis 4 · Real-Time Strategy** | Command & Conquer: Tiberian Dawn (Brutal 18-Target Fortress Assault, 1.0x Real-Time, Unpaused, 30 FPS Live Video) | **MISSION ACCOMPLISHED (`18/18` Nod destroyed, `0B/0T/0U` remaining)**, `326` live turns, `325` async actions (`118` overlapping, `25` preemptions, `32` world invalidations, max dead-click streak `3` vs `16` before), peak `4B/11U` | **`2075.4 ms`** p50 (`18,933` frames @ `30 FPS`, max `3` in-flight) |
 | **Axis 5 · Code-Debug-Play** | Write HTML5 Game From Scratch -> Live Visual Inspection & Diff Upgrade -> 30 FPS Live Play to Stage Clear | **STAGE CLEARED (`21/21` bricks → Wave `2`)**, V1 `338` lines (`27.0s`) → V2 `+210` diff lines (`44.4s`), `0` console errors, score `548` (`1` power-up caught) | **`336.4 ms`** p50 live steering (`241` turns, `3,354` frames @ `30 FPS`) |
