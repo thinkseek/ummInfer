@@ -235,7 +235,7 @@ void OpenAIApi::Impl::install_routes() {
   };
 
   server_.Get("/health",
-               [this, in_flight_count, drain_is_active](
+               [in_flight_count, drain_is_active](
                    const httplib::Request&, httplib::Response& res) {
                  const size_t in_flight = in_flight_count();
                  const bool draining = drain_is_active();

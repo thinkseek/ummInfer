@@ -127,12 +127,6 @@ def build_items_and_meta(rep: dict):
                 if not tr.get("moved", True):
                     tag += " · blocked"
                 items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 2.0})
-    elif kind == "dino_live":
-        for tr in rep.get("turns_trace", []):
-            act = tr.get("action", "wait")
-            if act in ("jump", "duck"):
-                tag = f"{act}   {tr['total_ms']:.0f} ms"
-                items.append({"t": float(tr["t_video"]), "who": "model", "text": tag, "life": 1.7})
     elif kind in ("C_Code_Debug_Play", "Code_Debug_Play", "3D_Action_Dev_Debug_Boss"):
         for tr in rep.get("play_log", []):
             acts = [a for a in tr.get("actions", []) if a not in ("wait", "none")]
@@ -180,17 +174,6 @@ def build_audio(rep: dict, total_s: float, speed: float, wav_path: Path):
                 if tr.get("max_tile", 0) > prev_max and prev_max > 0:
                     add(ts + 0.02, tick(0.24, 880, 14, 0.14) + tick(0.24, 1320, 16, 0.07))
                 prev_max = max(prev_max, tr.get("max_tile", 0))
-    elif kind == "dino_live":
-        passed_100 = False
-        for tr in rep.get("turns_trace", []):
-            ts = float(tr["t_video"]) / speed
-            if tr.get("action") == "jump":
-                add(ts, tick(0.065, 620, 38, 0.13))
-            elif tr.get("action") == "duck":
-                add(ts, tick(0.055, 380, 44, 0.10))
-            if not passed_100 and tr.get("score", 0) >= 100:
-                passed_100 = True
-                add(ts + 0.03, tick(0.24, 880, 14, 0.15) + tick(0.24, 1320, 16, 0.08))
     elif kind in ("C_Code_Debug_Play", "Code_Debug_Play", "3D_Action_Dev_Debug_Boss"):
         for tr in rep.get("play_log", []):
             ts = tr["t_video"] / speed
@@ -249,29 +232,6 @@ def render_overlay(kind: str, rep: dict, t_src: float, t_out: float, speed: floa
         shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
         shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
 
-    elif kind == "dino_live":
-        # Light #f7f7f7 Chrome background -> crisp dark espresso ink text, zero boxes!
-        turns = rep.get("turns_trace", [])
-        cur_score = 0
-        cur_spd = 6.0
-        cleared = 0
-        for tr in turns:
-            if float(tr["t_video"]) <= t_src:
-                cur_score = tr.get("score", cur_score)
-                cur_spd = tr.get("speed", cur_spd)
-                if tr.get("action") == "jump" and not tr.get("crashed", False):
-                    cleared += 1
-            else:
-                break
-        if t_out < 3.0:
-            a = ease(t_out / 0.45) * ease((3.0 - t_out) / 0.6)
-            shadow_text(d, (64, H - 185), "Chrome Dino Run · Live 1×", SERIF_BIG, DARK_TEXT, a, dark_bg=False)
-            shadow_text(d, (68, H - 102), f"{rep['model']} on ummInfer  ·  pure-pixel streaming reflexes", SERIF_MID, DARK_TEXT, a * 0.88, dark_bg=False)
-        line1 = f"Chrome Dino Run    score {cur_score:03d}    {cleared} jumps cleared    speed {cur_spd:.1f}x"
-        line2 = f"{rep['model']}  ·  median {rep['total_ms_p50']:.0f} ms e2e (~{max(120.0, rep['total_ms_p50'] - 45.0):.0f} ms server)  ·  1x real time  ·  $0 quota"
-        shadow_text(d, (54, 42), line1, SANS, DARK_TEXT, 0.94, dark_bg=False)
-        shadow_text(d, (54, 76), line2, SANS_SM, DARK_TEXT, 0.76, dark_bg=False)
-
     elif kind == "3D_Action_Dev_Debug_Boss":
         if t_out < 3.6:
             a = ease(t_out / 0.5) * ease((3.6 - t_out) / 0.7)
@@ -311,14 +271,6 @@ def render_end_card(base: Image.Image, kind: str, rep: dict, alpha: float) -> Im
             (SERIF_BIG, "2048 · Pure-Vision Speedrun"),
             (SERIF_MID, f"{rep['turns']} live moves  ·  best score {rep['best_score']}  ·  max tile {rep['best_tile']}"),
             (SERIF_MID, f"median {rep['latency_ms_p50']:.0f} ms/move  (first 50: {rep['latency_ms_first50_p50']:.0f} ms -> last 50: {rep['latency_ms_last50_p50']:.0f} ms)"),
-            (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
-        ]
-    elif kind == "dino_live":
-        cleared = sum(1 for tr in rep.get("turns_trace", []) if tr.get("action") == "jump" and not tr.get("crashed", False))
-        lines = [
-            (SERIF_BIG, "Chrome Dino Run · Live 1×"),
-            (SERIF_MID, f"{cleared} consecutive cacti cleared  ·  score {rep['best_score']}  ·  100% pure pixels"),
-            (SERIF_MID, f"median {rep['total_ms_p50']:.0f} ms e2e (~{max(120.0, rep['total_ms_p50'] - 45.0):.0f} ms on server)  ·  zero DOM access"),
             (SANS, f"ummInfer  ·  {rep['model']}  ·  $0 quota burned  ·  github.com/thinkseek/ummInfer"),
         ]
     elif kind == "cnc_rts_async":

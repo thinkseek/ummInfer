@@ -43,12 +43,6 @@ std::string number(double value) {
   return buffer;
 }
 
-int64_t epoch_millis() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
 }  // namespace
 
 // ---- histogram -----------------------------------------------------------
@@ -142,7 +136,6 @@ struct NvmlMemory {
 };
 constexpr int kNvmlSuccess = 0;
 constexpr int kNvmlTemperatureGpu = 0;
-constexpr int kNvmlClockGraphics = 0;
 constexpr int kNvmlClockSm = 1;
 constexpr int kNvmlClockMemory = 2;
 

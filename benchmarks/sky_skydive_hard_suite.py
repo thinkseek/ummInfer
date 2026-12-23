@@ -3,8 +3,7 @@
 """12-case hard Skydive real-world desktop-video + tool-action stress suite.
 
 Drives the live native stack (deepseek-v41-native) through the single
-`visual_shared` WebSocket path, matching benchmarks/sky_agent_20case_suite.py
-and benchmarks/sky_16k_video_bench.py exactly: stdlib WS client + Pillow only.
+`visual_shared` WebSocket path using stdlib WS client + Pillow only.
 
 Every input_screen_frame carries an exact float ``timestamp_sec`` and every
 action frame carries red ``[n]`` Set-of-Mark badges plus matching AX elements.

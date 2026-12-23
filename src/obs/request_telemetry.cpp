@@ -89,14 +89,6 @@ const char* execution_name(NativeTelemetryExecution execution) {
   return "unknown";
 }
 
-Value integer_or_null(bool present, uint64_t value) {
-  if (!present || value > static_cast<uint64_t>(
-                              std::numeric_limits<int64_t>::max())) {
-    return Value();
-  }
-  return Value(static_cast<int64_t>(value));
-}
-
 Value uncovered_stage(const std::string& request_id, const std::string& stage,
                       const char* lifecycle, const std::string& reason) {
   Value::Map out;
