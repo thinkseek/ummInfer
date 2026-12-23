@@ -17,8 +17,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ca-certificates curl xz-utils python3 \
-            libzmq3-dev libmsgpack-dev libcurl4-openssl-dev \
+            libssl-dev zlib1g-dev libzmq3-dev libmsgpack-dev \
             libwebsockets-dev nlohmann-json3-dev
+
+      - name: Cache libcurl with WebSocket support
+        id: cache-curl-ws
+        uses: actions/cache@v4
+        with:
+          path: /opt/curl-ws
+          key: ubuntu-24.04-curl-8.12.1-ws-v1
+
+      - name: Build libcurl 8.12.1 with WebSocket support
+        if: steps.cache-curl-ws.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/curl-8.12.1.tar.xz \
+            https://curl.se/download/curl-8.12.1.tar.xz
+          tar -C /tmp -xJf /tmp/curl-8.12.1.tar.xz
+          cd /tmp/curl-8.12.1
+          ./configure --prefix=/opt/curl-ws --with-openssl --enable-websockets \
+            --disable-ldap --disable-ldaps --disable-manual --disable-docs \
+            --without-libpsl --without-brotli --without-zstd --without-nghttp2
+          make -j"$(nproc)"
+          sudo make install
+          rm -rf /tmp/curl-8.12.1 /tmp/curl-8.12.1.tar.xz
 
       - name: Install Zig 0.16.0
         run: |
@@ -29,16 +50,16 @@ jobs:
 
       - name: Pin cpp-httplib 0.65.0
         run: |
-          sudo mkdir -p /opt/umminfer/include
+          sudo mkdir -p /opt/umminfer/include /opt/umminfer/lib
           sudo curl -fsSL -o /opt/umminfer/include/httplib.h \
             https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.65.0/httplib.h
           sudo ln -sfn /usr/include/nlohmann /opt/umminfer/include/nlohmann
 
       - name: Build and run Zig contract and smoke tests
         run: |
-          zig build -Ddeps-prefix=/opt/umminfer
-          zig build test -Ddeps-prefix=/opt/umminfer
-          zig build smoke -Ddeps-prefix=/opt/umminfer
+          zig build -Ddeps-prefix=/opt/umminfer -Dcurl-prefix=/opt/curl-ws
+          zig build test -Ddeps-prefix=/opt/umminfer -Dcurl-prefix=/opt/curl-ws
+          zig build smoke -Ddeps-prefix=/opt/umminfer -Dcurl-prefix=/opt/curl-ws
 
       - name: Build and run native stage host CTest
         run: |
@@ -70,11 +91,13 @@ jobs:
           '
 
   macos-client:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - name: Run Swift client tests
         working-directory: clients/ummmlx
+        env:
+          UMM_SKIP_HARDWARE_AUDIO_TESTS: "1"
         run: swift test
