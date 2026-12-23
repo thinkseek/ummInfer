@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Diagram 1 — Half-Duplex vs Full-Duplex Control Leap</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1200px; height: 620px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    color: #0f172a; overflow: hidden;
+  }
+  .canvas {
+    width: 1200px; height: 620px; background: #ffffff;
+    padding: 36px 46px 32px 46px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .header {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    border-bottom: 2px solid #e2e8f0; padding-bottom: 14px;
+  }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
+  .legend { display: flex; gap: 16px; font-size: 12px; font-weight: 700; color: #475569; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+
+  .table-wrap {
+    flex: 1; margin: 20px 0 14px 0;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .row {
+    display: grid; grid-template-columns: 225px 1fr 48px 1fr 150px;
+    align-items: center; gap: 10px;
+  }
+  .row.head {
+    font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em;
+    color: #64748b; padding-bottom: 4px;
+  }
+  .dim {
+    font-size: 14px; font-weight: 800; color: #0f172a;
+  }
+  .dim span { display: block; font-size: 11.5px; font-weight: 500; color: #64748b; margin-top: 2px; }
+  .before {
+    border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 12px 15px;
+    background: #f8fafc; font-size: 13px; color: #475569; line-height: 1.35;
+  }
+  .before b { color: #1e293b; font-size: 14px; }
+  .arr { text-align: center; font-size: 22px; font-weight: 900; color: #c84b31; }
+  .after {
+    border: 2px solid #1d4ed8; border-radius: 10px; padding: 12px 15px;
+    background: #eff6ff; font-size: 13px; color: #1e293b; line-height: 1.35;
+  }
+  .after.hero {
+    border-color: #b5381f; background: #c84b31; color: #fff5f2;
+  }
+  .after b { color: #1d4ed8; font-size: 14.5px; }
+  .after.hero b { color: #ffffff; }
+  .gain {
+    text-align: center; font-size: 13px; font-weight: 900; padding: 9px 10px;
+    border-radius: 9px; background: #f0fdf4; border: 1.5px solid #15803d; color: #15803d;
+  }
+  .gain.hero { background: #fff5f2; border-color: #c84b31; color: #c84b31; }
+
+  .footer {
+    display: flex; justify-content: space-between; font-size: 11.5px; color: #64748b;
+    border-top: 1px solid #e2e8f0; padding-top: 10px; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div>
+      <div class="title">How Full-Duplex Control Transforms Real Agent Behavior</div>
+      <div class="subtitle">Before-and-after live measurements on identical apps, games, and pure-pixel rules</div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#94a3b8"></i>Half-Duplex Baseline</span>
+      <span><i class="dot" style="background:#1d4ed8"></i>Full-Duplex Control</span>
+      <span><i class="dot" style="background:#c84b31"></i>Headline Shift</span>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <div class="row head">
+      <div>Capability Dimension</div>
+      <div>Before · Turn-Based Screen Agent</div>
+      <div></div>
+      <div>After · Full-Duplex ummInfer</div>
+      <div style="text-align:center">Measured Shift</div>
+    </div>
+
+    <div class="row">
+      <div class="dim">Reflex Reaction<span>2048 live video (pixels only)</span></div>
+      <div class="before"><b>1,745 ms</b> per move (0.6 FPS) · Tile 128 took 188.6 s</div>
+      <div class="arr">&#8594;</div>
+      <div class="after hero"><b>7.5 ms</b> p50 (133 FPS) · 336px HD at <b>18.1 ms</b> · Tile 128 in <b>1.85 s</b></div>
+      <div class="gain hero">232.7x faster</div>
+    </div>
+
+    <div class="row">
+      <div class="dim">Desktop Click &amp; Accuracy<span>720p UI + 160px reflex</span></div>
+      <div class="before"><b>127.9 ms</b> reflex (86.6% valid) · <b>237.9 ms</b> 720p clicks</div>
+      <div class="arr">&#8594;</div>
+      <div class="after"><b>58.2 ms</b> reflex (<b>92.7% valid</b>) · <b>173.3 ms</b> 720p at <b>0.0 px error</b></div>
+      <div class="gain">2.2x + 0.0 px</div>
+    </div>
+
+    <div class="row">
+      <div class="dim">Stale Clicks &amp; Freezes<span>Unpaused 1x Command &amp; Conquer</span></div>
+      <div class="before">Up to <b>16x dead clicks</b> on dead units · <b>47.8 s</b> in &gt;1.5 s stalls</div>
+      <div class="arr">&#8594;</div>
+      <div class="after">Max <b>0–2 dead clicks</b> · stalls cut to <b>4.6 s</b> · <b>118 concurrent</b> turns</div>
+      <div class="gain">-90.4% stalls</div>
+    </div>
+
+    <div class="row">
+      <div class="dim">Voice Steering &amp; Safety<span>Live interruption &amp; risky shortcuts</span></div>
+      <div class="before">Waits for slow turn to finish · Safety cards stuck on speech</div>
+      <div class="arr">&#8594;</div>
+      <div class="after"><b>&lt;150 ms</b> voice halt · Mid-task steer · Spoken <b>allow / cancel</b></div>
+      <div class="gain">Hands-free</div>
+    </div>
+
+    <div class="row">
+      <div class="dim">Long-Horizon Stability<span>48-step to 926-step marathons</span></div>
+      <div class="before">Context fills up · Slows down and loses track after ~20 steps</div>
+      <div class="arr">&#8594;</div>
+      <div class="after"><b>-0.6 ms drift</b> over 48 steps · <b>926 steps</b> (1.79M tokens) · <b>0 freezes</b></div>
+      <div class="gain">O(1) memory</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>ummInfer · Measured live on real Chrome, macOS desktop, and unmodified HTML5/3D games</span>
+    <span>Every figure backed by archived JSON run logs in repo</span>
+  </div>
+</div>
+</body>
+</html>
