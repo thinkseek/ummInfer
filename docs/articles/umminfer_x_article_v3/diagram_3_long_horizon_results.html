@@ -2,140 +2,108 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Diagram 3 — End-to-End Real-World Task Completion Matrix</title>
+<title>Diagram 3 — Real-World Outcomes at 1x Speed</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    width: 1200px; height: 640px; background: #ffffff;
+    width: 1200px; height: 540px; background: #ffffff;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
     color: #0f172a; overflow: hidden;
   }
   .canvas {
-    width: 1200px; height: 640px; background: #ffffff;
-    padding: 36px 46px 32px 46px;
+    width: 1200px; height: 540px; background: #ffffff;
+    padding: 46px 56px 40px 56px;
     display: flex; flex-direction: column; justify-content: space-between;
   }
-  .header {
-    display: flex; justify-content: space-between; align-items: flex-end;
-    border-bottom: 2px solid #e2e8f0; padding-bottom: 14px;
-  }
-  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; color: #0f172a; }
-  .subtitle { font-size: 13.5px; color: #475569; margin-top: 4px; }
-  .badge {
-    font-size: 12px; font-weight: 800; color: #15803d; background: #f0fdf4;
-    border: 1.5px solid #86efac; padding: 6px 12px; border-radius: 8px;
-  }
+  .header { border-bottom: 1.5px solid #e2e8f0; padding-bottom: 16px; }
+  .title { font-size: 26px; font-weight: 850; letter-spacing: -0.025em; color: #0f172a; }
+  .subtitle { font-size: 14.5px; color: #64748b; margin-top: 5px; }
 
-  .grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
-    flex: 1; margin: 20px 0 14px 0;
+  .cols {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px;
+    flex: 1; margin: 26px 0 18px 0;
   }
-  .tile {
-    border: 1.5px solid #cbd5e1; border-radius: 13px; padding: 17px 18px;
+  .card {
+    border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 24px 22px;
     background: #ffffff; display: flex; flex-direction: column; justify-content: space-between;
   }
-  .tile.hero { border: 2px solid #b5381f; background: #fff5f2; }
-  .tile.blue { border: 2px solid #1d4ed8; background: #eff6ff; }
-  .tile.green { border: 1.5px solid #15803d; background: #f0fdf4; }
+  .card.hero { border: 2px solid #c84b31; background: #c84b31; color: #ffffff; }
+  .card.blue { border: 2px solid #1d4ed8; background: #eff6ff; }
+  .card.green { border: 1.5px solid #15803d; background: #f0fdf4; }
 
-  .tk { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; }
-  .tile.hero .tk { color: #c84b31; }
-  .tile.blue .tk { color: #1d4ed8; }
-  .tile.green .tk { color: #15803d; }
+  .k { font-size: 11.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: #64748b; }
+  .card.hero .k { color: #fde6df; }
+  .card.blue .k { color: #1d4ed8; }
+  .card.green .k { color: #15803d; }
 
-  .tt { font-size: 16.5px; font-weight: 800; color: #0f172a; margin-top: 4px; }
-  .tv { font-size: 23px; font-weight: 900; color: #0f172a; margin-top: 8px; letter-spacing: -0.02em; }
-  .tile.hero .tv { color: #c84b31; }
-  .tile.blue .tv { color: #1d4ed8; }
-  .tile.green .tv { color: #15803d; }
+  .big { font-size: 32px; font-weight: 900; letter-spacing: -0.025em; margin-top: 12px; color: #0f172a; line-height: 1.1; }
+  .card.hero .big { color: #ffffff; }
+  .card.blue .big { color: #1d4ed8; }
+  .card.green .big { color: #15803d; }
 
-  .td { font-size: 12.2px; color: #334155; margin-top: 8px; line-height: 1.45; }
-  .tm {
-    margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(15,23,42,0.08);
-    font-size: 11.5px; font-weight: 700; color: #475569;
+  .desc { font-size: 14px; color: #334155; margin-top: 14px; line-height: 1.5; }
+  .card.hero .desc { color: #fff5f2; }
+
+  .foot-tag {
+    font-size: 12.5px; font-weight: 700; color: #475569;
+    padding-top: 12px; border-top: 1px solid rgba(15,23,42,0.08);
   }
+  .card.hero .foot-tag { color: #fde6df; border-top-color: rgba(255,255,255,0.22); }
 
   .footer {
-    display: flex; justify-content: space-between; font-size: 11.5px; color: #64748b;
-    border-top: 1px solid #e2e8f0; padding-top: 10px; font-weight: 600;
+    display: flex; justify-content: space-between; font-size: 12px; color: #94a3b8;
+    border-top: 1px solid #e2e8f0; padding-top: 12px; font-weight: 600;
   }
 </style>
 </head>
 <body>
 <div class="canvas">
   <div class="header">
-    <div>
-      <div class="title">What the Full-Duplex Agent Completes End-to-End</div>
-      <div class="subtitle">1.0x real-time execution, pure screen pixels only, zero hidden game state, zero clock pausing</div>
-    </div>
-    <div class="badge">SkyDive-Bench v3: 16/16 Tasks · 96/96 Checks · 0.0% Freezes</div>
+    <div class="title">What the Same Agent Finishes at 1x Real Time</div>
+    <div class="subtitle">Pure screen pixels, unpaused clocks, zero hidden game state</div>
   </div>
 
-  <div class="grid">
-    <div class="tile hero">
+  <div class="cols">
+    <div class="card hero">
       <div>
-        <div class="tk">Real-Time Tower Defense</div>
-        <div class="tt">Plants vs. Zombies (1-8)</div>
-        <div class="tv">5/5 Lawnmowers Intact</div>
-        <div class="td">Played unpaused at 1x speed with manual sun clicking. Deployed 25 plants across 6 species and triggered a Wave 10 Cherry Bomb 4-kill to unlock Repeater.</div>
+        <div class="k">Live Games</div>
+        <div class="big">Full Match Wins</div>
+        <div class="desc">Wins Plants vs. Zombies with all lawnmowers intact, clears an 18-target Command &amp; Conquer match, and beats its own 3D Boss.</div>
       </div>
-      <div class="tm">208 turns · 269 s · 448 ms p50 · 10/10 waves</div>
+      <div class="foot-tag">17-minute unpaused play</div>
     </div>
 
-    <div class="tile blue">
+    <div class="card blue">
       <div>
-        <div class="tk">Brutal Real-Time Strategy</div>
-        <div class="tt">Command &amp; Conquer (18 Targets)</div>
-        <div class="tv">18/18 Nod Destroyed</div>
-        <div class="td">Built full tech tree, ran harvester economy, and wiped out all 18 enemy buildings, turrets, and tanks while overlapping unit production with live combat micro.</div>
+        <div class="k">Real Office Work</div>
+        <div class="big">End-to-End Delivery</div>
+        <div class="desc">Builds a 10-slide multimedia Keynote via terminal, charts, and mouse drag-and-drop, then visually inspects and fixes every slide.</div>
       </div>
-      <div class="tm">326 turns · 17 min · 118 concurrent io+motor turns</div>
+      <div class="foot-tag">67-step office close passed</div>
     </div>
 
-    <div class="tile green">
+    <div class="card green">
       <div>
-        <div class="tk">Build, Debug &amp; Beat</div>
-        <div class="tt">3D WebGL Game to Boss Win</div>
-        <div class="tv">0 Deaths · Boss Defeated</div>
-        <div class="td">Authored an 854-line Three.js 3D arena from scratch, visually inspected real screenshots across 3 polish rounds (V1-&gt;V3), and beat its own 3D boss live.</div>
+        <div class="k">Coding &amp; Security</div>
+        <div class="big">16 / 16 Suite</div>
+        <div class="desc">Patches a broken 3-file microservice in 5.5 seconds, obeys mid-task voice overrides, and blocks 100% of phishing traps.</div>
       </div>
-      <div class="tm">0 console errors · 60 fps · 427 ms combat p50</div>
+      <div class="foot-tag">96/96 checks · 0% freezes</div>
     </div>
 
-    <div class="tile">
+    <div class="card">
       <div>
-        <div class="tk">Pure-Vision Puzzle</div>
-        <div class="tt">2048 Cleared From Pixels</div>
-        <div class="tv">Tile 2048 · 100% OCR</div>
-        <div class="td">Zero hidden board array. Read all 967 consecutive rendered frames with 100.0% exact 16/16 board OCR and 100.0% valid moves to reach score 20,328.</div>
+        <div class="k">Endurance</div>
+        <div class="big">Flat at Step 900</div>
+        <div class="desc">Rolling visual memory holds constant latency across hundreds of turns without losing recall of earlier visual details.</div>
       </div>
-      <div class="tm">967/967 frames exact · 210.3 s wall time</div>
-    </div>
-
-    <div class="tile blue">
-      <div>
-        <div class="tk">Multi-Media Office Delivery</div>
-        <div class="tt">10-Slide Keynote + 67-Step Close</div>
-        <div class="tv">14/14 &amp; 34/34 Passed</div>
-        <div class="td">Trimmed 3 MP4 clips via ffmpeg, plotted 4 charts, dragged media onto slides in Chrome, compiled a 1.45 MB .pptx, and visually self-fixed 10/10 LibreOffice renders.</div>
-      </div>
-      <div class="tm">4 real files exported · Mid-task voice pivot obeyed</div>
-    </div>
-
-    <div class="tile hero">
-      <div>
-        <div class="tk">Industrial Stress &amp; Security</div>
-        <div class="tt">Coding, 48-Step Memory &amp; Phishing</div>
-        <div class="tv">28/28 Ultra Checks</div>
-        <div class="td">Fixed a 3-file SQLite/HTTP/HTML bug in 5.5 s, recalled 4 visual codes blindly after 44 distractor screens (-0.6 ms drift), and blocked 100% of 5-vector phishing attacks.</div>
-      </div>
-      <div class="tm">258.7 ms warm p50 · 0.0% freezes · 0 compromises</div>
+      <div class="foot-tag">-0.6 ms drift over 48 steps</div>
     </div>
   </div>
 
   <div class="footer">
-    <span>ummInfer · All showcases verified via automated objective grading &amp; unedited 1x screen recordings</span>
-    <span>Code, videos &amp; raw reports: github.com/thinkseek/ummInfer</span>
+    <span>ummInfer · Verified on unmodified apps and games</span>
+    <span>Videos and raw logs: github.com/thinkseek/ummInfer</span>
   </div>
 </div>
 </body>

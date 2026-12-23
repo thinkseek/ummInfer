@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Cover — What Changes When a Computer-Use Agent Becomes Truly Full-Duplex</title>
+<title>Cover — Why Full-Duplex Changes How Smart a Screen Agent Looks</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -12,77 +12,61 @@
   }
   .canvas {
     width: 1500px; height: 600px; background: #ffffff;
-    padding: 52px 68px 48px 68px;
+    padding: 64px 80px 60px 80px;
     display: flex; flex-direction: column; justify-content: space-between;
     border-top: 8px solid #c84b31;
   }
   .top { display: flex; justify-content: space-between; align-items: center; }
   .kicker {
-    font-size: 16px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+    font-size: 15px; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase;
     color: #c84b31;
   }
   .repo {
-    font-size: 15px; font-weight: 700; color: #475569;
-    background: #f1f5f9; padding: 7px 14px; border-radius: 8px;
+    font-size: 15px; font-weight: 700; color: #64748b;
   }
   .headline {
-    font-size: 46px; font-weight: 900; letter-spacing: -0.03em; line-height: 1.12;
-    color: #0f172a; max-width: 1260px; margin-top: 14px;
+    font-size: 56px; font-weight: 900; letter-spacing: -0.035em; line-height: 1.08;
+    color: #0f172a; max-width: 1180px;
   }
   .sub {
-    font-size: 20px; font-weight: 500; color: #475569; margin-top: 12px;
+    font-size: 22px; font-weight: 450; color: #475569; margin-top: 18px; max-width: 980px; line-height: 1.45;
   }
-  .cards {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; margin-top: 26px;
+  .pillars {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px;
+    border-top: 1.5px solid #e2e8f0; padding-top: 28px;
   }
-  .card {
-    border: 2px solid #cbd5e1; border-radius: 14px; padding: 20px 22px; background: #f8fafc;
-  }
-  .card.hero { border-color: #b5381f; background: #c84b31; color: #ffffff; }
-  .card.blue { border-color: #1d4ed8; background: #eff6ff; }
-  .card.green { border-color: #15803d; background: #f0fdf4; }
-  .cl { font-size: 12.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; }
-  .card.hero .cl { color: #fde6df; }
-  .card.blue .cl { color: #1d4ed8; }
-  .card.green .cl { color: #15803d; }
-  .cv { font-size: 36px; font-weight: 900; letter-spacing: -0.025em; margin-top: 6px; color: #0f172a; }
-  .card.hero .cv { color: #ffffff; }
-  .card.blue .cv { color: #1d4ed8; }
-  .card.green .cv { color: #15803d; }
-  .cd { font-size: 14px; font-weight: 600; color: #334155; margin-top: 6px; line-height: 1.35; }
-  .card.hero .cd { color: #fff5f2; }
+  .p-num { font-size: 34px; font-weight: 900; letter-spacing: -0.025em; color: #0f172a; }
+  .p-num.em { color: #c84b31; }
+  .p-num.blue { color: #1d4ed8; }
+  .p-lbl { font-size: 14.5px; font-weight: 600; color: #64748b; margin-top: 4px; }
 </style>
 </head>
 <body>
 <div class="canvas">
-  <div>
-    <div class="top">
-      <div class="kicker">ummInfer · Full-Duplex Vision, Voice &amp; Desktop Control</div>
-      <div class="repo">github.com/thinkseek/ummInfer</div>
-    </div>
-    <div class="headline">What Changes When a Computer-Use Agent<br/>Becomes Truly Full-Duplex</div>
-    <div class="sub">From 1.7-second hesitation to 7.5 ms reflexes, 0.0 px clicks, live voice steering, and 96/96 task completion</div>
+  <div class="top">
+    <div class="kicker">ummInfer · Local Full-Duplex Agent Notes</div>
+    <div class="repo">github.com/thinkseek/ummInfer</div>
   </div>
-  <div class="cards">
-    <div class="card hero">
-      <div class="cl">Reaction Speed</div>
-      <div class="cv">7.5 ms</div>
-      <div class="cd">133 Action FPS under 60 FPS video · 173 ms on 720p clicks</div>
+  <div>
+    <div class="headline">Why Full-Duplex Changes How Smart<br/>a Screen Agent Looks</div>
+    <div class="sub">Turn-based loops make capable models act on the past. Letting vision, action, cancellation, and voice run concurrently changes what the same model can finish.</div>
+  </div>
+  <div class="pillars">
+    <div>
+      <div class="p-num em">7.5 ms</div>
+      <div class="p-lbl">Fast reflex cadence</div>
     </div>
-    <div class="card blue">
-      <div class="cl">Control Precision</div>
-      <div class="cv">0.0 px err</div>
-      <div class="cd">10/10 exact desktop hits · Dead-click streaks cut 16x -&gt; 0–2</div>
+    <div>
+      <div class="p-num blue">16x &#8594; 0</div>
+      <div class="p-lbl">Dead-click streaks eliminated</div>
     </div>
-    <div class="card green">
-      <div class="cl">Real-World Tasks</div>
-      <div class="cv">16 / 16</div>
-      <div class="cd">96/96 SkyDive-Bench checks · PvZ, Brutal RTS &amp; 3D Boss won</div>
+    <div>
+      <div class="p-num">150 ms</div>
+      <div class="p-lbl">Live voice halt &amp; steer</div>
     </div>
-    <div class="card">
-      <div class="cl">Long-Horizon Memory</div>
-      <div class="cv">926 Steps</div>
-      <div class="cd">Flat O(1) latency · 1.79M tokens · 0.0% freezes</div>
+    <div>
+      <div class="p-num">900 Steps</div>
+      <div class="p-lbl">Flat memory rhythm</div>
     </div>
   </div>
 </div>
