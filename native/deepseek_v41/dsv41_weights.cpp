@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -70,6 +74,15 @@ class RankLoader {
       : cfg_(cfg), st_(st), opts_(opts), store_(store) {
     DSV41_WT_CUDA_CHECK(cudaSetDevice(opts_.device_id));
     DSV41_WT_CUDA_CHECK(cudaStreamCreate(&stream_));
+    tiervq_dir_ = opts_.tiervq_dir;
+    if (tiervq_dir_.empty()) {
+      if (const char* env = std::getenv("UMM_DSV41_TIERVQ_DIR")) {
+        tiervq_dir_ = env;
+      }
+    }
+    if (!tiervq_dir_.empty()) {
+      init_tiervq_meta();
+    }
   }
 
   ~RankLoader() {
@@ -275,6 +288,236 @@ class RankLoader {
 
   // Load all routed MXFP4 experts for one MoE layer (384 backbone or 128 DSpark)
   // sharded along inter_loc = moe_intermediate_size / tp_size (576 at TP=4).
+  Mxfp4MoeTcWeight load_mxfp4_moe_subset(const std::string& pfx,
+                                         const std::vector<int>& expert_ids) {
+    const int num_experts = static_cast<int>(expert_ids.size());
+    const int hidden = cfg_.text_config.hidden_size;
+    const int inter = cfg_.text_config.moe_intermediate_size;
+    if (inter % opts_.tp_size != 0) {
+      throw std::invalid_argument("moe_intermediate_size not divisible by tp_size");
+    }
+    const int inter_loc = inter / opts_.tp_size;
+    const auto row_spec = TpSliceSpec::row(opts_.tp_rank, opts_.tp_size);
+    const auto col_spec = TpSliceSpec::col(opts_.tp_rank, opts_.tp_size);
+
+    Mxfp4MoeTcWeight dst;
+    dst.num_experts = num_experts;
+    dst.hidden = hidden;
+    dst.inter_loc = inter_loc;
+
+    const size_t w13_total = mxfp4_moe_w13_bytes(num_experts, hidden, inter_loc);
+    const size_t s13_total = mxfp4_moe_s13_bytes(num_experts, hidden, inter_loc);
+    const size_t w2_total = mxfp4_moe_w2_bytes(num_experts, hidden, inter_loc);
+    const size_t s2_total = mxfp4_moe_s2_bytes(num_experts, hidden, inter_loc);
+
+    dst.w13_tc = alloc_dev<uint4>(w13_total / sizeof(uint4));
+    dst.s13_tc = alloc_dev<uint2>(s13_total / sizeof(uint2));
+    dst.w2_tc = alloc_dev<uint4>(w2_total / sizeof(uint4));
+    dst.s2_tc = alloc_dev<uint2>(s2_total / sizeof(uint2));
+
+    const size_t w1_e = static_cast<size_t>(inter_loc) * (hidden / 2);
+    const size_t s1_e = static_cast<size_t>(inter_loc) * (hidden / 32);
+    const size_t w2_e = static_cast<size_t>(hidden) * (inter_loc / 2);
+    const size_t s2_e = static_cast<size_t>(hidden) * (inter_loc / 32);
+
+    StagingScratch::ensure_host(scratch_.h_buf_a, scratch_.h_cap_a,
+                                std::max(2 * w1_e, w2_e));
+    StagingScratch::ensure_host(scratch_.h_buf_b, scratch_.h_cap_b,
+                                std::max(2 * s1_e, s2_e));
+#if DSV41_HAS_KERNEL_TYPES_HEADER
+    if (opts_.run_tc_repack) {
+      StagingScratch::ensure_dev(scratch_.d_buf_a, scratch_.d_cap_a,
+                                 std::max(w1_e, w2_e));
+      StagingScratch::ensure_dev(scratch_.d_buf_b, scratch_.d_cap_b,
+                                 std::max(s1_e, s2_e));
+      StagingScratch::ensure_dev(scratch_.d_buf_c, scratch_.d_cap_c, w1_e);
+      StagingScratch::ensure_dev(scratch_.d_buf_d, scratch_.d_cap_d, s1_e);
+    }
+#endif
+
+    for (int e = 0; e < num_experts; ++e) {
+      const int src_e = expert_ids[static_cast<size_t>(e)];
+      const std::string ep = pfx + ".experts." + std::to_string(src_e) + ".";
+      st_.read_tensor_tp_slice(ep + "w1.weight", row_spec, scratch_.h_buf_a,
+                               w1_e, opts_.prefer_pread);
+      st_.read_tensor_tp_slice(ep + "w3.weight", row_spec,
+                               scratch_.h_buf_a + w1_e, w1_e,
+                               opts_.prefer_pread);
+      st_.read_tensor_tp_slice(ep + "w1.scale", row_spec, scratch_.h_buf_b,
+                               s1_e, opts_.prefer_pread);
+      st_.read_tensor_tp_slice(ep + "w3.scale", row_spec,
+                               scratch_.h_buf_b + s1_e, s1_e,
+                               opts_.prefer_pread);
+
+#if DSV41_HAS_KERNEL_TYPES_HEADER
+      if (opts_.run_tc_repack) {
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_a, scratch_.h_buf_a,
+                                            w1_e, cudaMemcpyHostToDevice,
+                                            stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_c,
+                                            scratch_.h_buf_a + w1_e, w1_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_b, scratch_.h_buf_b,
+                                            s1_e, cudaMemcpyHostToDevice,
+                                            stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_d,
+                                            scratch_.h_buf_b + s1_e, s1_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        umminfer::dsv41::kernels::repack_mxfp4_moe_w13_tc(
+            scratch_.d_buf_a, scratch_.d_buf_b, scratch_.d_buf_c,
+            scratch_.d_buf_d, dst, e, stream_);
+        DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      } else
+#endif
+      {
+        uint8_t* w13_dst =
+            reinterpret_cast<uint8_t*>(dst.w13_tc) + e * (2 * w1_e);
+        uint8_t* s13_dst =
+            reinterpret_cast<uint8_t*>(dst.s13_tc) + e * (2 * s1_e);
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(w13_dst, scratch_.h_buf_a, 2 * w1_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(s13_dst, scratch_.h_buf_b, 2 * s1_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      }
+
+      st_.read_tensor_tp_slice(ep + "w2.weight", col_spec, scratch_.h_buf_a,
+                               w2_e, opts_.prefer_pread);
+      st_.read_tensor_tp_slice(ep + "w2.scale", col_spec, scratch_.h_buf_b,
+                               s2_e, opts_.prefer_pread);
+#if DSV41_HAS_KERNEL_TYPES_HEADER
+      if (opts_.run_tc_repack) {
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_a, scratch_.h_buf_a,
+                                            w2_e, cudaMemcpyHostToDevice,
+                                            stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_buf_b, scratch_.h_buf_b,
+                                            s2_e, cudaMemcpyHostToDevice,
+                                            stream_));
+        umminfer::dsv41::kernels::repack_mxfp4_moe_w2_tc(
+            scratch_.d_buf_a, scratch_.d_buf_b, dst, e, stream_);
+        DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      } else
+#endif
+      {
+        uint8_t* w2_dst = reinterpret_cast<uint8_t*>(dst.w2_tc) + e * w2_e;
+        uint8_t* s2_dst = reinterpret_cast<uint8_t*>(dst.s2_tc) + e * s2_e;
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(w2_dst, scratch_.h_buf_a, w2_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(s2_dst, scratch_.h_buf_b, s2_e,
+                                            cudaMemcpyHostToDevice, stream_));
+        DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+      }
+    }
+    return dst;
+  }
+
+  void init_tiervq_meta() {
+    std::ifstream mf(tiervq_dir_ + "/meta.json");
+    if (!mf) {
+      throw std::runtime_error("TierVQ: cannot open " + tiervq_dir_ + "/meta.json");
+    }
+    nlohmann::json mj = nlohmann::json::parse(mf);
+    tiervq_hot_k_ = mj.at("hot_k").get<int>();
+    tiervq_num_cold_ = mj.at("num_cold").get<int>();
+    tiervq_cold_bytes_ = mj.at("cold_expert_bytes").get<size_t>();
+    const int n_layers = mj.at("num_layers").get<int>();
+    const int n_exp = mj.at("num_experts").get<int>();
+
+    std::vector<float> cb(256 * 8);
+    {
+      std::ifstream cf(tiervq_dir_ + "/codebook_f32.bin", std::ios::binary);
+      if (!cf.read(reinterpret_cast<char*>(cb.data()), cb.size() * sizeof(float))) {
+        throw std::runtime_error("TierVQ: failed reading codebook_f32.bin");
+      }
+    }
+    store_.global.tiervq_codebook = alloc_dev<float>(cb.size());
+    DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(store_.global.tiervq_codebook, cb.data(),
+                                        cb.size() * sizeof(float),
+                                        cudaMemcpyHostToDevice, stream_));
+    DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    tiervq_orders_.resize(static_cast<size_t>(n_layers) * n_exp);
+    {
+      std::ifstream hf(tiervq_dir_ + "/hot_order.bin", std::ios::binary);
+      if (!hf.read(reinterpret_cast<char*>(tiervq_orders_.data()),
+                   tiervq_orders_.size() * sizeof(int32_t))) {
+        throw std::runtime_error("TierVQ: failed reading hot_order.bin");
+      }
+    }
+    tiervq_bias_delta_.assign(static_cast<size_t>(n_layers) * n_exp, 0.0f);
+    {
+      std::ifstream bf(tiervq_dir_ + "/gate_bias_delta.bin", std::ios::binary);
+      if (bf) {
+        bf.read(reinterpret_cast<char*>(tiervq_bias_delta_.data()),
+                tiervq_bias_delta_.size() * sizeof(float));
+      }
+    }
+    store_.tiervq_enabled = true;
+    store_.tiervq_hot_k = tiervq_hot_k_;
+  }
+
+  TierVqColdLayerWeight load_tiervq_cold_layer(int layer_id, int n_experts) {
+    const int32_t* ord =
+        tiervq_orders_.data() + static_cast<size_t>(layer_id) * n_experts;
+    std::vector<int32_t> o2h(static_cast<size_t>(n_experts), -1);
+    std::vector<int32_t> o2c(static_cast<size_t>(n_experts), -1);
+    for (int i = 0; i < tiervq_hot_k_; ++i) {
+      o2h[static_cast<size_t>(ord[i])] = i;
+    }
+    std::vector<int> local_cold_positions;
+    local_cold_positions.reserve(static_cast<size_t>(tiervq_num_cold_ / opts_.tp_size + 1));
+    for (int c = 0; c < tiervq_num_cold_; ++c) {
+      if ((c % opts_.tp_size) == opts_.tp_rank) {
+        const int eid = ord[tiervq_hot_k_ + c];
+        o2c[static_cast<size_t>(eid)] = static_cast<int32_t>(local_cold_positions.size());
+        local_cold_positions.push_back(c);
+      }
+    }
+    const int num_local = static_cast<int>(local_cold_positions.size());
+    int32_t* d_o2h = alloc_dev<int32_t>(o2h.size());
+    int32_t* d_o2c = alloc_dev<int32_t>(o2c.size());
+    DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(d_o2h, o2h.data(),
+                                        o2h.size() * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_));
+    DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(d_o2c, o2c.data(),
+                                        o2c.size() * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_));
+
+    const size_t total_bytes = static_cast<size_t>(num_local) * tiervq_cold_bytes_;
+    uint8_t* d_blobs = alloc_dev<uint8_t>(total_bytes);
+    StagingScratch::ensure_host(scratch_.h_buf_a, scratch_.h_cap_a, tiervq_cold_bytes_);
+
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "/layer_%02d_cold.bin", layer_id);
+    std::ifstream cf(tiervq_dir_ + fname, std::ios::binary);
+    if (!cf) {
+      throw std::runtime_error("TierVQ: cannot open " + tiervq_dir_ + fname);
+    }
+    for (int i = 0; i < num_local; ++i) {
+      const int c_pos = local_cold_positions[static_cast<size_t>(i)];
+      cf.seekg(static_cast<std::streamoff>(static_cast<size_t>(c_pos) * tiervq_cold_bytes_));
+      if (!cf.read(reinterpret_cast<char*>(scratch_.h_buf_a),
+                   static_cast<std::streamsize>(tiervq_cold_bytes_))) {
+        throw std::runtime_error("TierVQ: short read in " + tiervq_dir_ + fname);
+      }
+      DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(
+          d_blobs + static_cast<size_t>(i) * tiervq_cold_bytes_,
+          scratch_.h_buf_a, tiervq_cold_bytes_, cudaMemcpyHostToDevice, stream_));
+      DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    TierVqColdLayerWeight cw;
+    cw.cold_blobs = d_blobs;
+    cw.orig_to_hot = d_o2h;
+    cw.orig_to_cold = d_o2c;
+    cw.codebook = store_.global.tiervq_codebook;
+    cw.hot_k = tiervq_hot_k_;
+    cw.num_local_cold = num_local;
+    cw.hidden = cfg_.text_config.hidden_size;
+    cw.inter = cfg_.text_config.moe_intermediate_size;
+    return cw;
+  }
+
   Mxfp4MoeTcWeight load_mxfp4_moe(const std::string& pfx, int num_experts) {
     const int hidden = cfg_.text_config.hidden_size;
     const int inter = cfg_.text_config.moe_intermediate_size;
@@ -506,11 +749,34 @@ class RankLoader {
       DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
-    // MoE: Router + 384 MXFP4 routed experts + MXFP8 shared expert
+    // MoE: Router + 384 MXFP4 routed experts (or TierVQ Hot-K + Cold 1-bit) + MXFP8 shared expert
     lw.gate_weight = load_bf16(pfx + "ffn.gate.weight", rep);
-    lw.gate_bias = load_f32(pfx + "ffn.gate.bias", rep);
+    if (store_.tiervq_enabled) {
+      const auto& binfo = st_.info(pfx + "ffn.gate.bias");
+      const size_t n_b = binfo.numel();
+      std::vector<float> hb(n_b);
+      st_.read_tensor(binfo, hb.data(), n_b * sizeof(float), opts_.prefer_pread);
+      const float* delta =
+          tiervq_bias_delta_.data() + static_cast<size_t>(l) * tc.n_routed_experts;
+      for (size_t i = 0; i < n_b; ++i) hb[i] += delta[i];
+      lw.gate_bias = alloc_dev<float>(n_b);
+      DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(lw.gate_bias, hb.data(),
+                                          n_b * sizeof(float),
+                                          cudaMemcpyHostToDevice, stream_));
+      DSV41_WT_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    } else {
+      lw.gate_bias = load_f32(pfx + "ffn.gate.bias", rep);
+    }
     lw.gate_bias_vl = load_f32(pfx + "ffn.gate.bias_vl", rep);
-    lw.routed_experts = load_mxfp4_moe(pfx + "ffn", tc.n_routed_experts);
+    if (store_.tiervq_enabled) {
+      const int32_t* ord =
+          tiervq_orders_.data() + static_cast<size_t>(l) * tc.n_routed_experts;
+      std::vector<int> hot_eids(ord, ord + tiervq_hot_k_);
+      lw.routed_experts = load_mxfp4_moe_subset(pfx + "ffn", hot_eids);
+      lw.tiervq_cold = load_tiervq_cold_layer(l, tc.n_routed_experts);
+    } else {
+      lw.routed_experts = load_mxfp4_moe(pfx + "ffn", tc.n_routed_experts);
+    }
     lw.shared_w13 = load_mxfp8_fused2(
         pfx + "ffn.shared_experts.w1.weight",
         pfx + "ffn.shared_experts.w1.scale",
@@ -592,6 +858,12 @@ class RankLoader {
   Dsv41RankWeightStore& store_;
   StagingScratch scratch_;
   cudaStream_t stream_ = nullptr;
+  std::string tiervq_dir_;
+  int tiervq_hot_k_ = 0;
+  int tiervq_num_cold_ = 0;
+  size_t tiervq_cold_bytes_ = 0;
+  std::vector<int32_t> tiervq_orders_;
+  std::vector<float> tiervq_bias_delta_;
 };
 
 }  // namespace
@@ -604,6 +876,8 @@ Dsv41RankWeightStore::Dsv41RankWeightStore(
       device_id(other.device_id),
       tp_rank(other.tp_rank),
       tp_size(other.tp_size),
+      tiervq_enabled(other.tiervq_enabled),
+      tiervq_hot_k(other.tiervq_hot_k),
       global(other.global),
       layers(std::move(other.layers)),
       dspark(std::move(other.dspark)),
@@ -622,6 +896,8 @@ Dsv41RankWeightStore& Dsv41RankWeightStore::operator=(
     device_id = other.device_id;
     tp_rank = other.tp_rank;
     tp_size = other.tp_size;
+    tiervq_enabled = other.tiervq_enabled;
+    tiervq_hot_k = other.tiervq_hot_k;
     global = other.global;
     layers = std::move(other.layers);
     dspark = std::move(other.dspark);

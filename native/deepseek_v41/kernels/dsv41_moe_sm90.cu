@@ -776,7 +776,10 @@ __global__ void __launch_bounds__(kMoeThreads, 4) moe_w2_sum_m8_kernel(
   if (threadIdx.x < tokens * top_k) {
     const int t = threadIdx.x / top_k;
     const int k = threadIdx.x - t * top_k;
-    sm_rank[t][k] = union_rank_384(u, ldg_cg_s32(topk_ids + threadIdx.x));
+    const int eid = ldg_cg_s32(topk_ids + threadIdx.x);
+    sm_rank[t][k] = (static_cast<unsigned>(eid) < static_cast<unsigned>(num_experts))
+                        ? union_rank_384(u, eid)
+                        : -1;
     sm_wt[t][k] = ldg_cg_f32(topk_weights + threadIdx.x);
   }
   __syncthreads();
@@ -794,6 +797,7 @@ __global__ void __launch_bounds__(kMoeThreads, 4) moe_w2_sum_m8_kernel(
     float sum[8] = {};
     for (int k = 0; k < top_k; ++k) {
       const int dk = sm_rank[t][k];
+      if (dk < 0) continue;
       const float wt = sm_wt[t][k];
       const uint4 raw = ldg_cg_u4(reinterpret_cast<const uint4*>(
           y_exp + (static_cast<size_t>(dk) * kDecodeMaxM + t) * hidden + col));
@@ -1204,6 +1208,7 @@ __global__ void moe_prefill_reduce_kernel(
     float sum[8] = {};
     for (int k = 0; k < top_k; ++k) {
       const int slot = sm_slots[k];
+      if (slot < 0) continue;
       const float wt = sm_wts[k];
       const uint4 raw = ldg_cg_u4(reinterpret_cast<const uint4*>(
           prefill_y + static_cast<size_t>(slot) * hidden + col));
@@ -1327,6 +1332,10 @@ __global__ void moe_prefill_scatter_v2_kernel(
   if (flat >= tokens * top_k) return;
   const int t = flat / top_k;
   const int e = topk_ids[flat];
+  if (e < 0) {
+    if (threadIdx.x == 0) rev_slot[flat] = -1;
+    return;
+  }
   __shared__ int dst_slot;
   if (threadIdx.x == 0) {
     dst_slot = offsets[e] + atomicAdd(cursors + e, 1);

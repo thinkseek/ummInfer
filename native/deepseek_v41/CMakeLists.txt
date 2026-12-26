@@ -68,6 +68,7 @@ if(UMM_DSV41_CUDA)
     kernels/dsv41_moe_sm90.cu
     kernels/dsv41_humming_moe_w13_sm90.cu
     kernels/dsv41_humming_moe_w2_sm90.cu
+    kernels/dsv41_tiervq_sm90.cu
     kernels/dsv41_mla_indexer_sm90.cu
     kernels/dsv41_mhc_ar_sm90.cu
     kernels/dsv41_dspark_sm90.cu
@@ -123,6 +124,34 @@ if(UMM_DSV41_CUDA)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
   target_link_libraries(test_dsv41_kernels_sm90 PRIVATE dsv41_kernels)
+
+  add_executable(umm-dsv41-bench
+    dsv41_bench_e2e.cpp
+    engine.cu
+  )
+  set_target_properties(umm-dsv41-bench PROPERTIES
+    CUDA_ARCHITECTURES 90a
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+  )
+  target_include_directories(umm-dsv41-bench PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${NLOHMANN_JSON_INCLUDE}
+  )
+  target_compile_options(umm-dsv41-bench PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+  target_link_libraries(umm-dsv41-bench PRIVATE
+    dsv41_weights
+    dsv41_vision
+    dsv41_kernels
+    dsv41_host
+    CUDA::cudart
+    CUDA::cublas
+    CUDA::cublasLt
+  )
 endif()
 
 if(UMM_DSV41_TIERVQ)
