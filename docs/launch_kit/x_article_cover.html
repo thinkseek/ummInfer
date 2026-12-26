@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>X Article Cover — ummInfer 315 ViZDoom Episodes</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1250px; height: 500px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
+    color: #141e28; padding: 48px 64px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .top { display: flex; justify-content: space-between; align-items: center; }
+  .tag {
+    font-size: 13px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase;
+    color: #2563eb; background: #eff6ff; padding: 6px 14px; border-radius: 999px;
+  }
+  .meta { font-size: 14px; color: #64748b; font-weight: 500; }
+  .mid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 48px; align-items: center; }
+  h1 { font-size: 38px; font-weight: 800; line-height: 1.18; letter-spacing: -0.025em; }
+  h1 span { color: #2563eb; }
+  .sub { margin-top: 14px; font-size: 17px; color: #475569; line-height: 1.5; }
+  .stats {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+  }
+  .box {
+    border: 1.5px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; background: #f8fafc;
+  }
+  .box.blue { border-color: #2563eb; background: #f4f8ff; }
+  .box.orange { border-color: #ea580c; background: #fff7ed; }
+  .num { font-size: 26px; font-weight: 800; color: #0f172a; line-height: 1.15; }
+  .box.blue .num { color: #1d4ed8; }
+  .box.orange .num { color: #c2410c; }
+  .lbl { font-size: 12.5px; color: #475569; margin-top: 5px; font-weight: 500; }
+  .foot {
+    display: flex; justify-content: space-between; font-size: 13px; color: #64748b;
+    border-top: 1px solid #e2e8f0; padding-top: 14px;
+  }
+</style>
+</head>
+<body>
+  <div class="top">
+    <span class="tag">Engineering Field Notes · ummInfer</span>
+    <span class="meta">Pure C++/CUDA · 315 Live ViZDoom Episodes · 35 Hz · 0.2 ms Loopback</span>
+  </div>
+  <div class="mid">
+    <div>
+      <h1>I Caught a <span>Fake 3.46× Speedup</span> in My Own VLM Benchmark</h1>
+      <p class="sub">What happened after fixing 4 control-plane bugs and re-running 315 unpaused episodes — including why 61 ms inference made fireball dodging worse.</p>
+    </div>
+    <div class="stats">
+      <div class="box blue">
+        <div class="num">+50% Kills</div>
+        <div class="lbl">129 vs 86 (4×H20 Duplex vs Blocking)</div>
+      </div>
+      <div class="box blue">
+        <div class="num">5/5 · 1,050</div>
+        <div class="lbl">Perfect max survival on health_gathering</div>
+      </div>
+      <div class="box">
+        <div class="num">48–87 ms</div>
+        <div class="lbl">Single-GPU 1×H20 1-token reflex</div>
+      </div>
+      <div class="box orange">
+        <div class="num">426 → 141</div>
+        <div class="lbl">61 ms chattering trap on take_cover</div>
+      </div>
+    </div>
+  </div>
+  <div class="foot">
+    <span>github.com/thinkseek/ummInfer · Apache-2.0</span>
+    <span>Unconfounded 5-Seed Study · No-Op / Random / Naive Anchored · Full Per-Turn Traces</span>
+  </div>
+</body>
+</html>

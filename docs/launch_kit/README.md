@@ -5,7 +5,12 @@ Ready-to-publish community posts and field notes for `ummInfer` (`v0.10.0-embodi
 Assets ready to attach:
 - Live-HUD 1080p video reel: [showcase_vizdoom_bench.mp4](../media/showcase_vizdoom_bench.mp4)
 - White-background architecture & results card: [duplex_control_diagram.png](duplex_control_diagram.png)
+- Native X Article 5:2 cover graphic: [x_article_cover.png](x_article_cover.png) (source: [x_article_cover.html](x_article_cover.html))
 - Release page: `https://github.com/thinkseek/ummInfer/releases/tag/v0.10.0-embodied`
+
+Published live on X (`@kailunchen5`):
+- Pinned 4-part thread (video + diagram + GitHub + Article card): `https://x.com/kailunchen5/status/2136847245366738947`
+- Native X Article (*I Caught a Fake 3.46x Speedup in My Own VLM Benchmark*): `https://x.com/kailunchen5/status/2136869756053708868`
 
 ---
 
