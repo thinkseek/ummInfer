@@ -7,6 +7,7 @@ cmake_minimum_required(VERSION 3.24)
 project(umm_deepseek_v41 LANGUAGES CXX)
 
 option(UMM_DSV41_CUDA "Build CUDA Vision ViT and TP4 weight loader" ON)
+option(UMM_DSV41_TIERVQ "Build backend-agnostic TierVQ-MoE dual-tier backend bridge" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -122,4 +123,12 @@ if(UMM_DSV41_CUDA)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
   target_link_libraries(test_dsv41_kernels_sm90 PRIVATE dsv41_kernels)
+endif()
+
+if(UMM_DSV41_TIERVQ)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../tiervq ${CMAKE_CURRENT_BINARY_DIR}/tiervq_build)
+  add_executable(test_dsv41_tiervq test_dsv41_tiervq.cpp)
+  target_include_directories(test_dsv41_tiervq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(test_dsv41_tiervq PRIVATE tiervq_backend)
+  add_test(NAME test_dsv41_tiervq COMMAND test_dsv41_tiervq)
 endif()
