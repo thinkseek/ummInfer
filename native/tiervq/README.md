@@ -14,6 +14,21 @@ All kernel numbers below are measured identically on the **same NVIDIA H20 GPU**
 | **Pure 1.00-bit `EF-SC-LUT`** (All 6 Cold 1-bit) | **76.7 GiB** (`-72.5%`) | **YES (+51.3 GiB free)** | **35.1 μs/L (1.40 ms, `2.57×` faster!)** | **804 GB/s** (W13: **1,037 GB/s**) | **~85 μs/L (~3.4 ms, `2.5×` faster!)** | 4.504 / 64.0% *(1.50b B1: 3.338 / 88.8%)* |
 | *Ref: `ummInfer` `main` TP=4 shard (1 of 4 GPUs, `inter=576`)* | *278.5 GiB across 4 GPUs* | *NO (4×H20)* | *32.3 μs/L (1.29 ms) + AR* | *872 GB/s/GPU* | *66.7 μs/L (2.67 ms) + AR* | *2.966 / 83.6% / 87.5%* |
 
+### TierVQ-MoE v3 Pure Static 4-Tier (`114.43 GiB`, Zero LRU / Zero NVMe) & SM90 `2.00b 4D-VQ` Roofline (`bench_v4_roofline_sm90.cu`)
+
+Using a hardware-regular 40-layer uniform 4-tier pyramid (`H24 MXFP4 + W20=80 2.00b 4D-VQ + W15=136 1.50b + C10=144 1.00b`, ranked by within-layer Fisher distortion + 615K zero-byte distillation), **TierVQ-MoE v3** reaches **`avg4_KL = 0.1745`, `WikiText-4K PPL = 3.0708`, `Code KL = 0.0959`, `MMLU-500 = 77.80%`** at **`114.43 GiB`** with zero dynamic caching.
+
+Real H20 SM90 Roofline (`M = 1..64`, pure `uint8` `2.00b 4D-VQ` 2 KB LUT with zero bit-unpacking vs Native SM90 MXFP4):
+
+| Batch `M` | Native MXFP4 (6 exp) | `2.00b 4D-VQ` (6 exp) | `Asym 2b/1b` (6 exp) | `1.00b 8D-VQ` (6 exp) | Mixed Layer (2-Stream) | Speedup vs MXFP4 |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | 90.2 μs | **63.5 μs** (`1.42×`) | 52.7 μs | 33.0 μs | 94.7 μs | 0.95× |
+| `4` | 185.1 μs | **147.6 μs** | 124.3 μs | 90.3 μs | **172.3 μs** | **1.07×** |
+| `6` (`DSpark k=5`) | 264.2 μs | **214.1 μs** (`1.23×`) | 181.6 μs | 130.0 μs | **230.4 μs** | **1.15×** |
+| `16` | 628.1 μs | **510.0 μs** (`1.23×`) | 429.6 μs | 294.4 μs | **471.5 μs** | **1.33×** |
+| `32` | 668.4 μs | 982.5 μs | 832.9 μs | 562.0 μs | 911.8 μs | 0.73× |
+| `64` | 815.6 μs | 1929.9 μs | 1634.5 μs | 1091.5 μs | 1568.1 μs | 0.52× |
+
 ### Key Highlights
 1. **Unlocks Single-Machine 552B Execution at Equivalent Intelligence**:
    - Baseline `ummInfer` (`main`) requires **278.5 GiB** (4×96 GiB GPUs) and OOMs on any 128 GiB machine.
