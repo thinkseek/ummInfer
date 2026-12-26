@@ -102,15 +102,20 @@ class RankLoader {
     return static_cast<T*>(ptr);
   }
 
+  const Dsv41Safetensors& st_for(const std::string& name) const {
+    return (override_st_ && override_st_->contains(name)) ? *override_st_ : st_;
+  }
+
   uint16_t* load_bf16(const std::string& name, const TpSliceSpec& spec) {
-    const auto& info = st_.info(name);
+    const auto& src_st = st_for(name);
+    const auto& info = src_st.info(name);
     if (info.dtype != Dsv41DType::BF16) {
       throw std::invalid_argument("expected BF16 tensor: " + name);
     }
     const size_t bytes = Dsv41Safetensors::sliced_bytes(info, spec);
     StagingScratch::ensure_host(scratch_.h_buf_a, scratch_.h_cap_a, bytes);
-    st_.read_tensor_tp_slice(info, spec, scratch_.h_buf_a, bytes,
-                             opts_.prefer_pread);
+    src_st.read_tensor_tp_slice(info, spec, scratch_.h_buf_a, bytes,
+                                opts_.prefer_pread);
     uint16_t* d = alloc_dev<uint16_t>(bytes / 2);
     DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(d, scratch_.h_buf_a, bytes,
                                         cudaMemcpyHostToDevice, stream_));
@@ -119,14 +124,15 @@ class RankLoader {
   }
 
   float* load_f32(const std::string& name, const TpSliceSpec& spec) {
-    const auto& info = st_.info(name);
+    const auto& src_st = st_for(name);
+    const auto& info = src_st.info(name);
     if (info.dtype != Dsv41DType::F32) {
       throw std::invalid_argument("expected F32 tensor: " + name);
     }
     const size_t bytes = Dsv41Safetensors::sliced_bytes(info, spec);
     StagingScratch::ensure_host(scratch_.h_buf_a, scratch_.h_cap_a, bytes);
-    st_.read_tensor_tp_slice(info, spec, scratch_.h_buf_a, bytes,
-                             opts_.prefer_pread);
+    src_st.read_tensor_tp_slice(info, spec, scratch_.h_buf_a, bytes,
+                                opts_.prefer_pread);
     float* d = alloc_dev<float>(bytes / 4);
     DSV41_WT_CUDA_CHECK(cudaMemcpyAsync(d, scratch_.h_buf_a, bytes,
                                         cudaMemcpyHostToDevice, stream_));
@@ -159,8 +165,10 @@ class RankLoader {
   // Load a single MXFP8 linear (weight F8_E4M3 + scale F8_E8M0) into Mxfp8TcWeight.
   Mxfp8TcWeight load_mxfp8(const std::string& w_name, const std::string& s_name,
                            const TpSliceSpec& spec) {
-    const auto& wi = st_.info(w_name);
-    const auto& si = st_.info(s_name);
+    const auto& wst = st_for(w_name);
+    const auto& sst = st_for(s_name);
+    const auto& wi = wst.info(w_name);
+    const auto& si = sst.info(s_name);
     if (wi.dtype != Dsv41DType::F8_E4M3 || si.dtype != Dsv41DType::F8_E8M0) {
       throw std::invalid_argument("unexpected MXFP8 dtype for " + w_name);
     }
@@ -184,9 +192,9 @@ class RankLoader {
 
     StagingScratch::ensure_host(scratch_.h_buf_a, scratch_.h_cap_a, w_bytes);
     StagingScratch::ensure_host(scratch_.h_buf_b, scratch_.h_cap_b, s_bytes);
-    st_.read_tensor_tp_slice(wi, spec, scratch_.h_buf_a, w_bytes,
+    wst.read_tensor_tp_slice(wi, spec, scratch_.h_buf_a, w_bytes,
                              opts_.prefer_pread);
-    st_.read_tensor_tp_slice(si, spec, scratch_.h_buf_b, s_bytes,
+    sst.read_tensor_tp_slice(si, spec, scratch_.h_buf_b, s_bytes,
                              opts_.prefer_pread);
 
 #if DSV41_HAS_KERNEL_TYPES_HEADER
@@ -219,10 +227,14 @@ class RankLoader {
                                   const std::string& wb_name,
                                   const std::string& sb_name,
                                   const TpSliceSpec& spec) {
-    const auto& wai = st_.info(wa_name);
-    const auto& sai = st_.info(sa_name);
-    const auto& wbi = st_.info(wb_name);
-    const auto& sbi = st_.info(sb_name);
+    const auto& wast = st_for(wa_name);
+    const auto& sast = st_for(sa_name);
+    const auto& wbst = st_for(wb_name);
+    const auto& sbst = st_for(sb_name);
+    const auto& wai = wast.info(wa_name);
+    const auto& sai = sast.info(sa_name);
+    const auto& wbi = wbst.info(wb_name);
+    const auto& sbi = sbst.info(sb_name);
     const auto wa_sh = Dsv41Safetensors::sliced_shape(wai, spec);
     const auto wb_sh = Dsv41Safetensors::sliced_shape(wbi, spec);
     const int n_a = static_cast<int>(wa_sh.at(0));
@@ -247,14 +259,14 @@ class RankLoader {
                                 wa_bytes + wb_bytes);
     StagingScratch::ensure_host(scratch_.h_buf_b, scratch_.h_cap_b,
                                 sa_bytes + sb_bytes);
-    st_.read_tensor_tp_slice(wai, spec, scratch_.h_buf_a, wa_bytes,
-                             opts_.prefer_pread);
-    st_.read_tensor_tp_slice(wbi, spec, scratch_.h_buf_a + wa_bytes, wb_bytes,
-                             opts_.prefer_pread);
-    st_.read_tensor_tp_slice(sai, spec, scratch_.h_buf_b, sa_bytes,
-                             opts_.prefer_pread);
-    st_.read_tensor_tp_slice(sbi, spec, scratch_.h_buf_b + sa_bytes, sb_bytes,
-                             opts_.prefer_pread);
+    wast.read_tensor_tp_slice(wai, spec, scratch_.h_buf_a, wa_bytes,
+                              opts_.prefer_pread);
+    wbst.read_tensor_tp_slice(wbi, spec, scratch_.h_buf_a + wa_bytes, wb_bytes,
+                              opts_.prefer_pread);
+    sast.read_tensor_tp_slice(sai, spec, scratch_.h_buf_b, sa_bytes,
+                              opts_.prefer_pread);
+    sbst.read_tensor_tp_slice(sbi, spec, scratch_.h_buf_b + sa_bytes, sb_bytes,
+                              opts_.prefer_pread);
 
 #if DSV41_HAS_KERNEL_TYPES_HEADER
     if (opts_.run_tc_repack) {
@@ -454,6 +466,17 @@ class RankLoader {
     }
     store_.tiervq_enabled = true;
     store_.tiervq_hot_k = tiervq_hot_k_;
+
+    // Optional offline-merged distilled weight override (0 extra runtime bytes/FLOPs!)
+    const std::string ov_path = tiervq_dir_ + "/override.safetensors";
+    std::ifstream ov_check(ov_path, std::ios::binary);
+    if (ov_check.good()) {
+      ov_check.close();
+      SafetensorsOpenOptions ov_opts;
+      ov_opts.use_mmap = true;
+      ov_opts.only_shard_files = {"override.safetensors"};
+      override_st_ = std::make_unique<Dsv41Safetensors>(tiervq_dir_, ov_opts);
+    }
   }
 
   TierVqColdLayerWeight load_tiervq_cold_layer(int layer_id, int n_experts) {
@@ -859,6 +882,7 @@ class RankLoader {
   StagingScratch scratch_;
   cudaStream_t stream_ = nullptr;
   std::string tiervq_dir_;
+  std::unique_ptr<Dsv41Safetensors> override_st_;
   int tiervq_hot_k_ = 0;
   int tiervq_num_cold_ = 0;
   size_t tiervq_cold_bytes_ = 0;
