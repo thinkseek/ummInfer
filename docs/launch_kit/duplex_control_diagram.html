@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ummInfer Full-Duplex Embodied Control Plane</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 675px; background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    color: #16202a; padding: 40px 48px; display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1.5px solid #e5ebf2; padding-bottom: 16px; }
+  .head h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; white-space: nowrap; }
+  .head span { font-size: 13.5px; color: #5b6b7d; font-weight: 500; white-space: nowrap; }
+
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; margin-top: 22px; }
+  .card {
+    border: 1.5px solid #dce4ee; border-radius: 12px; padding: 20px 22px; background: #fafcff;
+  }
+  .card.accent { border-color: #2563eb; background: #f4f8ff; }
+  .card-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; display: flex; justify-content: space-between; }
+  .badge { font-size: 12px; padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+  .badge.muted { background: #e8eef5; color: #475569; }
+  .badge.blue { background: #2563eb; color: #ffffff; }
+
+  .timeline { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+  .row { display: grid; grid-template-columns: 78px 1fr; align-items: center; gap: 10px; }
+  .lbl { font-weight: 600; color: #475569; }
+  .bar-track { height: 28px; background: #eef2f7; border-radius: 6px; display: flex; overflow: hidden; padding: 3px; gap: 3px; }
+  .seg { border-radius: 4px; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 11px; color: #fff; white-space: nowrap; }
+  .s-idle { background: #cbd5e1; color: #475569; }
+  .s-vlm { background: #3b82f6; }
+  .s-act { background: #0f766e; }
+  .s-pre { background: #ea580c; }
+  .s-inv { background: #dc2626; }
+
+  .note { margin-top: 12px; font-size: 12.5px; color: #475569; line-height: 1.5; }
+
+  .results {
+    margin-top: 22px; border: 1.5px solid #dce4ee; border-radius: 12px; padding: 18px 22px; background: #ffffff;
+  }
+  .results-title { font-size: 14px; font-weight: 700; color: #16202a; margin-bottom: 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .kpi { border-left: 3px solid #2563eb; padding-left: 12px; }
+  .kpi.warn { border-left-color: #ea580c; }
+  .kpi .val { font-size: 24px; font-weight: 700; color: #16202a; line-height: 1.2; }
+  .kpi .sub { font-size: 12px; color: #5b6b7d; margin-top: 4px; }
+
+  .foot { font-size: 12px; color: #64748b; display: flex; justify-content: space-between; border-top: 1px solid #e5ebf2; padding-top: 12px; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <h1>ummInfer: Blocking vs. Full-Duplex Control Plane</h1>
+    <span>Pure C++/CUDA · 315 ViZDoom Episodes · 35 Hz · 0.2 ms Loopback</span>
+  </div>
+
+  <div class="lanes">
+    <div class="card">
+      <div class="card-title">
+        <span>Turn-Based Blocking Loop</span>
+        <span class="badge muted">0 Preemptions · 0 Invalidations</span>
+      </div>
+      <div class="timeline">
+        <div class="row">
+          <span class="lbl">35 Hz World</span>
+          <div class="bar-track">
+            <div class="seg s-idle" style="width:36%">Agent Idle (Stale Frame)</div>
+            <div class="seg s-act" style="width:14%">Act 1</div>
+            <div class="seg s-idle" style="width:36%">Agent Idle (Stale Frame)</div>
+            <div class="seg s-act" style="width:14%">Act 2</div>
+          </div>
+        </div>
+        <div class="row">
+          <span class="lbl">VLM GPU</span>
+          <div class="bar-track">
+            <div class="seg s-vlm" style="width:36%">Frame + Query Wait</div>
+            <div class="seg s-idle" style="width:14%">Wait</div>
+            <div class="seg s-vlm" style="width:36%">Frame + Query Wait</div>
+            <div class="seg s-idle" style="width:14%">Wait</div>
+          </div>
+        </div>
+      </div>
+      <p class="note">World ticks forward while the agent stands idle waiting for unfused round-trips. Actions cannot be preempted or invalidated when HP drops or targets vanish.</p>
+    </div>
+
+    <div class="card accent">
+      <div class="card-title">
+        <span>ummInfer Full-Duplex</span>
+        <span class="badge blue">Preempt + Invalidate</span>
+      </div>
+      <div class="timeline">
+        <div class="row">
+          <span class="lbl">35 Hz World</span>
+          <div class="bar-track">
+            <div class="seg s-act" style="width:26%">Act 1 (ep=1)</div>
+            <div class="seg s-pre" style="width:7%">⚡</div>
+            <div class="seg s-act" style="width:27%">Act 2 (ep=2)</div>
+            <div class="seg s-inv" style="width:12%">Inval</div>
+            <div class="seg s-act" style="width:28%">Act 3 (ep=3)</div>
+          </div>
+        </div>
+        <div class="row">
+          <span class="lbl">VLM GPU</span>
+          <div class="bar-track">
+            <div class="seg s-vlm" style="width:30%">Fused Pass 2</div>
+            <div class="seg s-vlm" style="width:33%">Fused Pass 3</div>
+            <div class="seg s-vlm" style="width:37%">Re-ground Pass</div>
+          </div>
+        </div>
+      </div>
+      <p class="note">Motor runs continuously on the 35 Hz clock while fused <code>status="running"</code> ACKs overlap the next pass. Newer commands emit <code>computer.action.cancel</code>; HP/kill events send <code>status="invalidated"</code>.</p>
+    </div>
+  </div>
+
+  <div class="results">
+    <div class="results-title">Unconfounded 5-Seed ViZDoom 7-Scenario Benchmark (Identical Embodied Prompt, 99.8–100% Parse Rate)</div>
+    <div class="kpis">
+      <div class="kpi">
+        <div class="val">129 vs 86 (+50%)</div>
+        <div class="sub">4x H20 Duplex vs Blocking kills (2,357 preemptions, wins 6/6 dynamic maps)</div>
+      </div>
+      <div class="kpi">
+        <div class="val">5/5 · 1,050 / 1,050</div>
+        <div class="sub">Perfect max survival on health_gathering (vs 731 blocking / 284 no-op)</div>
+      </div>
+      <div class="kpi">
+        <div class="val">48–87 ms (1x H20)</div>
+        <div class="sub">Single-GPU 33.1 GiB 1-token reflex (61 ms on 4x H20; basic +56.2 in 1.1 s)</div>
+      </div>
+      <div class="kpi warn">
+        <div class="val">Open Limits</div>
+        <div class="sub">Zero-shot 3D maze (my_way_home) still matches Naive; 61 ms oscillates on take_cover</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>github.com/thinkseek/ummInfer · Apache-2.0</span>
+    <span>Control-Plane Primitives: skill_profile=embodied · O(1) visual_shared KV · action_epoch · status=invalidated</span>
+  </div>
+</body>
+</html>

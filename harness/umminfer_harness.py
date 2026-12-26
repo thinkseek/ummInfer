@@ -86,6 +86,61 @@ def encode_frame_data_url(
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def compute_frame_l1_delta(prev_rgb: Any, curr_rgb: Any) -> float:
+    """Mean normalized [0..1] pixel delta for pure-pixel stall invalidation.
+
+    Detects when a locomotion command stops making visual progress (e.g. walking
+    into a wall) without reading hidden simulator coordinates.
+    """
+    if prev_rgb is None or curr_rgb is None:
+        return 1.0
+    a = prev_rgb.astype("float32") if hasattr(prev_rgb, "astype") else None
+    b = curr_rgb.astype("float32") if hasattr(curr_rgb, "astype") else None
+    if a is None or b is None or a.shape != b.shape:
+        return 1.0
+    return float(abs(a - b).mean() / 255.0)
+
+
+@dataclass
+class ActionDwellGuard:
+    """Minimum-dwell hysteresis filter preventing sub-100ms motor chattering.
+
+    In ultra-fast 1-token reflex loops (~50-65 ms), reversing lateral commands
+    every turn causes micro-oscillation in place instead of physical displacement.
+    Setting `min_dwell_ms` (e.g. 140 ms) holds opposing motor commands briefly
+    while still allowing immediate non-opposing actions (such as firing).
+    """
+
+    min_dwell_ms: float = 0.0
+    opposing_pairs: tuple[tuple[str, str], ...] = (
+        ("left", "right"),
+        ("a", "d"),
+        ("up", "down"),
+        ("w", "s"),
+    )
+    _active_key: str = "noop"
+    _started_at: float = 0.0
+
+    def filter(self, proposed_key: str, now_s: Optional[float] = None) -> str:
+        t = time.perf_counter() if now_s is None else now_s
+        if self.min_dwell_ms <= 0.0 or proposed_key == self._active_key:
+            self._active_key = proposed_key
+            if self._started_at <= 0.0:
+                self._started_at = t
+            return proposed_key
+        elapsed_ms = (t - self._started_at) * 1000.0
+        is_opposite = any(
+            (self._active_key == a and proposed_key == b)
+            or (self._active_key == b and proposed_key == a)
+            for a, b in self.opposing_pairs
+        )
+        if is_opposite and elapsed_ms < self.min_dwell_ms:
+            return self._active_key
+        self._active_key = proposed_key
+        self._started_at = t
+        return proposed_key
+
+
 class UmmInferHarness:
     """Async client for the ummInfer /v1/realtime embodied control plane.
 
