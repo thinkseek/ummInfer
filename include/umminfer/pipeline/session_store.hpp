@@ -21,6 +21,9 @@ struct SessionHistoryPolicy {
   // Hard cap on distinct sessions retained. The session whose last recorded
   // turn is oldest is evicted first.
   size_t max_sessions = 256;
+  // Opt-in directory for crash-safe atomic JSONL persistence (`sessions.jsonl`)
+  // across server restarts. Empty keeps the store strictly in-memory.
+  std::string persist_dir;
 };
 
 // External synchronization is owned by the caller (UnifiedEngine::mu_).
@@ -31,8 +34,7 @@ class SessionHistoryStore {
     std::string assistant;
   };
 
-  explicit SessionHistoryStore(SessionHistoryPolicy policy = {})
-      : policy_(policy) {}
+  explicit SessionHistoryStore(SessionHistoryPolicy policy = {});
 
   bool enabled() const { return policy_.enabled; }
 
@@ -42,7 +44,7 @@ class SessionHistoryStore {
                                const Value::Array& current_messages) const;
 
   // Records a completed turn and enforces turn, character, and global LRU
-  // session bounds.
+  // session bounds (and persists atomically when persist_dir is configured).
   void record_turn(const std::string& session_id, std::string user,
                    std::string assistant);
 
@@ -50,6 +52,10 @@ class SessionHistoryStore {
 
  private:
   void erase_from_order(const std::string& session_id);
+  void record_turn_in_memory(const std::string& session_id, std::string user,
+                             std::string assistant);
+  void load_from_disk();
+  void save_to_disk() const;
 
   SessionHistoryPolicy policy_;
   std::map<std::string, std::deque<Turn>> sessions_;

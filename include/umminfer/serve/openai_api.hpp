@@ -51,6 +51,9 @@ struct ApiConfig {
   // Opt-in static hosting of a directory (normally the repository `web/`) at
   // "/". Empty keeps the route absent, so a default deployment is unchanged.
   std::string web_root;
+  // Opt-in CORS Access-Control-Allow-Origin value (e.g. "*" or
+  // "http://localhost:5173"). Empty disables CORS headers and OPTIONS preflight.
+  std::string cors_allow_origin;
   // Opt-in Fish Audio Realtime1-Mini ATD ZMQ REP endpoint (ipc://...) for
   // semantic 320 ms turn detection in /v1/realtime. Empty keeps EchoRobustVad.
   std::string atd_endpoint;

@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "umminfer/pipeline/session_store.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <utility>
 
 namespace umminfer {
+
+SessionHistoryStore::SessionHistoryStore(SessionHistoryPolicy policy)
+    : policy_(std::move(policy)) {
+  if (policy_.enabled && !policy_.persist_dir.empty()) {
+    load_from_disk();
+  }
+}
 
 void SessionHistoryStore::erase_from_order(const std::string& session_id) {
   for (auto it = order_.begin(); it != order_.end(); ++it) {
@@ -60,9 +70,9 @@ Value::Array SessionHistoryStore::prepend_history(
   return messages;
 }
 
-void SessionHistoryStore::record_turn(const std::string& session_id,
-                                      std::string user,
-                                      std::string assistant) {
+void SessionHistoryStore::record_turn_in_memory(const std::string& session_id,
+                                                std::string user,
+                                                std::string assistant) {
   const bool is_new_session = sessions_.find(session_id) == sessions_.end();
   std::deque<Turn>& turns = sessions_[session_id];
   turns.push_back(Turn{std::move(user), std::move(assistant)});
@@ -92,6 +102,64 @@ void SessionHistoryStore::record_turn(const std::string& session_id,
     order_.pop_front();
     sessions_.erase(oldest);
   }
+}
+
+void SessionHistoryStore::record_turn(const std::string& session_id,
+                                      std::string user,
+                                      std::string assistant) {
+  record_turn_in_memory(session_id, std::move(user), std::move(assistant));
+  if (!policy_.persist_dir.empty()) {
+    save_to_disk();
+  }
+}
+
+void SessionHistoryStore::load_from_disk() {
+  std::error_code ec;
+  const std::filesystem::path dir(policy_.persist_dir);
+  std::filesystem::create_directories(dir, ec);
+  const std::filesystem::path file = dir / "sessions.jsonl";
+  std::ifstream in(file);
+  if (!in.is_open()) return;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    const auto parsed = nlohmann::json::parse(line, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) continue;
+    if (!parsed.contains("session_id") || !parsed["session_id"].is_string() ||
+        !parsed.contains("user") || !parsed["user"].is_string() ||
+        !parsed.contains("assistant") || !parsed["assistant"].is_string()) {
+      continue;
+    }
+    record_turn_in_memory(parsed["session_id"].get<std::string>(),
+                          parsed["user"].get<std::string>(),
+                          parsed["assistant"].get<std::string>());
+  }
+}
+
+void SessionHistoryStore::save_to_disk() const {
+  std::error_code ec;
+  const std::filesystem::path dir(policy_.persist_dir);
+  std::filesystem::create_directories(dir, ec);
+  if (ec) return;
+  const std::filesystem::path tmp = dir / "sessions.jsonl.tmp";
+  const std::filesystem::path dst = dir / "sessions.jsonl";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    for (const std::string& sid : order_) {
+      const auto it = sessions_.find(sid);
+      if (it == sessions_.end()) continue;
+      for (const Turn& turn : it->second) {
+        nlohmann::json row = {{"session_id", sid},
+                              {"user", turn.user},
+                              {"assistant", turn.assistant}};
+        out << row.dump() << "\n";
+      }
+    }
+    out.flush();
+    if (!out.good()) return;
+  }
+  std::filesystem::rename(tmp, dst, ec);
 }
 
 }  // namespace umminfer

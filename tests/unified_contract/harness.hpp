@@ -64,7 +64,7 @@ using json = nlohmann::json;
 
 namespace test_http {
 
-enum class HttpMethod { kGet, kPost, kDelete };
+enum class HttpMethod { kGet, kPost, kDelete, kOptions };
 
 struct HttpRequest {
   std::string url;
@@ -164,6 +164,8 @@ inline HttpResponse perform(const HttpRequest& req) {
     } else {
       res = cli.Get(path, hdrs);
     }
+  } else if (req.method == HttpMethod::kOptions) {
+    res = cli.Options(path, hdrs);
   } else if (req.method == HttpMethod::kDelete) {
     res = req.body.empty() ? cli.Delete(path, hdrs)
                            : cli.Delete(path, hdrs, req.body, content_type);

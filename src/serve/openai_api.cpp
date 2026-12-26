@@ -178,6 +178,18 @@ OpenAIApi::Impl::Impl(Coordinator& coordinator, ApiConfig config)
 void OpenAIApi::Impl::install_routes() {
   server_.set_pre_routing_handler(
       [this](const httplib::Request& req, httplib::Response& res) {
+        if (!config_.cors_allow_origin.empty()) {
+          res.set_header("Access-Control-Allow-Origin",
+                         config_.cors_allow_origin);
+          res.set_header("Access-Control-Allow-Methods",
+                         "GET, POST, OPTIONS");
+          res.set_header("Access-Control-Allow-Headers",
+                         "Authorization, Content-Type, X-Session-Id, X-Request-Id");
+          res.set_header("Access-Control-Max-Age", "86400");
+          if (config_.cors_allow_origin != "*") {
+            res.set_header("Vary", "Origin");
+          }
+        }
         if (loopback_bind_host(config_.host)) {
           const bool allowed =
               req.get_header_value_count("Host") == 1 &&
@@ -189,6 +201,10 @@ void OpenAIApi::Impl::install_routes() {
                 "application/json");
             return httplib::Server::HandlerResponse::Handled;
           }
+        }
+        if (!config_.cors_allow_origin.empty() && req.method == "OPTIONS") {
+          res.status = 204;
+          return httplib::Server::HandlerResponse::Handled;
         }
         if (config_.api_key.empty()) {
           return httplib::Server::HandlerResponse::Unhandled;

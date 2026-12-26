@@ -770,6 +770,64 @@ void test_public_http_finish_reason_length_and_router_reset() {
   api.stop();
   server_thread.join();
 
+  // Verify opt-in CORS headers and unauthenticated OPTIONS preflight even when
+  // api_key auth is enforced.
+  {
+    ApiConfig cors_cfg;
+    cors_cfg.host = "127.0.0.1";
+    cors_cfg.port = 0;
+    cors_cfg.model = "cors-model";
+    cors_cfg.api_key = "cors-secret";
+    cors_cfg.cors_allow_origin = "http://localhost:5173";
+    OpenAIApi cors_api(h.coordinator, cors_cfg);
+    cors_api.set_unified_engine(engine, "vlm");
+    check(cors_api.bind(), "CORS test server bind failed");
+    std::thread cors_thread([&] { cors_api.listen(); });
+    const std::string base =
+        "http://127.0.0.1:" + std::to_string(cors_api.bound_port());
+    auto header_ci = [](const std::map<std::string, std::string>& hdrs,
+                        std::string_view key) -> std::string {
+      for (const auto& [hk, hv] : hdrs) {
+        if (hk.size() == key.size() &&
+            std::equal(hk.begin(), hk.end(), key.begin(),
+                       [](unsigned char a, unsigned char b) {
+                         return std::tolower(a) == std::tolower(b);
+                       })) {
+          return hv;
+        }
+      }
+      return {};
+    };
+    // 1. OPTIONS preflight succeeds with 204 and CORS headers without Bearer token.
+    {
+      test_http::HttpRequest req;
+      req.method = test_http::HttpMethod::kOptions;
+      req.url = base + "/v1/chat/completions";
+      req.headers.emplace("Origin", "http://localhost:5173");
+      const auto resp = test_http::perform(req);
+      check(resp.status == 204, "CORS OPTIONS preflight did not return 204");
+      check(header_ci(resp.headers, "access-control-allow-origin") ==
+                "http://localhost:5173",
+            "CORS OPTIONS missing Access-Control-Allow-Origin");
+      check(header_ci(resp.headers, "vary") == "Origin",
+            "CORS non-wildcard missing Vary: Origin");
+    }
+    // 2. Authenticated GET /health carries CORS header.
+    {
+      test_http::HttpRequest req;
+      req.method = test_http::HttpMethod::kGet;
+      req.url = base + "/health";
+      req.bearer = "cors-secret";
+      const auto resp = test_http::perform(req);
+      check(resp.status == 200, "CORS /health did not return 200");
+      check(header_ci(resp.headers, "access-control-allow-origin") ==
+                "http://localhost:5173",
+            "CORS /health missing Access-Control-Allow-Origin");
+    }
+    cors_api.stop();
+    cors_thread.join();
+  }
+
   CommRouter router("asr", std::nullopt, std::nullopt, {}, {"vlm"},
                     {{"vlm", {0}}}, {});
   const auto [kind1, r1] = router.relay_for("vlm");

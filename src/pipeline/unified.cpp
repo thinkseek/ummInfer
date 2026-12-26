@@ -34,6 +34,7 @@ SessionHistoryPolicy to_history_policy(const UnifiedConfig::SessionHistory& cfg)
   policy.max_turns = cfg.max_turns;
   policy.max_chars = cfg.max_chars;
   policy.max_sessions = cfg.max_sessions;
+  policy.persist_dir = cfg.persist_dir;
   return policy;
 }
 

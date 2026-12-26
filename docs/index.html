@@ -3,16 +3,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ummInfer — Pure C++/CUDA Full-Duplex Multimodal Engine</title>
-<meta name="description" content="ummInfer: Pure C++/CUDA full-duplex real-time vision, speech, and multimodal inference engine on Hopper SM90. 7.5 ms visual reflex, 16/16 SkyDive-Bench v3, 1.79M-token endurance, 390.3 Gbps GPUDirect RDMA.">
+<title>ummInfer — Pure C++/CUDA Embodied Control-Plane Runtime</title>
+<meta name="description" content="Pure C++/CUDA full-duplex inference runtime and control-plane harness for real-time embodied and screen agents. Official ViZDoom 7-scenario benchmark, action_epoch preemption, O(1) visual KV.">
 <link rel="icon" href="assets/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32x32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16x16.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta name="theme-color" content="#fdf9f1">
 <meta property="og:type" content="website">
-<meta property="og:title" content="ummInfer — Pure C++/CUDA Full-Duplex Multimodal Engine">
-<meta property="og:description" content="Pure C++/CUDA full-duplex real-time vision, speech, and computer-use inference engine: 7.5 ms visual reflex, 16/16 SkyDive-Bench v3, 1.79M-token endurance, 390.3 Gbps GDR RDMA.">
+<meta property="og:title" content="ummInfer — Pure C++/CUDA Embodied Control-Plane Runtime">
+<meta property="og:description" content="Pure C++/CUDA full-duplex runtime and control-plane harness for real-time embodied agents: ViZDoom 7-scenario benchmark, monotonic action_epoch preemption, O(1) visual KV.">
 <meta property="og:url" content="https://thinkseek.github.io/ummInfer/">
 <meta property="og:image" content="https://thinkseek.github.io/ummInfer/assets/og-card.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -72,18 +72,18 @@
 
   header { padding: 84px 0 44px; text-align: center; }
   .eyebrow {
-    font-size: 14px; letter-spacing: 0.42em; color: var(--grey);
-    text-indent: 0.42em; margin-bottom: 30px;
+    font-size: 14px; letter-spacing: 0.34em; color: var(--grey);
+    text-indent: 0.34em; margin-bottom: 26px;
   }
   h1 {
-    font-size: clamp(34px, 5.6vw, 64px); font-weight: 300;
-    letter-spacing: 0.14em; text-indent: 0.14em; line-height: 1.4;
+    font-size: clamp(32px, 5.2vw, 60px); font-weight: 300;
+    letter-spacing: 0.1em; text-indent: 0.1em; line-height: 1.4;
   }
   .modalities {
-    margin-top: 26px; font-size: clamp(14px, 2vw, 18px);
-    letter-spacing: 0.22em; text-indent: 0.22em; color: var(--grey);
+    margin-top: 24px; font-size: clamp(14px, 1.9vw, 17px);
+    letter-spacing: 0.14em; text-indent: 0.14em; color: var(--grey);
   }
-  .cta { margin-top: 40px; display: flex; justify-content: center; gap: 16px; flex-wrap: wrap; }
+  .cta { margin-top: 38px; display: flex; justify-content: center; gap: 16px; flex-wrap: wrap; }
   .btn {
     display: inline-flex; align-items: center; gap: 9px;
     padding: 13px 30px; border-radius: 999px; font-size: 15px;
@@ -107,7 +107,7 @@
   .film-frame {
     position: relative;
     aspect-ratio: 16 / 9;
-    background: #ede6da;
+    background: #0e121a;
     border-radius: 10px; overflow: hidden;
     box-shadow: 0 12px 32px -18px rgba(23, 32, 43, 0.24), 0 0 0 1px var(--line);
     contain: layout paint;
@@ -116,14 +116,14 @@
   .film-frame video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .film-note {
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
-    font-size: 13px; color: var(--grey); padding: 16px 4px 0; letter-spacing: 0.04em;
+    font-size: 13px; color: var(--grey); padding: 16px 4px 0; letter-spacing: 0.03em;
   }
   .film-note a { color: var(--grey); }
   .film-note a:hover { color: var(--blue); }
 
   .showcase-sub {
     text-align: center; font-size: 14px; color: var(--grey);
-    margin: -24px auto 34px; max-width: 680px; letter-spacing: 0.03em;
+    margin: -24px auto 34px; max-width: 720px; letter-spacing: 0.02em;
   }
   .showcase-sub a { color: var(--blue); text-decoration: none; }
   .showcase-sub a:hover { text-decoration: underline; }
@@ -149,7 +149,7 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   .sc-tab.active .sc-idx { color: var(--blue); }
-  .sc-tab .sc-title { display: block; font-size: 15px; font-weight: 500; letter-spacing: 0.03em; }
+  .sc-tab .sc-title { display: block; font-size: 15px; font-weight: 500; letter-spacing: 0.02em; }
   .sc-tab .sc-tag { display: block; font-size: 12.5px; color: var(--grey); margin-top: 3px; }
   .showcase-frame { background: #0c111b; }
   .showcase-meta {
@@ -166,7 +166,7 @@
     color: var(--grey); margin-bottom: 40px; text-align: center;
   }
   .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 40px 56px; }
-  .cell h3 { font-size: 19px; font-weight: 400; letter-spacing: 0.08em; margin-bottom: 10px; }
+  .cell h3 { font-size: 19px; font-weight: 400; letter-spacing: 0.04em; margin-bottom: 10px; }
   .cell p { font-size: 14.5px; color: var(--grey); }
   .cell h3::before { content: "—"; color: var(--blue); margin-right: 10px; }
 
@@ -176,13 +176,9 @@
     font-size: clamp(30px, 4.4vw, 48px); font-weight: 300;
     color: var(--blue); letter-spacing: 0.01em;
   }
-  .metric .label { font-size: 13px; color: var(--grey); margin-top: 8px; letter-spacing: 0.05em; }
+  .metric .label { font-size: 13px; color: var(--grey); margin-top: 8px; letter-spacing: 0.04em; }
 
-  .poem { text-align: center; padding: 56px 0 32px; }
-  .poem .line { font-size: clamp(20px, 3vw, 30px); letter-spacing: 0.3em; text-indent: 0.3em; }
-  .poem .sub { margin-top: 16px; font-size: 14px; color: var(--grey); letter-spacing: 0.12em; }
-
-  .bottom-star { text-align: center; padding-bottom: 56px; }
+  .bottom-star { text-align: center; padding: 24px 0 56px; }
 
   footer {
     border-top: 1px solid var(--line);
@@ -213,7 +209,8 @@
   <nav>
     <span class="brand">umm<em>Infer</em></span>
     <div class="nav-right">
-      <a class="nav-link" href="https://github.com/thinkseek/ummInfer/tree/main/docs">文档</a>
+      <a class="nav-link" href="https://github.com/thinkseek/ummInfer/blob/main/docs/control-plane-harness.md">Control Plane</a>
+      <a class="nav-link" href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/vizdoom_bench/README.md">ViZDoom Bench</a>
       <a class="star-btn" href="https://github.com/thinkseek/ummInfer" target="_blank" rel="noopener" aria-label="Star ummInfer on GitHub">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" stroke-linejoin="round"/></svg>
         <span>Star</span><span class="count" data-star-count></span>
@@ -222,130 +219,124 @@
   </nav>
 
   <header>
-    <p class="eyebrow">PURE C++/CUDA FULL-DUPLEX ENGINE</p>
-    <h1>实时看见，边想边做</h1>
-    <p class="modalities">全双工实时视觉 · 异步可打断工具 · 语音转写与合成 · 图视生成 · 400G GDR KV 池</p>
+    <p class="eyebrow">PURE C++/CUDA EMBODIED RUNTIME &amp; HARNESS</p>
+    <h1>实时感知，可抢占控制面</h1>
+    <p class="modalities">O(1) 视觉记忆 · 单次融合预填充 · 正交 motor/io 通道 · action_epoch 实时抢占</p>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/thinkseek/ummInfer" target="_blank" rel="noopener">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" stroke-linejoin="round"/></svg>
         Star on GitHub<span data-star-count></span>
       </a>
-      <a class="btn btn-ghost" href="#showcases">观看实拍演示 ↓</a>
+      <a class="btn btn-ghost" href="#showcases">公开基准与实拍 ↓</a>
     </div>
   </header>
 
   <div class="film" id="film">
     <div class="film-frame">
-      <video id="hero-video" src="media/showcase_60fps_reflex.mp4" poster="media/showcase_60fps_reflex_poster.png" width="1920" height="1080" muted loop playsinline controls preload="metadata"></video>
+      <video id="hero-video" src="media/showcase_vizdoom_bench.mp4" poster="media/showcase_vizdoom_bench_poster.png" width="1920" height="1080" muted loop playsinline controls preload="metadata"></video>
     </div>
     <div class="film-note">
-      <span>1.0× 原速 60 FPS 实时纯像素反射实拍 · 7.5 ms p50（133.3 FPS）· Inkling-2-Mini on ummInfer</span>
+      <span>公开 ViZDoom 官方 7 场景实测 · 35 Hz 不暂停时钟 · 纯像素输入（1×H20 与 4×H20 双档位对比）</span>
       <span>
-        <a href="media/showcase_60fps_reflex.mp4" target="_blank" rel="noopener">原片直链 ↗</a>
+        <a href="media/showcase_vizdoom_bench.mp4" target="_blank" rel="noopener">原片直链 ↗</a>
       </span>
     </div>
   </div>
 
   <section class="reveal" id="showcases">
-    <h2>1.0× 原速真机实拍 SHOWCASES</h2>
+    <h2>公开基准与不暂停实时环境</h2>
     <p class="showcase-sub">
-      所有演示均为 100% 纯像素视觉输入、无 DOM/状态透传、全流程录屏与原始 JSON 日志可复核（见 <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/eval_suite/README.md" target="_blank" rel="noopener">6 轴评测总榜 ↗</a>）。
+      所有录制均在不暂停的真实时钟下运行，纯 RGB 像素输入，附原始 JSON 日志与一键复现脚本（见 <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/vizdoom_bench/README.md" target="_blank" rel="noopener">ViZDoom 评测报告 ↗</a>）。
     </p>
-    <div class="showcase-tabs" role="tablist" aria-label="1.0x 原速实拍场景">
+    <div class="showcase-tabs" role="tablist" aria-label="公开基准与实时控制场景">
       <button class="sc-tab active" type="button" role="tab" aria-selected="true" data-sc="0">
-        <span class="sc-idx">SHOWCASE 01</span>
-        <span class="sc-title">植物大战僵尸 Level 1-8 通关</span>
-        <span class="sc-tag">1.0× 原速 10/10 波全胜 · 5/5 推车完好</span>
+        <span class="sc-idx">BENCHMARK 01</span>
+        <span class="sc-title">ViZDoom 官方 7 场景公开基准</span>
+        <span class="sc-tag">1×H20 提速 3.46× · 4×H20 收益 2.25×</span>
       </button>
       <button class="sc-tab" type="button" role="tab" aria-selected="false" data-sc="1">
-        <span class="sc-idx">SHOWCASE 02</span>
-        <span class="sc-title">3D 动作游戏自研、调试到 Boss 首杀</span>
-        <span class="sc-tag">V1→V2→V3 零手写代码 · 0 阵亡通关</span>
+        <span class="sc-idx">ABLATION 02</span>
+        <span class="sc-title">命令与征服 Brutal 实时抢占消融</span>
+        <span class="sc-tag">18/18 目标清除 · 废点连击 16→2</span>
       </button>
       <button class="sc-tab" type="button" role="tab" aria-selected="false" data-sc="2">
-        <span class="sc-idx">SHOWCASE 03</span>
-        <span class="sc-title">命令与征服 Brutal 18 目标全歼</span>
-        <span class="sc-tag">30 FPS 全双工异步 · 18/18 Nod 清除</span>
+        <span class="sc-idx">REFLEX 03</span>
+        <span class="sc-title">60 FPS 原生低延迟神经反射</span>
+        <span class="sc-tag">7.5 ms (112px) · 18.1 ms (336px HD)</span>
       </button>
     </div>
     <div class="film-frame showcase-frame">
-      <video id="sc-video" data-src="media/showcase_pvz_hard_1_8.mp4" poster="media/showcase_pvz_hard_1_8_poster.png" width="1920" height="1080" muted loop playsinline controls preload="none"></video>
+      <video id="sc-video" data-src="media/showcase_vizdoom_bench.mp4" poster="media/showcase_vizdoom_bench_poster.png" width="1920" height="1080" muted loop playsinline controls preload="none"></video>
     </div>
     <div class="showcase-meta">
       <div>
-        <strong>任务设定</strong>
-        <span id="sc-input">经典《植物大战僵尸》Level 1-8，关闭自动收阳光，纯像素实时画面输入 + 鼠标点击操控。</span>
+        <strong>评测环境</strong>
+        <span id="sc-input">未修改的官方 ViZDoom v1.3.3 七个学术场景，35 Hz 实时推进，对比全双工异步 Harness 与传统阻塞回合制。</span>
       </div>
       <div>
-        <strong>全双工实测表现</strong>
-        <span id="sc-diff">DeepSeek-V4.1 在 448.1 ms p50 下完成 208 轮实时决策，部署 6 类共 25 株植物，第 10 波用樱桃炸弹瞬间四杀，10/10 波胜利解锁双发射手。</span>
+        <strong>实测结果与边界</strong>
+        <span id="sc-diff">单卡 Inkling-2-Mini（33.1 GiB）延迟由 1,421 ms 降至 410 ms，defend_the_line 达 13.5 击杀；4×H20 DeepSeek-V4.1 总击杀由 23 升至 33，均值回报 +47.5 升至 +107.0。</span>
       </div>
     </div>
     <div class="film-note">
-      <span id="sc-caption">Showcase 01 · Plants vs. Zombies Level 1-8 VICTORY · 1080p @ 30 FPS</span>
+      <span id="sc-caption">Benchmark 01 · Official ViZDoom 7-Scenario Suite · 1080p @ 30 FPS</span>
       <span>
-        <a id="sc-direct" href="media/showcase_pvz_hard_1_8.mp4" target="_blank" rel="noopener">新窗口观看 ↗</a>
+        <a id="sc-direct" href="media/showcase_vizdoom_bench.mp4" target="_blank" rel="noopener">新窗口观看 ↗</a>
       </span>
     </div>
   </section>
 
   <section class="reveal">
-    <h2>核心架构</h2>
+    <h2>核心基础设施</h2>
     <div class="grid">
       <div class="cell">
-        <h3>100% 纯 C++/CUDA</h3>
-        <p>服务端零 Python 推理阶段：DeepSeek-V4.1、Inkling-2-Mini、FireRedASR2、Qwen3-TTS 与 MiniMax-H3 全部以原生 Hopper SM90 CUDA Kernel 运行。</p>
+        <h3>零 Python 推理主路径</h3>
+        <p>服务端网关与 CUDA 推理工作进程全部为纯 C++/CUDA 原生编译，消除 Python GIL 与序列化开销。</p>
       </div>
       <div class="cell">
-        <h3>全双工流式视觉</h3>
-        <p>30–60 FPS 视频流持续写入滚动 Visual-Shared KV Cache，推理、长耗时工具执行与语音/视觉抢占并发推进，可随时中断并重定向。</p>
+        <h3>可抢占控制面原语</h3>
+        <p>单调递增 action_epoch 抢占过期动作，status="invalidated" 拦截失效目标，正交通道保护后台 I/O。</p>
       </div>
       <div class="cell">
-        <h3>400G GPUDirect RDMA</h3>
-        <p>基于 libibverbs 与 nvidia_peermem 的零拷贝 GPU 间 KV 池传输，实测 390.3 Gbps（97.6% 线速）与零像素偏差迁移。</p>
+        <h3>透明硬件档位边界</h3>
+        <p>明确区分单卡 Inkling-2-Mini（33.1 GiB）与四卡 DeepSeek-V4.1（329 GiB）的延迟与空间规划边界。</p>
       </div>
       <div class="cell">
-        <h3>原生客户端与安全闸门</h3>
-        <p>提供 macOS SwiftUI 原生桌面客户端与浏览器 Studio，内置 Guardian 安全审批（支持语音与按钮确认）和 CAM++ 声纹锁。</p>
+        <h3>五分钟接入 Harness SDK</h3>
+        <p>轻量 harness/umminfer_harness.py 适配任意 Gymnasium、ViZDoom 或桌面环境，内置 CORS 与持久化会话存储。</p>
       </div>
     </div>
   </section>
 
   <section class="reveal">
-    <h2>实测核心指标</h2>
+    <h2>公开与实机核验指标</h2>
     <div class="metrics">
-      <div class="metric"><div class="num">7.5 ms</div><div class="label">60 FPS 视觉决策 p50</div></div>
-      <div class="metric"><div class="num">16/16</div><div class="label">SkyDive-Bench v3 (96/96)</div></div>
-      <div class="metric"><div class="num">1.79M</div><div class="label">单会话无漂移 Token 续航</div></div>
-      <div class="metric"><div class="num">390.3G</div><div class="label">400G RoCEv2 GDR 实测带宽</div></div>
+      <div class="metric"><div class="num">3.46×</div><div class="label">单卡 ViZDoom 全双工延迟压缩</div></div>
+      <div class="metric"><div class="num">2.25×</div><div class="label">4×H20 ViZDoom 均值回报提升</div></div>
+      <div class="metric"><div class="num">7.5 ms</div><div class="label">60 FPS Split-KV 反射 p50</div></div>
+      <div class="metric"><div class="num">18/18</div><div class="label">不暂停 Brutal RTS 目标清除</div></div>
     </div>
   </section>
-
-  <div class="poem reveal">
-    <p class="line">万流归一</p>
-    <p class="sub">视觉、语音与行动，在同一条低延迟流中实时交汇</p>
-  </div>
 
   <div class="bottom-star reveal">
     <a class="btn btn-primary" href="https://github.com/thinkseek/ummInfer" target="_blank" rel="noopener">
       <svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" stroke-linejoin="round"/></svg>
-      给 ummInfer 一颗 Star
+      查看代码与复现指南
     </a>
   </div>
 
   <footer>
-    <span>Pure C++/CUDA Verified Benchmarks · 2026-12 · ummInfer</span>
+    <span>Pure C++/CUDA Embodied Runtime &amp; Control-Plane Harness · ummInfer</span>
     <span>
       <a href="https://github.com/thinkseek/ummInfer#readme">README</a>
-      <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/eval_suite/README.md">Benchmarks</a>
-      <a href="https://github.com/thinkseek/ummInfer">GitHub ↗</a>
+      <a href="https://github.com/thinkseek/ummInfer/blob/main/docs/control-plane-harness.md">Control Plane Spec</a>
+      <a href="https://github.com/thinkseek/ummInfer/blob/main/benchmarks/vizdoom_bench/README.md">ViZDoom Bench</a>
     </span>
   </footer>
 </div>
 
 <script>
   document.documentElement.classList.add('js');
-  // live star count; hidden quietly for private repos or offline viewing
   fetch('https://api.github.com/repos/thinkseek/ummInfer')
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (d) {
@@ -355,7 +346,7 @@
       });
     })
     .catch(function () {});
-  // gentle reveal on scroll
+
   var io = new IntersectionObserver(function (entries) {
     entries.forEach(function (e) {
       if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
@@ -363,30 +354,30 @@
   }, { threshold: 0.12 });
   document.querySelectorAll('.reveal').forEach(function (el) { io.observe(el); });
 
-  // live verified showcases switcher
   var SHOWCASES = [
     {
-      src: 'media/showcase_pvz_hard_1_8.mp4',
-      poster: 'media/showcase_pvz_hard_1_8_poster.png',
-      input: '经典《植物大战僵尸》Level 1-8，关闭自动收阳光，纯像素实时画面输入 + 鼠标点击操控。',
-      diff: 'DeepSeek-V4.1 在 448.1 ms p50 下完成 208 轮实时决策，部署 6 类共 25 株植物，第 10 波用樱桃炸弹瞬间四杀，10/10 波胜利解锁双发射手。',
-      caption: 'Showcase 01 · Plants vs. Zombies Level 1-8 VICTORY · 1080p @ 30 FPS'
-    },
-    {
-      src: 'media/showcase_3d_action_dev_play.mp4',
-      poster: 'media/showcase_3d_action_dev_play_poster.png',
-      input: '零手写代码：自主编写 Three.js WebGL2 3D 动作游戏，实机试玩并多轮看图改代码，最终击败 Boss。',
-      diff: 'DeepSeek-V4.1 从 0 写出 854 行 V1，经 V2(+192L) 与 V3(+168L) 实机画面审查修补，全程 0 控制台报错、60 fps，30 FPS 实时试玩 0 阵亡击杀 Boss。',
-      caption: 'Showcase 02 · Solstice Vanguard 3D (V1→V2→V3 → Boss Victory) · 1080p @ 30 FPS'
+      src: 'media/showcase_vizdoom_bench.mp4',
+      poster: 'media/showcase_vizdoom_bench_poster.png',
+      input: '未修改的官方 ViZDoom v1.3.3 七个学术场景，35 Hz 实时推进，对比全双工异步 Harness 与传统阻塞回合制。',
+      diff: '单卡 Inkling-2-Mini（33.1 GiB）延迟由 1,421 ms 降至 410 ms，defend_the_line 达 13.5 击杀；4×H20 DeepSeek-V4.1 总击杀由 23 升至 33，均值回报 +47.5 升至 +107.0。',
+      caption: 'Benchmark 01 · Official ViZDoom 7-Scenario Suite · 1080p @ 30 FPS'
     },
     {
       src: 'media/showcase_cnc_rts_async.mp4',
       poster: 'media/showcase_cnc_rts_async_poster.png',
-      input: '1.0× 原速《命令与征服》Brutal 难度（18 个 Nod 敌方目标），纯像素小地图与战场操控。',
-      diff: '30 FPS 持续推流 18,933 帧，io 与 motor 异步并发重叠 118 轮，主动抢占 25 次、环境失效拦截 32 次，326 轮全歼 18/18 敌方目标获胜。',
-      caption: 'Showcase 03 · Command & Conquer Brutal 18/18 MISSION ACCOMPLISHED · 1080p @ 30 FPS'
+      input: '1.0× 不暂停开源《命令与征服》Brutal 18 目标要塞战，纯像素画面操控与 4 臂动作取消对照实验。',
+      diff: '30 FPS 连续推流 18,933 帧，io 与 motor 并发重叠 118 轮，自然抢占 25 次、环境失效拦截 32 次，最大废点连击从 16 次降至 2 次并完成 18/18 清场。',
+      caption: 'Ablation 02 · Command & Conquer Brutal 18/18 Preemption Study · 1080p @ 30 FPS'
+    },
+    {
+      src: 'media/showcase_60fps_reflex.mp4',
+      poster: 'media/showcase_60fps_reflex_poster.png',
+      input: '60 FPS 连续视频流下的纯像素单 token 神经反射测试（3×H20 Split-KV Inkling-2-Mini）。',
+      diff: '112 px 档位实测 7.5 ms p50（133.3 Action FPS），336 px HD 档位维持 18.1 ms p50（55.2 Action FPS），展示高频底层控制通道上限。',
+      caption: 'Reflex 03 · 60 FPS Split-KV Neural Reflex · 1080p @ 60 FPS'
     }
   ];
+
   var heroVideo = document.getElementById('hero-video');
   var scVideo = document.getElementById('sc-video');
   var scInput = document.getElementById('sc-input');
@@ -394,7 +385,6 @@
   var scCaption = document.getElementById('sc-caption');
   var scDirect = document.getElementById('sc-direct');
 
-  // Strict viewport-only playback: never decode or play off-screen videos, and keep at most one playing.
   var managedVideos = [heroVideo, scVideo].filter(Boolean);
   var videoState = new Map();
   managedVideos.forEach(function (v) {
@@ -423,14 +413,12 @@
       v.preload = 'metadata';
     }
   }
-
   function safePause(v) {
     if (!v.paused) {
       videoState.get(v).programPause = true;
       v.pause();
     }
   }
-
   function syncPlayback() {
     if (document.visibilityState !== 'visible') {
       managedVideos.forEach(safePause);
@@ -450,7 +438,6 @@
       }
     });
   }
-
   var vio = new IntersectionObserver(function (entries) {
     entries.forEach(function (entry) {
       var v = entry.target;

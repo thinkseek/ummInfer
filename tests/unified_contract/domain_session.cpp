@@ -768,6 +768,47 @@ void test_cancel_for_session_rejects_foreign_session() {
 
   api.stop();
   server_thread.join();
+
+  // Disk-backed multi-session persistence across store restarts.
+  {
+    const std::filesystem::path persist_dir =
+        std::filesystem::temp_directory_path() /
+        ("umminfer-session-persist-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::remove_all(persist_dir);
+    SessionHistoryPolicy pol;
+    pol.enabled = true;
+    pol.max_turns = 4;
+    pol.max_sessions = 2;
+    pol.persist_dir = persist_dir.string();
+    {
+      SessionHistoryStore writer(pol);
+      writer.record_turn("s-alpha", "hello alpha", "hi alpha");
+      writer.record_turn("s-beta", "hello beta", "hi beta");
+      writer.record_turn("s-gamma", "hello gamma", "hi gamma");
+      check(writer.session_count() == 2,
+            "persistent store did not enforce max_sessions=2");
+    }
+    // Reload in a brand-new SessionHistoryStore instance (simulating restart).
+    {
+      SessionHistoryStore reader(pol);
+      check(reader.session_count() == 2,
+            "reloaded persistent store lost retained sessions");
+      Value::Array cur_beta;
+      cur_beta.push_back(Value(
+          Value::Map{{"role", Value("user")}, {"content", Value("next")}}));
+      const Value::Array out_beta = reader.prepend_history("s-beta", cur_beta);
+      check(out_beta.size() == 3 &&
+                out_beta[0].as_map().at("content").as_str() == "hello beta" &&
+                out_beta[1].as_map().at("content").as_str() == "hi beta",
+            "reloaded s-beta history mismatch");
+      const Value::Array out_alpha = reader.prepend_history("s-alpha", cur_beta);
+      check(out_alpha.size() == 1,
+            "evicted s-alpha should not survive reload");
+    }
+    std::filesystem::remove_all(persist_dir);
+  }
 }
 
 

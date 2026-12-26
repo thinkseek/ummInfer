@@ -63,6 +63,7 @@ CommandOptions command_options(const std::string& command) {
              "image-entry", "image-entry-endpoint",
              "tts-entry", "tts-entry-endpoint", "video-entry",
              "video-entry-endpoint", "max-in-flight", "web-root",
+             "cors-allow-origin", "session-store-dir",
              "online-rollout-config", "atd-endpoint",
              "realtime-system-prompt"},
             {"demo", "session-history"},
@@ -218,6 +219,8 @@ void print_usage(std::ostream& out) {
          "      [--tts-entry name --tts-entry-endpoint ipc:///tmp/x/tts]\n"
          "      [--video-entry name --video-entry-endpoint ipc:///tmp/x/video]  optional mixed-output legs (never gate /ready)\n"
          "      [--session-history]  enable opt-in multi-turn history (in-process, 256 sessions x 8 turns / 16384 chars)\n"
+         "      [--session-store-dir DIR]  persist multi-session history as atomic JSONL across restarts (implies --session-history)\n"
+         "      [--cors-allow-origin ORIGIN]  opt-in CORS header & OPTIONS 204 preflight (env: UMMINFER_CORS_ALLOW_ORIGIN)\n"
          "      [--max-in-flight N]  admitted unified requests before overload answers 503 (default 32)\n"
          "      [--realtime-port 30001]  enable the ASR WebSocket listener\n"
          "      [--atd-endpoint ipc:///tmp/x/atd]  opt-in Fish ATD 320 ms semantic turn detector\n"
@@ -267,6 +270,11 @@ int run_demo(const Flags& flags) {
   api_config.model = flag(flags, "model", api_config.model);
   api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
+  api_config.cors_allow_origin = flag(flags, "cors-allow-origin");
+  if (api_config.cors_allow_origin.empty()) {
+    const char* cors_env = std::getenv("UMMINFER_CORS_ALLOW_ORIGIN");
+    if (cors_env != nullptr) api_config.cors_allow_origin = cors_env;
+  }
   api_config.atd_endpoint = flag(flags, "atd-endpoint");
   api_config.realtime_system_prompt = flag(flags, "realtime-system-prompt");
 
@@ -343,6 +351,11 @@ int run_serve(const Flags& flags) {
   api_config.model = flag(flags, "model", api_config.model);
   api_config.api_key = server_api_key(flags);
   api_config.web_root = flag(flags, "web-root");
+  api_config.cors_allow_origin = flag(flags, "cors-allow-origin");
+  if (api_config.cors_allow_origin.empty()) {
+    const char* cors_env = std::getenv("UMMINFER_CORS_ALLOW_ORIGIN");
+    if (cors_env != nullptr) api_config.cors_allow_origin = cors_env;
+  }
   api_config.atd_endpoint = flag(flags, "atd-endpoint");
   api_config.realtime_system_prompt = flag(flags, "realtime-system-prompt");
   api_config.online_rollout_config = flag(flags, "online-rollout-config");
@@ -587,7 +600,10 @@ int run_serve(const Flags& flags) {
     if (!tts_ep.empty()) unified_config.tts_stage = tts_name;
     if (!video_ep.empty()) unified_config.video_stage = video_name;
     // Off by default: without this switch session_id stays a grouping label.
-    unified_config.session_history.enabled = flags.count("session-history") != 0;
+    const std::string session_store_dir = flag(flags, "session-store-dir");
+    unified_config.session_history.enabled =
+        flags.count("session-history") != 0 || !session_store_dir.empty();
+    unified_config.session_history.persist_dir = session_store_dir;
     unified_engine = std::make_unique<UnifiedEngine>(coordinator, unified_config);
     api.set_unified_engine(*unified_engine, vlm_name);
     if (realtime) {

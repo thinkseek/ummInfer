@@ -268,6 +268,8 @@ struct UnifiedConfig {
     // Hard cap on distinct sessions retained. The session whose last recorded
     // turn is oldest is evicted first.
     size_t max_sessions = 256;
+    // Optional directory for crash-safe atomic JSONL persistence across restarts.
+    std::string persist_dir;
   } session_history;
 };
 
