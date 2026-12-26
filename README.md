@@ -2,14 +2,14 @@
 
 Pure C++/CUDA full-duplex inference runtime and control-plane harness for real-time embodied and screen agents.
 
-Most multimodal agent loops freeze the world, upload a screenshot, wait seconds for a blocking round-trip, and execute stale actions after the environment has moved on. `ummInfer` removes Python from the serving path and promotes rolling `O(1)` visual memory, single-pass frame fusion, orthogonal `motor`/`io` channels, and monotonic `action_epoch` preemption into native server primitives.
+Most multimodal agent loops freeze the world, upload a screenshot, wait for a blocking round-trip, and execute stale actions after the environment has moved on. `ummInfer` removes Python from the serving path and promotes rolling `O(1)` visual memory, single-pass frame fusion, orthogonal `motor`/`io` channels, and monotonic `action_epoch` preemption into native server primitives.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   ENV["Real-Time Environment<br/>ViZDoom · Gymnasium · Desktop"]
-  SDK["Harness SDK<br/>harness/umminfer_harness.py"]
+  SDK["Async Harness SDK<br/>harness/umminfer_harness.py"]
   GW["C++20 Control Plane<br/>/v1/realtime · OpenAI HTTP<br/>CORS · Persistent JSONL Store"]
   BUS["ZeroMQ + Shared Memory"]
   VLM["CUDA VLM Runtime<br/>1x H20 Inkling-2-Mini<br/>or 4x H20 DeepSeek-V4.1"]
@@ -22,49 +22,47 @@ flowchart LR
 
 ## Control Plane
 
-The gateway separates continuous perception from action execution over `/v1/realtime` ([protocol specification](docs/control-plane-harness.md)):
+The gateway decouples continuous perception from actuation over `/v1/realtime` ([protocol specification](docs/control-plane-harness.md)):
 
 | Primitive | Server Mechanism | Runtime Effect |
 | --- | --- | --- |
-| `visual_shared` KV Pool | Rolling fixed-budget visual KV slots on GPU | Constant $O(1)$ memory across unbounded `30–60 FPS` video |
-| Single-Pass Fusion | `fuse_frame_query=true` merges live frame and action feedback | Removes separate vision prefill turn per step |
-| Channel Split | `async_tools=true` separates `motor`, `io`, and `control` lanes | Motor reflexes preempt without killing background I/O |
-| Epoch Preemption | Monotonic `action_epoch` incremented on every motor batch | Stale in-flight motor commands drop before execution |
-| World Invalidation | Client reports `status="invalidated"` when targets vanish | Model re-grounds on the current frame instead of dead-clicking |
-| Explicit Cancel | `<sky_cmd>cancel_action ...</sky_cmd>` emits cancellation event | Halts active tool or motor plan within a single turn |
+| `skill_profile="embodied"` | Caller-supplied `computer_use.instructions` | Zero macOS desktop prompt or tool-schema overhead |
+| `visual_shared` KV Pool | Rolling fixed-budget visual KV slots on GPU | Constant $O(1)$ memory across unbounded video streams |
+| Single-Pass Fusion | `fuse_frame_query=true` merges live frame and feedback | Eliminates separate vision prefill pass per cycle |
+| Channel Split | `async_tools=true` separates `motor`, `io`, and `control` | Motor reflexes preempt without killing background I/O |
+| Epoch Preemption | `computer.action.cancel` with monotonic `action_epoch` | Stale in-flight motor actions drop before execution |
+| World Invalidation | Client reports `status="invalidated"` on state change | Model re-grounds on the current frame instead of dead-clicking |
 
 ## Hardware Tiers
 
-`ummInfer` exposes explicit single-GPU and multi-GPU tradeoffs rather than hiding cluster requirements:
+Measured end-to-end on `0.2 ms` local loopback across `315` live ViZDoom episodes (`5` fixed seeds):
 
-| Deployment Tier | Model | VRAM | Multi-Turn XML p50 | Best Fit | Known Limit |
+| Deployment Tier | Model | VRAM | Closed-Loop p50 | Best Fit | Known Limit |
 | --- | --- | --- | --- | --- | --- |
-| Single GPU (`1x H20`) | `Inkling-2-Mini` | `33.1 GiB` | `313–554 ms` (`60 ms` 1-tok) | Low-cost local reflex, continuous shooting, single-node harness dev | Trails frontier models on fine alignment and multi-step spatial planning |
-| Multi-GPU Reflex (`3x H20`) | `Inkling-2-Mini` Split-KV | `3x 34 GiB` | `7.5 ms` (`112 px`) / `18.1 ms` (`336 px`) | Ultra-high-frequency `60 FPS` direct neural motor control | Restricted to compact 1-token action vocabulary |
-| Multi-GPU Frontier (`4x H20`) | `DeepSeek-V4.1` | `329 GiB` | `297–448 ms` | Unpaused RTS, long-horizon visual strategy, rich tool use | Requires 4x 96 GB Hopper GPUs |
+| Single GPU (`1x H20`) | `Inkling-2-Mini` | `33.1 GiB` | `333 ms` tag / `48–87 ms` 1-tok | Single-node harness dev, fast reactive shooting, low-cost reflex | Trails frontier on fine aiming and sustained dodging |
+| Multi-GPU Reflex (`3x H20`) | `Inkling-2-Mini` Split-KV | `3x 34 GiB` | `7.5 ms` (`112 px`) / `18.1 ms` (`336 px`) | Ultra-high-frequency `60 FPS` direct neural motor control | Single-token vocabulary only |
+| Multi-GPU Frontier (`4x H20`) | `DeepSeek-V4.1` | `329 GiB` | `112 ms` tag / `61 ms` 1-tok | Unpaused RTS, full-horizon survival, multi-key combat | Requires 4x 96 GB Hopper GPUs |
 
 ## Public Benchmark
 
-Unmodified official [ViZDoom](https://github.com/Farama-Foundation/ViZDoom) (`v1.3.3`) 7-scenario suite evaluated on a real unpaused `35 Hz` clock with raw `320x240` RGB pixels only ([full report and logs](benchmarks/vizdoom_bench/README.md)):
+Unmodified official [ViZDoom](https://github.com/Farama-Foundation/ViZDoom) (`v1.3.3`) 7-scenario suite evaluated on a real unpaused `35 Hz` wall clock (`0.2 ms` loopback, `5` seeds `101–505`, identical `skill_profile="embodied"` prompt across blocking and duplex, `99.8–100%` parse rate; [full report and per-turn traces](benchmarks/vizdoom_bench/README.md)):
 
 [![ViZDoom 7-Scenario Embodied Benchmark Live Reel](docs/media/showcase_vizdoom_bench_poster.png)](docs/media/showcase_vizdoom_bench.mp4)
 
-| Scenario | `4x H20` Duplex | `4x H20` Blocking | `1x H20` Duplex | `1x H20` Blocking |
-| --- | --- | --- | --- | --- |
-| `basic` (reward / kills) | `-114.5` / `1.0` | `-153.0` / `0.5` | `-355.0` / `0.0` | `-153.5` / `0.5` |
-| `defend_the_center` (reward / kills) | `0.0` / `1.0` | `0.0` / `1.0` | `0.0` / `1.0` | `-0.5` / `0.5` |
-| `defend_the_line` (reward / kills) | **`+13.5` / `14.5`** | `+9.0` / `10.0` | **`+12.5` / `13.5`** | `+11.5` / `12.5` |
-| `deadly_corridor` (reward) | `-79.2` | `-66.9` | `-88.4` | `-105.8` |
-| `health_gathering` (reward) | **`+540.0`** | `+284.0` | **`+332.0`** | `+284.0` |
-| `my_way_home` (clear tics) | **`64`** (`+0.4` mean) | `90` (`+0.4` mean) | **`138`** (`+0.4` mean) | `173` (`+0.4` mean) |
-| `take_cover` (survival tics) | **`389.0`** | `259.0` | `137.5` | `137.0` |
-| **Overall Median p50** | **`323.9 ms`** | `389.0 ms` | **`410.3 ms`** | `1,421.0 ms` |
+| Scenario (metric) | `No-Op` | `Naive` | `1x H20` Blocking | `1x H20` Duplex | `4x H20` Blocking | `4x H20` Duplex | `4x H20` Reflex 1-Tok |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `basic` (rew / kill%) | `-300` / `0%` | `-257` / `40%` | `-259` / `20%` | `-217` / `60%` | `-65` / `100%` | `-36` / `80%` | **`+56.2` / `100%`** |
+| `defend_the_center` (kills) | `0.0` | `1.0` | `1.0` | **`2.6`** | `2.8` | **`3.2`** | `1.4` |
+| `defend_the_line` (kills) | `5.0` | `9.4` | `11.2` | `9.4` | `13.0` | **`21.6`** | `16.2` |
+| `deadly_corridor` (rew) | `-115.9` | `+221.4` | `-83.5` | `-5.0` | `-44.9` | **`+119.7`** | `-114.7` |
+| `health_gathering` (max `1050`) | `284.0` | `309.6` | `437.6` | **`558.8`** | `731.2` | **`1,050.0`** | **`1,050.0`** |
+| `my_way_home` (rew) | `-0.10` | `+0.11` | `+0.11` | `+0.11` | `+0.11` | `+0.11` | `+0.11` |
+| `take_cover` (survival tics) | `131.6` | `246.2` | `149.4` | `165.2` | `316.6` | **`425.8`** | `141.0` |
+| **Total Kills / Median p50** | `25` / — | `56` / — | `62` / `317 ms` | `63` / `333 ms` | `86` / `138 ms` | **`129`** / `112 ms` | `93` / **`61 ms`** |
 
-Full-duplex cuts single-GPU decision latency by `3.46x` (`1,421 ms` to `410 ms`) and raises `4x H20` mean reward by `2.25x` (`+47.5` to `+107.0`) and total kills from `23` to `33`. Watch [1080p Reel (MP4)](docs/media/showcase_vizdoom_bench.mp4) · [Preview (GIF)](docs/media/showcase_vizdoom_bench.gif).
+On `4x H20`, full-duplex (`2,357` server preemptions, `330` invalidations) beats blocking on `6/6` dynamic scenarios (`+50%` total kills, `5/5` perfect `1,050` survival on `health_gathering`, `+34.5%` on `take_cover`). On `1x H20`, full-duplex (`694` preemptions, `166` invalidations) beats blocking on `5/6` dynamic scenarios (`2.6x` kills on `defend_the_center`, `+121` on `health_gathering`), while `1x H20` `reflex_1tok` reaches `48–87 ms` closed-loop (`11.6` kills on `defend_the_line`). Zero-shot reactive VLMs still do not solve unseen 3D mazes (`my_way_home` matches `Naive`) and `reflex_1tok` trades away compound hotkeys and oscillates on `take_cover`. Watch [1080p Live-HUD Reel (MP4)](docs/media/showcase_vizdoom_bench.mp4) · [Preview (GIF)](docs/media/showcase_vizdoom_bench.gif).
 
 ## Real-Time Ablations
-
-Three unmodified real-time environments validate preemption, long-horizon endurance, and `60 FPS` neural reflex latency:
 
 ### Action Preemption in Live RTS
 
@@ -126,33 +124,11 @@ zig-out/bin/umm-infer serve --host 127.0.0.1 --port 43500 --realtime-port 43501 
 
 ### Attach Any Environment
 
-Connect ViZDoom, Gymnasium, or any screen loop with [harness/umminfer_harness.py](harness/umminfer_harness.py):
-
-```python
-import asyncio
-from harness.umminfer_harness import HarnessConfig, UmmInferHarness
-
-async def run(env):
-    cfg = HarnessConfig(
-        ws_url="ws://127.0.0.1:43501/v1/realtime?intent=transcription&model=inkling2-native",
-        model="inkling2-native",
-        system_prompt="Emit one motor command per turn using <sky_cmd>press KEY</sky_cmd>.",
-        duplex=True,
-    )
-    async with UmmInferHarness(cfg) as agent:
-        frame, _ = env.reset()
-        prev_results = None
-        while True:
-            step = await agent.step(frame, "Choose next action.", prev_results)
-            frame, reward, done, _, _ = env.step(map_commands(step.commands))
-            prev_results = [{"kind": "press", "ok": True, "detail": f"reward={reward:.1f}"}]
-            if done:
-                break
-```
+Connect ViZDoom, Gymnasium, or any real-time loop using the concurrent full-duplex SDK [harness/umminfer_harness.py](harness/umminfer_harness.py) (full working example in [benchmarks/vizdoom_bench/run_vizdoom_benchmark.py](benchmarks/vizdoom_bench/run_vizdoom_benchmark.py)).
 
 ## Verification
 
-All host contract tests, CORS preflight checks, disk-backed session recovery tests, and native stage host tests run without a GPU:
+All host contract tests, CORS preflight checks, disk-backed session recovery tests, embodied prompt checks, and native stage host tests run without a GPU:
 
 ```sh
 zig build test -Ddeps-prefix=/opt/homebrew -Dcurl-prefix=/opt/homebrew/opt/curl
@@ -167,9 +143,9 @@ ctest --test-dir build-host --output-on-failure
 
 ```text
 include/  src/             C++20 gateway, /v1/realtime control plane, CORS, persistent JSONL session store
-harness/                   Minimal Embodied & Screen Agent Harness SDK (umminfer_harness.py)
+harness/                   True async full-duplex Embodied & Screen Agent Harness SDK (umminfer_harness.py)
 native/                    Pure C++/CUDA model stages (Inkling-2-Mini, DeepSeek-V4.1, FireRedASR2, Qwen3-TTS)
-benchmarks/vizdoom_bench/  Official public ViZDoom 7-scenario benchmark (1x GPU vs 4x GPU, duplex vs blocking)
+benchmarks/vizdoom_bench/  Official public ViZDoom 7-scenario benchmark (315 episodes, 9 arms, 5 seeds)
 benchmarks/                Additional RTS preemption, PvZ, long-horizon KV endurance, and reflex suites
 clients/ummmlx/            Optional macOS SwiftUI desktop client
 web/                       Optional browser realtime studio (live.html)

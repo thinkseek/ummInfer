@@ -236,7 +236,7 @@
       <video id="hero-video" src="media/showcase_vizdoom_bench.mp4" poster="media/showcase_vizdoom_bench_poster.png" width="1920" height="1080" muted loop playsinline controls preload="metadata"></video>
     </div>
     <div class="film-note">
-      <span>公开 ViZDoom 官方 7 场景实测 · 35 Hz 不暂停时钟 · 纯像素输入（1×H20 与 4×H20 双档位对比）</span>
+      <span>公开 ViZDoom 官方 7 场景实测（5 种子 · 315 局 · 0.2 ms 本机回环）· 35 Hz 不暂停时钟 · 纯像素输入</span>
       <span>
         <a href="media/showcase_vizdoom_bench.mp4" target="_blank" rel="noopener">原片直链 ↗</a>
       </span>
@@ -252,7 +252,7 @@
       <button class="sc-tab active" type="button" role="tab" aria-selected="true" data-sc="0">
         <span class="sc-idx">BENCHMARK 01</span>
         <span class="sc-title">ViZDoom 官方 7 场景公开基准</span>
-        <span class="sc-tag">1×H20 提速 3.46× · 4×H20 收益 2.25×</span>
+        <span class="sc-tag">5/5 满血生存 · 击杀 +50% · 61 ms 闭环反射</span>
       </button>
       <button class="sc-tab" type="button" role="tab" aria-selected="false" data-sc="1">
         <span class="sc-idx">ABLATION 02</span>
@@ -271,11 +271,11 @@
     <div class="showcase-meta">
       <div>
         <strong>评测环境</strong>
-        <span id="sc-input">未修改的官方 ViZDoom v1.3.3 七个学术场景，35 Hz 实时推进，对比全双工异步 Harness 与传统阻塞回合制。</span>
+        <span id="sc-input">未修改的官方 ViZDoom v1.3.3 七个学术场景（5 种子 315 局），35 Hz 真实墙钟推进，含 No-Op / Random / Naive 基线与无混淆阻塞对照。</span>
       </div>
       <div>
         <strong>实测结果与边界</strong>
-        <span id="sc-diff">单卡 Inkling-2-Mini（33.1 GiB）延迟由 1,421 ms 降至 410 ms，defend_the_line 达 13.5 击杀；4×H20 DeepSeek-V4.1 总击杀由 23 升至 33，均值回报 +47.5 升至 +107.0。</span>
+        <span id="sc-diff">4×H20 全双工在 6/6 动态场景击败阻塞（总击杀 129 vs 86，health_gathering 5/5 满分 1,050，take_cover 426 vs 317）；1×H20 全双工在 5/6 动态场景胜出，1-token 反射压至 48–87 ms。零样本仍未攻克 3D 迷宫 my_way_home。</span>
       </div>
     </div>
     <div class="film-note">
@@ -311,10 +311,10 @@
   <section class="reveal">
     <h2>公开与实机核验指标</h2>
     <div class="metrics">
-      <div class="metric"><div class="num">3.46×</div><div class="label">单卡 ViZDoom 全双工延迟压缩</div></div>
-      <div class="metric"><div class="num">2.25×</div><div class="label">4×H20 ViZDoom 均值回报提升</div></div>
-      <div class="metric"><div class="num">7.5 ms</div><div class="label">60 FPS Split-KV 反射 p50</div></div>
-      <div class="metric"><div class="num">18/18</div><div class="label">不暂停 Brutal RTS 目标清除</div></div>
+      <div class="metric"><div class="num">61 ms</div><div class="label">ViZDoom 1-Token 实机闭环 p50</div></div>
+      <div class="metric"><div class="num">+50%</div><div class="label">无混淆全双工击杀提升（129 vs 86）</div></div>
+      <div class="metric"><div class="num">5 / 5</div><div class="label">health_gathering 满分 1,050 生存</div></div>
+      <div class="metric"><div class="num">2,357</div><div class="label">真实服务端 action_epoch 抢占次数</div></div>
     </div>
   </section>
 
@@ -358,8 +358,8 @@
     {
       src: 'media/showcase_vizdoom_bench.mp4',
       poster: 'media/showcase_vizdoom_bench_poster.png',
-      input: '未修改的官方 ViZDoom v1.3.3 七个学术场景，35 Hz 实时推进，对比全双工异步 Harness 与传统阻塞回合制。',
-      diff: '单卡 Inkling-2-Mini（33.1 GiB）延迟由 1,421 ms 降至 410 ms，defend_the_line 达 13.5 击杀；4×H20 DeepSeek-V4.1 总击杀由 23 升至 33，均值回报 +47.5 升至 +107.0。',
+      input: '未修改的官方 ViZDoom v1.3.3 七个学术场景（5 种子 315 局），35 Hz 真实墙钟推进，含 No-Op / Random / Naive 基线与无混淆阻塞对照。',
+      diff: '4×H20 全双工在 6/6 动态场景击败阻塞（总击杀 129 vs 86，health_gathering 5/5 满分 1,050，take_cover 426 vs 317）；1×H20 全双工在 5/6 动态场景胜出，1-token 反射压至 48–87 ms。零样本仍未攻克 3D 迷宫 my_way_home。',
       caption: 'Benchmark 01 · Official ViZDoom 7-Scenario Suite · 1080p @ 30 FPS'
     },
     {

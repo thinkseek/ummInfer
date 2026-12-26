@@ -5933,6 +5933,92 @@ void run_w157_action_cancel_preempt_subtest(
                  "W164 engine left requests in flight");
     }
     std::cout << "W164_DSV41_DUPLEX_ASYNC_SPLIT_DEFER_WAKE=PASS\n";
+
+    // Embodied profile & unconfounded compact prompt regression checks.
+    {
+      const std::string emb_prompt = serve_detail::default_sky_system_prompt(
+          160, 120, false, false, "embodied", true, false);
+      check(emb_prompt.size() < 320 &&
+                emb_prompt.find("macOS") == std::string::npos &&
+                emb_prompt.find("AX=[") == std::string::npos,
+            "embodied prompt leaked desktop instructions");
+      const std::string blk_reflex = serve_detail::default_sky_system_prompt(
+          160, 120, false, false, "reflex", true, false);
+      const std::string dup_reflex = serve_detail::default_sky_system_prompt(
+          160, 120, false, true, "reflex", true, false);
+      check(blk_reflex == dup_reflex,
+            "compact_action_tags=true diverged between async_tools=false and true");
+      serve_detail::SkyCommand cmd;
+      check(serve_detail::parse_single_token_reflex_command("F", cmd) &&
+                cmd.text == "space",
+            "single-token reflex failed to map F -> space");
+      check(serve_detail::parse_single_token_reflex_command("W", cmd) &&
+                cmd.text == "up",
+            "single-token reflex failed to map W -> up");
+      check(serve_detail::parse_single_token_reflex_command("A", cmd) &&
+                cmd.text == "left",
+            "single-token reflex failed to map A -> left");
+
+      {
+        W130WsClient emb_cli(
+            "ws://127.0.0.1:" + std::to_string(rt.bound_port()) +
+            "/v1/realtime?intent=transcription&model=inkling2-native");
+        emb_cli.send(json{
+            {"type", "session.update"},
+            {"session",
+             {{"input_audio_format", "pcm16"},
+              {"turn_detection", nullptr},
+              {"audio_output", nullptr},
+              {"computer_use",
+               {{"enabled", true},
+                {"async_tools", false},
+                {"fuse_frame_query", false},
+                {"compact_action_tags", true},
+                {"skill_profile", "embodied"},
+                {"instructions", "CUSTOM_EMBODIED_PROMPT_ONLY"},
+                {"screen_width", 160},
+                {"screen_height", 120}}}}}});
+        auto upd = emb_cli.wait_for("transcription_session.updated");
+        check(upd.has_value() &&
+                  (*upd)["session"]["computer_use"]["skill_profile"] == "embodied" &&
+                  (*upd)["session"]["computer_use"]["instructions"] ==
+                      "CUSTOM_EMBODIED_PROMPT_ONLY",
+              "embodied session.update did not echo skill_profile/instructions");
+        emb_cli.send(json{
+            {"type", "input_screen_frame"},
+            {"image", "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+            {"width", 160},
+            {"height", 120},
+            {"frame_seq", 1}});
+        // Unfused blocking path (`fuse_frame_query=false`) submits background
+        // visual ingest first; complete it before submitting the query turn.
+        auto q_ing = h.next_submit(h.vlm_recv);
+        check(q_ing.has_value(), "embodied unfused frame ingest did not reach VLM");
+        if (q_ing) h.complete(q_ing->request_id, "vlm", true, text_result("ok"));
+        emb_cli.send(json{{"type", "input_text"}, {"text", "obs0"}});
+        auto q_emb = h.next_submit(h.vlm_recv);
+        check(q_emb.has_value(), "embodied turn did not reach VLM");
+        if (q_emb) {
+          const StagePayload sp = StagePayload::from_value(q_emb->data);
+          const auto sys_it = sp.request.params.find("visual_system_prompt");
+          const auto tools_it = sp.request.params.find("visual_tools_json");
+          check(sys_it != sp.request.params.end() &&
+                    sys_it->second.as_str() == "CUSTOM_EMBODIED_PROMPT_ONLY",
+                "embodied VLM leg did not receive custom instructions");
+          check(tools_it == sp.request.params.end() ||
+                    tools_it->second.as_str().empty(),
+                "embodied VLM leg leaked desktop visual_tools_json");
+          h.complete(q_emb->request_id, "vlm", true,
+                     text_result("<sky_cmd>press space</sky_cmd>"));
+          auto c_emb = emb_cli.wait_for("computer.commands");
+          check(c_emb.has_value(), "embodied turn missing computer.commands");
+          check(emb_cli.wait_for("response.completed").has_value(),
+                "embodied turn missing response.completed");
+        }
+      }
+      wait_until([&] { return engine.in_flight() == 0; },
+                 "embodied test left requests in flight");
+    }
 }
 
 

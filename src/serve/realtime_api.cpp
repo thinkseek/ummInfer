@@ -185,6 +185,7 @@ struct RealtimeSession {
   uint64_t next_action_epoch = 0;
   int computer_max_thinking_tokens = 0;
   std::string computer_skill_profile;
+  std::string computer_instructions;
   int visual_budget_tokens = 16384;
   int max_computer_steps = 1000;
   int computer_step_count = 0;
@@ -396,6 +397,9 @@ json effective_session(const RealtimeSession& session,
     }
     if (!session.computer_skill_profile.empty()) {
       effective["computer_use"]["skill_profile"] = session.computer_skill_profile;
+    }
+    if (!session.computer_instructions.empty()) {
+      effective["computer_use"]["instructions"] = session.computer_instructions;
     }
   }
   return effective;
@@ -732,6 +736,9 @@ class RealtimeApi::Impl {
   }
 
   std::string sky_system_prompt(const RealtimeSession* session) const {
+    if (!session->computer_instructions.empty()) {
+      return session->computer_instructions;
+    }
     return serve_detail::default_sky_system_prompt(
         session->screen_ctx.width, session->screen_ctx.height,
         session->audio_output, session->computer_async_tools,
@@ -742,7 +749,9 @@ class RealtimeApi::Impl {
 
   std::string sky_tools_json(const RealtimeSession* session) const {
     if (session->computer_compact_action_tags ||
-        session->computer_single_token_action) {
+        session->computer_single_token_action ||
+        session->computer_skill_profile == "embodied" ||
+        !session->computer_instructions.empty()) {
       return std::string("");
     }
     const bool fast_profile =
@@ -762,6 +771,8 @@ class RealtimeApi::Impl {
     }
     const bool compact_prompt =
         session->computer_compact_action_tags ||
+        session->computer_skill_profile == "embodied" ||
+        !session->computer_instructions.empty() ||
         (session->computer_async_tools &&
          (session->computer_skill_profile == "board" ||
           session->computer_skill_profile == "reflex" ||
@@ -1802,6 +1813,7 @@ class RealtimeApi::Impl {
     int computer_action_ttl_ms = session->computer_action_ttl_ms;
     int computer_max_thinking_tokens = session->computer_max_thinking_tokens;
     std::string computer_skill_profile = session->computer_skill_profile;
+    std::string computer_instructions = session->computer_instructions;
     int visual_budget_tokens = session->visual_budget_tokens;
     int max_computer_steps = session->max_computer_steps;
     int screen_w = session->screen_ctx.width;
@@ -1954,12 +1966,26 @@ class RealtimeApi::Impl {
           const std::string sp =
               serve_detail::lower_ascii(cu["skill_profile"].get<std::string>());
           if (!sp.empty() && sp != "general" && sp != "rts" && sp != "reflex" &&
-              sp != "workspace" && sp != "board") {
+              sp != "workspace" && sp != "board" && sp != "embodied") {
             throw ProtocolError(
                 "computer_use.skill_profile must be one of: general, rts, "
-                "reflex, workspace, board");
+                "reflex, workspace, board, embodied");
           }
           computer_skill_profile = (sp == "general") ? std::string("") : sp;
+        }
+        if (cu.contains("instructions")) {
+          if (cu["instructions"].is_null()) {
+            computer_instructions.clear();
+          } else if (cu["instructions"].is_string()) {
+            computer_instructions = cu["instructions"].get<std::string>();
+            if (computer_instructions.size() > 4096) {
+              throw ProtocolError(
+                  "computer_use.instructions exceeds 4096 byte limit");
+            }
+          } else {
+            throw ProtocolError(
+                "computer_use.instructions must be a string or null");
+          }
         }
       } else {
         throw ProtocolError("computer_use must be a boolean, null, or object");
@@ -1997,6 +2023,8 @@ class RealtimeApi::Impl {
     session->computer_action_ttl_ms = computer_action_ttl_ms;
     session->computer_skill_profile =
         computer_use ? computer_skill_profile : std::string("");
+    session->computer_instructions =
+        computer_use ? computer_instructions : std::string("");
     session->visual_budget_tokens = visual_budget_tokens;
     session->max_computer_steps = max_computer_steps;
     session->screen_ctx.width = screen_w;
@@ -4220,7 +4248,8 @@ class RealtimeApi::Impl {
         (session->computer_compact_action_tags ||
          session->computer_single_token_action ||
          session->computer_skill_profile == "board" ||
-         session->computer_skill_profile == "reflex") &&
+         session->computer_skill_profile == "reflex" ||
+         session->computer_skill_profile == "embodied") &&
         !completed_async_has_error &&
         session->sky.pending_live_utterances.empty();
     json obs = ultra_lean_tick

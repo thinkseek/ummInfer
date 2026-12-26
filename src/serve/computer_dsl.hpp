@@ -3241,8 +3241,13 @@ inline bool parse_single_token_reflex_command(std::string_view raw,
     key = "right";
   } else if (s == "u" || s.rfind("up", 0) == 0 || s.front() == 'u') {
     key = "up";
-  } else if (s == "s" || s.rfind("space", 0) == 0) {
+  } else if (s == "s" || s.rfind("space", 0) == 0 || s == "f" ||
+             s.rfind("fire", 0) == 0) {
     key = "space";
+  } else if (s == "w") {
+    key = "up";
+  } else if (s == "a") {
+    key = "left";
   } else {
     return false;
   }
@@ -3268,11 +3273,25 @@ inline std::string default_sky_system_prompt(
     return "Real-time visual reflex agent. Output EXACTLY ONE uppercase letter "
            "action: L (left), D (down), R (right), U (up), or S (space).";
   }
+  if (sk == "embodied") {
+    std::ostringstream emb;
+    emb << "You are a real-time embodied visual agent (" << screen_w << "x"
+        << screen_h << "). ";
+    if (compact_action_tags) {
+      emb << "Output ONLY one compact motor tag per turn: "
+             "<sky_cmd>press KEY</sky_cmd> or <sky_cmd>hotkey K1+K2</sky_cmd>. "
+             "Zero prose.";
+    } else {
+      emb << "Output one concise motor command per turn. Zero prose.";
+    }
+    return emb.str();
+  }
   // Wave 154: Ultra-compact realtime fast-action system prompt (~260 tokens vs
   // ~2,500 tokens) when running fast interactive profiles (`board`/`reflex`/`rts`)
-  // in `async_tools=true` mode — cuts KV prefix 8x-18x and accelerates every
-  // 40-layer prefill & attention pass without dropping any core OVP/domain law.
-  if (async_tools && (sk == "board" || sk == "reflex" || sk == "rts")) {
+  // in `async_tools=true` or `compact_action_tags=true` mode — prevents prompt
+  // length confounders across blocking vs. full-duplex ablations.
+  if ((async_tools || compact_action_tags) &&
+      (sk == "board" || sk == "reflex" || sk == "rts")) {
     std::ostringstream fast;
     fast << "You are ummInfer Sky, an ultra-fast real-time visual agent ("
          << screen_w << "x" << screen_h
