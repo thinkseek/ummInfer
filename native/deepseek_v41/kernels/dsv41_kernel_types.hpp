@@ -171,6 +171,34 @@ struct MoeWorkspace {
   int inter_loc = 576;
 };
 
+// Dual-tier TierVQ-MoE Cold 1.00-bit Hadamard 8D-VQ layer weights (EP-sharded
+// across tp_world so each GPU holds 336/tp_world complete inter=2304 experts
+// in coalesced uint2 layout — zero cross-GPU Hadamard split, zero extra AR!).
+struct TierVqColdLayerWeight {
+  const uint8_t* cold_blobs = nullptr;   // [num_local_cold * 4,700,160]
+  const int32_t* orig_to_hot = nullptr;  // [384] -> [0..hot_k-1] or -1
+  const int32_t* orig_to_cold = nullptr; // [384] -> [0..num_local_cold-1] or -1
+  const float* codebook = nullptr;       // [256, 8] global 8 KB codebook
+  int hot_k = 0;
+  int num_local_cold = 0;
+  int hidden = kHidden;
+  int inter = kMoeInter;
+};
+
+struct TierVqWorkspace {
+  int* hot_topk_ids = nullptr;     // [max_m * 6]
+  int* cold_pair_tok = nullptr;    // [max_m * 6]
+  int* cold_pair_cid = nullptr;    // [max_m * 6]
+  float* cold_pair_wt = nullptr;   // [max_m * 6]
+  int* cold_pair_count = nullptr;  // [1]
+  void* lut13 = nullptr;           // __half [8, 640, 256] (2.62 MB)
+  float* w13_part = nullptr;       // [48, 4, 4608] FP32 (3.54 MB)
+  void* lut2 = nullptr;            // __half [48, 288, 256] (7.08 MB)
+  float* w2_out = nullptr;         // [48, 5120] FP32 (0.98 MB)
+  bf16* hot_out = nullptr;         // [max_m * 5120] BF16
+  int max_m = 0;
+};
+
 struct MlaWorkspace {
   float* work_o = nullptr;         // [max_m * max_splits * 16 * 512] FP32 partials
   float* work_ml = nullptr;        // [max_m * max_splits * 16 * 2]  (max, sum_exp)
